@@ -1,0 +1,822 @@
+namespace quarz_lsp_server
+
+// IDE features: documentHighlight, foldingRange, selectionRange, codeLens.
+// All four operate purely on document text in a single pass with zero WorkspaceIndex dependency.
+
+priv const HIGHLIGHT_KIND_READ: u64 = 2
+priv const HIGHLIGHT_KIND_WRITE: u64 = 3
+
+@derive(Copy, Eq)
+priv struct FoldingItem {
+    pub start_line: u64
+    pub end_line: u64
+    pub kind: u8 // 0 = region/block, 1 = comment, 2 = imports
+}
+
+@derive(Copy, Eq)
+priv struct OpenDelim {
+    pub ch: u8
+    pub line: u64
+    pub col: u64
+}
+
+priv fn ide_bytes_to_str(move b: std.bytes.Bytes) -> str {
+    match (try b.to_str()) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+priv fn ide_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r'
+}
+
+priv fn ide_skip_ws_bytes(text: str, start: u64) -> u64 {
+    let n = text.len()
+    loop (i: u64 = start) {
+        if i >= n { break n }
+        let b = text.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            continue(i + 1)
+        }
+        break i
+    }
+}
+
+// Check if byte offset `pos` starts a Rust raw string `r"..."` or `r#"..."#`.
+// Returns Some(closing_end_offset) pointing one past the closing quote/hashes, or None.
+priv fn ide_skip_raw_string(text: str, pos: u64) -> Option<u64> {
+    let n = text.len()
+    if pos >= n || text.byte(pos) != 'r' { return .None }
+    if pos > 0 && nav_is_ident_char(text.byte(pos - 1)) { return .None }
+    let hashes: u64 = loop (j: u64 = pos + 1, h: u64 = 0) {
+        if j >= n { return .None }
+        let b = text.byte(j)
+        if b == '#' { continue(j + 1, h + 1) }
+        if b == '"' { break h }
+        return .None
+    }
+    let body_start = pos + 1 + hashes + 1
+    loop (i: u64 = body_start) {
+        if i >= n { break .Some(n) }
+        if text.byte(i) == '"' {
+            let matched = loop (k: u64 = 0) {
+                if k >= hashes { break true }
+                if i + 1 + k >= n || text.byte(i + 1 + k) != '#' { break false }
+                continue(k + 1)
+            }
+            if matched {
+                break .Some(i + 1 + hashes)
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+// Check if byte offset `pos` starts a char literal like `'a'` or `'\n'` (not a lifetime `'a`).
+// Returns Some(end_offset) past closing quote, or None if it's a lifetime/quote.
+priv fn ide_skip_char_lit(text: str, pos: u64) -> Option<u64> {
+    let n = text.len()
+    if pos + 2 >= n || text.byte(pos) != '\'' { return .None }
+    if text.byte(pos + 1) == '\\' {
+        // Escaped char: '\x' or '\xNN' or '\u{...}'
+        let end = loop (j: u64 = pos + 2) {
+            if j >= n || j - pos > 12 { return .None }
+            let b = text.byte(j)
+            if b == '\n' { return .None }
+            if b == '\'' { break j + 1 }
+            continue(j + 1)
+        }
+        return .Some(end)
+    }
+    let lead = text.byte(pos + 1)
+    let step = nav_utf8_seq_len(lead)
+    if pos + 1 + step < n && text.byte(pos + 1 + step) == '\'' {
+        return .Some(pos + 2 + step)
+    }
+    .None
+}
+
+// Skip normal double-quoted string starting at `pos` (`text.byte(pos) == '"'`).
+priv fn ide_skip_string(text: str, pos: u64) -> u64 {
+    let n = text.len()
+    loop (i: u64 = pos + 1) {
+        if i >= n { break n }
+        let b = text.byte(i)
+        if b == '\\' {
+            if i + 1 < n { continue(i + 2) }
+            break n
+        }
+        if b == '"' { break i + 1 }
+        continue(i + 1)
+    }
+}
+
+// Count newlines between [from, to) and advance (line, col_utf16).
+priv fn ide_advance_pos(text: str, from: u64, to: u64, line: u64, col: u64) -> (u64, u64) {
+    let limit = if to > text.len() { text.len() } else { to }
+    loop (i: u64 = from, ln: u64 = line, c: u64 = col) {
+        if i >= limit { break (ln, c) }
+        let b = text.byte(i)
+        if b == '\n' {
+            continue(i + 1, ln + 1, 0)
+        }
+        if b < 0x80 {
+            continue(i + 1, ln, c + 1)
+        }
+        let step = nav_utf8_seq_len(b)
+        let units = nav_utf16_units(b)
+        if i + step > limit { break (ln, c) }
+        continue(i + step, ln, c + units)
+    }
+}
+
+priv fn ide_prev_ident(text: str, pos: u64) -> str {
+    let i = loop (j: u64 = pos) {
+        if j == 0 { break 0 }
+        let b = text.byte(j - 1)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            continue(j - 1)
+        }
+        break j
+    }
+    if i == 0 || !nav_is_ident_char(text.byte(i - 1)) { return "" }
+    let start = loop (k: u64 = i) {
+        if k == 0 { break 0 }
+        if !nav_is_ident_char(text.byte(k - 1)) { break k }
+        continue(k - 1)
+    }
+    text[start..i].clone()
+}
+
+priv fn ide_classify_highlight_write(text: str, id_start: u64, id_end: u64) -> bool {
+    let n = text.len()
+    // 1. Check previous keyword for declarations / bindings: `fn x`, `let [mut] x`, `struct x`, etc.
+    let prev = ide_prev_ident(text, id_start)
+    if prev == "fn" || prev == "struct" || prev == "enum" || prev == "trait"
+        || prev == "type" || prev == "const" || prev == "mod" || prev == "let"
+        || prev == "for" || prev == "static" {
+        return true
+    }
+    if prev == "mut" || prev == "ref" {
+        // Walk past `mut` to check if preceded by `let` or `static` or `for` or `(`.
+        let mut_end = loop (j: u64 = id_start) {
+            if j == 0 { break 0 }
+            let b = text.byte(j - 1)
+            if b == ' ' || b == '\t' || b == '\r' || b == '\n' { continue(j - 1) }
+            break j
+        }
+        let mut_start = loop (k: u64 = mut_end) {
+            if k == 0 { break 0 }
+            if !nav_is_ident_char(text.byte(k - 1)) { break k }
+            continue(k - 1)
+        }
+        let before_mut = ide_prev_ident(text, mut_start)
+        if before_mut == "let" || before_mut == "static" || before_mut == "for" {
+            return true
+        }
+    }
+    // 2. Check assignment operator immediately following identifier: `x =`, `x +=`, etc. (NOT `x ==`).
+    let a = ide_skip_ws_bytes(text, id_end)
+    if a >= n { return false }
+    let b0 = text.byte(a)
+    if b0 == '=' {
+        if a + 1 < n && (text.byte(a + 1) == '=' || text.byte(a + 1) == '>') {
+            return false
+        }
+        return true
+    }
+    if (b0 == '+' || b0 == '-' || b0 == '*' || b0 == '/' || b0 == '%'
+        || b0 == '&' || b0 == '|' || b0 == '^')
+        && a + 1 < n && text.byte(a + 1) == '=' {
+        return true
+    }
+    if (b0 == '<' || b0 == '>') && a + 2 < n
+        && text.byte(a + 1) == b0 && text.byte(a + 2) == '=' {
+        return true
+    }
+    false
+}
+
+/// LSP `textDocument/documentHighlight`.
+pub fn handle_document_highlight(doc_text: str, pos: quarz_lsp_core.Position, id_json: str) -> str {
+    let found = word_at_pos_with_byte(doc_text, pos)
+    let .Some((target, _rg, _byte_off)) = found else {
+        return quarz_lsp_core.build_null_response(id_json)
+    }
+    if target.is_empty() || nav_is_rust_keyword(target) {
+        return quarz_lsp_core.build_null_response(id_json)
+    }
+    let n = doc_text.len()
+    let tlen = target.len()
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_str(id_json)
+    b.push_str(",\"result\":[")
+    let count: u64 = 0
+    let i: u64 = 0
+    let line: u64 = 0
+    let col: u64 = 0
+    loop {
+        if i >= n { break }
+        let ch = doc_text.byte(i)
+        if ch == '\n' {
+            i += 1
+            line += 1
+            col = 0
+            continue
+        }
+        if ch == '/' && i + 1 < n && doc_text.byte(i + 1) == '/' {
+            let eol = loop (j: u64 = i + 2) {
+                if j >= n || doc_text.byte(j) == '\n' { break j }
+                continue(j + 1)
+            }
+            i = eol
+            continue
+        }
+        if ch == '/' && i + 1 < n && doc_text.byte(i + 1) == '*' {
+            let end_c = loop (j: u64 = i + 2) {
+                if j + 1 >= n { break n }
+                if doc_text.byte(j) == '*' && doc_text.byte(j + 1) == '/' { break j + 2 }
+                continue(j + 1)
+            }
+            let (nl, nc) = ide_advance_pos(doc_text, i, end_c, line, col)
+            i = end_c
+            line = nl
+            col = nc
+            continue
+        }
+        if ch == 'r' {
+            if ide_skip_raw_string(doc_text, i) is .Some(end_r) {
+                let (nl, nc) = ide_advance_pos(doc_text, i, end_r, line, col)
+                i = end_r
+                line = nl
+                col = nc
+                continue
+            }
+        }
+        if ch == '"' {
+            let end_s = ide_skip_string(doc_text, i)
+            let (nl, nc) = ide_advance_pos(doc_text, i, end_s, line, col)
+            i = end_s
+            line = nl
+            col = nc
+            continue
+        }
+        if ch == '\'' {
+            if ide_skip_char_lit(doc_text, i) is .Some(end_ch) {
+                let (nl, nc) = ide_advance_pos(doc_text, i, end_ch, line, col)
+                i = end_ch
+                line = nl
+                col = nc
+                continue
+            }
+            i += 1
+            col += 1
+            continue
+        }
+        if nav_is_ident_start(ch) {
+            let end_id = loop (j: u64 = i + 1) {
+                if j >= n || !nav_is_ident_char(doc_text.byte(j)) { break j }
+                continue(j + 1)
+            }
+            let wlen = end_id - i
+            if wlen == tlen && doc_text[i..end_id] == target {
+                let is_write = ide_classify_highlight_write(doc_text, i, end_id)
+                let kind = if is_write { HIGHLIGHT_KIND_WRITE } else { HIGHLIGHT_KIND_READ }
+                let rg = quarz_lsp_core.Range {
+                    start: quarz_lsp_core.Position { line, character: col },
+                    end: quarz_lsp_core.Position { line, character: col + wlen },
+                }
+                if count > 0 { b.push_byte(',') }
+                b.push_str("{\"range\":")
+                quarz_lsp_core.push_range_json(mut b, rg)
+                b.push_str(",\"kind\":")
+                b.push_u64(kind)
+                b.push_byte('}')
+                count += 1
+            }
+            i = end_id
+            col += wlen
+            continue
+        }
+        if ch < 0x80 {
+            i += 1
+            col += 1
+        } else {
+            let step = nav_utf8_seq_len(ch)
+            let units = nav_utf16_units(ch)
+            if i + step > n { break }
+            i += step
+            col += units
+        }
+    }
+    b.push_str("]}")
+    ide_bytes_to_str(move b)
+}
+
+priv fn ide_line_end(text: str, start: u64) -> u64 {
+    let n = text.len()
+    loop (i: u64 = start) {
+        if i >= n || text.byte(i) == '\n' { break i }
+        continue(i + 1)
+    }
+}
+
+priv fn ide_line_first_non_ws(text: str, start: u64, end: u64) -> u64 {
+    loop (i: u64 = start) {
+        if i >= end { break end }
+        if !ide_is_space(text.byte(i)) { break i }
+        continue(i + 1)
+    }
+}
+
+priv fn ide_is_use_start(text: str, pos: u64, end: u64) -> bool {
+    let rest: view str = text[pos..end]
+    rest.starts_with("use ")
+        || rest.starts_with("pub use ")
+        || rest.starts_with("pub(crate) use ")
+        || rest.starts_with("pub(super) use ")
+}
+
+/// LSP `textDocument/foldingRange`.
+pub fn handle_folding_range(doc_text: str, id_json: str) -> str {
+    let n = doc_text.len()
+    let ranges: Vec<FoldingItem> = []
+    let brace_stack: Vec<u64> = []
+
+    let in_block_comment = false
+    let block_comment_start: u64 = 0
+
+    let in_line_comment = false
+    let line_comment_start: u64 = 0
+    let line_comment_end: u64 = 0
+
+    let in_import_block = false
+    let import_start: u64 = 0
+    let import_end: u64 = 0
+    let in_use_stmt = false
+
+    let i: u64 = 0
+    let line: u64 = 0
+    loop {
+        if i >= n { break }
+        let lend = ide_line_end(doc_text, i)
+        let first = ide_line_first_non_ws(doc_text, i, lend)
+        let is_blank = first >= lend
+
+        let is_slash_comment = !in_block_comment
+            && first + 1 < lend
+            && doc_text.byte(first) == '/'
+            && doc_text.byte(first + 1) == '/'
+
+        if is_slash_comment {
+            if !in_line_comment {
+                in_line_comment = true
+                line_comment_start = line
+            }
+            line_comment_end = line
+        } else if in_line_comment {
+            if line_comment_end > line_comment_start {
+                ranges.push(FoldingItem { start_line: line_comment_start, end_line: line_comment_end, kind: 1 })
+            }
+            in_line_comment = false
+        }
+
+        let starts_use = !in_block_comment && !is_slash_comment && !is_blank && ide_is_use_start(doc_text, first, lend)
+        if starts_use {
+            if !in_import_block {
+                in_import_block = true
+                import_start = line
+            }
+            import_end = line
+            in_use_stmt = true
+        } else if in_use_stmt {
+            import_end = line
+        } else if in_import_block && !is_blank {
+            if import_end > import_start {
+                ranges.push(FoldingItem { start_line: import_start, end_line: import_end, kind: 2 })
+            }
+            in_import_block = false
+        }
+
+        // Scan characters on this line for block comments, strings, braces, and `;` ending `use`.
+        let j = first
+        loop {
+            if j >= lend { break }
+            let ch = doc_text.byte(j)
+            if in_block_comment {
+                if ch == '*' && j + 1 < lend && doc_text.byte(j + 1) == '/' {
+                    in_block_comment = false
+                    if line > block_comment_start {
+                        ranges.push(FoldingItem { start_line: block_comment_start, end_line: line, kind: 1 })
+                    }
+                    j += 2
+                    continue
+                }
+                j += 1
+                continue
+            }
+            if ch == '/' && j + 1 < lend && doc_text.byte(j + 1) == '/' {
+                break
+            }
+            if ch == '/' && j + 1 < lend && doc_text.byte(j + 1) == '*' {
+                in_block_comment = true
+                block_comment_start = line
+                j += 2
+                continue
+            }
+            if ch == 'r' {
+                if ide_skip_raw_string(doc_text, j) is .Some(end_r) {
+                    if end_r > lend {
+                        let (nl, _nc) = ide_advance_pos(doc_text, j, end_r, line, 0)
+                        line = nl
+                        i = end_r
+                        j = end_r
+                        break
+                    }
+                    j = end_r
+                    continue
+                }
+            }
+            if ch == '"' {
+                let end_s = ide_skip_string(doc_text, j)
+                if end_s > lend {
+                    let (nl, _nc) = ide_advance_pos(doc_text, j, end_s, line, 0)
+                    line = nl
+                    i = end_s
+                    j = end_s
+                    break
+                }
+                j = end_s
+                continue
+            }
+            if ch == '\'' {
+                if ide_skip_char_lit(doc_text, j) is .Some(end_ch) {
+                    j = end_ch
+                    continue
+                }
+                j += 1
+                continue
+            }
+            if ch == '{' {
+                brace_stack.push(line)
+            } else if ch == '}' {
+                if brace_stack.len() > 0 {
+                    let open_ln = brace_stack.pop() catch { NotFound {} => line }
+                    if line > open_ln {
+                        ranges.push(FoldingItem { start_line: open_ln, end_line: line, kind: 0 })
+                    }
+                }
+            } else if ch == ';' && in_use_stmt && brace_stack.is_empty() {
+                in_use_stmt = false
+            }
+            j += 1
+        }
+        // Only advance line/offset if a multi-line string didn't already jump past `lend`.
+        if j <= lend {
+            i = if lend < n { lend + 1 } else { n }
+            line += 1
+        }
+    }
+
+    if in_line_comment && line_comment_end > line_comment_start {
+        ranges.push(FoldingItem { start_line: line_comment_start, end_line: line_comment_end, kind: 1 })
+    }
+    if in_import_block && import_end > import_start {
+        ranges.push(FoldingItem { start_line: import_start, end_line: import_end, kind: 2 })
+    }
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_str(id_json)
+    b.push_str(",\"result\":[")
+    for k in 0..ranges.len() {
+        let item = ranges[k]
+        if k > 0 { b.push_byte(',') }
+        b.push_str("{\"startLine\":")
+        b.push_u64(item.start_line)
+        b.push_str(",\"endLine\":")
+        b.push_u64(item.end_line)
+        if item.kind == 1 {
+            b.push_str(",\"kind\":\"comment\"")
+        } else if item.kind == 2 {
+            b.push_str(",\"kind\":\"imports\"")
+        }
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    ide_bytes_to_str(move b)
+}
+
+priv fn ide_doc_end_pos(text: str) -> quarz_lsp_core.Position {
+    let n = text.len()
+    let (ln, col) = ide_advance_pos(text, 0, n, 0, 0)
+    quarz_lsp_core.Position { line: ln, character: col }
+}
+
+priv fn ide_line_range_trimmed(text: str, target_line: u64) -> Option<quarz_lsp_core.Range> {
+    let n = text.len()
+    let line_start = loop (i: u64 = 0, ln: u64 = 0) {
+        if ln == target_line { break i }
+        if i >= n { return .None }
+        if text.byte(i) == '\n' { continue(i + 1, ln + 1) }
+        continue(i + 1, ln)
+    }
+    let lend = ide_line_end(text, line_start)
+    let first = ide_line_first_non_ws(text, line_start, lend)
+    let last = loop (j: u64 = lend) {
+        if j <= first { break first }
+        if !ide_is_space(text.byte(j - 1)) { break j }
+        continue(j - 1)
+    }
+    if last <= first { return .None }
+    let line_view: view str = text[line_start..lend]
+    let sc = nav_line_utf16_col(line_view, first - line_start)
+    let ec = nav_line_utf16_col(line_view, last - line_start)
+    .Some(quarz_lsp_core.Range {
+        start: quarz_lsp_core.Position { line: target_line, character: sc },
+        end: quarz_lsp_core.Position { line: target_line, character: ec },
+    })
+}
+
+priv fn ide_matching_open(close_ch: u8) -> u8 {
+    if close_ch == ')' { '(' } else if close_ch == ']' { '[' } else { '{' }
+}
+
+// Collect all `( )`, `[ ]`, `{ }` pairs enclosing `target`.
+priv fn ide_enclosing_delims(text: str, target: quarz_lsp_core.Position) -> Vec<quarz_lsp_core.Range> {
+    let n = text.len()
+    let stack: Vec<OpenDelim> = []
+    let enclosing: Vec<quarz_lsp_core.Range> = []
+    let i: u64 = 0
+    let line: u64 = 0
+    let col: u64 = 0
+    loop {
+        if i >= n { break }
+        let ch = doc_byte_at(text, i)
+        if ch == '\n' {
+            i += 1
+            line += 1
+            col = 0
+            continue
+        }
+        if ch == '/' && i + 1 < n && text.byte(i + 1) == '/' {
+            let eol = ide_line_end(text, i + 2)
+            i = eol
+            continue
+        }
+        if ch == '/' && i + 1 < n && text.byte(i + 1) == '*' {
+            let end_c = loop (j: u64 = i + 2) {
+                if j + 1 >= n { break n }
+                if text.byte(j) == '*' && text.byte(j + 1) == '/' { break j + 2 }
+                continue(j + 1)
+            }
+            let (nl, nc) = ide_advance_pos(text, i, end_c, line, col)
+            i = end_c
+            line = nl
+            col = nc
+            continue
+        }
+        if ch == 'r' {
+            if ide_skip_raw_string(text, i) is .Some(end_r) {
+                let (nl, nc) = ide_advance_pos(text, i, end_r, line, col)
+                i = end_r
+                line = nl
+                col = nc
+                continue
+            }
+        }
+        if ch == '"' {
+            let end_s = ide_skip_string(text, i)
+            let (nl, nc) = ide_advance_pos(text, i, end_s, line, col)
+            i = end_s
+            line = nl
+            col = nc
+            continue
+        }
+        if ch == '\'' {
+            if ide_skip_char_lit(text, i) is .Some(end_ch) {
+                let (nl, nc) = ide_advance_pos(text, i, end_ch, line, col)
+                i = end_ch
+                line = nl
+                col = nc
+                continue
+            }
+            i += 1
+            col += 1
+            continue
+        }
+        if ch == '(' || ch == '[' || ch == '{' {
+            stack.push(OpenDelim { ch, line, col })
+            i += 1
+            col += 1
+            continue
+        }
+        if ch == ')' || ch == ']' || ch == '}' {
+            let want = ide_matching_open(ch)
+            let popped: Option<OpenDelim> = loop {
+                if stack.is_empty() { break .None }
+                let top = stack.pop() catch { NotFound {} => break .None }
+                if top.ch == want { break .Some(top) }
+            }
+            if popped is .Some(open) {
+                let start_pos = quarz_lsp_core.Position { line: open.line, character: open.col }
+                let end_pos = quarz_lsp_core.Position { line, character: col + 1 }
+                if pos_cmp(start_pos, target) <= 0 && pos_cmp(target, end_pos) <= 0 {
+                    enclosing.push(quarz_lsp_core.Range { start: start_pos, end: end_pos })
+                }
+            }
+            i += 1
+            col += 1
+            continue
+        }
+        if ch < 0x80 {
+            i += 1
+            col += 1
+        } else {
+            let step = nav_utf8_seq_len(ch)
+            let units = nav_utf16_units(ch)
+            if i + step > n { break }
+            i += step
+            col += units
+        }
+    }
+    enclosing
+}
+
+priv fn doc_byte_at(text: str, i: u64) -> u8 {
+    text.byte(i)
+}
+
+priv fn ide_range_contains(outer: quarz_lsp_core.Range, inner: quarz_lsp_core.Range) -> bool {
+    pos_cmp(outer.start, inner.start) <= 0 && pos_cmp(inner.end, outer.end) <= 0
+}
+
+priv fn ide_push_nested_selection_ranges(mut b: std.bytes.Bytes, chain: Vec<quarz_lsp_core.Range>) {
+    if chain.is_empty() {
+        b.push_str("{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}}}")
+        return
+    }
+    for i in 0..chain.len() {
+        b.push_str("{\"range\":")
+        quarz_lsp_core.push_range_json(mut b, chain[i])
+        if i + 1 < chain.len() {
+            b.push_str(",\"parent\":")
+        }
+    }
+    for _ in 0..chain.len() {
+        b.push_byte('}')
+    }
+}
+
+/// LSP `textDocument/selectionRange`.
+pub fn handle_selection_range(doc_text: str, positions: Vec<quarz_lsp_core.Position>, id_json: str) -> str {
+    let doc_end = ide_doc_end_pos(doc_text)
+    let full_range = quarz_lsp_core.Range {
+        start: quarz_lsp_core.Position { line: 0, character: 0 },
+        end: doc_end,
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_str(id_json)
+    b.push_str(",\"result\":[")
+    for p_idx in 0..positions.len() {
+        let pos = positions[p_idx]
+        if p_idx > 0 { b.push_byte(',') }
+        let chain: Vec<quarz_lsp_core.Range> = []
+        if word_at_pos_with_byte(doc_text, pos) is .Some((_w, wrg, _bo)) {
+            chain.push(wrg)
+        }
+        if ide_line_range_trimmed(doc_text, pos.line) is .Some(lrg) {
+            if chain.is_empty() || (!ranges_eq(chain[chain.len() - 1], lrg) && ide_range_contains(lrg, chain[chain.len() - 1])) {
+                chain.push(lrg)
+            }
+        }
+        let delims = ide_enclosing_delims(doc_text, pos)
+        for d in 0..delims.len() {
+            let drg = delims[d]
+            if chain.is_empty() || (!ranges_eq(chain[chain.len() - 1], drg) && ide_range_contains(drg, chain[chain.len() - 1])) {
+                chain.push(drg)
+            }
+        }
+        if chain.is_empty() || !ranges_eq(chain[chain.len() - 1], full_range) {
+            chain.push(full_range)
+        }
+        ide_push_nested_selection_ranges(mut b, chain)
+    }
+    b.push_str("]}")
+    ide_bytes_to_str(move b)
+}
+
+priv fn ide_is_test_attr(trimmed: view str) -> bool {
+    if !trimmed.starts_with("#[") || !trimmed.ends_with("]") { return false }
+    let inner: view str = trimmed[2..trimmed.len() - 1].trim()
+    if inner == "test" || inner.starts_with("test(") { return true }
+    if inner.ends_with("::test") { return true }
+    if inner.contains("::test(") { return true }
+    false
+}
+
+priv fn ide_extract_fn_name(trimmed: view str) -> Option<str> {
+    let s = trimmed
+    let rest: view str = if s.starts_with("pub ") {
+        s[4..s.len()].trim()
+    } else if s.starts_with("pub(") {
+        let close = s.find(")") catch { NotFound {} => return .None }
+        s[close + 1..s.len()].trim()
+    } else {
+        s
+    }
+    let after_async: view str = if rest.starts_with("async ") { rest[6..rest.len()].trim() } else { rest }
+    let after_unsafe: view str = if after_async.starts_with("unsafe ") { after_async[7..after_async.len()].trim() } else { after_async }
+    if !after_unsafe.starts_with("fn ") { return .None }
+    let name_part: view str = after_unsafe[3..after_unsafe.len()].trim()
+    if name_part.is_empty() || !nav_is_ident_start(name_part.byte(0)) { return .None }
+    let end = loop (j: u64 = 1) {
+        if j >= name_part.len() || !nav_is_ident_char(name_part.byte(j)) { break j }
+        continue(j + 1)
+    }
+    .Some(name_part[0..end].clone())
+}
+
+priv struct CodeLensItem {
+    pub range: quarz_lsp_core.Range
+    pub title: str
+    pub cmd: str
+    pub uri: str
+    pub fn_name: str
+}
+
+priv fn ide_push_code_lens_item(mut b: std.bytes.Bytes, item: CodeLensItem) {
+    b.push_str("{\"range\":")
+    quarz_lsp_core.push_range_json(mut b, item.range)
+    b.push_str(",\"command\":{\"title\":")
+    std.json.push_str(mut b, item.title)
+    b.push_str(",\"command\":")
+    std.json.push_str(mut b, item.cmd)
+    b.push_str(",\"arguments\":[")
+    std.json.push_str(mut b, item.uri)
+    b.push_byte(',')
+    std.json.push_str(mut b, item.fn_name)
+    b.push_str("]}}")
+}
+
+/// LSP `textDocument/codeLens` for `#[test]` / `#[*::test]` functions.
+pub fn handle_code_lens(doc_text: str, uri: str, id_json: str) -> str {
+    let n = doc_text.len()
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_str(id_json)
+    b.push_str(",\"result\":[")
+
+    let pending_test = false
+    let count: u64 = 0
+    let i: u64 = 0
+    let line: u64 = 0
+    loop {
+        if i >= n { break }
+        let lend = ide_line_end(doc_text, i)
+        let first = ide_line_first_non_ws(doc_text, i, lend)
+        let trimmed: view str = doc_text[first..lend].trim()
+        if !trimmed.is_empty() {
+            if ide_is_test_attr(trimmed) {
+                pending_test = true
+            } else if trimmed.starts_with("#[") || trimmed.starts_with("//") {
+                // Keep pending_test across stacked attributes (e.g. #[ignore], #[should_panic]) and doc comments.
+            } else if pending_test {
+                if ide_extract_fn_name(trimmed) is .Some(fn_name) {
+                    let line_view: view str = doc_text[i..lend]
+                    let sc = nav_line_utf16_col(line_view, first - i)
+                    let rg = quarz_lsp_core.Range {
+                        start: quarz_lsp_core.Position { line, character: sc },
+                        end: quarz_lsp_core.Position { line, character: sc + fn_name.len() },
+                    }
+                    if count > 0 { b.push_byte(',') }
+                    ide_push_code_lens_item(mut b, CodeLensItem {
+                        range: rg,
+                        title: "▶ Run Test",
+                        cmd: "quarz.runTest",
+                        uri: uri.clone(),
+                        fn_name: fn_name.clone(),
+                    })
+                    b.push_byte(',')
+                    ide_push_code_lens_item(mut b, CodeLensItem {
+                        range: rg,
+                        title: "Debug Test",
+                        cmd: "quarz.debugTest",
+                        uri: uri.clone(),
+                        fn_name,
+                    })
+                    count += 2
+                }
+                pending_test = false
+            }
+        }
+        i = if lend < n { lend + 1 } else { n }
+        line += 1
+    }
+
+    b.push_str("]}")
+    ide_bytes_to_str(move b)
+}
