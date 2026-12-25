@@ -1,0 +1,1189 @@
+namespace quarz_workspace_builder
+
+// Cross-crate symbol extraction, reference resolution, and system shared
+// library discovery bridge for quarz_workspace_builder.
+
+pub struct CrateLinkInput {
+    pub crate_name: str
+    pub crate_version: str
+    pub sources: Vec<quarz_crate_cache.SourceFileEntry>
+    pub upstream_metas: Vec<quarz_crate_cache.CrateMeta>
+    pub extra_link_libs: Vec<str>
+    pub target_triple: str
+}
+
+pub struct LinkResolution {
+    pub extracted_meta: quarz_crate_cache.CrateMeta
+    pub extern_symbols: Vec<str>
+    pub resolved_shlibs: Vec<str>
+    pub missing_symbols: Vec<str>
+    pub link_args: Vec<str>
+}
+
+priv struct SlbFnSig {
+    name: str
+    params: Vec<str>
+    ret_ty: str
+}
+
+priv struct SlbAlias {
+    alias: str
+    target_crate: str
+}
+
+@derive(Copy)
+priv struct SlbLineCursor {
+    pos: u64
+    pending_macro_export: bool
+    brace_depth: i64
+}
+
+priv fn slb_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+priv fn slb_is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn slb_is_ident_char(b: u8) -> bool {
+    slb_is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn slb_skip_ws(s: str, start: u64) -> u64 {
+    let n = s.len()
+    loop (i: u64 = start) {
+        if i >= n {
+            return n
+        }
+        if !slb_is_ws(s.byte(i)) {
+            return i
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn slb_slice_safe(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    if start >= end || start >= n {
+        return ""
+    }
+    let lo = s.floor_char_boundary(start)
+    let hi_raw = if end > n { n } else { end }
+    let hi = s.floor_char_boundary(hi_raw)
+    if lo >= hi {
+        return ""
+    }
+    s[lo..hi].clone()
+}
+
+priv fn slb_read_ident(s: str, start: u64) -> str {
+    let n = s.len()
+    if start >= n || !slb_is_ident_start(s.byte(start)) {
+        return ""
+    }
+    loop (i: u64 = start + 1) {
+        if i >= n || !slb_is_ident_char(s.byte(i)) {
+            return slb_slice_safe(s, start, i)
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn slb_normalize_crate_name(name: str) -> str {
+    name.replace("-", "_")
+}
+
+priv fn slb_push_unique(mut items: Vec<str>, mut seen: Set<str>, val: str) {
+    if val.is_empty() {
+        return
+    }
+    if seen.insert(val.clone()) {
+        items.push(val.clone())
+    }
+}
+
+priv fn slb_find_opt(s: str, needle: str) -> Option<u64> {
+    let idx = s.find(needle) catch { NotFound { .. } => return .None }
+    .Some(idx)
+}
+
+priv fn slb_find_from_opt(s: str, needle: str, start: u64) -> Option<u64> {
+    let idx = s.find_from(needle, start) catch { NotFound { .. } => return .None }
+    .Some(idx)
+}
+
+priv fn slb_parent_opt(p: str) -> Option<str> {
+    let dir = std.path.parent(p) catch { NotFound { .. } => return .None }
+    .Some(dir)
+}
+
+priv fn slb_strip_comments(src: str) -> str {
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let in_str = false
+    let block_depth: i64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if block_depth > 0 {
+            if b == 47u8 && i + 1 < n && src.byte(i + 1) == 42u8 {
+                block_depth += 1
+                out.push_byte(32u8)
+                out.push_byte(32u8)
+                i += 2
+            } else if b == 42u8 && i + 1 < n && src.byte(i + 1) == 47u8 {
+                block_depth -= 1
+                out.push_byte(32u8)
+                out.push_byte(32u8)
+                i += 2
+            } else if b == 10u8 {
+                out.push_byte(10u8)
+                i += 1
+            } else {
+                out.push_byte(32u8)
+                i += 1
+            }
+            continue
+        }
+        if in_str {
+            out.push_byte(b)
+            if b == 92u8 && i + 1 < n {
+                out.push_byte(src.byte(i + 1))
+                i += 2
+            } else {
+                if b == 34u8 {
+                    in_str = false
+                }
+                i += 1
+            }
+            continue
+        }
+        if b == 47u8 && i + 1 < n && src.byte(i + 1) == 47u8 {
+            i += 2
+            while i < n && src.byte(i) != 10u8 {
+                i += 1
+            }
+            continue
+        }
+        if b == 47u8 && i + 1 < n && src.byte(i + 1) == 42u8 {
+            block_depth = 1
+            out.push_byte(32u8)
+            out.push_byte(32u8)
+            i += 2
+            continue
+        }
+        if b == 34u8 {
+            in_str = true
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() catch { Malformed { .. } => src.clone() }
+}
+
+priv fn slb_find_matching(s: str, open_pos: u64, open_b: u8, close_b: u8) -> Option<u64> {
+    let n = s.len()
+    if open_pos >= n || s.byte(open_pos) != open_b {
+        return .None
+    }
+    let depth: i64 = 1
+    let in_str = false
+    let i: u64 = open_pos + 1
+    while i < n {
+        let b = s.byte(i)
+        if in_str {
+            if b == 92u8 && i + 1 < n {
+                i += 2
+                continue
+            }
+            if b == 34u8 {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if b == 34u8 {
+            in_str = true
+            i += 1
+            continue
+        }
+        if b == open_b {
+            depth += 1
+        } else if b == close_b {
+            depth -= 1
+            if depth == 0 {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn slb_split_top_level(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let depth_paren: i64 = 0
+    let depth_bracket: i64 = 0
+    let depth_brace: i64 = 0
+    let depth_angle: i64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == 40u8 {
+            depth_paren += 1
+        } else if b == 41u8 {
+            if depth_paren > 0 { depth_paren -= 1 }
+        } else if b == 91u8 {
+            depth_bracket += 1
+        } else if b == 93u8 {
+            if depth_bracket > 0 { depth_bracket -= 1 }
+        } else if b == 123u8 {
+            depth_brace += 1
+        } else if b == 125u8 {
+            if depth_brace > 0 { depth_brace -= 1 }
+        } else if b == 60u8 {
+            depth_angle += 1
+        } else if b == 62u8 {
+            if depth_angle > 0 { depth_angle -= 1 }
+        } else if b == sep && depth_paren == 0 && depth_bracket == 0 && depth_brace == 0 && depth_angle == 0 {
+            let part = slb_slice_safe(s, start, i).trim()
+            if !part.is_empty() {
+                out.push(part)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    let tail = slb_slice_safe(s, start, n).trim()
+    if !tail.is_empty() {
+        out.push(tail)
+    }
+    out
+}
+
+priv fn slb_mod_path_from_rel_path(rel_path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let norm = rel_path.replace("\\", "/")
+    let trimmed = if norm.starts_with("./") {
+        slb_slice_safe(norm, 2, norm.len())
+    } else {
+        norm
+    }
+    let after_src = if trimmed.starts_with("src/") {
+        slb_slice_safe(trimmed, 4, trimmed.len())
+    } else {
+        trimmed
+    }
+    let parts = after_src.split("/")
+    for i in 0..parts.len() {
+        let seg = parts[i].trim()
+        if seg.is_empty() {
+            continue
+        }
+        let stem = if seg.ends_with(".rs") {
+            slb_slice_safe(seg, 0, seg.len() - 3)
+        } else {
+            seg.clone()
+        }
+        if stem == "lib" || stem == "main" || stem == "mod" || stem.is_empty() {
+            continue
+        }
+        out.push(slb_normalize_crate_name(stem))
+    }
+    out
+}
+
+priv fn slb_skip_pub_prefix(line: str) -> Option<str> {
+    let t = line.trim()
+    if !t.starts_with("pub") {
+        return .None
+    }
+    if t.len() == 3 {
+        return .None
+    }
+    let next = t.byte(3)
+    if next == 40u8 {
+        // Skip pub(crate), pub(super), pub(self); allow pub(in ...).
+        let .Some(close_pos) = slb_find_matching(t, 3, 40u8, 41u8) else { return .None }
+        let vis = slb_slice_safe(t, 4, close_pos).trim()
+        if vis == "crate" || vis == "super" || vis == "self" {
+            return .None
+        }
+        return .Some(slb_slice_safe(t, close_pos + 1, t.len()).trim())
+    }
+    if slb_is_ws(next) {
+        return .Some(slb_slice_safe(t, 4, t.len()).trim())
+    }
+    .None
+}
+
+priv fn slb_skip_fn_modifiers(rest: str) -> str {
+    let cur = rest.trim()
+    loop (step: i64 = 0) {
+        if step > 8 {
+            return cur
+        }
+        if cur.starts_with("const ") {
+            cur = slb_slice_safe(cur, 6, cur.len()).trim()
+            continue(step + 1)
+        }
+        if cur.starts_with("async ") {
+            cur = slb_slice_safe(cur, 6, cur.len()).trim()
+            continue(step + 1)
+        }
+        if cur.starts_with("unsafe ") {
+            cur = slb_slice_safe(cur, 7, cur.len()).trim()
+            continue(step + 1)
+        }
+        if cur.starts_with("extern ") {
+            let after = slb_slice_safe(cur, 7, cur.len()).trim()
+            if after.starts_with("\"") {
+                if slb_find_from_opt(after, "\"", 1) is .Some(q_end) {
+                    cur = slb_slice_safe(after, q_end + 1, after.len()).trim()
+                    continue(step + 1)
+                }
+            }
+            cur = after
+            continue(step + 1)
+        }
+        return cur
+    }
+}
+
+priv fn slb_parse_fn_sig(after_fn: str) -> Option<SlbFnSig> {
+    let t = after_fn.trim()
+    let name = slb_read_ident(t, 0)
+    if name.is_empty() {
+        return .None
+    }
+    let pos = slb_skip_ws(t, name.len())
+    // Skip generic parameter list <...> if present.
+    if pos < t.len() && t.byte(pos) == 60u8 {
+        let .Some(gt) = slb_find_matching(t, pos, 60u8, 62u8) else { return .None }
+        pos = slb_skip_ws(t, gt + 1)
+    }
+    if pos >= t.len() || t.byte(pos) != 40u8 {
+        return .None
+    }
+    let .Some(close_p) = slb_find_matching(t, pos, 40u8, 41u8) else { return .None }
+    let raw_params = slb_slice_safe(t, pos + 1, close_p).trim()
+    let params: Vec<str> = []
+    if !raw_params.is_empty() {
+        let parts = slb_split_top_level(raw_params, 44u8)
+        for i in 0..parts.len() {
+            let p = parts[i].trim()
+            if p.is_empty() {
+                continue
+            }
+            if slb_find_opt(p, ":") is .Some(colon_idx) {
+                let ty = slb_slice_safe(p, colon_idx + 1, p.len()).trim()
+                params.push(ty)
+            } else {
+                params.push(p)
+            }
+        }
+    }
+    let after_p = slb_slice_safe(t, close_p + 1, t.len()).trim()
+    let ret_ty = "()"
+    if after_p.starts_with("->") {
+        let ret_start = slb_slice_safe(after_p, 2, after_p.len()).trim()
+        let end_pos = ret_start.len()
+        if slb_find_opt(ret_start, "{") is .Some(bi) {
+            if bi < end_pos { end_pos = bi }
+        }
+        if slb_find_opt(ret_start, ";") is .Some(si) {
+            if si < end_pos { end_pos = si }
+        }
+        if slb_find_opt(ret_start, " where ") is .Some(wi) {
+            if wi < end_pos { end_pos = wi }
+        }
+        let parsed = slb_slice_safe(ret_start, 0, end_pos).trim()
+        if !parsed.is_empty() {
+            ret_ty = parsed
+        }
+    }
+    .Some(SlbFnSig {
+        name,
+        params,
+        ret_ty,
+    })
+}
+
+priv fn slb_parse_struct(after_struct: str, full_src: str, decl_offset: u64) -> Option<quarz_crate_cache.ExportStruct> {
+    let name = slb_read_ident(after_struct, 0)
+    if name.is_empty() {
+        return .None
+    }
+    let fields: Vec<quarz_crate_cache.ExportField> = []
+    let after_name_off = slb_skip_ws(full_src, decl_offset)
+    if after_name_off < full_src.len() {
+        let ch = full_src.byte(after_name_off)
+        let body_off = after_name_off
+        if ch == 60u8 {
+            if slb_find_matching(full_src, body_off, 60u8, 62u8) is .Some(gt) {
+                body_off = slb_skip_ws(full_src, gt + 1)
+            }
+        }
+        if body_off < full_src.len() && full_src.byte(body_off) == 123u8 {
+            if slb_find_matching(full_src, body_off, 123u8, 125u8) is .Some(close_b) {
+                let body = slb_slice_safe(full_src, body_off + 1, close_b)
+                let entries = slb_split_top_level(body, 44u8)
+                for i in 0..entries.len() {
+                    let e = entries[i].trim()
+                    if e.is_empty() || e.starts_with("#") {
+                        continue
+                    }
+                    let clean = match slb_skip_pub_prefix(e) {
+                        .Some(r) => r
+                        .None => e
+                    }
+                    if slb_find_opt(clean, ":") is .Some(ci) {
+                        let fname = slb_read_ident(clean, 0)
+                        let fty = slb_slice_safe(clean, ci + 1, clean.len()).trim()
+                        if !fname.is_empty() && !fty.is_empty() {
+                            fields.push(quarz_crate_cache.ExportField {
+                                name: fname,
+                                ty: fty,
+                                offset: 0,
+                            })
+                        }
+                    }
+                }
+            }
+        } else if body_off < full_src.len() && full_src.byte(body_off) == 40u8 {
+            if slb_find_matching(full_src, body_off, 40u8, 41u8) is .Some(close_p) {
+                let body = slb_slice_safe(full_src, body_off + 1, close_p)
+                let entries = slb_split_top_level(body, 44u8)
+                for i in 0..entries.len() {
+                    let e = entries[i].trim()
+                    if e.is_empty() {
+                        continue
+                    }
+                    let clean = match slb_skip_pub_prefix(e) {
+                        .Some(r) => r
+                        .None => e
+                    }
+                    fields.push(quarz_crate_cache.ExportField {
+                        name: "$i",
+                        ty: clean,
+                        offset: 0,
+                    })
+                }
+            }
+        }
+    }
+    .Some(quarz_crate_cache.ExportStruct {
+        name,
+        size: 0,
+        align: 0,
+        fields,
+    })
+}
+
+priv fn slb_parse_enum(after_enum: str, full_src: str, decl_offset: u64) -> Option<quarz_crate_cache.ExportEnum> {
+    let name = slb_read_ident(after_enum, 0)
+    if name.is_empty() {
+        return .None
+    }
+    let variants: Vec<quarz_crate_cache.ExportVariant> = []
+    let body_off = slb_skip_ws(full_src, decl_offset)
+    if body_off < full_src.len() && full_src.byte(body_off) == 60u8 {
+        if slb_find_matching(full_src, body_off, 60u8, 62u8) is .Some(gt) {
+            body_off = slb_skip_ws(full_src, gt + 1)
+        }
+    }
+    if body_off < full_src.len() && full_src.byte(body_off) == 123u8 {
+        if slb_find_matching(full_src, body_off, 123u8, 125u8) is .Some(close_b) {
+            let body = slb_slice_safe(full_src, body_off + 1, close_b)
+            let entries = slb_split_top_level(body, 44u8)
+            let tag: i64 = 0
+            for i in 0..entries.len() {
+                let e = entries[i].trim()
+                if e.is_empty() || e.starts_with("#") {
+                    continue
+                }
+                let vname = slb_read_ident(e, 0)
+                if vname.is_empty() {
+                    continue
+                }
+                let rest = slb_slice_safe(e, vname.len(), e.len()).trim()
+                let payload_ty = ""
+                if rest.starts_with("(") {
+                    if slb_find_matching(rest, 0, 40u8, 41u8) is .Some(cp) {
+                        payload_ty = slb_slice_safe(rest, 1, cp).trim()
+                    }
+                } else if rest.starts_with("{") {
+                    if slb_find_matching(rest, 0, 123u8, 125u8) is .Some(cb) {
+                        payload_ty = slb_slice_safe(rest, 1, cb).trim()
+                    }
+                }
+                variants.push(quarz_crate_cache.ExportVariant {
+                    name: vname,
+                    tag,
+                    payload_ty,
+                })
+                tag += 1
+            }
+        }
+    }
+    .Some(quarz_crate_cache.ExportEnum {
+        name,
+        variants,
+    })
+}
+
+priv fn slb_parse_const(after_const: str) -> Option<quarz_crate_cache.ExportConst> {
+    let name = slb_read_ident(after_const, 0)
+    if name.is_empty() {
+        return .None
+    }
+    let rest = slb_slice_safe(after_const, name.len(), after_const.len()).trim()
+    if !rest.starts_with(":") {
+        return .None
+    }
+    let after_colon = slb_slice_safe(rest, 1, rest.len()).trim()
+    let eq_idx = after_colon.find("=") catch { NotFound { .. } => return .None }
+    let ty = slb_slice_safe(after_colon, 0, eq_idx).trim()
+    let rhs = slb_slice_safe(after_colon, eq_idx + 1, after_colon.len()).trim()
+    let value = match slb_find_opt(rhs, ";") {
+        .Some(si) => slb_slice_safe(rhs, 0, si).trim()
+        .None => rhs
+    }
+    .Some(quarz_crate_cache.ExportConst {
+        name,
+        ty,
+        value,
+    })
+}
+
+priv fn slb_parse_trait(after_trait: str, full_src: str, decl_offset: u64) -> Option<quarz_crate_cache.ExportTrait> {
+    let name = slb_read_ident(after_trait, 0)
+    if name.is_empty() {
+        return .None
+    }
+    let supertraits: Vec<str> = []
+    let methods: Vec<str> = []
+    let rest = slb_slice_safe(after_trait, name.len(), after_trait.len()).trim()
+    if rest.starts_with("<") {
+        if slb_find_matching(rest, 0, 60u8, 62u8) is .Some(gt) {
+            rest = slb_slice_safe(rest, gt + 1, rest.len()).trim()
+        }
+    }
+    if rest.starts_with(":") {
+        let after_colon = slb_slice_safe(rest, 1, rest.len()).trim()
+        let end_idx = match slb_find_opt(after_colon, "{") {
+            .Some(bi) => bi
+            .None => after_colon.len()
+        }
+        let supers_raw = slb_slice_safe(after_colon, 0, end_idx)
+        let parts = supers_raw.split("+")
+        for i in 0..parts.len() {
+            let sp = parts[i].trim()
+            if !sp.is_empty() {
+                supertraits.push(sp)
+            }
+        }
+    }
+    let brace_pos = match slb_find_from_opt(full_src, "{", decl_offset) {
+        .Some(bp) => bp
+        .None => return .Some(quarz_crate_cache.ExportTrait {
+            name,
+            methods,
+            supertraits,
+        })
+    }
+    if slb_find_matching(full_src, brace_pos, 123u8, 125u8) is .Some(close_b) {
+        let body = slb_slice_safe(full_src, brace_pos + 1, close_b)
+        let lines = body.lines()
+        for i in 0..lines.len() {
+            let ln = lines[i].trim()
+            let clean = slb_skip_fn_modifiers(ln)
+            if clean.starts_with("fn ") {
+                let mname = slb_read_ident(slb_slice_safe(clean, 3, clean.len()).trim(), 0)
+                if !mname.is_empty() {
+                    methods.push(mname)
+                }
+            }
+        }
+    }
+    .Some(quarz_crate_cache.ExportTrait {
+        name,
+        methods,
+        supertraits,
+    })
+}
+
+priv fn slb_parse_macro_rules(after_macro: str, full_src: str, decl_offset: u64) -> Option<quarz_crate_cache.ExportMacro> {
+    let name = slb_read_ident(after_macro, 0)
+    if name.is_empty() {
+        return .None
+    }
+    let rules = ""
+    let open_pos = slb_skip_ws(full_src, decl_offset)
+    if open_pos < full_src.len() {
+        let ob = full_src.byte(open_pos)
+        if ob == 123u8 {
+            if slb_find_matching(full_src, open_pos, 123u8, 125u8) is .Some(cb) {
+                rules = slb_slice_safe(full_src, open_pos + 1, cb).trim()
+            }
+        } else if ob == 40u8 {
+            if slb_find_matching(full_src, open_pos, 40u8, 41u8) is .Some(cp) {
+                rules = slb_slice_safe(full_src, open_pos + 1, cp).trim()
+            }
+        }
+    }
+    .Some(quarz_crate_cache.ExportMacro {
+        name,
+        rules,
+    })
+}
+
+priv fn slb_update_brace_depth(line: str, cur: i64) -> i64 {
+    let depth = cur
+    let in_str = false
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if in_str {
+            if b == 92u8 && i + 1 < n {
+                i += 2
+                continue
+            }
+            if b == 34u8 {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if b == 34u8 {
+            in_str = true
+        } else if b == 123u8 {
+            depth += 1
+        } else if b == 125u8 {
+            if depth > 0 { depth -= 1 }
+        }
+        i += 1
+    }
+    depth
+}
+
+priv fn slb_mangle_fn_symbol(norm_crate: str, crate_version: str, mod_path: Vec<str>, fn_name: str) -> str {
+    match quarz_std_catalog.mangle_crate_symbol(norm_crate, crate_version, mod_path, fn_name, []) {
+        .Ok(sym) => sym
+        .Err(_) => "${norm_crate}__${fn_name}"
+    }
+}
+
+priv fn slb_compute_sources_hash(sources: [quarz_crate_cache.SourceFileEntry]) -> str {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    for i in 0..sources.len() {
+        let s = sources[i]
+        buf.push_str(s.rel_path)
+        buf.push_byte(0u8)
+        buf.push_str(s.content)
+        buf.push_byte(0u8)
+    }
+    quarz_crate_cache.sha256_bytes(buf.view_of())
+}
+
+pub fn extract_crate_exports_from_sources(
+    crate_name: str,
+    crate_version: str,
+    sources: Vec<quarz_crate_cache.SourceFileEntry>,
+) -> quarz_crate_cache.CrateMeta {
+    let norm_crate = slb_normalize_crate_name(crate_name)
+    let meta = quarz_crate_cache.empty_crate_meta(norm_crate, crate_version)
+    meta.crate_hash = slb_compute_sources_hash(sources.view_of())
+
+    let seen_fns: Set<str> = Set.new()
+    let seen_structs: Set<str> = Set.new()
+    let seen_enums: Set<str> = Set.new()
+    let seen_consts: Set<str> = Set.new()
+    let seen_traits: Set<str> = Set.new()
+    let seen_macros: Set<str> = Set.new()
+
+    for si in 0..sources.len() {
+        let src_entry = sources[si]
+        if !src_entry.rel_path.is_empty() && !src_entry.rel_path.ends_with(".rs") {
+            continue
+        }
+        let cleaned = slb_strip_comments(src_entry.content)
+        let mod_path = slb_mod_path_from_rel_path(src_entry.rel_path)
+        let n = cleaned.len()
+        let cur = SlbLineCursor {
+            pos: 0,
+            pending_macro_export: false,
+            brace_depth: 0,
+        }
+
+        while cur.pos < n {
+            let line_start = cur.pos
+            let line_end = match slb_find_from_opt(cleaned, "\n", line_start) {
+                .Some(nl) => nl
+                .None => n
+            }
+            let raw_line = slb_slice_safe(cleaned, line_start, line_end)
+            let trimmed = raw_line.trim()
+            cur.pos = if line_end < n { line_end + 1 } else { n }
+
+            if trimmed.is_empty() {
+                continue
+            }
+
+            if trimmed.contains("#[macro_export]") {
+                cur.pending_macro_export = true
+                cur.brace_depth = slb_update_brace_depth(raw_line, cur.brace_depth)
+                continue
+            }
+
+            if cur.pending_macro_export && trimmed.starts_with("macro_rules!") {
+                let after = slb_slice_safe(trimmed, 12, trimmed.len()).trim()
+                let decl_off = match slb_find_from_opt(cleaned, after, line_start) {
+                    .Some(p) => p + slb_read_ident(after, 0).len()
+                    .None => line_end
+                }
+                if slb_parse_macro_rules(after, cleaned, decl_off) is .Some(mc) {
+                    if seen_macros.insert(mc.name.clone()) {
+                        meta.macros.push(mc)
+                    }
+                }
+                cur.pending_macro_export = false
+                cur.brace_depth = slb_update_brace_depth(raw_line, cur.brace_depth)
+                continue
+            }
+
+            if !trimmed.starts_with("#") {
+                cur.pending_macro_export = false
+            }
+
+            if cur.brace_depth == 0 {
+                if slb_skip_pub_prefix(trimmed) is .Some(pub_rest) {
+                    let mod_rest = slb_skip_fn_modifiers(pub_rest)
+                    if mod_rest.starts_with("fn ") {
+                        let after_fn = slb_slice_safe(mod_rest, 3, mod_rest.len()).trim()
+                        if slb_parse_fn_sig(after_fn) is .Some(sig) {
+                            if seen_fns.insert(sig.name.clone()) {
+                                let sym = slb_mangle_fn_symbol(norm_crate, crate_version, mod_path, sig.name)
+                                meta.fns.push(quarz_crate_cache.ExportFn {
+                                    name: sig.name,
+                                    symbol: sym,
+                                    params: sig.params,
+                                    ret_ty: sig.ret_ty,
+                                })
+                            }
+                        }
+                    } else if pub_rest.starts_with("struct ") {
+                        let after_st = slb_slice_safe(pub_rest, 7, pub_rest.len()).trim()
+                        let st_name = slb_read_ident(after_st, 0)
+                        let decl_off = match slb_find_from_opt(cleaned, st_name, line_start) {
+                            .Some(p) => p + st_name.len()
+                            .None => line_end
+                        }
+                        if slb_parse_struct(after_st, cleaned, decl_off) is .Some(st) {
+                            if seen_structs.insert(st.name.clone()) {
+                                meta.structs.push(st)
+                            }
+                        }
+                    } else if pub_rest.starts_with("enum ") {
+                        let after_en = slb_slice_safe(pub_rest, 5, pub_rest.len()).trim()
+                        let en_name = slb_read_ident(after_en, 0)
+                        let decl_off = match slb_find_from_opt(cleaned, en_name, line_start) {
+                            .Some(p) => p + en_name.len()
+                            .None => line_end
+                        }
+                        if slb_parse_enum(after_en, cleaned, decl_off) is .Some(en) {
+                            if seen_enums.insert(en.name.clone()) {
+                                meta.enums.push(en)
+                            }
+                        }
+                    } else if pub_rest.starts_with("const ") {
+                        let after_c = slb_slice_safe(pub_rest, 6, pub_rest.len()).trim()
+                        if slb_parse_const(after_c) is .Some(c) {
+                            if seen_consts.insert(c.name.clone()) {
+                                meta.consts.push(c)
+                            }
+                        }
+                    } else if pub_rest.starts_with("trait ") {
+                        let after_tr = slb_slice_safe(pub_rest, 6, pub_rest.len()).trim()
+                        let tr_name = slb_read_ident(after_tr, 0)
+                        let decl_off = match slb_find_from_opt(cleaned, tr_name, line_start) {
+                            .Some(p) => p + tr_name.len()
+                            .None => line_end
+                        }
+                        if slb_parse_trait(after_tr, cleaned, decl_off) is .Some(tr) {
+                            if seen_traits.insert(tr.name.clone()) {
+                                meta.traits.push(tr)
+                            }
+                        }
+                    }
+                }
+            }
+
+            cur.brace_depth = slb_update_brace_depth(raw_line, cur.brace_depth)
+        }
+    }
+
+    meta
+}
+
+priv fn slb_find_upstream_index(metas: [quarz_crate_cache.CrateMeta], crate_name: str) -> Option<u64> {
+    let norm = slb_normalize_crate_name(crate_name)
+    for i in 0..metas.len() {
+        if slb_normalize_crate_name(metas[i].crate_name) == norm {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn slb_resolve_alias(aliases: [SlbAlias], name: str) -> str {
+    let norm = slb_normalize_crate_name(name)
+    for i in 0..aliases.len() {
+        if aliases[i].alias == norm {
+            return aliases[i].target_crate.clone()
+        }
+    }
+    norm
+}
+
+priv fn slb_is_builtin_root(name: str) -> bool {
+    name == "crate" || name == "self" || name == "super" || name == "std" || name == "core" || name == "alloc"
+}
+
+priv fn slb_meta_find_fn_symbol(meta: quarz_crate_cache.CrateMeta, item_name: str) -> Option<str> {
+    for i in 0..meta.fns.len() {
+        if meta.fns[i].name == item_name {
+            return .Some(meta.fns[i].symbol.clone())
+        }
+    }
+    .None
+}
+
+priv fn slb_meta_has_non_fn_item(meta: quarz_crate_cache.CrateMeta, item_name: str) -> bool {
+    for i in 0..meta.structs.len() {
+        if meta.structs[i].name == item_name {
+            return true
+        }
+    }
+    for i in 0..meta.enums.len() {
+        if meta.enums[i].name == item_name {
+            return true
+        }
+    }
+    for i in 0..meta.consts.len() {
+        if meta.consts[i].name == item_name {
+            return true
+        }
+    }
+    for i in 0..meta.traits.len() {
+        if meta.traits[i].name == item_name {
+            return true
+        }
+    }
+    for i in 0..meta.macros.len() {
+        if meta.macros[i].name == item_name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn slb_record_upstream_item(
+    meta: quarz_crate_cache.CrateMeta,
+    item_name: str,
+    mut extern_symbols: Vec<str>,
+    mut seen_extern: Set<str>,
+    mut missing_symbols: Vec<str>,
+    mut seen_missing: Set<str>,
+) {
+    let trimmed = item_name.trim()
+    if trimmed.is_empty() || trimmed == "self" {
+        return
+    }
+    if trimmed == "*" {
+        for i in 0..meta.fns.len() {
+            slb_push_unique(mut extern_symbols, mut seen_extern, meta.fns[i].symbol.clone())
+        }
+        return
+    }
+    let clean = match slb_find_opt(trimmed, " as ") {
+        .Some(ai) => slb_slice_safe(trimmed, 0, ai).trim()
+        .None => trimmed
+    }
+    if clean.is_empty() || clean == "self" {
+        return
+    }
+    if slb_meta_find_fn_symbol(meta, clean) is .Some(sym) {
+        slb_push_unique(mut extern_symbols, mut seen_extern, sym)
+        return
+    }
+    if slb_meta_has_non_fn_item(meta, clean) {
+        return
+    }
+    slb_push_unique(mut missing_symbols, mut seen_missing, "${meta.crate_name}::${clean}")
+}
+
+priv fn slb_handle_use_path(
+    raw_use: str,
+    metas: [quarz_crate_cache.CrateMeta],
+    aliases: [SlbAlias],
+    mut extern_symbols: Vec<str>,
+    mut seen_extern: Set<str>,
+    mut missing_symbols: Vec<str>,
+    mut seen_missing: Set<str>,
+) {
+    let path = raw_use.trim()
+    if path.starts_with("::") {
+        path = slb_slice_safe(path, 2, path.len()).trim()
+    }
+    let colon_idx = path.find("::") catch { NotFound { .. } => return }
+    let root_raw = slb_slice_safe(path, 0, colon_idx).trim()
+    if slb_is_builtin_root(root_raw) {
+        return
+    }
+    let root = slb_resolve_alias(aliases, root_raw)
+    let .Some(up_idx) = slb_find_upstream_index(metas, root) else { return }
+    let up_meta = metas[up_idx]
+
+    let rest = slb_slice_safe(path, colon_idx + 2, path.len()).trim()
+    if rest.starts_with("{") {
+        if slb_find_matching(rest, 0, 123u8, 125u8) is .Some(cb) {
+            let inner = slb_slice_safe(rest, 1, cb)
+            let parts = slb_split_top_level(inner, 44u8)
+            for i in 0..parts.len() {
+                let p = parts[i].trim()
+                if slb_find_opt(p, "::") is .Some(sub_ci) {
+                    let tail = slb_slice_safe(p, sub_ci + 2, p.len()).trim()
+                    if slb_find_opt(tail, "::") is .Some(last_ci) {
+                        let leaf = slb_slice_safe(tail, last_ci + 2, tail.len()).trim()
+                        slb_record_upstream_item(up_meta, leaf, mut extern_symbols, mut seen_extern, mut missing_symbols, mut seen_missing)
+                    } else {
+                        slb_record_upstream_item(up_meta, tail, mut extern_symbols, mut seen_extern, mut missing_symbols, mut seen_missing)
+                    }
+                } else {
+                    slb_record_upstream_item(up_meta, p, mut extern_symbols, mut seen_extern, mut missing_symbols, mut seen_missing)
+                }
+            }
+        }
+        return
+    }
+
+    // Walk segments to final item name (handles dep::submod::item).
+    let segs = rest.split("::")
+    if segs.is_empty() {
+        return
+    }
+    let last = segs[segs.len() - 1].trim()
+    slb_record_upstream_item(up_meta, last, mut extern_symbols, mut seen_extern, mut missing_symbols, mut seen_missing)
+}
+
+priv fn slb_scan_qualified_refs(
+    cleaned: str,
+    metas: [quarz_crate_cache.CrateMeta],
+    aliases: [SlbAlias],
+    mut extern_symbols: Vec<str>,
+    mut seen_extern: Set<str>,
+    mut missing_symbols: Vec<str>,
+    mut seen_missing: Set<str>,
+) {
+    let n = cleaned.len()
+    let i: u64 = 0
+    while i < n {
+        let b = cleaned.byte(i)
+        if !slb_is_ident_start(b) {
+            i += 1
+            continue
+        }
+        let ident = slb_read_ident(cleaned, i)
+        let after = i + ident.len()
+        if after + 2 <= n && cleaned.byte(after) == 58u8 && cleaned.byte(after + 1) == 58u8 {
+            if !slb_is_builtin_root(ident) {
+                let resolved_crate = slb_resolve_alias(aliases, ident)
+                if slb_find_upstream_index(metas, resolved_crate) is .Some(up_idx) {
+                    let item_start = after + 2
+                    let item_name = slb_read_ident(cleaned, item_start)
+                    if !item_name.is_empty() {
+                        let after_item = item_start + item_name.len()
+                        // If followed by another '::', keep walking to the leaf item.
+                        if after_item + 2 <= n && cleaned.byte(after_item) == 58u8 && cleaned.byte(after_item + 1) == 58u8 {
+                            let leaf = item_name
+                            let walk = after_item
+                            while walk + 2 <= n && cleaned.byte(walk) == 58u8 && cleaned.byte(walk + 1) == 58u8 {
+                                let next_name = slb_read_ident(cleaned, walk + 2)
+                                if next_name.is_empty() {
+                                    break
+                                }
+                                walk = walk + 2 + next_name.len()
+                                leaf = next_name.clone()
+                            }
+                            slb_record_upstream_item(metas[up_idx], leaf, mut extern_symbols, mut seen_extern, mut missing_symbols, mut seen_missing)
+                            i = walk
+                            continue
+                        }
+                        slb_record_upstream_item(metas[up_idx], item_name, mut extern_symbols, mut seen_extern, mut missing_symbols, mut seen_missing)
+                        i = after_item
+                        continue
+                    }
+                }
+            }
+        }
+        i = after
+    }
+}
+
+priv fn slb_normalize_lib_name(raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("-l") {
+        t = slb_slice_safe(t, 2, t.len()).trim()
+    }
+    if t.starts_with("static=") || t.starts_with("dylib=") || t.starts_with("framework=") {
+        if slb_find_opt(t, "=") is .Some(ei) {
+            t = slb_slice_safe(t, ei + 1, t.len()).trim()
+        }
+    }
+    if t.starts_with("lib") && t.contains(".so") {
+        t = slb_slice_safe(t, 3, t.len())
+    }
+    if slb_find_opt(t, ".so") is .Some(si) {
+        t = slb_slice_safe(t, 0, si)
+    }
+    t
+}
+
+pub fn resolve_crate_symbols_and_shlibs(inp: CrateLinkInput) -> LinkResolution needs { std.sys.Env, std.sys.Fs } {
+    let extracted_meta = extract_crate_exports_from_sources(
+        inp.crate_name,
+        inp.crate_version,
+        inp.sources,
+    )
+
+    let extern_symbols: Vec<str> = []
+    let seen_extern: Set<str> = Set.new()
+    let missing_symbols: Vec<str> = []
+    let seen_missing: Set<str> = Set.new()
+    let aliases: Vec<SlbAlias> = []
+
+    // Pass 1: collect extern crate declarations and use statements.
+    for si in 0..inp.sources.len() {
+        let src = slb_strip_comments(inp.sources[si].content)
+        let lines = src.lines()
+        for li in 0..lines.len() {
+            let trimmed = lines[li].trim()
+            if trimmed.starts_with("extern crate ") {
+                let rest = slb_slice_safe(trimmed, 13, trimmed.len()).trim()
+                let semi_clean = match slb_find_opt(rest, ";") {
+                    .Some(idx) => slb_slice_safe(rest, 0, idx).trim()
+                    .None => rest
+                }
+                let dep_name = slb_read_ident(semi_clean, 0)
+                if !dep_name.is_empty() {
+                    let norm_dep = slb_normalize_crate_name(dep_name)
+                    if slb_find_opt(semi_clean, " as ") is .Some(ai) {
+                        let alias_raw = slb_slice_safe(semi_clean, ai + 4, semi_clean.len()).trim()
+                        let alias_name = slb_read_ident(alias_raw, 0)
+                        if !alias_name.is_empty() {
+                            aliases.push(SlbAlias {
+                                alias: slb_normalize_crate_name(alias_name),
+                                target_crate: norm_dep.clone(),
+                            })
+                        }
+                    }
+                    if slb_find_upstream_index(inp.upstream_metas.view_of(), norm_dep) is .None {
+                        slb_push_unique(mut missing_symbols, mut seen_missing, "crate::${norm_dep}")
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: resolve `use dep::...;` and qualified `dep::item` references.
+    for si in 0..inp.sources.len() {
+        let src = slb_strip_comments(inp.sources[si].content)
+        let lines = src.lines()
+        for li in 0..lines.len() {
+            let trimmed = lines[li].trim()
+            let use_rest = if trimmed.starts_with("use ") {
+                slb_slice_safe(trimmed, 4, trimmed.len()).trim()
+            } else if slb_skip_pub_prefix(trimmed) is .Some(pub_rest) {
+                if pub_rest.starts_with("use ") {
+                    slb_slice_safe(pub_rest, 4, pub_rest.len()).trim()
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            }
+            if !use_rest.is_empty() {
+                let semi_clean = match slb_find_opt(use_rest, ";") {
+                    .Some(idx) => slb_slice_safe(use_rest, 0, idx).trim()
+                    .None => use_rest
+                }
+                slb_handle_use_path(
+                    semi_clean,
+                    inp.upstream_metas.view_of(),
+                    aliases.view_of(),
+                    mut extern_symbols,
+                    mut seen_extern,
+                    mut missing_symbols,
+                    mut seen_missing,
+                )
+            }
+        }
+        slb_scan_qualified_refs(
+            src,
+            inp.upstream_metas.view_of(),
+            aliases.view_of(),
+            mut extern_symbols,
+            mut seen_extern,
+            mut missing_symbols,
+            mut seen_missing,
+        )
+    }
+
+    // Pass 3: resolve dynamic system shared libraries via quarz_std_catalog.
+    let requested_libs: Vec<str> = []
+    let seen_libs: Set<str> = Set.new()
+    if !inp.target_triple.contains("wasm") {
+        let base_libs: Vec<str> = ["c", "m", "dl", "pthread"]
+        for i in 0..base_libs.len() {
+            slb_push_unique(mut requested_libs, mut seen_libs, base_libs[i].clone())
+        }
+    }
+    for i in 0..inp.extra_link_libs.len() {
+        let norm_lib = slb_normalize_lib_name(inp.extra_link_libs[i])
+        if !norm_lib.is_empty() {
+            slb_push_unique(mut requested_libs, mut seen_libs, norm_lib)
+        }
+    }
+
+    let resolved_shlibs: Vec<str> = []
+    let seen_shlibs: Set<str> = Set.new()
+    let link_args: Vec<str> = []
+    let seen_args: Set<str> = Set.new()
+    let empty_dirs: Vec<str> = []
+
+    for i in 0..requested_libs.len() {
+        let lib_name = requested_libs[i]
+        if quarz_std_catalog.resolve_link_library(lib_name, empty_dirs) is .Some(resolved) {
+            slb_push_unique(mut resolved_shlibs, mut seen_shlibs, resolved.full_path)
+            if slb_parent_opt(resolved.full_path) is .Some(parent_dir) {
+                if !parent_dir.is_empty() {
+                    slb_push_unique(mut link_args, mut seen_args, "-L${parent_dir}")
+                }
+            }
+        }
+        slb_push_unique(mut link_args, mut seen_args, "-l${lib_name}")
+    }
+
+    LinkResolution {
+        extracted_meta,
+        extern_symbols,
+        resolved_shlibs,
+        missing_symbols,
+        link_args,
+    }
+}
