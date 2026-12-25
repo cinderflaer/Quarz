@@ -42,7 +42,7 @@ Measured on Linux 7.3.10 x86-64 (AMD Ryzen 5 7600, 12 logical CPUs) with the `--
 
 - **Formatting (`quarz fmt`):** `rustfmt.toml` + `reorder_imports`, `0/488` false diffs on `ripgrep`, `serde`, and `Alagaësia: World`.
 - **Linting (`quarz lint` / `quarz clippy`):** 300 built-in AST/token rules with `clippy.toml` and autofix (`--fix` / `--dry-run`).
-- **Checking & LSP (`quarz check`, `quarz lsp serve`):** `12/12` canonical crates.io `CHECK` (`17/18` extended), 62 routed LSP 3.17 methods plus `rust-analyzer/ssr` in ~10-13 MB RSS.
+- **Checking & LSP (`quarz check`, `quarz lsp serve`):** `12/12` canonical crates.io `CHECK` (`18/18` extended), 62 routed LSP 3.17 methods plus `rust-analyzer/ssr` in ~10-13 MB RSS.
 - **Native builds (supported subset):** 4 native targets (`x86-64` ELF64 static + dynamic `libc`/`libm`, `AArch64` ELF64, `WASM 1.0`, `Win64` PE32+), multi-file module resolution, basic `build.rs` + `$OUT_DIR`, and `4/12` unmodified crates.io crates passing native build and bit-exact runtime parity.
 - **Workspace & ecosystem tooling:** `loc`, `doc`, `audit`, `deny`, `license`, `sbom`, `udeps`, `deadcode`, `tree`, `ws`, `task`, `watch`, `daemon`, `db` (BLAKE3+LZ4 CodeDB), `bloat`, `asm`, `profile`, `package`, `fuzz`, `scoreboard`, and sparse crates.io registry ops (`fetch`, `add`, `remove`, `vendor`, `update`).
 
