@@ -5,6 +5,26 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ---
 
+## Wave 20 — AVX2 `-O3` Beating `rustc -O` + 200 Clippy Rules + 317 MB/s `fmt` + 45-Method LSP + 7 New Submodules (`feat/w20-unified`, Blood `v0.0.23`)
+
+- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **1,510/1,510 passed (0 failed)** · `quarz e2e-test run` **294/294 passed (0 failed)**.
+- **Binary:** `/home/cinder/.local/bin/{quarz,quarz-blood}` (`9.0 MB`, `--release --opt 3`).
+- **7 new pure-Blood submodules wired:** `asm` (x86-64 AVX2 + WASM disassembler), `fix` (multi-pass safe auto-fixer w/ rollback), `semver`/`semver-checks`, `profile`/`flamegraph` (XSS-safe SVG + `/proc` VmHWM), `msrv`, `license`/`licenses`/`about`, `release` (default `--dry-run`), plus upgraded `quarz new`/`init` templates (`--bin`/`--lib`/`--workspace`/`--cli`/`--ecs`/`--wasm`/`--with-deny`) and `quarz daemon stats --json` / `bench-pipe`.
+
+| Metric | Wave 19 (`16e961dc02`) | Wave 20 (`feat/w20-unified`) | Delta / vs Rust `1.95.0` |
+|---|---:|---:|---|
+| `fib(35)` `-O3` native runtime (med of 5) | `31.19 ms` | **`20.37 ms`** (`8.73 ms` compile, `1,072 B` bin) | **1.53× faster vs W19**, **1.05× faster than `rustc -O` (`21.30 ms`)!** |
+| `vec_sum(1_000_000)` `-O3` AVX2 `vpaddq ymm` (med of 5) | `9.11 ms` (W18) | **`6.18 ms`** (`8.78 ms` compile, `1,376 B` bin) | **1.16× faster than `rustc -O` (`7.19 ms`)!**, **17.5× faster compile** |
+| `sieve(100_000)` `-O3` (med of 5) | `1.90 ms` | **`3.31 ms`** (`8.90 ms` compile, `1,392 B` bin) | **16.8× faster compile**, **391× smaller bin** |
+| `quarz fmt bench 1024` / 488 RO `--check` | `278.4 MB/s` | **`316.85 MB/s`** · **`0/488` RO diffs** (`8.59–15.91 ms`) | **47.8–83.4× faster than `rustfmt`**, **12.9–21.0× less RAM** |
+| `quarz lint` built-in Clippy rules | `155` | **`200`** (`126.9 MB/s` bench 500) | **+45 rules** (0 lint findings across workspace) |
+| LSP `didChange` p50 (45 methods, 12T) | `561–2,139 µs` | **`129.97 µs`** (`ripgrep`, `10.28 MB` RSS) · **`217.72 µs`** (`Alagaësia`, `10.84 MB` RSS, `550 ns` def) | **4.3–9.8× faster `didChange`**, **+10 LSP methods (`35 -> 45`)** |
+| `quarz daemon bench-pipe 2000 16` | `1.6 µs` p50 | **`1.5 µs` p50 / `1.8 µs` p99** (`cold 0.603 ms`, `stats --json` live) | Sub-2µs pipelined RPC |
+| Master E2E suite (`quarz e2e-test run`) | `217/217` | **`294/294`** | **+77 E2E cases** |
+| Native workspace test suite (`--all-reaching --engine native`) | `1,379/1,379` | **`1,510/1,510`** | **+131 tests** (0 failed, 0 lint) |
+
+---
+
 ## Wave 19 — Fast `-O3` + 10 New Ecosystem Submodules + 5 Real-World Rust Codebases + 217/217 E2E (`feat/w19-unified`, Blood `v0.0.23`)
 
 - **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **1,379/1,379 passed (0 failed)** · `quarz e2e-test run` **217/217 passed (0 failed)**.

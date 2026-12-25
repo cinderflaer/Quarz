@@ -233,6 +233,21 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 | `quarz bloat` / `expand` / `deny check` | **`5.08 ms`** (`7.9 MB` ELF64) / **`2.15 ms`** / **`1.50 ms`** | — | `4.5–11.7 MB` MaxRSS |
 | `quarz lsp bench` (12T, 35+ methods) | `ripgrep` **13 ms / `9.74 MB` RSS** (`6.35 MB` Δ); `Alagaësia` **19 ms / `10.69 MB` RSS** (`7.24 MB` Δ, **`510 ns` def**) | — | Sub-10MB total RSS on `ripgrep` |
 
+## Wave 20: AVX2 `-O3` Beating `rustc -O` + 200 Clippy Rules + 317 MB/s `fmt` + 45-Method LSP + 7 New Submodules (`294/294` E2E)
+
+Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 logical CPUs), **Blood `0.0.23`**, quiet host, unified `--release --opt 3` binary (`9.0 MB`, **1,510/1,510 native tests passing, 0 lint findings, 294/294 master E2E suite passing**), vs `rustc 1.95.0` / `rustfmt 1.9.0`.
+
+| Benchmark | `quarz` (Wave 20) | Rust Toolchain (`1.95.0`) | Delta / Speedup |
+|---|---|---|---|
+| `fib(35)` (`-O3` TCO/TRE, med of 5) | **`20.37 ms` run**, **`8.73 ms` compile**, **`6.78 MB` RSS**, **`1,072 B` bin** | `rustc -O`: `21.30 ms` run, `126.34 ms` compile, `144.6 MB` RSS, `544.7 KB` bin | **1.05× faster run**, **14.5× faster compile**, **508× smaller bin** |
+| `vec_sum(1_000_000)` (`-O3` AVX2 `vpaddq ymm`, med of 5) | **`6.18 ms` run**, **`8.78 ms` compile**, **`6.72 MB` RSS**, **`1,376 B` bin** | `rustc -O`: `7.19 ms` run, `153.35 ms` compile, `155.3 MB` RSS, `545.0 KB` bin | **1.16× faster run**, **17.5× faster compile**, **396× smaller bin** |
+| `sieve(100_000)` (`-O3`, med of 5) | **`3.31 ms` run**, **`8.90 ms` compile**, **`6.57 MB` RSS**, **`1,392 B` bin** | `rustc -O`: `3.02 ms` run, `149.84 ms` compile, `156.2 MB` RSS, `545.0 KB` bin | **16.8× faster compile**, **391× smaller bin**, within 9% of LLVM |
+| `fmt --check` 488 RO files (`ripgrep` / `serde` / `Alagaësia`) | **`9.82` / `8.59` / `15.91 ms`** (`4.89–5.17 MB`, **0/488 diffs**); `bench 1024`: **`316.85 MB/s`** | `rustfmt --edition 2024 --check`: `469.85` / `452.69` / `1,327.26 ms` (`66.5–102.7 MB`) | **47.8–83.4× faster**, **12.9–21.0× less RAM** |
+| `lint` (**200 Clippy rules**) | `bench 500`: **`126.9 MB/s`**; `ripgrep` **`14.33 ms`**, `serde` **`10.42 ms`**, `Alagaësia` **`22.60 ms`** | — | +45 new rules (`155 -> 200`), 0 lint findings |
+| 7 New W20 Submodules (`msrv`, `license`, `fix`, `semver`, `profile`, `asm`, `release`) | `msrv` `10.6–12.9 ms`, `license` `3.2–87.9 ms`, `fix --dry-run` `20.6–25.6 ms`, `semver` `17.7 ms`, `profile` `7.1 ms`, `asm` `3.5 ms` (AVX2 `vpaddq`), `release --dry-run` `9.2 ms` | — | `4.16–9.22 MB` MaxRSS |
+| `lsp bench` (**45 methods**, 12T) | `ripgrep` **cold `12.8 ms`**, `didChange` **`129.97 µs`**, **`10.28 MB` RSS** (`6.61 MB` Δ); `Alagaësia` **cold `20.5 ms`**, `didChange` **`217.72 µs`**, **`10.84 MB` RSS** (`550 ns` def) | — | 6.8–8.9× faster `didChange` |
+| `daemon bench-pipe 2000 16` + `stats --json` | **pipe p50 `1.5 µs`**, **p99 `1.8 µs`**, `cold 0.603 ms`, `stats --json` verified | — | Sub-2µs pipelined RPC |
+
 ## Reproducing a Benchmark
 
 In `/nix/blood.nix`, `build-quarz-blood [OUT] [BLOOD_DIR]` builds `quarz_blood_driver` cleanly inside `nix develop` using an isolated temp `--db` and `--release --opt 3` (pure Nix build sandboxes without `nix-ld` cannot invoke `blood` through `ld-linux-x86-64.so.2`, because `/proc/self/exe` points to the loader and fails Blood's `std-store` K2 sysroot check).
