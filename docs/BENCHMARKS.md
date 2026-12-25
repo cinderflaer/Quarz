@@ -131,7 +131,7 @@ Binary: `quarz 0.1.0 (pure blood v0.0.23)`, `5.8 MB`, **1,118/1,118** native tes
 | `quarz lint --list` | built-in Clippy rules | `82` rules | **`105` rules** (`0` lint findings across workspace) |
 | `quarz_blood_driver` parity suite | live x86-64 ELF64 == `quarz_wasm_vm` | `46` checks | **`74` live parity checks** (`Vec`, `String`, `Box`, `Option`/`Result`+`?`, `trait`, generic structs, capturing closures, `panic!`, virtual workspaces) |
 | `quarz_codedb` (`Alagaësia: World`, 175f RO) | Peak RSS | `15,216 kB` (`14.86 MB`) | **`8,044 kB` (`7.86 MB`, -47.1%)** + `git-import`/`git-diff` |
-| `quarz e2e-test run` (`quarz_e2e_suite`) | live compiled `/home/cinder/.local/bin/quarz` | — | **`50/50 passed`** (`0 failed`, `0 skipped`) |
+| `quarz e2e-test run` (`quarz_e2e_suite`) | live compiled `$HOME/.local/bin/quarz` | — | **`50/50 passed`** (`0 failed`, `0 skipped`) |
 
 ### Wave 23 Additions (In Progress)
 

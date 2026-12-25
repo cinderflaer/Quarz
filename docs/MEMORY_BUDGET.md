@@ -1,6 +1,6 @@
 # Quarz Memory Budget & Binary Footprint Audit
 
-**Measured binary:** `/home/cinder/.local/bin/quarz` (`quarz 0.1.0 (pure blood v0.0.23)`)  
+**Measured binary:** `$HOME/.local/bin/quarz` (`quarz 0.1.0 (pure blood v0.0.23)`)  
 **Host:** Linux `7.3.10 x86_64`, 12 CPU threads, Clang `21.1.8`  
 **Audit baseline:** Wave 21 (`base e81bf5d24a`, pre-Wave 21 merge; current Wave 22 binary at `f52d0ad18d` is `10 MB`, 280 lint rules, 58 LSP methods, 501 E2E checks)  
 **Tools:** `quarz bloat` (ELF64 section breakdown) and `/run/current-system/sw/bin/time -f '%M'` (peak RSS / `VmHWM` across process tree)
@@ -63,7 +63,7 @@ Measured via `/run/current-system/sw/bin/time -f '%M'` against a minimal single-
 
 ### Read-Only Large Corpus Spot-Checks (`Alagaësia: World`)
 
-Strictly read-only invocations on `/mnt/bigdrive/Projects/Alagaësia: World`:
+Strictly read-only invocations on `<workspace>` (`Alagaësia: World` benchmark repo):
 
 | Subcommand | Exit | Peak RSS (KB) | Peak RSS (MiB) |
 |---|---:|---:|---:|
@@ -76,7 +76,7 @@ Strictly read-only invocations on `/mnt/bigdrive/Projects/Alagaësia: World`:
 
 ## 3. Streaming CodeDB Memory Budget (`quarz_codedb`)
 
-Target ceiling for `quarz_codedb` import and `stats --json` on read-only `/mnt/bigdrive/Projects/Alagaësia: World` (175 `.rs` files, 2,957 items, 2,465 unique blobs, 9,078 edges): **`< 4.5 MiB` (`< 4,608 KB`)**.
+Target ceiling for `quarz_codedb` import and `stats --json` on read-only `<workspace>` (`Alagaësia: World`, 175 `.rs` files, 2,957 items, 2,465 unique blobs, 9,078 edges): **`< 4.5 MiB` (`< 4,608 KB`)**.
 
 | Operation | Before (KB) | After (KB) | Budget (KB) | Notes |
 |---|---:|---:|---:|---|
@@ -85,7 +85,7 @@ Target ceiling for `quarz_codedb` import and `stats --json` on read-only `/mnt/b
 | `db grep` (W22) | — | 5,018 (`4.90 MB`) | — | Wave 22 streaming grep on `Alagaësia: World`: `21.28 ms`, 331 hits |
 | `db log` (W23 target) | — | *(in progress)* | 4,096 | Target `< 4.0 MiB` (`< 4,096 KB`) Peak RSS without decompressing item blobs |
 
-Sample `stats --json` output on read-only `/mnt/bigdrive/Projects/Alagaësia: World`:
+Sample `stats --json` output on read-only `<workspace>` (`Alagaësia: World`):
 
 ```json
 {"file_count":175,"item_count":2957,"unique_items":2465,"edge_count":9078,"blob_count":2465,"raw_bytes":3376828,"compressed_bytes":1384584,"compression_ratio":2.4388,"dedup_saved_items":492,"dedup_ratio":0.1663,"snapshot_id":"2bf5ea3841cba4ff5da52a2055be88c7dd4baa29920dfa2bf3cdf1c349edf8cc","tree_hash":"5f7888c28975aae3b1a758fda51fc99a48cebcc18688137e3b4aaa948cd338e3"}

@@ -106,5 +106,5 @@ See [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md) for t
 | Variable | Effect |
 |---|---|
 | `QUARZ_STORE_DIR` | Default store root for `doctor` and `gc` (fallback: `.quarz/store`). |
-| `QUARZ_BIN` | Optional path to `quarz` binary used by Wave 18 `quarz_doc_gen` doctest execution (default: `/home/cinder/.local/bin/quarz`). |
+| `QUARZ_BIN` | Optional path to `quarz` binary used by Wave 18 `quarz_doc_gen` doctest execution (default: `$HOME/.local/bin/quarz`). |
 | `BLOOD_TOOLCHAIN`, `BLOOD_CC`, `BLOOD_WASM_LD`, `BLOOD_STD_STORE` | Blood `v0.0.23` build environment exported by [`/nix/blood.nix`](/nix/blood.nix). |

@@ -1,26 +1,72 @@
 # Quarz
 
-Pure **Blood `v0.0.23`** Rust compiler, LSP server, resident build daemon, and unified toolchain driver.
+[![Pure Blood v0.0.23](https://img.shields.io/badge/Pure%20Blood-v0.0.23-b85c38)](/nix/blood.nix)
+[![License: MIT](https://img.shields.io/badge/License-MIT-3a7ca5)](/LICENSE)
+[![Targets: x86-64 | ARM64 | WASM | Win64](https://img.shields.io/badge/Targets-x86--64%20%7C%20ARM64%20%7C%20WASM%20%7C%20Win64-4a5568)](/docs/ARCHITECTURE.md)
+[![0 External Linker](https://img.shields.io/badge/External%20Linker-0%20deps-2f855a)](#architecture)
 
-```
-type Quarz(language, compiler, tests, code)
-```
+Quarz is an experimental, ultra-fast Rust compiler, formatter, linter, LSP server, and unified toolchain written **100% in Pure Blood (`v0.0.23`)**. It ships as a single ~13 MB native binary with zero `rustc`, `gcc`, `clang`, `ld`, or LLVM runtime dependencies. The repository contains zero `.zig`, `.py`, `.js`, `.c`, `.rs`, or `.sh` source files.
 
-Quarz contains zero `.zig`, `.py`, `.js`, `.c`, or `.rs` source files on `main`.
-The final Zig `0.17.1` implementation is permanently preserved at git tag `archive/zig-v0.17.1-final`.
+> **Status note:** Quarz is an active engineering project, not yet a drop-in replacement for `rustc`/`cargo` on arbitrary Rust workspaces. Standalone tooling (`fmt`, `lint`, `check`, `lsp`, `loc`, `doc`, `audit`, `sbom`, `daemon`) works on real corpora today, while full multi-crate dependency graphs, proc-macros, and complex generics remain in progress.
 
-## Quick Start
+## Verified Numbers (Wave 28)
 
-Enter the pinned Blood `v0.0.23` Nix development shell:
+Measured on Linux 7.3.10 x86-64 (AMD Ryzen 5 7600, 12 logical CPUs) with the `--release --opt 3` Pure Blood binary (`quarz 0.1.0 (pure blood v0.0.23)`, `13 MB`, commit `794ebe3399`, **2,216/2,216** native tests, **854/854** live E2E, **0** lint findings) against `rustc 1.95.0`. Full raw tables live in [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) and [`/blood/BENCHMARKS.md`](/blood/BENCHMARKS.md).
+
+| Benchmark | Quarz (Wave 28) | Reference (`rustc 1.95.0` / corpus) | Result |
+| :--- | :--- | :--- | :--- |
+| **Unmodified crates.io** (`cfg-if`, `fnv`, `adler2`, `unicode-ident`) | `6–20 ms` build (`42 ms` total), `4.6–27.0 KB` ELF64 | `138–168 ms` (`615 ms` total), `545–559 KB` bins | **`17.62×` mean speedup** (`23.0×` peak), **`76.38×` smaller**, `4/4` bit-exact `RUN_PARITY` |
+| **Extended 18-crate scoreboard** (`--extended --check-rustfmt --verify-rustc`) | `FETCH 18/18`, `CHECK 17/18`, `LINT 18/18`, `FMT 15/18`, `NATIVE_BUILD 4/18` | `RUSTC_ORACLE 18/18` | `0` canonical `FMT_MISMATCH` (`2 UPSTREAM_UNFMT`) |
+| **`quarz fmt`** (`bench 1024`, 488 RO files) | `353.33 MB/s` (W28) / `369.16 MB/s` (W27 peak) | `rustfmt` across `ripgrep`, `serde`, `Alagaësia: World` | **`0/488` false diffs** |
+| **`quarz lint`** (300 Clippy rules, `bench 500`) | `125.7 MB/s` (W28) / `128.4 MB/s` (W27 peak) | `18/18` extended crates.io `PASS` | `0` workspace findings |
+| **`quarz lsp`** (62 LSP 3.17 methods + SSR, 12T) | `10.09 MB` RSS (`ripgrep`), `10.80 MB` RSS (`Alagaësia: World`) | Cold scan `13.6 ms` / `22.4 ms` | `comp` `21.18 µs`, `def` `820 ns` |
+| **Dynamic ELF64 `libm.so.6`** (zero `gcc`/`ld`, W24) | `14.86 ms` compile, `19.9 MB` RSS, `8,464 B` bin, `0.836 ms` run | `rustc -O`: `131.86 ms`, `145.4 MB`, `571.9 KB`, `0.936 ms` | **`8.9×` faster compile**, **`1.12×` faster run**, **`67.6×` smaller** |
+| **Resident daemon** (`QRZD` v1, `daemon bench-pipe`) | `1.6 µs` p50 / `1.9 µs` p99 pipelined RPC | Unix socket + LZ4/BLAKE3 persistent cache | Sub-2 µs warm round-trip |
+
+### Live Crates.io Head-to-Head (`4/12` Green Native Builds)
+
+| Crate | Version | Tier | Build (Quarz / `rustc` ms) | Speedup | Binary (Quarz / `rustc` B) | Parity |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| `cfg-if` | `1.0.0` | 1 | `6 / 138` | `23.0×` | `4,616 / 545,200` | PASS |
+| `fnv` | `1.0.7` | 1 | `7 / 144` | `20.6×` | `5,160 / 545,880` | PASS |
+| `adler2` | `2.0.0` | 1 | `9 / 168` | `18.7×` | `9,152 / 557,008` | PASS |
+| `unicode-ident` | `1.0.18` | 2 | `20 / 165` | `8.3×` | `26,960 / 559,080` | PASS |
+
+## Current Status & What Works Today
+
+### Ready for Daily Use (Real Corpora Verified)
+
+- **Formatting (`quarz fmt`):** `rustfmt.toml` + `reorder_imports`, `0/488` false diffs on `ripgrep`, `serde`, and `Alagaësia: World`.
+- **Linting (`quarz lint` / `quarz clippy`):** 300 built-in AST/token rules with `clippy.toml` and autofix (`--fix` / `--dry-run`).
+- **Checking & LSP (`quarz check`, `quarz lsp serve`):** `12/12` canonical crates.io `CHECK` (`17/18` extended), 62 routed LSP 3.17 methods plus `rust-analyzer/ssr` in ~10–13 MB RSS.
+- **Native builds (supported subset):** 4 native targets (`x86-64` ELF64 static + dynamic `libc`/`libm`, `AArch64` ELF64, `WASM 1.0`, `Win64` PE32+), multi-file module resolution, basic `build.rs` + `$OUT_DIR`, and `4/12` unmodified crates.io crates passing native build and bit-exact runtime parity.
+- **Workspace & ecosystem tooling:** `loc`, `doc`, `audit`, `deny`, `license`, `sbom`, `udeps`, `deadcode`, `tree`, `ws`, `task`, `watch`, `daemon`, `db` (BLAKE3+LZ4 CodeDB), `bloat`, `asm`, `profile`, `package`, `fuzz`, `scoreboard`, and sparse crates.io registry ops (`fetch`, `add`, `remove`, `vendor`, `update`).
+
+### Still in Progress (Not Yet Full `rustc`/`cargo` Replacement)
+
+- **Remaining `8/12` canonical crates.io `NATIVE_BUILD` failures:** `itoa`, `hex`, and `ryu` hit non-integer const/static initializer limits; `fastrand`, `once_cell`, and `serde` hit parser gaps; `bitflags` and `memchr` hit missing type/method lowering.
+- **Full Cargo workspaces & proc-macros:** Arbitrary multi-crate `[dependencies]` graph compilation, full trait solver with lifetimes/HRTBs, hygienic `macro_rules!`, and proc-macro host execution are active work toward `ripgrep` and `Alagaësia: World` (Bevy 0.19).
+- **Deep semantic analysis:** Type-directed Clippy rules across external crates, cross-crate trait inference in LSP, and full UB/Stacked-Borrows interpretation in `quarz miri`.
+
+See [`/docs/ROADMAP_TO_100_PERCENT.md`](/docs/ROADMAP_TO_100_PERCENT.md) for the exact gap breakdown and 6-milestone plan.
+
+## Quickstart & Installation
+
+### Build from Source (Nix Flake + Blood `v0.0.23`)
+
+The Nix flake pins Blood `v0.0.23` for `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`.
 
 ```sh
+git clone https://github.com/cinderflaer/Quarz.git
+cd Quarz
 nix develop
-```
 
-Build the unified `quarz-blood` driver (`--release --opt 3`):
-
-```sh
+# Build the unified Pure Blood driver (--release --opt 3)
 build-quarz-blood ./quarz-blood ./blood
+
+# Optional: install onto your PATH
+mkdir -p "$HOME/.local/bin"
+cp ./quarz-blood "$HOME/.local/bin/quarz"
 ```
 
 Verify the workspace inside `blood/`:
@@ -32,101 +78,60 @@ blood lint
 blood test --all-reaching
 ```
 
-Compile and run a Rust source file:
+### Run Common Commands
 
 ```sh
-./quarz-blood run path/to/main.rs
-./quarz-blood build path/to/main.rs --emit elf64 -o ./app
-./quarz-blood check path/to/crate
-./quarz-blood fmt --check path/to/crate
-./quarz-blood lint --json path/to/crate
+quarz run path/to/main.rs
+quarz build path/to/main.rs --emit elf64 -o ./app
+quarz check path/to/crate
+quarz fmt --check path/to/crate
+quarz lint --json path/to/crate
+quarz lsp serve
+quarz scoreboard --check-rustfmt --verify-rustc --cache-dir /tmp/quarz-scoreboard
 ```
 
-## Key Capabilities
+### Install the AI Agent Skill
 
-| Area | Details |
-|---|---|
-| Unified driver | `quarz-blood` (`quarz 0.1.0 (pure blood v0.0.23)`, `12 MB`) chaining **69** workspace dependencies via `deps:` across **140** workspace packages (`720` `.blood` files, **1,987/1,987** native tests, **0** lint findings) |
-| Rust compiler pipeline | `rust_lex` -> `quarz_rust_parser` -> `quarz_resolve`/`quarz_rust_resolve` -> `quarz_rust_types`/`quarz_rust_unify` -> `quarz_rust_borrow` -> `quarz_rust_const` -> `quarz_build_script` (`build.rs` + `$OUT_DIR`) -> `quarz_rust_mir` -> `quarz_rust_ssa` -> `quarz_rust_opt` -> `quarz_x86_64` / `quarz_aarch64` / `quarz_pe64` / `quarz_wasm_emit` (**4** native targets incl. `EM_AARCH64` **`8.53 ms`** / **`4,324 B`**, pure-Blood dynamic ELF64 `libc`/`libm` beating `rustc -O` **1.12× run / 8.9× compile / 7.3× less RAM / 67.6× smaller**, native `f64` SSE2/WASM, `#[cfg]`/`--features`/`#[test]`, **312** live `-O0`/`-O3`/WASM parity checks, **3-file INI crate** **`9.70 ms`** / **`8,312 B`** / **`1.65×`** faster run than `rustc -O`, virtual workspace `build`/`run`) |
-| Linking & object formats | `quarz_elf64` (static + pure-Blood dynamic ELF64 `libc`/`libm` via `-l`/`-L`/`#[link]`/`extern "C"`), `quarz_macho64`, `quarz_pe64` (`--emit pe64` Windows x86-64 PE32+), `quarz_rust_rt`, and pure-Blood `quarz_elf_link` (`--link-mode multi-obj`) |
-| LSP 3.17 server | `quarz-blood lsp serve` — **62** routed JSON-RPC methods (+4 in W23 + `rust-analyzer/ssr`), 12-thread cold workspace scan, incremental UTF-16 sync, **`10.09 MB`** `VmRSS` on `ripgrep`, `comp` **`21.18 µs`** (`ripgrep`), `def` **`820 ns`** (`Alagaësia: World`) |
-| Resident daemon & CAS | `QRZD` v1 Unix-socket daemon (`quarz-blood daemon start --persist-dir`) with LZ4+BLAKE3 persistent warm workspace cache, **`1.6 µs` p50** pipelined RPC (`daemon bench-pipe`), `daemon stats --json` (`persisted_reloads` metric), transparent auto-connect in `quarz check`, and daemon-connected `inotify` watching (`quarz watch --cmd check\|lint\|fmt\|test`) |
-| Quality, E2E & ecosystem tools | **300**-rule Clippy-class linter (`quarz lint` / `quarz clippy` + `clippy.toml`, **`124.3 MB/s`** `bench 500`), 0-diff formatter (`quarz fmt` + `rustfmt.toml` + `reorder_imports`, **`359.37 MB/s`** `bench 1024`), multi-file doc generator + doctests (`quarz doc`, `quarz test --doc`), coverage-guided fuzzer & bench harness (`quarz fuzz --target all --runs 5000`, `quarz bench-toolchain`, `quarz bench-cmp`), master E2E suite (`quarz e2e-test`, **626/626** in W24; **670+** target in W25), live 12-crate unmodified scoreboard (`quarz scoreboard` / `crates-scoreboard`; v2 adds `UPSTREAM_UNFMT` vs `FMT_MISMATCH` + Rust oracle `RUN_PARITY` in W25), **38+** ecosystem tools (`miri`, `expand`, `udeps`, `nextest`, `cov`, `bench-cmp`, `deny`, `outdated`, `toolchain`, `loc`, `asm`, `fix`, `semver`, `profile`, `msrv`, `license`, `release`, `task`/`xtask`/`just`, `package`, `publish`, RustSec `audit` **`4.35 ms`**, `deadcode`, `sbom`, `ws`, `complexity`, `hack`, `info`), registry client (`fetch`, `update --backtrack`, `search`, `vendor`, `add`, `remove`, `tree`, `extern-crates`), and Cargo ops (`audit`, `bloat`, `metadata`, `plan`) |
-| Code-in-a-Database | [`/blood/libs/quarz_codedb/`](/blood/libs/quarz_codedb/) — BLAKE3 content-addressed semantic Rust store with LZ4 snapshots, `git-import`/`git-diff`, `db symbols`, `db blame`, `db stats --json` (**`4.24 MB`** RSS), streaming `db grep` (**`21.28 ms`**, **`4.90 MB`** RSS on `Alagaësia`), and W23 streaming `db log` (**`19.6 ms`**) |
-| C-ABI staticlibs | `quarz_ffi` (`libquarz_ffi.a`, 3 symbols) and `quarz_staticlib_bundle` (`libquarz_blood.a`, 15 `@export("quarz_blood_*")` symbols) |
-
-## Verified Wave 24 Quiet-Host Head-to-Head Benchmarks
-
-Measured on Linux 7.3.10 x86_64 (AMD Ryzen 5 7600, 12 logical CPUs) with `--release --opt 3` pure-Blood binary (`quarz 0.1.0 (pure blood v0.0.23)`, `12 MB`, commit `c2f1877295`) vs `rustc 1.95.0` and `cargo 1.95.0`. See [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md), [`/docs/ROADMAP_TO_100_PERCENT.md`](/docs/ROADMAP_TO_100_PERCENT.md), [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md), [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md), [`/docs/MEMORY_BUDGET.md`](/docs/MEMORY_BUDGET.md), and [`/blood/BENCHMARKS.md`](/blood/BENCHMARKS.md) for full tables.
-
-| Workload | `quarz` (Wave 24) | Rust Toolchain (`1.95.0`) | Delta |
-|---|---|---|---|
-| **Dynamic ELF64 `libm.so.6`** (`sin`/`cos`/`pow` × 10k, bit-exact `149.925989`, zero `gcc`/`clang`/`ld`) | **`14.86 ms` compile**, **`19.9 MB` RSS**, **`8,464 B` bin**, **`0.836 ms` med run** | `rustc -O`: `131.86 ms` compile, `145.4 MB` RSS, `571.9 KB` bin, `0.936 ms` med run | **1.12× faster run**, **8.9× faster compile**, **7.3× less RAM**, **67.6× smaller bin** |
-| **Unmodified Crates.io Scoreboard** (12 live crates, `quarz scoreboard`) | **FETCH `12/12`**, **LINT `12/12`**, **FMT `6/12`**, **CHECK `1/12`** (`cfg-if`), **NATIVE_BUILD `0/12`** | — | W25 v2 adds `UPSTREAM_UNFMT` vs `FMT_MISMATCH` & real API oracle parity |
-| **3-File Rust INI Crate** (W23, `main.rs`+`lexer.rs`+`parser.rs`, 1k entries) | **`9.70 ms` compile**, **`8.20 MB` RSS**, **`8,312 B`** bin, **`0.360 ms` run** | `cargo -r`: **`375.75 ms` cold** / **`21.13 ms` warm** (`183.2 MB`, `560.2 KB`); `rustc -O`: `410.81 ms`, `0.594 ms` run | **1.65× faster run**, **38.7× cold `cargo`**, **2.18× warm `cargo`**, **67.4× smaller bin** |
-| **`fmt bench 1024`** & **`lint` (300 rules)** | `fmt`: **`359.37 MB/s`** (**0/488 RO diffs**); `lint bench 500`: **`124.3 MB/s`** (`94 ms`) | — | W23 peaks preserved |
-| `lsp bench` (**62 methods** + SSR, 12T) & `daemon bench-pipe` | `ripgrep` cold **`13.6 ms`**, `comp` **`21.18 µs`**, **`10.09 MB` RSS**; pipe p50 **`1.6 µs`** | — | Sub-11MB RSS, sub-2µs pipe RPC |
-| `e2e-test run` (`quarz_e2e_suite`) & parity checks | **`626/626 passed`** (W24; **670+** target in W25), **`1,987/1,987`** native tests, **`312`** live parity checks | — | Zero wall-clock assertions |
-
-Prior Wave 22–23 highlights (`mini_wc`/`mini_grep` **36.6–41.6× cold / 2.41–2.60× warm `cargo`**, `complexity`, `hack`, `fuzz 5000`, `db log`, `deadcode`, `sbom`, `ws`, `EM_AARCH64` `8.53 ms` / `4,324 B`) are preserved in [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md).
-
-## Unified CLI Overview
-
-```
-quarz-blood <command> [args...]
-```
-
-| Group | Subcommands |
-|---|---|
-| Compile & run | `run`, `build`, `test`, `nextest`, `check`, `compile` |
-| Editor & daemon | `lsp`, `daemon`, `watch` |
-| Quality & docs | `fmt`, `lint`, `clippy`, `doc`, `rules`, `e2e-test`, `cov`, `miri`, `loc` |
-| Registry & Cargo ops | `fetch`, `update`, `vendor`, `search`, `add`, `remove`, `tree`, `extern-crates`, `expand`, `udeps`, `deny`, `outdated`, `toolchain`, `audit`, `bloat`, `metadata`, `plan` |
-| CodeDB & store | `db`, `store`, `gc`, `new`, `init`, `clean`, `doctor`, `mem-profile` |
-| Analysis & meta | `asm`, `fix`, `semver`, `profile`, `msrv`, `license`, `release`, `task` (`xtask`/`just`), `package`, `publish`, `deadcode`, `sbom`, `ws`, `complexity`, `hack`, `info`, `fuzz`, `scoreboard` (`crates-scoreboard`), `bench-toolchain`, `bench-cmp`, `bench`, `find`, `diff`, `version`, `help` |
-
-Full flags and examples are documented in [`/docs/CLI.md`](/docs/CLI.md).
-
-## LSP Editor Setup
-
-Run the server over stdio:
+Quarz ships a portable skill at [`/skills/quarz/`](/skills/quarz/SKILL.md) describing when and how coding agents should use `quarz` commands and when to fall back to `cargo`/`rustc`:
 
 ```sh
-quarz-blood lsp serve
+# Standard agent skills directory
+mkdir -p "$HOME/.agents/skills"
+cp -r skills/quarz "$HOME/.agents/skills/quarz"
+
+# Or Gemini CLI / Antigravity skills directory
+mkdir -p "$HOME/.gemini/config/skills"
+cp -r skills/quarz "$HOME/.gemini/config/skills/quarz"
 ```
 
-Copy-paste configurations for Neovim/LazyVim, VS Code, Helix, and Zed live in [`/docs/LSP.md`](/docs/LSP.md).
+## Architecture
 
-## Documentation
+Everything runs inside one Pure Blood driver chaining the compiler frontend, IR/optimizer, four zero-external-linker emitters, resident daemon, and developer tools:
 
-- [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md) — Rust ecosystem tool replacement matrix (**38+** tools, **4** native targets) with Wave 24 benchmarks
-- [`/docs/ROADMAP_TO_100_PERCENT.md`](/docs/ROADMAP_TO_100_PERCENT.md) — Honest status (100% replaced vs in-progress) and 6 milestones to Tier 1/2/3 crates.io, `ripgrep`, and `Alagaësia: World`
-- [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) — Live 12-crate unmodified crates.io compilation scoreboard (`quarz_crates_scoreboard`)
-- [`/docs/ARCHITECTURE.md`](/docs/ARCHITECTURE.md) — System architecture, compiler dataflow, daemon, CAS, CodeDB, and package graph
-- [`/docs/CLI.md`](/docs/CLI.md) — Complete `quarz-blood` CLI reference verified against `blood/quarz_blood_driver/`
-- [`/docs/LSP.md`](/docs/LSP.md) — LSP 3.17 methods (**62** routed + SSR), indexing architecture, and editor setups
-- [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md) — Benchmark methodology, Wave 22–23 results, and wave-by-wave deltas
-- [`/docs/MEMORY_BUDGET.md`](/docs/MEMORY_BUDGET.md) — Binary bloat breakdown and per-command `VmHWM` budget audit
-- [`/docs/BLOOD_GUIDE.md`](/docs/BLOOD_GUIDE.md) — Contributing to Quarz in Pure Blood `v0.0.23`
+```mermaid
+flowchart LR
+  SRC["Rust Source & Cargo.toml"] --> LEX["rust_lex & parser"]
+  LEX --> RES["resolve, types, borrow & const"]
+  RES --> IR["MIR, SSA & opt"]
+  IR --> EMIT["4 Backends: x86-64 ELF64 / AArch64 / WASM / Win64 PE64"]
+  EMIT --> BIN["Native Binary (0 external linker)"]
+  RES --> TOOLS["fmt / lint (300 rules) / doc / audit / sbom"]
+  RES --> LSP["LSP 3.17 (62 methods + SSR)"]
+  LSP --> DAEMON["QRZD v1 Daemon + BLAKE3/LZ4 CAS + inotify"]
+  RES --> DB["CodeDB & crates.io Scoreboard"]
+```
 
-Subsystem READMEs:
+## Documentation Index
 
-- [`/blood/README.md`](/blood/README.md) — Workspace overview and quickstart
-- [`/blood/compiler/README.md`](/blood/compiler/README.md) — Compiler packages (**23**, incl. `quarz_resolve`, `quarz_build_script`)
-- [`/blood/libs/README.md`](/blood/libs/README.md) — Companion libraries (**31**, including `quarz_codedb`)
-- [`/blood/tools/README.md`](/blood/tools/README.md) — Core developer & server tools (**50**, including `quarz_crates_scoreboard`)
-- [`/blood/utils/README.md`](/blood/utils/README.md) — Standalone utilities (**11**)
-- [`/blood/pkg/README.md`](/blood/pkg/README.md) — Ecosystem packages (**17**)
-
-## Repository Files
-
-- [`/AGENTS.md`](/AGENTS.md) — Repository invariants and contributor rules
-- [`/flake.nix`](/flake.nix) & [`/nix/blood.nix`](/nix/blood.nix) — Pinned Blood `v0.0.23` Nix packaging (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`)
-- [`/.github/workflows/ci.yml`](/.github/workflows/ci.yml) — CI pipeline (`blood check`, `blood lint`, `blood test --all-reaching`, flake parse, zero-legacy-extension gate)
-- [`/blood/workspace.blood`](/blood/workspace.blood) — Workspace member glob manifest
-- [`/blood/BENCHMARKS.md`](/blood/BENCHMARKS.md) & [`/blood/PERF_LOG.md`](/blood/PERF_LOG.md) — Raw benchmark tables and performance log
-- [`/blood/PARITY_VS_ZIG.md`](/blood/PARITY_VS_ZIG.md) — Blood vs. archived Zig `0.17.1` parity report
+- [`/docs/GETTING_STARTED.md`](/docs/GETTING_STARTED.md) — Prerequisites, Blood `v0.0.23` / Nix build, first commands, and editor LSP setup
+- [`/docs/CLI_REFERENCE.md`](/docs/CLI_REFERENCE.md) — Categorized CLI reference for compiler, tools, LSP, daemon, registry, and scoreboard flags
+- [`/docs/ARCHITECTURE.md`](/docs/ARCHITECTURE.md) — Compiler pipeline, package layout, 4 native backends, CAS, and daemon architecture
+- [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) — Live 12-crate canonical and 18-crate extended unmodified crates.io scoreboard
+- [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md) — Tool-by-tool Rust ecosystem replacement status (38+ tools)
+- [`/docs/ROADMAP_TO_100_PERCENT.md`](/docs/ROADMAP_TO_100_PERCENT.md) — Honest status and 6 milestones to `12/12` crates.io, `ripgrep`, and Bevy 0.19
+- [`/skills/quarz/SKILL.md`](/skills/quarz/SKILL.md) — Portable AI coding agent skill for Quarz
+- [`/LICENSE`](/LICENSE) — MIT License
 
 ## License
 
-[MIT](/LICENSE-MIT) | [Apache 2.0](/LICENSE-APACHE). Built by [Indexable](https://ix.dev).
+Released under the [MIT License](/LICENSE).

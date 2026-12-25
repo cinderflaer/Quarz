@@ -1,9 +1,9 @@
 # Quarz Crates.io Compilation Scoreboard (Wave 28 Unified)
 
-Live timed scoreboard of `/home/cinder/.local/bin/quarz` (`quarz 0.1.0 (pure blood v0.0.23)`, Wave 28 unified build) against 12 canonical + 18 extended real, unmodified crates.io crates using the pure-Blood runner at [blood/tools/quarz_crates_scoreboard/](/blood/tools/quarz_crates_scoreboard/).
+Live timed scoreboard of `$HOME/.local/bin/quarz` (`quarz 0.1.0 (pure blood v0.0.23)`, Wave 28 unified build) against 12 canonical + 18 extended real, unmodified crates.io crates using the pure-Blood runner at [blood/tools/quarz_crates_scoreboard/](/blood/tools/quarz_crates_scoreboard/).
 
 - **Wave 28 Unified Build:** `feat/w28-unified` (**2,216/2,216** native tests, **854/854** live E2E, **0** lint findings, `13 MB` binary)
-- **Binary:** `/home/cinder/.local/bin/quarz` (`quarz 0.1.0 (pure blood v0.0.23)`)
+- **Binary:** `$HOME/.local/bin/quarz` (`quarz 0.1.0 (pure blood v0.0.23)`)
 - **Flags:** `--check-rustfmt --verify-rustc` (+ `--extended` 18-crate Tier-4 preview: `RUSTC_ORACLE 18/18`, canonical `FMT_MISMATCH 0`)
 - **Cache dir:** `/tmp/quarz-w28-scoreboard` (never `/home`; cleaned after capture)
 - **Offline mode:** `false` (live sparse-index fetch + SHA-256 verification via `quarz_registry`)
@@ -61,15 +61,15 @@ Live timed scoreboard of `/home/cinder/.local/bin/quarz` (`quarz 0.1.0 (pure blo
 
 ```sh
 # Canonical 12-crate scoreboard
-/home/cinder/.local/bin/quarz scoreboard \
+$HOME/.local/bin/quarz scoreboard \
   --check-rustfmt --verify-rustc \
-  --quarz /home/cinder/.local/bin/quarz \
+  --quarz $HOME/.local/bin/quarz \
   --cache-dir /tmp/quarz-w28-scoreboard
 
 # Extended 18-crate scoreboard (includes Tier 4)
-/home/cinder/.local/bin/quarz scoreboard \
+$HOME/.local/bin/quarz scoreboard \
   --extended --check-rustfmt --verify-rustc \
-  --quarz /home/cinder/.local/bin/quarz \
+  --quarz $HOME/.local/bin/quarz \
   --cache-dir /tmp/quarz-w28-scoreboard
 
 rm -rf /tmp/quarz-w28-scoreboard
