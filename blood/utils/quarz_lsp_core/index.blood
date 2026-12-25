@@ -1,34 +1,121 @@
 namespace quarz_lsp_core
 
-// Pure-Blood Rust workspace indexer: extracts symbols, types, params, `///` docs,
-// enclosing struct/enum/trait/impl containers, `use` imports, identifier references,
-// and call sites. Supports multi-threaded workspace scanning via `std.sys.Threads`.
+// Pure-Blood Rust workspace indexer: single-pass 256-byte lookup-table scanner,
+// O(1) move-based Map updates, O(1) `by_container` lookup, and parallel
+// workspace scanning via `std.sys.Threads`.
 
 priv const MAX_SCAN_DEPTH: u64 = 24
-priv const MAX_THREADS: u64 = 16
+priv const MAX_THREADS: u64 = 32
 priv const MAX_SCAN_FILES: u64 = 20_000
 
+// Character class bits:
+//   1 = horizontal whitespace (' ', '\t', '\r')
+//   2 = ASCII digit ('0'..'9')
+//   4 = identifier start ('a'..'z', 'A'..'Z', '_')
+//   8 = scanner delimiter ('/', '"', '\'', '{', '}')
+priv const CLS_WS: u8 = 1
+priv const CLS_DIGIT: u8 = 2
+priv const CLS_IDENT_START: u8 = 4
+priv const CLS_IDENT_CHAR: u8 = 6
+priv const CLS_SCAN_INTEREST: u8 = 12
+
+priv const CHAR_CLASS: [u8; 256] = [
+    // 0x00..0x0F (0x09='\t', 0x0D='\r')
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0,
+    // 0x10..0x1F
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0x20..0x2F (0x20=' ', 0x22='"', 0x27='\'', 0x2F='/')
+    1, 0, 8, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 8,
+    // 0x30..0x3F ('0'..'9')
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0,
+    // 0x40..0x4F ('A'..'O')
+    0, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    // 0x50..0x5F ('P'..'Z', 0x5F='_')
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 0, 0, 4,
+    // 0x60..0x6F ('a'..'o')
+    0, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    // 0x70..0x7F ('p'..'z', 0x7B='{', 0x7D='}')
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 8, 0, 8, 0, 0,
+    // 0x80..0xFF
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
 priv fn idx_is_ident_start(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+    (CHAR_CLASS[b.to_u64()] & CLS_IDENT_START) != 0
 }
 
 priv fn idx_is_ident_char(b: u8) -> bool {
-    idx_is_ident_start(b) || (b >= '0' && b <= '9')
+    (CHAR_CLASS[b.to_u64()] & CLS_IDENT_CHAR) != 0
 }
 
 priv fn idx_is_ws(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == '\r'
+    (CHAR_CLASS[b.to_u64()] & CLS_WS) != 0
 }
 
-priv fn is_rust_keyword(w: str) -> bool {
-    w == "as" || w == "async" || w == "await" || w == "break" || w == "const" ||
-    w == "continue" || w == "crate" || w == "dyn" || w == "else" || w == "enum" ||
-    w == "extern" || w == "false" || w == "fn" || w == "for" || w == "if" ||
-    w == "impl" || w == "in" || w == "let" || w == "loop" || w == "match" ||
-    w == "mod" || w == "move" || w == "mut" || w == "pub" || w == "ref" ||
-    w == "return" || w == "self" || w == "Self" || w == "static" || w == "struct" ||
-    w == "super" || w == "trait" || w == "true" || w == "type" || w == "unsafe" ||
-    w == "use" || w == "where" || w == "while" || w == "yield"
+priv fn is_rust_keyword_view(w: view str) -> bool {
+    let n = w.len()
+    if n < 2 || n > 8 { return false }
+    let b0 = w.byte(0)
+    match n {
+        2 => match b0 {
+            'a' => w == "as",
+            'f' => w == "fn",
+            'i' => w == "if" || w == "in",
+            _ => false,
+        },
+        3 => match b0 {
+            'd' => w == "dyn",
+            'f' => w == "for",
+            'l' => w == "let",
+            'm' => w == "mod" || w == "mut",
+            'p' => w == "pub",
+            'r' => w == "ref",
+            'u' => w == "use",
+            _ => false,
+        },
+        4 => match b0 {
+            'e' => w == "else" || w == "enum",
+            'i' => w == "impl",
+            'l' => w == "loop",
+            'm' => w == "move",
+            's' => w == "self",
+            'S' => w == "Self",
+            't' => w == "true" || w == "type",
+            _ => false,
+        },
+        5 => match b0 {
+            'a' => w == "async" || w == "await",
+            'b' => w == "break",
+            'c' => w == "const" || w == "crate",
+            'f' => w == "false",
+            'm' => w == "match",
+            's' => w == "super",
+            't' => w == "trait",
+            'w' => w == "where" || w == "while",
+            'y' => w == "yield",
+            _ => false,
+        },
+        6 => match b0 {
+            'e' => w == "extern",
+            'r' => w == "return",
+            's' => w == "static" || w == "struct",
+            'u' => w == "unsafe",
+            _ => false,
+        },
+        8 => b0 == 'c' && w == "continue",
+        _ => false,
+    }
+}
+
+priv fn is_container_member_kind(k: SymbolKind) -> bool {
+    k == .Method || k == .Field || k == .Variant || k == .Constant || k == .TypeAlias
 }
 
 priv fn is_ignored_dir(name: str) -> bool {
@@ -43,14 +130,15 @@ priv fn make_line_range(line_no: u64, start_col: u64, end_col: u64) -> Range {
     }
 }
 
-priv fn utf16_col_at_byte(line: str, target_byte: u64) -> u64 {
+priv fn utf16_col_at_byte(line: view str, target_byte: u64) -> u64 {
     let limit = if target_byte > line.len() { line.len() } else { target_byte }
     loop (i: u64 = 0, col: u64 = 0) {
         if i >= limit { break col }
         let b = line.byte(i)
-        let step = if b < 0x80 {
-            1
-        } else if b < 0xE0 {
+        if b < 0x80 {
+            continue(i + 1, col + 1)
+        }
+        let step = if b < 0xE0 {
             2
         } else if b < 0xF0 {
             3
@@ -63,45 +151,45 @@ priv fn utf16_col_at_byte(line: str, target_byte: u64) -> u64 {
     }
 }
 
-priv fn trim_span(line: str, start: u64, end: u64) -> (u64, u64) {
+priv fn trim_span(text: view str, start: u64, end: u64) -> (u64, u64) {
     let s = loop (i: u64 = start) {
         if i >= end { break end }
-        if idx_is_ws(line.byte(i)) { continue(i + 1) }
+        if idx_is_ws(text.byte(i)) { continue(i + 1) }
         break i
     }
     let e = loop (i: u64 = end) {
         if i <= s { break s }
-        if idx_is_ws(line.byte(i - 1)) { continue(i - 1) }
+        if idx_is_ws(text.byte(i - 1)) { continue(i - 1) }
         break i
     }
     (s, e)
 }
 
-priv fn skip_ws_from(line: str, pos: u64) -> u64 {
-    let n = line.len()
+priv fn skip_ws_from(text: view str, pos: u64) -> u64 {
+    let n = text.len()
     loop (i: u64 = pos) {
         if i >= n { break n }
-        if idx_is_ws(line.byte(i)) { continue(i + 1) }
+        if idx_is_ws(text.byte(i)) { continue(i + 1) }
         break i
     }
 }
 
-priv fn scan_ident_end(line: str, pos: u64) -> u64 {
-    let n = line.len()
-    if pos >= n || !idx_is_ident_start(line.byte(pos)) { return pos }
+priv fn scan_ident_end(text: view str, pos: u64) -> u64 {
+    let n = text.len()
+    if pos >= n || !idx_is_ident_start(text.byte(pos)) { return pos }
     loop (i: u64 = pos + 1) {
         if i >= n { break n }
-        if !idx_is_ident_char(line.byte(i)) { break i }
+        if !idx_is_ident_char(text.byte(i)) { break i }
         continue(i + 1)
     }
 }
 
-priv fn skip_balanced(line: str, pos: u64, open_ch: u8, close_ch: u8) -> u64 {
-    let n = line.len()
-    if pos >= n || line.byte(pos) != open_ch { return pos }
+priv fn skip_balanced(text: view str, pos: u64, open_ch: u8, close_ch: u8) -> u64 {
+    let n = text.len()
+    if pos >= n || text.byte(pos) != open_ch { return pos }
     loop (i: u64 = pos, depth: u64 = 0) {
         if i >= n { break n }
-        let b = line.byte(i)
+        let b = text.byte(i)
         if b == open_ch {
             continue(i + 1, depth + 1)
         } else if b == close_ch {
@@ -112,48 +200,81 @@ priv fn skip_balanced(line: str, pos: u64, open_ch: u8, close_ch: u8) -> u64 {
     }
 }
 
-priv fn skip_rust_modifiers(line: str, start: u64) -> (u64, bool) {
+priv fn line_has_byte(line: view str, target: u8) -> bool {
+    let n = line.len()
+    loop (i: u64 = 0) {
+        if i >= n { break false }
+        if line.byte(i) == target { break true }
+        continue(i + 1)
+    }
+}
+
+priv fn skip_rust_modifiers(line: view str, start: u64) -> (u64, bool) {
     let is_pub = false
+    let n = line.len()
     loop (pos: u64 = skip_ws_from(line, start)) {
-        let n = line.len()
         if pos >= n { break (pos, is_pub) }
-        let tail: view str = line[pos..n]
-        if tail.starts_with("pub(") {
-            let after = skip_balanced(line, pos + 3, '(', ')')
-            is_pub = true
-            continue(skip_ws_from(line, after))
-        }
-        if tail.starts_with("pub ") || tail.starts_with("pub\t") {
-            is_pub = true
-            continue(skip_ws_from(line, pos + 3))
-        }
-        if tail.starts_with("async ") || tail.starts_with("async\t") {
-            continue(skip_ws_from(line, pos + 5))
-        }
-        if tail.starts_with("unsafe ") || tail.starts_with("unsafe\t") {
-            continue(skip_ws_from(line, pos + 6))
-        }
-        if tail.starts_with("default ") || tail.starts_with("default\t") {
-            continue(skip_ws_from(line, pos + 7))
-        }
-        if tail.starts_with("extern ") || tail.starts_with("extern\t") {
-            let p1 = skip_ws_from(line, pos + 6)
-            if p1 < n && line.byte(p1) == '"' {
-                let p2 = loop (j: u64 = p1 + 1) {
-                    if j >= n { break n }
-                    if line.byte(j) == '"' { break j + 1 }
-                    continue(j + 1)
-                }
-                continue(skip_ws_from(line, p2))
+        let b0 = line.byte(pos)
+        if b0 == 'p' {
+            let tail: view str = line[pos..n]
+            if tail.starts_with("pub(") {
+                let after = skip_balanced(line, pos + 3, '(', ')')
+                is_pub = true
+                continue(skip_ws_from(line, after))
             }
-            continue(p1)
+            if tail.starts_with("pub ") || tail.starts_with("pub\t") {
+                is_pub = true
+                continue(skip_ws_from(line, pos + 3))
+            }
+            break (pos, is_pub)
         }
-        // Handle `const fn` / `const unsafe fn` without consuming standalone `const NAME`.
-        if tail.starts_with("const ") || tail.starts_with("const\t") {
-            let p1 = skip_ws_from(line, pos + 5)
-            let t1: view str = line[p1..n]
-            if t1.starts_with("fn ") || t1.starts_with("fn\t") || t1.starts_with("unsafe ") || t1.starts_with("async ") {
+        if b0 == 'a' {
+            let tail: view str = line[pos..n]
+            if tail.starts_with("async ") || tail.starts_with("async\t") {
+                continue(skip_ws_from(line, pos + 5))
+            }
+            break (pos, is_pub)
+        }
+        if b0 == 'u' {
+            let tail: view str = line[pos..n]
+            if tail.starts_with("unsafe ") || tail.starts_with("unsafe\t") {
+                continue(skip_ws_from(line, pos + 6))
+            }
+            break (pos, is_pub)
+        }
+        if b0 == 'd' {
+            let tail: view str = line[pos..n]
+            if tail.starts_with("default ") || tail.starts_with("default\t") {
+                continue(skip_ws_from(line, pos + 7))
+            }
+            break (pos, is_pub)
+        }
+        if b0 == 'e' {
+            let tail: view str = line[pos..n]
+            if tail.starts_with("extern ") || tail.starts_with("extern\t") {
+                let p1 = skip_ws_from(line, pos + 6)
+                if p1 < n && line.byte(p1) == '"' {
+                    let p2 = loop (j: u64 = p1 + 1) {
+                        if j >= n { break n }
+                        if line.byte(j) == '"' { break j + 1 }
+                        continue(j + 1)
+                    }
+                    continue(skip_ws_from(line, p2))
+                }
                 continue(p1)
+            }
+            break (pos, is_pub)
+        }
+        if b0 == 'c' {
+            let tail: view str = line[pos..n]
+            // Handle `const fn` / `const unsafe fn` without consuming standalone `const NAME`.
+            if tail.starts_with("const ") || tail.starts_with("const\t") {
+                let p1 = skip_ws_from(line, pos + 5)
+                let t1: view str = line[p1..n]
+                if t1.starts_with("fn ") || t1.starts_with("fn\t") || t1.starts_with("unsafe ") || t1.starts_with("async ") {
+                    continue(p1)
+                }
+                break (pos, is_pub)
             }
             break (pos, is_pub)
         }
@@ -161,8 +282,16 @@ priv fn skip_rust_modifiers(line: str, start: u64) -> (u64, bool) {
     }
 }
 
-priv fn parse_params_str(params_str: str) -> Vec<ParamInfo> {
-    let out: Vec<ParamInfo> = []
+priv fn find_byte_in(s: view str, start: u64, end: u64, target: u8) -> u64 {
+    loop (i: u64 = start) {
+        if i >= end { break end }
+        if s.byte(i) == target { break i }
+        continue(i + 1)
+    }
+}
+
+priv fn parse_params_str(params_str: view str) -> Vec<ParamInfo> {
+    let out: Vec<ParamInfo> = Vec.with_capacity(4)
     let n = params_str.len()
     let seg_start: u64 = 0
     let depth: u64 = 0
@@ -179,23 +308,20 @@ priv fn parse_params_str(params_str: str) -> Vec<ParamInfo> {
         if ch == ',' && depth == 0 {
             let (s, e) = trim_span(params_str, seg_start, i)
             if e > s {
-                let part = params_str[s..e].clone()
+                let part: view str = params_str[s..e]
                 if part == "self" || part == "&self" || part == "&mut self" || part == "mut self" {
-                    out.push(ParamInfo { name: "self", ty: part })
+                    out.push(ParamInfo { name: "self", ty: part.to_owned() })
                 } else {
-                    let colon = try {
-                        part.find(":")?
-                    } catch {
-                        NotFound {} => part.len(),
-                    }
+                    let colon = find_byte_in(part, 0, part.len(), ':')
                     if colon < part.len() {
                         let (ns, ne) = trim_span(part, 0, colon)
                         let (ts, te) = trim_span(part, colon + 1, part.len())
-                        let pname = part[ns..ne].clone()
-                        let pty = part[ts..te].clone()
-                        out.push(ParamInfo { name: pname, ty: pty })
+                        out.push(ParamInfo {
+                            name: part[ns..ne].clone(),
+                            ty: part[ts..te].clone(),
+                        })
                     } else {
-                        out.push(ParamInfo { name: part, ty: "" })
+                        out.push(ParamInfo { name: part.to_owned(), ty: "" })
                     }
                 }
             }
@@ -205,7 +331,7 @@ priv fn parse_params_str(params_str: str) -> Vec<ParamInfo> {
     out
 }
 
-priv fn parse_fn_sig(line: str, after_name: u64) -> (Vec<ParamInfo>, str, str) {
+priv fn parse_fn_sig(line: view str, after_name: u64) -> (Vec<ParamInfo>, str, str) {
     let n = line.len()
     let p0 = skip_ws_from(line, after_name)
     let p1 = if p0 < n && line.byte(p0) == '<' {
@@ -218,7 +344,7 @@ priv fn parse_fn_sig(line: str, after_name: u64) -> (Vec<ParamInfo>, str, str) {
     if p1 < n && line.byte(p1) == '(' {
         let p_end = skip_balanced(line, p1, '(', ')')
         if p_end > p1 + 1 {
-            let inside = line[p1 + 1..p_end - 1].clone()
+            let inside: view str = line[p1 + 1..p_end - 1]
             params = parse_params_str(inside)
         }
         after_params = p_end
@@ -231,7 +357,7 @@ priv fn parse_fn_sig(line: str, after_name: u64) -> (Vec<ParamInfo>, str, str) {
             if j >= n { break n }
             let c = line.byte(j)
             if c == '{' || c == ';' { break j }
-            if j + 5 <= n && line[j..j + 5] == "where" && (j == rs || !idx_is_ident_char(line.byte(j - 1))) {
+            if c == 'w' && j + 5 <= n && line[j..j + 5] == "where" && (j == rs || !idx_is_ident_char(line.byte(j - 1))) {
                 break j
             }
             continue(j + 1)
@@ -253,7 +379,7 @@ priv fn parse_fn_sig(line: str, after_name: u64) -> (Vec<ParamInfo>, str, str) {
     (params, ret_ty, sig)
 }
 
-priv fn parse_type_after_colon(line: str, after_name: u64) -> str {
+priv fn parse_type_after_colon(line: view str, after_name: u64) -> str {
     let n = line.len()
     let p0 = skip_ws_from(line, after_name)
     if p0 >= n || line.byte(p0) != ':' { return "" }
@@ -265,10 +391,10 @@ priv fn parse_type_after_colon(line: str, after_name: u64) -> str {
         continue(j + 1)
     }
     let (s, e) = trim_span(line, ts, te)
-    if e > s { line[s..e].clone() } else { "" }
+    if e > s { line[s..e] } else { "" }
 }
 
-priv fn parse_impl_target(line: str, after_impl: u64) -> (str, u64, u64) {
+priv fn parse_impl_target(line: view str, after_impl: u64) -> (str, u64, u64) {
     let n = line.len()
     let p0 = skip_ws_from(line, after_impl)
     let p1 = if p0 < n && line.byte(p0) == '<' {
@@ -286,7 +412,7 @@ priv fn parse_impl_target(line: str, after_impl: u64) -> (str, u64, u64) {
             depth += 1
         } else if (c == '>' || c == ')') && depth > 0 {
             depth -= 1
-        } else if depth == 0 && j + 4 <= n && line[j..j + 4] == "for " {
+        } else if depth == 0 && c == 'f' && j + 4 <= n && line[j..j + 4] == "for " {
             if j == p1 || idx_is_ws(line.byte(j - 1)) || line.byte(j - 1) == '>' {
                 for_pos = .Some(j + 4)
             }
@@ -320,9 +446,9 @@ priv fn parse_impl_target(line: str, after_impl: u64) -> (str, u64, u64) {
 priv fn push_import_path(mut out: Vec<ImportEntry>, uri: str, full_path: str, line_no: u64, start_col: u64, end_col: u64) {
     let (ps, pe) = trim_span(full_path, 0, full_path.len())
     if pe <= ps { return }
-    let trimmed = full_path[ps..pe].clone()
+    let trimmed: view str = full_path[ps..pe]
     if trimmed == "*" || trimmed == "self" { return }
-    let path_part = trimmed.clone()
+    let path_part = trimmed.to_owned()
     let local_name = ""
     let as_pos = try {
         trimmed.find(" as ")?
@@ -337,73 +463,73 @@ priv fn push_import_path(mut out: Vec<ImportEntry>, uri: str, full_path: str, li
     } else {
         // Take segment after last `::`.
         let last_sep: u64 = 0
-        for i in 0..trimmed.len() {
-            if i + 1 < trimmed.len() && trimmed.byte(i) == ':' && trimmed.byte(i + 1) == ':' {
+        let tn = trimmed.len()
+        for i in 0..tn {
+            if i + 1 < tn && trimmed.byte(i) == ':' && trimmed.byte(i + 1) == ':' {
                 last_sep = i + 2
             }
         }
-        local_name = trimmed[last_sep..trimmed.len()].clone()
+        local_name = trimmed[last_sep..tn].clone()
     }
     if local_name.is_empty() || local_name == "*" || local_name == "self" { return }
     out.push(ImportEntry {
         uri: uri.clone(),
-        path: path_part,
-        local_name,
+        path: path_part.clone(),
+        local_name: local_name.clone(),
         range: make_line_range(line_no, start_col, end_col),
     })
 }
 
-priv fn extract_use_imports(mut out: Vec<ImportEntry>, uri: str, line: str, after_use: u64, line_no: u64) {
+priv fn extract_use_imports(mut out: Vec<ImportEntry>, uri: str, line: view str, after_use: u64, line_no: u64) {
     let n = line.len()
     let s = skip_ws_from(line, after_use)
-    let semi = loop (j: u64 = s) {
-        if j >= n { break n }
-        if line.byte(j) == ';' { break j }
-        continue(j + 1)
-    }
+    let semi = find_byte_in(line, s, n, ';')
     let (us, ue) = trim_span(line, s, semi)
     if ue <= us { return }
     let start_col = utf16_col_at_byte(line, us)
     let end_col = utf16_col_at_byte(line, ue)
-    let body = line[us..ue].clone()
-    let brace_open = try {
-        body.find("{")?
-    } catch {
-        NotFound {} => body.len(),
-    }
-    if brace_open < body.len() {
-        let brace_close = try {
-            body.find("}")?
-        } catch {
-            NotFound {} => body.len(),
-        }
-        let prefix = body[0..brace_open].clone()
-        let inner = if brace_close > brace_open + 1 {
-            body[brace_open + 1..brace_close].clone()
+    let body: view str = line[us..ue]
+    let bn = body.len()
+    let brace_open = find_byte_in(body, 0, bn, '{')
+    if brace_open < bn {
+        let brace_close = find_byte_in(body, brace_open + 1, bn, '}')
+        let prefix: view str = body[0..brace_open]
+        let inner: view str = if brace_close > brace_open + 1 {
+            body[brace_open + 1..brace_close]
         } else {
             ""
         }
-        let parts = inner.split(",")
-        for part in parts {
-            let (ps, pe) = trim_span(part, 0, part.len())
-            if pe > ps {
-                let item = part[ps..pe].clone()
-                if item == "self" {
-                    let pclean = prefix.trim()
-                    let plen = if pclean.ends_with("::") && pclean.len() >= 2 { pclean.len() - 2 } else { pclean.len() }
-                    push_import_path(mut out, uri, pclean[0..plen].clone(), line_no, start_col, end_col)
-                } else {
-                    let full = "$prefix$item"
-                    push_import_path(mut out, uri, full, line_no, start_col, end_col)
+        let in_len = inner.len()
+        let seg_start: u64 = 0
+        for i in 0..=in_len {
+            let at_end = i == in_len
+            let ch: u8 = if at_end { ',' } else { inner.byte(i) }
+            if ch == ',' {
+                let (ps, pe) = trim_span(inner, seg_start, i)
+                if pe > ps {
+                    let item: view str = inner[ps..pe]
+                    if item == "self" {
+                        let (p0, p1) = trim_span(prefix, 0, prefix.len())
+                        let plen = if p1 >= p0 + 2 && prefix.byte(p1 - 1) == ':' && prefix.byte(p1 - 2) == ':' {
+                            p1 - 2
+                        } else {
+                            p1
+                        }
+                        push_import_path(mut out, uri, prefix[p0..plen].clone(), line_no, start_col, end_col)
+                    } else {
+                        let full = "$prefix$item"
+                        push_import_path(mut out, uri, full, line_no, start_col, end_col)
+                    }
                 }
+                seg_start = i + 1
             }
         }
     } else {
-        push_import_path(mut out, uri, body, line_no, start_col, end_col)
+        push_import_path(mut out, uri, body.to_owned(), line_no, start_col, end_col)
     }
 }
 
-priv fn prev_qualifier(line: str, ident_start: u64) -> str {
+priv fn prev_qualifier(line: view str, ident_start: u64) -> str {
     let p = loop (i: u64 = ident_start) {
         if i == 0 { break 0 }
         if idx_is_ws(line.byte(i - 1)) { continue(i - 1) }
@@ -428,128 +554,170 @@ priv fn prev_qualifier(line: str, ident_start: u64) -> str {
         continue(i - 1)
     }
     if q_end2 > q_start {
-        line[q_start..q_end2].clone()
+        line[q_start..q_end2]
     } else {
         ""
     }
 }
 
-priv fn scan_line_refs(mut out: Vec<RefEntry>, uri: str, line: str, line_no: u64, start_in_comment: bool) -> bool {
+// Single-pass reference scanner and brace-delta counter over one line.
+// Uses the 256-byte CHAR_CLASS table, tracks UTF-16 column incrementally on the
+// ASCII fast path, and avoids allocating `str` for Rust keywords.
+priv fn scan_line_refs_and_braces(
+    mut out: Vec<RefEntry>,
+    uri: str,
+    line: view str,
+    line_no: u64,
+    start_in_comment: bool,
+) -> (i64, bool) {
     let in_block_comment = start_in_comment
     let n = line.len()
     let in_str = false
     let in_chr = false
-    loop (i: u64 = 0) {
-        if i >= n { break }
+    let brace_delta: i64 = 0
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < n {
         let b = line.byte(i)
         if in_block_comment {
             if b == '*' && i + 1 < n && line.byte(i + 1) == '/' {
                 in_block_comment = false
-                continue(i + 2)
+                i += 2
+                col += 2
+                continue
             }
-            continue(i + 1)
+            if b < 0x80 {
+                i += 1
+                col += 1
+            } else {
+                let step = if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+                let units = if b >= 0xF0 { 2 } else { 1 }
+                i += step
+                col += units
+            }
+            continue
         }
         if in_str {
             if b == '\\' && i + 1 < n {
-                continue(i + 2)
+                let b1 = line.byte(i + 1)
+                if b1 < 0x80 {
+                    i += 2
+                    col += 2
+                } else {
+                    let step = if b1 < 0xE0 { 2 } else if b1 < 0xF0 { 3 } else { 4 }
+                    let units = if b1 >= 0xF0 { 2 } else { 1 }
+                    i += 1 + step
+                    col += 1 + units
+                }
+                continue
             }
             if b == '"' {
                 in_str = false
+                i += 1
+                col += 1
+                continue
             }
-            continue(i + 1)
+            if b < 0x80 {
+                i += 1
+                col += 1
+            } else {
+                let step = if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+                let units = if b >= 0xF0 { 2 } else { 1 }
+                i += step
+                col += units
+            }
+            continue
         }
         if in_chr {
             if b == '\\' && i + 1 < n {
-                continue(i + 2)
+                let b1 = line.byte(i + 1)
+                if b1 < 0x80 {
+                    i += 2
+                    col += 2
+                } else {
+                    let step = if b1 < 0xE0 { 2 } else if b1 < 0xF0 { 3 } else { 4 }
+                    let units = if b1 >= 0xF0 { 2 } else { 1 }
+                    i += 1 + step
+                    col += 1 + units
+                }
+                continue
             }
             if b == '\'' {
                 in_chr = false
+                i += 1
+                col += 1
+                continue
             }
-            continue(i + 1)
+            if b < 0x80 {
+                i += 1
+                col += 1
+            } else {
+                let step = if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+                let units = if b >= 0xF0 { 2 } else { 1 }
+                i += step
+                col += units
+            }
+            continue
+        }
+        let cls = CHAR_CLASS[b.to_u64()]
+        if (cls & CLS_SCAN_INTEREST) == 0 {
+            if b < 0x80 {
+                i += 1
+                col += 1
+            } else {
+                let step = if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+                let units = if b >= 0xF0 { 2 } else { 1 }
+                i += step
+                col += units
+            }
+            continue
+        }
+        if (cls & CLS_IDENT_START) != 0 {
+            let end = scan_ident_end(line, i)
+            let wlen = end - i
+            let word_view: view str = line[i..end]
+            if !is_rust_keyword_view(word_view) {
+                let after_ws = skip_ws_from(line, end)
+                let is_call = (after_ws < n && line.byte(after_ws) == '(') ||
+                    (after_ws + 2 < n && line.byte(after_ws) == ':' && line.byte(after_ws + 1) == ':' && line.byte(after_ws + 2) == '<')
+                let qual = prev_qualifier(line, i)
+                out.push(RefEntry {
+                    name: word_view.to_owned(),
+                    uri: uri.clone(),
+                    range: make_line_range(line_no, col, col + wlen),
+                    is_call,
+                    qualifier: qual,
+                })
+            }
+            i = end
+            col += wlen
+            continue
         }
         if b == '/' && i + 1 < n {
             let nxt = line.byte(i + 1)
             if nxt == '/' { break }
             if nxt == '*' {
                 in_block_comment = true
-                continue(i + 2)
+                i += 2
+                col += 2
+                continue
             }
-        }
-        if b == '"' {
+        } else if b == '"' {
             in_str = true
-            continue(i + 1)
-        }
-        if b == '\'' {
+        } else if b == '\'' {
             // Distinguish char literal `'a'` from lifetime `'a`.
             if (i + 2 < n && line.byte(i + 2) == '\'') || (i + 1 < n && line.byte(i + 1) == '\\') {
                 in_chr = true
             }
-            continue(i + 1)
-        }
-        if idx_is_ident_start(b) {
-            let end = scan_ident_end(line, i)
-            let word = line[i..end].clone()
-            if !is_rust_keyword(word) && word.len() >= 1 {
-                let after_ws = skip_ws_from(line, end)
-                let is_call = (after_ws < n && line.byte(after_ws) == '(') ||
-                    (after_ws + 2 < n && line.byte(after_ws) == ':' && line.byte(after_ws + 1) == ':' && line.byte(after_ws + 2) == '<')
-                let qual = prev_qualifier(line, i)
-                let sc = utf16_col_at_byte(line, i)
-                let ec = utf16_col_at_byte(line, end)
-                out.push(RefEntry {
-                    name: word,
-                    uri: uri.clone(),
-                    range: make_line_range(line_no, sc, ec),
-                    is_call,
-                    qualifier: qual,
-                })
-            }
-            continue(end)
-        }
-        continue(i + 1)
-    }
-    in_block_comment
-}
-
-priv fn count_brace_delta(line: str, start_in_comment: bool) -> (i64, bool) {
-    let in_block_comment = start_in_comment
-    let n = line.len()
-    let in_str = false
-    let delta: i64 = 0
-    loop (i: u64 = 0) {
-        if i >= n { break }
-        let b = line.byte(i)
-        if in_block_comment {
-            if b == '*' && i + 1 < n && line.byte(i + 1) == '/' {
-                in_block_comment = false
-                continue(i + 2)
-            }
-            continue(i + 1)
-        }
-        if in_str {
-            if b == '\\' && i + 1 < n { continue(i + 2) }
-            if b == '"' { in_str = false }
-            continue(i + 1)
-        }
-        if b == '/' && i + 1 < n {
-            if line.byte(i + 1) == '/' { break }
-            if line.byte(i + 1) == '*' {
-                in_block_comment = true
-                continue(i + 2)
-            }
-        }
-        if b == '"' {
-            in_str = true
-            continue(i + 1)
-        }
-        if b == '{' {
-            delta += 1
+        } else if b == '{' {
+            brace_delta += 1
         } else if b == '}' {
-            delta -= 1
+            brace_delta -= 1
         }
-        continue(i + 1)
+        i += 1
+        col += 1
     }
-    (delta, in_block_comment)
+    (brace_delta, in_block_comment)
 }
 
 @derive(Copy, Eq)
@@ -602,354 +770,375 @@ priv fn join_docs(docs: Vec<str>) -> str {
 
 /// Indexes one Rust source file into symbols, imports, and references.
 pub fn index_file(input: IndexInput) -> FileIndex {
+    index_file_owned(IndexInput {
+        uri: input.uri.clone(),
+        path: input.path.clone(),
+        module_path: input.module_path.clone(),
+        text: input.text.clone(),
+    })
+}
+
+priv fn index_file_owned(move input: IndexInput) -> FileIndex {
     let uri = input.uri
     let path = input.path
     let module_path = input.module_path
     let text = input.text
-    let symbols: Vec<SymbolEntry> = []
-    let imports: Vec<ImportEntry> = []
-    let refs: Vec<RefEntry> = []
+    let text_len = text.len()
+    let sym_cap = if text_len / 256 < 4 { 4 } else { text_len / 256 }
+    let imp_cap = if text_len / 512 < 2 { 2 } else { text_len / 512 }
+    let ref_cap = if text_len / 48 < 4 { 4 } else { text_len / 48 }
+    let symbols: Vec<SymbolEntry> = Vec.with_capacity(sym_cap)
+    let imports: Vec<ImportEntry> = Vec.with_capacity(imp_cap)
+    let refs: Vec<RefEntry> = Vec.with_capacity(ref_cap)
     let doc_lines: Vec<str> = []
     let scopes: Vec<ScopeFrame> = []
     let depth: u64 = 0
-    let in_comment_refs = false
-    let in_comment_braces = false
+    let in_comment = false
     let line_no: u64 = 0
+    let pos: u64 = 0
 
-    for line in text.lines() {
+    while pos < text_len {
+        let nl = find_byte_in(text, pos, text_len, '\n')
+        let line_end = if nl > pos && text.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        let line: view str = text[pos..line_end]
         let n = line.len()
         let ws_end = skip_ws_from(line, 0)
         let trimmed: view str = line[ws_end..n]
 
-        // Scan references on this line first (skipping comments/strings).
-        in_comment_refs = scan_line_refs(mut refs, uri, line, line_no, in_comment_refs)
+        // Single-pass scan for references and brace depth delta.
+        let (delta, next_comment) = scan_line_refs_and_braces(mut refs, uri, line, line_no, in_comment)
+        in_comment = next_comment
 
         // Collect `///` doc comments.
-        if trimmed.starts_with("///") {
+        if n >= ws_end + 3 && line.byte(ws_end) == '/' && line.byte(ws_end + 1) == '/' && line.byte(ws_end + 2) == '/' {
             let doc_start = if ws_end + 3 < n && line.byte(ws_end + 3) == ' ' { ws_end + 4 } else { ws_end + 3 }
             let (_, de) = trim_span(line, doc_start, n)
             doc_lines.push(if de >= doc_start { line[doc_start..de].clone() } else { "" })
             line_no += 1
+            pos = if nl < text_len { nl + 1 } else { text_len }
             continue
         }
         // Preserve pending docs across attributes like `#[derive(...)]` and blank lines.
-        let is_attr = trimmed.starts_with("#[") || trimmed.starts_with("#![")
-        let is_blank = ws_end >= n || trimmed.starts_with("//")
+        let is_attr = ws_end < n && line.byte(ws_end) == '#' && (trimmed.starts_with("#[") || trimmed.starts_with("#!["))
+        let is_blank = ws_end >= n || (ws_end + 1 < n && line.byte(ws_end) == '/' && line.byte(ws_end + 1) == '/')
 
-        let (item_pos, is_pub) = skip_rust_modifiers(line, ws_end)
-        let after_mods: view str = if item_pos < n { line[item_pos..n] } else { "" }
-        let (scope_kind, scope_name) = top_container(scopes)
         let matched_item = false
+        if !is_blank && !is_attr {
+            let (item_pos, is_pub) = skip_rust_modifiers(line, ws_end)
+            let after_mods: view str = if item_pos < n { line[item_pos..n] } else { "" }
+            let (scope_kind, scope_name) = top_container(scopes)
+            let first_ch: u8 = if item_pos < n { line.byte(item_pos) } else { 0 }
 
-        if after_mods.starts_with("use ") || after_mods.starts_with("use\t") {
-            extract_use_imports(mut imports, uri, line, item_pos + 3, line_no)
-            matched_item = true
-        } else if after_mods.starts_with("fn ") || after_mods.starts_with("fn\t") {
-            let ns = skip_ws_from(line, item_pos + 2)
-            let ne = scan_ident_end(line, ns)
-            if ne > ns {
-                let name = line[ns..ne].clone()
-                let (params, ret_ty, sig) = parse_fn_sig(line, ne)
-                let kind: SymbolKind = if scope_kind == .ImplOrTrait { .Method } else { .Function }
-                let container = if scope_kind == .ImplOrTrait { scope_name.clone() } else { "" }
-                let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
-                let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
-                symbols.push(SymbolEntry {
-                    name,
-                    kind,
-                    uri: uri.clone(),
-                    module_path: module_path.clone(),
-                    container,
-                    signature: sig,
-                    return_type: ret_ty,
-                    doc: join_docs(doc_lines),
-                    params,
-                    range: full_rg,
-                    selection_range: sel_rg,
-                    is_pub,
-                })
+            if first_ch == 'u' && (after_mods.starts_with("use ") || after_mods.starts_with("use\t")) {
+                extract_use_imports(mut imports, uri, line, item_pos + 3, line_no)
                 matched_item = true
-            }
-        } else if after_mods.starts_with("struct ") || after_mods.starts_with("struct\t") {
-            let ns = skip_ws_from(line, item_pos + 6)
-            let ne = scan_ident_end(line, ns)
-            if ne > ns {
-                let name = line[ns..ne].clone()
-                let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
-                let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
-                let (sig_s, sig_e) = trim_span(line, ws_end, n)
-                symbols.push(SymbolEntry {
-                    name: name.clone(),
-                    kind: .Struct,
-                    uri: uri.clone(),
-                    module_path: module_path.clone(),
-                    container: "",
-                    signature: if sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
-                    return_type: "",
-                    doc: join_docs(doc_lines),
-                    params: [],
-                    range: full_rg,
-                    selection_range: sel_rg,
-                    is_pub,
-                })
-                if line.contains("{") && !line.contains("}") {
-                    scopes.push(ScopeFrame { kind: .StructBody, name, depth: depth + 1 })
-                }
-                matched_item = true
-            }
-        } else if after_mods.starts_with("enum ") || after_mods.starts_with("enum\t") {
-            let ns = skip_ws_from(line, item_pos + 4)
-            let ne = scan_ident_end(line, ns)
-            if ne > ns {
-                let name = line[ns..ne].clone()
-                let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
-                let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
-                let (sig_s, sig_e) = trim_span(line, ws_end, n)
-                symbols.push(SymbolEntry {
-                    name: name.clone(),
-                    kind: .Enum,
-                    uri: uri.clone(),
-                    module_path: module_path.clone(),
-                    container: "",
-                    signature: if sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
-                    return_type: "",
-                    doc: join_docs(doc_lines),
-                    params: [],
-                    range: full_rg,
-                    selection_range: sel_rg,
-                    is_pub,
-                })
-                if line.contains("{") && !line.contains("}") {
-                    scopes.push(ScopeFrame { kind: .EnumBody, name, depth: depth + 1 })
-                }
-                matched_item = true
-            }
-        } else if after_mods.starts_with("trait ") || after_mods.starts_with("trait\t") {
-            let ns = skip_ws_from(line, item_pos + 5)
-            let ne = scan_ident_end(line, ns)
-            if ne > ns {
-                let name = line[ns..ne].clone()
-                let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
-                let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
-                let (sig_s, sig_e) = trim_span(line, ws_end, n)
-                symbols.push(SymbolEntry {
-                    name: name.clone(),
-                    kind: .Trait,
-                    uri: uri.clone(),
-                    module_path: module_path.clone(),
-                    container: "",
-                    signature: if sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
-                    return_type: "",
-                    doc: join_docs(doc_lines),
-                    params: [],
-                    range: full_rg,
-                    selection_range: sel_rg,
-                    is_pub,
-                })
-                if line.contains("{") && !line.contains("}") {
-                    scopes.push(ScopeFrame { kind: .ImplOrTrait, name, depth: depth + 1 })
-                }
-                matched_item = true
-            }
-        } else if after_mods.starts_with("impl ") || after_mods.starts_with("impl<") || after_mods.starts_with("impl\t") {
-            let (target, ns, ne) = parse_impl_target(line, item_pos + 4)
-            if !target.is_empty() {
-                let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
-                let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
-                let (sig_s, sig_e) = trim_span(line, ws_end, n)
-                symbols.push(SymbolEntry {
-                    name: target.clone(),
-                    kind: .Impl,
-                    uri: uri.clone(),
-                    module_path: module_path.clone(),
-                    container: target.clone(),
-                    signature: if sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
-                    return_type: "",
-                    doc: join_docs(doc_lines),
-                    params: [],
-                    range: full_rg,
-                    selection_range: sel_rg,
-                    is_pub: false,
-                })
-                if line.contains("{") && !line.contains("}") {
-                    scopes.push(ScopeFrame { kind: .ImplOrTrait, name: target, depth: depth + 1 })
-                }
-                matched_item = true
-            }
-        } else if after_mods.starts_with("mod ") || after_mods.starts_with("mod\t") {
-            let ns = skip_ws_from(line, item_pos + 3)
-            let ne = scan_ident_end(line, ns)
-            if ne > ns {
-                let name = line[ns..ne].clone()
-                let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
-                let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
-                symbols.push(SymbolEntry {
-                    name,
-                    kind: .Module,
-                    uri: uri.clone(),
-                    module_path: module_path.clone(),
-                    container: "",
-                    signature: trimmed.trim_view().to_owned(),
-                    return_type: "",
-                    doc: join_docs(doc_lines),
-                    params: [],
-                    range: full_rg,
-                    selection_range: sel_rg,
-                    is_pub,
-                })
-                matched_item = true
-            }
-        } else if after_mods.starts_with("const ") || after_mods.starts_with("const\t") {
-            let ns = skip_ws_from(line, item_pos + 5)
-            let ne = scan_ident_end(line, ns)
-            if ne > ns {
-                let name = line[ns..ne].clone()
-                let ty = parse_type_after_colon(line, ne)
-                let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
-                let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
-                symbols.push(SymbolEntry {
-                    name,
-                    kind: .Constant,
-                    uri: uri.clone(),
-                    module_path: module_path.clone(),
-                    container: if scope_kind == .ImplOrTrait { scope_name.clone() } else { "" },
-                    signature: trimmed.trim_view().to_owned(),
-                    return_type: ty,
-                    doc: join_docs(doc_lines),
-                    params: [],
-                    range: full_rg,
-                    selection_range: sel_rg,
-                    is_pub,
-                })
-                matched_item = true
-            }
-        } else if after_mods.starts_with("static ") || after_mods.starts_with("static\t") {
-            let ns0 = skip_ws_from(line, item_pos + 6)
-            let ns = if ns0 + 4 <= n && line[ns0..ns0 + 4] == "mut " {
-                skip_ws_from(line, ns0 + 4)
-            } else {
-                ns0
-            }
-            let ne = scan_ident_end(line, ns)
-            if ne > ns {
-                let name = line[ns..ne].clone()
-                let ty = parse_type_after_colon(line, ne)
-                let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
-                let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
-                symbols.push(SymbolEntry {
-                    name,
-                    kind: .Static,
-                    uri: uri.clone(),
-                    module_path: module_path.clone(),
-                    container: "",
-                    signature: trimmed.trim_view().to_owned(),
-                    return_type: ty,
-                    doc: join_docs(doc_lines),
-                    params: [],
-                    range: full_rg,
-                    selection_range: sel_rg,
-                    is_pub,
-                })
-                matched_item = true
-            }
-        } else if after_mods.starts_with("type ") || after_mods.starts_with("type\t") {
-            let ns = skip_ws_from(line, item_pos + 4)
-            let ne = scan_ident_end(line, ns)
-            if ne > ns {
-                let name = line[ns..ne].clone()
-                let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
-                let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
-                symbols.push(SymbolEntry {
-                    name,
-                    kind: .TypeAlias,
-                    uri: uri.clone(),
-                    module_path: module_path.clone(),
-                    container: if scope_kind == .ImplOrTrait { scope_name.clone() } else { "" },
-                    signature: trimmed.trim_view().to_owned(),
-                    return_type: "",
-                    doc: join_docs(doc_lines),
-                    params: [],
-                    range: full_rg,
-                    selection_range: sel_rg,
-                    is_pub,
-                })
-                matched_item = true
-            }
-        } else if after_mods.starts_with("macro_rules!") {
-            let ns = skip_ws_from(line, item_pos + 12)
-            let ne = scan_ident_end(line, ns)
-            if ne > ns {
-                let name = line[ns..ne].clone()
-                let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
-                let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
-                symbols.push(SymbolEntry {
-                    name,
-                    kind: .Macro,
-                    uri: uri.clone(),
-                    module_path: module_path.clone(),
-                    container: "",
-                    signature: trimmed.trim_view().to_owned(),
-                    return_type: "",
-                    doc: join_docs(doc_lines),
-                    params: [],
-                    range: full_rg,
-                    selection_range: sel_rg,
-                    is_pub,
-                })
-                matched_item = true
-            }
-        } else if scope_kind == .StructBody && !is_blank && !is_attr && !trimmed.starts_with("}") {
-            let ns = item_pos
-            let ne = scan_ident_end(line, ns)
-            if ne > ns {
-                let after_id = skip_ws_from(line, ne)
-                if after_id < n && line.byte(after_id) == ':' {
+            } else if first_ch == 'f' && (after_mods.starts_with("fn ") || after_mods.starts_with("fn\t")) {
+                let ns = skip_ws_from(line, item_pos + 2)
+                let ne = scan_ident_end(line, ns)
+                if ne > ns {
                     let name = line[ns..ne].clone()
-                    if !is_rust_keyword(name) {
-                        let ty = parse_type_after_colon(line, ne)
-                        let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
-                        let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
-                        symbols.push(SymbolEntry {
-                            name,
-                            kind: .Field,
-                            uri: uri.clone(),
-                            module_path: module_path.clone(),
-                            container: scope_name.clone(),
-                            signature: trimmed.trim_view().to_owned(),
-                            return_type: ty,
-                            doc: join_docs(doc_lines),
-                            params: [],
-                            range: full_rg,
-                            selection_range: sel_rg,
-                            is_pub,
-                        })
-                        matched_item = true
-                    }
-                }
-            }
-        } else if scope_kind == .EnumBody && !is_blank && !is_attr && !trimmed.starts_with("}") && !scopes.is_empty() && depth == scopes[scopes.len() - 1].depth {
-            let ns = ws_end
-            let ne = scan_ident_end(line, ns)
-            if ne > ns {
-                let name = line[ns..ne].clone()
-                if !is_rust_keyword(name) {
+                    let (params, ret_ty, sig) = parse_fn_sig(line, ne)
+                    let kind: SymbolKind = if scope_kind == .ImplOrTrait { .Method } else { .Function }
+                    let container = if scope_kind == .ImplOrTrait { scope_name.clone() } else { "" }
                     let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
                     let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
                     symbols.push(SymbolEntry {
                         name,
-                        kind: .Variant,
+                        kind,
                         uri: uri.clone(),
                         module_path: module_path.clone(),
-                        container: scope_name.clone(),
+                        container,
+                        signature: sig,
+                        return_type: ret_ty,
+                        doc: join_docs(doc_lines),
+                        params,
+                        range: full_rg,
+                        selection_range: sel_rg,
+                        is_pub,
+                    })
+                    matched_item = true
+                }
+            } else if first_ch == 's' && (after_mods.starts_with("struct ") || after_mods.starts_with("struct\t")) {
+                let ns = skip_ws_from(line, item_pos + 6)
+                let ne = scan_ident_end(line, ns)
+                if ne > ns {
+                    let name = line[ns..ne].clone()
+                    let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
+                    let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                    let (sig_s, sig_e) = trim_span(line, ws_end, n)
+                    symbols.push(SymbolEntry {
+                        name: name.clone(),
+                        kind: .Struct,
+                        uri: uri.clone(),
+                        module_path: module_path.clone(),
+                        container: "",
+                        signature: if sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
+                        return_type: "",
+                        doc: join_docs(doc_lines),
+                        params: [],
+                        range: full_rg,
+                        selection_range: sel_rg,
+                        is_pub,
+                    })
+                    if line_has_byte(line, '{') && !line_has_byte(line, '}') {
+                        scopes.push(ScopeFrame { kind: .StructBody, name, depth: depth + 1 })
+                    }
+                    matched_item = true
+                }
+            } else if first_ch == 'e' && (after_mods.starts_with("enum ") || after_mods.starts_with("enum\t")) {
+                let ns = skip_ws_from(line, item_pos + 4)
+                let ne = scan_ident_end(line, ns)
+                if ne > ns {
+                    let name = line[ns..ne].clone()
+                    let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
+                    let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                    let (sig_s, sig_e) = trim_span(line, ws_end, n)
+                    symbols.push(SymbolEntry {
+                        name: name.clone(),
+                        kind: .Enum,
+                        uri: uri.clone(),
+                        module_path: module_path.clone(),
+                        container: "",
+                        signature: if sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
+                        return_type: "",
+                        doc: join_docs(doc_lines),
+                        params: [],
+                        range: full_rg,
+                        selection_range: sel_rg,
+                        is_pub,
+                    })
+                    if line_has_byte(line, '{') && !line_has_byte(line, '}') {
+                        scopes.push(ScopeFrame { kind: .EnumBody, name, depth: depth + 1 })
+                    }
+                    matched_item = true
+                }
+            } else if first_ch == 't' && (after_mods.starts_with("trait ") || after_mods.starts_with("trait\t")) {
+                let ns = skip_ws_from(line, item_pos + 5)
+                let ne = scan_ident_end(line, ns)
+                if ne > ns {
+                    let name = line[ns..ne].clone()
+                    let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
+                    let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                    let (sig_s, sig_e) = trim_span(line, ws_end, n)
+                    symbols.push(SymbolEntry {
+                        name: name.clone(),
+                        kind: .Trait,
+                        uri: uri.clone(),
+                        module_path: module_path.clone(),
+                        container: "",
+                        signature: if sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
+                        return_type: "",
+                        doc: join_docs(doc_lines),
+                        params: [],
+                        range: full_rg,
+                        selection_range: sel_rg,
+                        is_pub,
+                    })
+                    if line_has_byte(line, '{') && !line_has_byte(line, '}') {
+                        scopes.push(ScopeFrame { kind: .ImplOrTrait, name, depth: depth + 1 })
+                    }
+                    matched_item = true
+                }
+            } else if first_ch == 'i' && (after_mods.starts_with("impl ") || after_mods.starts_with("impl<") || after_mods.starts_with("impl\t")) {
+                let (target, ns, ne) = parse_impl_target(line, item_pos + 4)
+                if !target.is_empty() {
+                    let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
+                    let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                    let (sig_s, sig_e) = trim_span(line, ws_end, n)
+                    symbols.push(SymbolEntry {
+                        name: target.clone(),
+                        kind: .Impl,
+                        uri: uri.clone(),
+                        module_path: module_path.clone(),
+                        container: target.clone(),
+                        signature: if sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
+                        return_type: "",
+                        doc: join_docs(doc_lines),
+                        params: [],
+                        range: full_rg,
+                        selection_range: sel_rg,
+                        is_pub: false,
+                    })
+                    if line_has_byte(line, '{') && !line_has_byte(line, '}') {
+                        scopes.push(ScopeFrame { kind: .ImplOrTrait, name: target, depth: depth + 1 })
+                    }
+                    matched_item = true
+                }
+            } else if first_ch == 'm' && (after_mods.starts_with("mod ") || after_mods.starts_with("mod\t")) {
+                let ns = skip_ws_from(line, item_pos + 3)
+                let ne = scan_ident_end(line, ns)
+                if ne > ns {
+                    let name = line[ns..ne].clone()
+                    let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
+                    let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                    symbols.push(SymbolEntry {
+                        name,
+                        kind: .Module,
+                        uri: uri.clone(),
+                        module_path: module_path.clone(),
+                        container: "",
                         signature: trimmed.trim_view().to_owned(),
                         return_type: "",
                         doc: join_docs(doc_lines),
                         params: [],
                         range: full_rg,
                         selection_range: sel_rg,
-                        is_pub: true,
+                        is_pub,
                     })
                     matched_item = true
+                }
+            } else if first_ch == 'c' && (after_mods.starts_with("const ") || after_mods.starts_with("const\t")) {
+                let ns = skip_ws_from(line, item_pos + 5)
+                let ne = scan_ident_end(line, ns)
+                if ne > ns {
+                    let name = line[ns..ne].clone()
+                    let ty = parse_type_after_colon(line, ne)
+                    let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
+                    let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                    symbols.push(SymbolEntry {
+                        name,
+                        kind: .Constant,
+                        uri: uri.clone(),
+                        module_path: module_path.clone(),
+                        container: if scope_kind == .ImplOrTrait { scope_name.clone() } else { "" },
+                        signature: trimmed.trim_view().to_owned(),
+                        return_type: ty,
+                        doc: join_docs(doc_lines),
+                        params: [],
+                        range: full_rg,
+                        selection_range: sel_rg,
+                        is_pub,
+                    })
+                    matched_item = true
+                }
+            } else if first_ch == 's' && (after_mods.starts_with("static ") || after_mods.starts_with("static\t")) {
+                let ns0 = skip_ws_from(line, item_pos + 6)
+                let ns = if ns0 + 4 <= n && line[ns0..ns0 + 4] == "mut " {
+                    skip_ws_from(line, ns0 + 4)
+                } else {
+                    ns0
+                }
+                let ne = scan_ident_end(line, ns)
+                if ne > ns {
+                    let name = line[ns..ne].clone()
+                    let ty = parse_type_after_colon(line, ne)
+                    let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
+                    let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                    symbols.push(SymbolEntry {
+                        name,
+                        kind: .Static,
+                        uri: uri.clone(),
+                        module_path: module_path.clone(),
+                        container: "",
+                        signature: trimmed.trim_view().to_owned(),
+                        return_type: ty,
+                        doc: join_docs(doc_lines),
+                        params: [],
+                        range: full_rg,
+                        selection_range: sel_rg,
+                        is_pub,
+                    })
+                    matched_item = true
+                }
+            } else if first_ch == 't' && (after_mods.starts_with("type ") || after_mods.starts_with("type\t")) {
+                let ns = skip_ws_from(line, item_pos + 4)
+                let ne = scan_ident_end(line, ns)
+                if ne > ns {
+                    let name = line[ns..ne].clone()
+                    let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
+                    let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                    symbols.push(SymbolEntry {
+                        name,
+                        kind: .TypeAlias,
+                        uri: uri.clone(),
+                        module_path: module_path.clone(),
+                        container: if scope_kind == .ImplOrTrait { scope_name.clone() } else { "" },
+                        signature: trimmed.trim_view().to_owned(),
+                        return_type: "",
+                        doc: join_docs(doc_lines),
+                        params: [],
+                        range: full_rg,
+                        selection_range: sel_rg,
+                        is_pub,
+                    })
+                    matched_item = true
+                }
+            } else if first_ch == 'm' && after_mods.starts_with("macro_rules!") {
+                let ns = skip_ws_from(line, item_pos + 12)
+                let ne = scan_ident_end(line, ns)
+                if ne > ns {
+                    let name = line[ns..ne].clone()
+                    let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
+                    let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                    symbols.push(SymbolEntry {
+                        name,
+                        kind: .Macro,
+                        uri: uri.clone(),
+                        module_path: module_path.clone(),
+                        container: "",
+                        signature: trimmed.trim_view().to_owned(),
+                        return_type: "",
+                        doc: join_docs(doc_lines),
+                        params: [],
+                        range: full_rg,
+                        selection_range: sel_rg,
+                        is_pub,
+                    })
+                    matched_item = true
+                }
+            } else if scope_kind == .StructBody && line.byte(ws_end) != '}' {
+                let ns = item_pos
+                let ne = scan_ident_end(line, ns)
+                if ne > ns {
+                    let after_id = skip_ws_from(line, ne)
+                    if after_id < n && line.byte(after_id) == ':' {
+                        let name_view: view str = line[ns..ne]
+                        if !is_rust_keyword_view(name_view) {
+                            let ty = parse_type_after_colon(line, ne)
+                            let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
+                            let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                            symbols.push(SymbolEntry {
+                                name: name_view.to_owned(),
+                                kind: .Field,
+                                uri: uri.clone(),
+                                module_path: module_path.clone(),
+                                container: scope_name.clone(),
+                                signature: trimmed.trim_view().to_owned(),
+                                return_type: ty,
+                                doc: join_docs(doc_lines),
+                                params: [],
+                                range: full_rg,
+                                selection_range: sel_rg,
+                                is_pub,
+                            })
+                            matched_item = true
+                        }
+                    }
+                }
+            } else if scope_kind == .EnumBody && line.byte(ws_end) != '}' && !scopes.is_empty() && depth == scopes[scopes.len() - 1].depth {
+                let ns = ws_end
+                let ne = scan_ident_end(line, ns)
+                if ne > ns {
+                    let name_view: view str = line[ns..ne]
+                    if !is_rust_keyword_view(name_view) {
+                        let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
+                        let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                        symbols.push(SymbolEntry {
+                            name: name_view.to_owned(),
+                            kind: .Variant,
+                            uri: uri.clone(),
+                            module_path: module_path.clone(),
+                            container: scope_name.clone(),
+                            signature: trimmed.trim_view().to_owned(),
+                            return_type: "",
+                            doc: join_docs(doc_lines),
+                            params: [],
+                            range: full_rg,
+                            selection_range: sel_rg,
+                            is_pub: true,
+                        })
+                        matched_item = true
+                    }
                 }
             }
         }
@@ -958,8 +1147,6 @@ pub fn index_file(input: IndexInput) -> FileIndex {
             doc_lines.clear()
         }
 
-        let (delta, next_cb) = count_brace_delta(line, in_comment_braces)
-        in_comment_braces = next_cb
         let next_depth = if delta >= 0 {
             depth + delta.to_u64()
         } else {
@@ -971,16 +1158,18 @@ pub fn index_file(input: IndexInput) -> FileIndex {
         }
         depth = next_depth
         line_no += 1
+        pos = if nl < text_len { nl + 1 } else { text_len }
     }
 
     FileIndex {
-        uri: uri.clone(),
-        path: path.clone(),
-        module_path: module_path.clone(),
-        text: text.clone(),
+        uri,
+        path,
+        module_path,
+        text,
         symbols,
         imports,
         refs,
+        ref_names: [],
     }
 }
 
@@ -988,53 +1177,73 @@ pub fn WorkspaceIndex.new(root_dir: str) -> WorkspaceIndex {
     WorkspaceIndex { root_dir: root_dir.clone() }
 }
 
-priv fn remove_uri_from_tables(mut idx: WorkspaceIndex, uri: str) {
-    let old_syms: Vec<str> = []
-    let old_refs: Vec<str> = []
-    if idx.files.get_view(uri) is .Some(fi) {
-        if idx.total_symbols >= fi.symbols.len() {
-            idx.total_symbols -= fi.symbols.len()
-        } else {
-            idx.total_symbols = 0
-        }
-        for s in fi.symbols {
-            old_syms.push(s.name.clone())
-        }
-        for r in fi.refs {
-            old_refs.push(r.name.clone())
-        }
-    }
-    let _ = idx.files.remove(uri)
-    for name in old_syms {
-        if idx.by_name.get_view(name) is .Some(list) {
+priv fn remove_sym_uri_from_map(mut table: Map<str, Vec<SymbolEntry>>, keys: Set<str>, uri: str) {
+    for name in keys.items_view() {
+        if table.remove(name) is .Some(list) {
             let kept: Vec<SymbolEntry> = []
-            for entry in list.to_owned() {
-                if entry.uri != uri {
-                    kept.push(entry.clone())
+            loop {
+                let item = try {
+                    list.pop()?
+                } catch {
+                    NotFound {} => break,
+                }
+                if item.uri != uri {
+                    kept.push(move item)
                 }
             }
-            if kept.is_empty() {
-                let _ = idx.by_name.remove(name)
-            } else {
-                idx.by_name.insert(name.clone(), move kept)
+            if !kept.is_empty() {
+                table.insert(name.clone(), move kept)
             }
         }
     }
-    for name in old_refs {
-        if idx.refs_by_name.get_view(name) is .Some(list) {
+}
+
+priv fn remove_ref_uri_from_map(mut table: Map<str, Vec<RefEntry>>, keys: Set<str>, uri: str) {
+    for name in keys.items_view() {
+        if table.remove(name) is .Some(list) {
             let kept: Vec<RefEntry> = []
-            for entry in list.to_owned() {
-                if entry.uri != uri {
-                    kept.push(entry.clone())
+            loop {
+                let item = try {
+                    list.pop()?
+                } catch {
+                    NotFound {} => break,
+                }
+                if item.uri != uri {
+                    kept.push(move item)
                 }
             }
-            if kept.is_empty() {
-                let _ = idx.refs_by_name.remove(name)
-            } else {
-                idx.refs_by_name.insert(name.clone(), move kept)
+            if !kept.is_empty() {
+                table.insert(name.clone(), move kept)
             }
         }
     }
+}
+
+priv fn remove_uri_from_tables(mut idx: WorkspaceIndex, uri: str) {
+    let .Some(fi) = idx.files.remove(uri) else { return }
+    if idx.total_symbols >= fi.symbols.len() {
+        idx.total_symbols -= fi.symbols.len()
+    } else {
+        idx.total_symbols = 0
+    }
+    let sym_keys: Set<str> = Set.new()
+    let container_keys: Set<str> = Set.new()
+    let ref_keys: Set<str> = Set.new()
+    for s in fi.symbols {
+        let _ = sym_keys.insert(s.name.clone())
+        if !s.container.is_empty() && is_container_member_kind(s.kind) {
+            let _ = container_keys.insert(s.container.clone())
+        }
+    }
+    for rn in fi.ref_names {
+        let _ = ref_keys.insert(rn.clone())
+    }
+    for r in fi.refs {
+        let _ = ref_keys.insert(r.name.clone())
+    }
+    remove_sym_uri_from_map(mut idx.by_name, sym_keys, uri)
+    remove_sym_uri_from_map(mut idx.by_container, container_keys, uri)
+    remove_ref_uri_from_map(mut idx.refs_by_name, ref_keys, uri)
 }
 
 pub fn WorkspaceIndex.upsert_file(mut idx: WorkspaceIndex, move fi: FileIndex) {
@@ -1045,25 +1254,52 @@ pub fn WorkspaceIndex.upsert_file(mut idx: WorkspaceIndex, move fi: FileIndex) {
     for s in fi.symbols {
         let key = s.name.clone()
         let entry = s.clone()
-        let existing: Vec<SymbolEntry> = if idx.by_name.get_view(key) is .Some(v) {
-            v.to_owned()
-        } else {
-            []
+        let existing: Vec<SymbolEntry> = match idx.by_name.remove(key) {
+            .Some(v) => v,
+            .None => [],
         }
         existing.push(move entry)
         idx.by_name.insert(move key, move existing)
+
+        if !s.container.is_empty() && is_container_member_kind(s.kind) {
+            let ckey = s.container.clone()
+            let centry = s.clone()
+            let cexisting: Vec<SymbolEntry> = match idx.by_container.remove(ckey) {
+                .Some(v) => v,
+                .None => [],
+            }
+            cexisting.push(move centry)
+            idx.by_container.insert(move ckey, move cexisting)
+        }
     }
-    for r in fi.refs {
-        let key = r.name.clone()
-        let entry = r.clone()
-        let existing: Vec<RefEntry> = if idx.refs_by_name.get_view(key) is .Some(v) {
-            v.to_owned()
-        } else {
-            []
+    let seen_refs: Set<str> = Set.new()
+    let ref_names: Vec<str> = []
+    let first_ref: Option<RefEntry> = if !fi.refs.is_empty() {
+        .Some(fi.refs[0].clone())
+    } else {
+        .None
+    }
+    loop {
+        let entry = try {
+            fi.refs.pop()?
+        } catch {
+            NotFound {} => break,
+        }
+        let key = entry.name.clone()
+        if seen_refs.insert(key.clone()) {
+            ref_names.push(key.clone())
+        }
+        let existing: Vec<RefEntry> = match idx.refs_by_name.remove(key) {
+            .Some(v) => v,
+            .None => [],
         }
         existing.push(move entry)
         idx.refs_by_name.insert(move key, move existing)
     }
+    if first_ref is .Some(fr) {
+        fi.refs.push(move fr)
+    }
+    fi.ref_names = ref_names
     idx.total_symbols += fi.symbols.len()
     idx.files.insert(move uri, move fi)
     idx.total_files = idx.files.len()
@@ -1084,20 +1320,20 @@ pub fn WorkspaceIndex.find_symbols(idx: WorkspaceIndex, name: str) -> Vec<Symbol
 }
 
 pub fn WorkspaceIndex.find_methods_of(idx: WorkspaceIndex, type_name: str) -> Vec<SymbolEntry> {
-    let out: Vec<SymbolEntry> = []
-    idx.by_name.for_each { _k, list =>
-        for s in list {
-            if s.container == type_name && (s.kind == .Method || s.kind == .Field || s.kind == .Variant || s.kind == .Constant || s.kind == .TypeAlias) {
-                out.push(s.clone())
+    if idx.by_container.get_view(type_name) is .Some(v) {
+        return v.to_owned()
+    }
+    // Fallback for manual test fixtures that populate `by_name` directly.
+    if idx.by_container.is_empty() && !idx.by_name.is_empty() {
+        let out: Vec<SymbolEntry> = []
+        idx.by_name.for_each { _k, list =>
+            for s in list {
+                if s.container == type_name && is_container_member_kind(s.kind) {
+                    out.push(s.clone())
+                }
             }
         }
-    }
-    out
-}
-
-pub fn WorkspaceIndex.find_refs(idx: WorkspaceIndex, name: str) -> Vec<RefEntry> {
-    if idx.refs_by_name.get_view(name) is .Some(v) {
-        return v.to_owned()
+        return out
     }
     []
 }
@@ -1157,14 +1393,19 @@ priv struct RawFileInput {
     pub text: str
 }
 
-priv fn index_raw_chunk(items: Vec<RawFileInput>) -> Vec<FileIndex> {
-    let out: Vec<FileIndex> = []
-    for item in items {
-        out.push(index_file(IndexInput {
-            uri: item.uri.clone(),
-            path: item.path.clone(),
-            module_path: item.module_path.clone(),
-            text: item.text.clone(),
+priv fn index_raw_chunk(mut items: Vec<RawFileInput>) -> Vec<FileIndex> {
+    let out: Vec<FileIndex> = Vec.with_capacity(items.len())
+    loop {
+        let item = try {
+            items.pop()?
+        } catch {
+            NotFound {} => break,
+        }
+        out.push(index_file_owned(IndexInput {
+            uri: item.uri,
+            path: item.path,
+            module_path: item.module_path,
+            text: item.text,
         }))
     }
     out
@@ -1183,12 +1424,14 @@ priv fn upsert_all_files(mut idx: WorkspaceIndex, mut fi_list: Vec<FileIndex>) {
 
 /// Recursively scans `root_dir` for `.rs` files and indexes them in parallel
 /// across `num_threads` OS threads using `std.sys.Threads`.
+/// Moves `RawFileInput` entries into worker shards via `pop()` to avoid
+/// duplicating full-file source text.
 pub fn WorkspaceIndex.scan_workspace(root_dir: str, num_threads: u64) -> WorkspaceIndex needs { std.sys.Fs, std.sys.Threads } {
     let idx = WorkspaceIndex.new(root_dir)
     if root_dir.is_empty() { return idx }
     let paths: Vec<str> = []
     collect_rs_files(root_dir, 0, mut paths)
-    let raw_files: Vec<RawFileInput> = []
+    let raw_files: Vec<RawFileInput> = Vec.with_capacity(paths.len())
     for p in paths {
         let text = try {
             std.sys.Fs.read_text(p)?
@@ -1207,38 +1450,37 @@ pub fn WorkspaceIndex.scan_workspace(root_dir: str, num_threads: u64) -> Workspa
     let workers = if want > total { total } else { want }
 
     if workers <= 1 {
-        let fi_list = index_raw_chunk(raw_files)
+        let fi_list = index_raw_chunk(mut raw_files)
         upsert_all_files(mut idx, mut fi_list)
         return idx
     }
 
     let chunk_size = (total + workers - 1) / workers
     let handles = Vec.new_linear<std.sys.Thread<Vec<FileIndex>>>()
-    let start: u64 = 0
-    while start < total {
-        let end = if start + chunk_size > total { total } else { start + chunk_size }
-        let shard: Vec<RawFileInput> = []
-        for i in start..end {
-            let rf = raw_files[i]
-            shard.push(RawFileInput {
-                uri: rf.uri.clone(),
-                path: rf.path.clone(),
-                module_path: rf.module_path.clone(),
-                text: rf.text.clone(),
-            })
+    let remaining = total
+    while remaining > 0 {
+        let take = if remaining < chunk_size { remaining } else { chunk_size }
+        let shard: Vec<RawFileInput> = Vec.with_capacity(take)
+        for _ in 0..take {
+            let rf = try {
+                raw_files.pop()?
+            } catch {
+                NotFound {} => break,
+            }
+            shard.push(move rf)
         }
+        remaining -= take
         let spawned = std.sys.Thread.spawn(move shard) { move chunk =>
-            index_raw_chunk(chunk)
+            index_raw_chunk(mut chunk)
         }
         match spawned {
             .Ok(handle) => handles.push_linear(move handle),
             .Err(err) => {
                 // Fallback inline if OS refuses thread spawn.
-                let fi_list = index_raw_chunk(err.arg)
+                let fi_list = index_raw_chunk(mut err.arg)
                 upsert_all_files(mut idx, mut fi_list)
             },
         }
-        start = end
     }
 
     handles.drain_with { move handle =>

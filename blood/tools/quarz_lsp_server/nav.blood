@@ -37,6 +37,92 @@ priv fn nav_is_rust_keyword(name: str) -> bool {
     }
 }
 
+priv fn nav_utf8_seq_len(lead: u8) -> u64 {
+    if lead < 0x80 {
+        1
+    } else if lead < 0xE0 {
+        2
+    } else if lead < 0xF0 {
+        3
+    } else {
+        4
+    }
+}
+
+priv fn nav_utf16_units(lead: u8) -> u64 {
+    if lead >= 0xF0 { 2 } else { 1 }
+}
+
+priv fn nav_line_utf16_col(line: view str, target_byte: u64) -> u64 {
+    let limit = if target_byte > line.len() { line.len() } else { target_byte }
+    loop (i: u64 = 0, c: u64 = 0) {
+        if i >= limit { break c }
+        let b = line.byte(i)
+        if b < 0x80 {
+            continue(i + 1, c + 1)
+        }
+        let step = nav_utf8_seq_len(b)
+        let units = nav_utf16_units(b)
+        if i + step > limit { break c }
+        continue(i + step, c + units)
+    }
+}
+
+/// Single-pass identifier extraction returning `(word, range, start_byte_offset)`.
+priv fn word_at_pos_with_byte(text: str, pos: quarz_lsp_core.Position) -> Option<(str, quarz_lsp_core.Range, u64)> {
+    let n = text.len()
+    if n == 0 { return .None }
+    let line_start = loop (i: u64 = 0, ln: u64 = 0) {
+        if ln == pos.line { break i }
+        if i >= n { break n + 1 }
+        if text.byte(i) == '\n' { continue(i + 1, ln + 1) }
+        continue(i + 1, ln)
+    }
+    if line_start > n { return .None }
+    let byte_off = loop (j: u64 = line_start, c: u64 = 0) {
+        if c == pos.character { break j }
+        if j >= n { break n + 1 }
+        let b = text.byte(j)
+        if b == '\n' || (b == '\r' && j + 1 < n && text.byte(j + 1) == '\n') {
+            break n + 1
+        }
+        if b < 0x80 {
+            continue(j + 1, c + 1)
+        }
+        let step = nav_utf8_seq_len(b)
+        let units = nav_utf16_units(b)
+        if j + step > n || c + units > pos.character { break n + 1 }
+        continue(j + step, c + units)
+    }
+    if byte_off > n { return .None }
+    let anchor = if byte_off < n && nav_is_ident_char(text.byte(byte_off)) {
+        byte_off
+    } else if byte_off > line_start && nav_is_ident_char(text.byte(byte_off - 1)) {
+        byte_off - 1
+    } else {
+        return .None
+    }
+    let start = loop (i: u64 = anchor) {
+        if i <= line_start { break line_start }
+        if !nav_is_ident_char(text.byte(i - 1)) { break i }
+        continue(i - 1)
+    }
+    let end = loop (i: u64 = anchor) {
+        if i >= n { break n }
+        if !nav_is_ident_char(text.byte(i)) { break i }
+        continue(i + 1)
+    }
+    if end <= start { return .None }
+    let start_col = pos.character - (byte_off - start)
+    let end_col = start_col + (end - start)
+    let word = text[start..end].clone()
+    let rg = quarz_lsp_core.Range {
+        start: quarz_lsp_core.Position { line: pos.line, character: start_col },
+        end: quarz_lsp_core.Position { line: pos.line, character: end_col },
+    }
+    .Some((word, rg, start))
+}
+
 priv fn pos_cmp(a: quarz_lsp_core.Position, b: quarz_lsp_core.Position) -> i64 {
     if a.line < b.line {
         -1
@@ -72,6 +158,14 @@ priv fn push_unique_range(mut out: Vec<quarz_lsp_core.Range>, r: quarz_lsp_core.
         }
     }
     out.push(r)
+}
+
+priv fn push_location_raw(mut b: std.bytes.Bytes, uri: str, range: quarz_lsp_core.Range) {
+    b.push_str("{\"uri\":")
+    std.json.push_str(mut b, uri)
+    b.push_str(",\"range\":")
+    quarz_lsp_core.push_range_json(mut b, range)
+    b.push_byte('}')
 }
 
 priv fn last_path_segment(path: str) -> str {
@@ -154,7 +248,7 @@ priv fn is_decl_kind(k: quarz_lsp_core.SymbolKind) -> bool {
     }
 }
 
-priv fn find_import_alias(idx: quarz_lsp_core.WorkspaceIndex, uri: str, local_name: str) -> Option<quarz_lsp_core.ImportEntry> {
+priv fn find_import_alias_target(idx: quarz_lsp_core.WorkspaceIndex, uri: str, local_name: str) -> Option<(str, str)> {
     let fi = match idx.files.get_view(uri) {
         .Some(f) => f,
         .None => return .None,
@@ -162,17 +256,29 @@ priv fn find_import_alias(idx: quarz_lsp_core.WorkspaceIndex, uri: str, local_na
     for i in 0..fi.imports.len() {
         let imp = fi.imports[i]
         if imp.local_name == local_name {
-            return .Some(imp.clone())
+            let seg = last_path_segment(imp.path)
+            let pfx = path_module_prefix(imp.path)
+            return .Some((seg, pfx))
         }
     }
     .None
 }
 
-priv fn extract_qualifier_before(doc_text: str, word_start: quarz_lsp_core.Position) -> (str, bool) {
-    let byte_off = match quarz_lsp_core.utf16_pos_to_byte(doc_text, word_start) {
-        .Ok(b) => b,
-        .Err(_) => return ("", false),
+priv fn find_import_alias_decl(idx: quarz_lsp_core.WorkspaceIndex, uri: str, local_name: str) -> Option<(str, str, quarz_lsp_core.Range)> {
+    let fi = match idx.files.get_view(uri) {
+        .Some(f) => f,
+        .None => return .None,
     }
+    for i in 0..fi.imports.len() {
+        let imp = fi.imports[i]
+        if imp.local_name == local_name {
+            return .Some((last_path_segment(imp.path), imp.uri.clone(), imp.range))
+        }
+    }
+    .None
+}
+
+priv fn extract_qualifier_before_byte(doc_text: str, byte_off: u64) -> (str, bool) {
     let idx = loop (i: u64 = byte_off) {
         if i == 0 { break 0 }
         let b = doc_text.byte(i - 1)
@@ -223,7 +329,7 @@ priv fn parse_type_after_colon(line: view str, colon_idx: u64) -> str {
     line[start..end].trim_view().to_owned()
 }
 
-priv fn find_let_binding_on_line(line: view str, line_offset: u64, doc_text: str, name: str) -> Option<(quarz_lsp_core.Range, str)> {
+priv fn find_let_binding_on_line(line: view str, line_no: u64, name: str) -> Option<(quarz_lsp_core.Range, str)> {
     let n = line.len()
     let lead = loop (i: u64 = 0) {
         if i >= n { break n }
@@ -260,14 +366,15 @@ priv fn find_let_binding_on_line(line: view str, line_offset: u64, doc_text: str
     } else {
         ""
     }
+    let start_col = nav_line_utf16_col(line, id_start)
     let rg = quarz_lsp_core.Range {
-        start: quarz_lsp_core.byte_to_utf16_pos(doc_text, line_offset + id_start),
-        end: quarz_lsp_core.byte_to_utf16_pos(doc_text, line_offset + id_end),
+        start: quarz_lsp_core.Position { line: line_no, character: start_col },
+        end: quarz_lsp_core.Position { line: line_no, character: start_col + (id_end - id_start) },
     }
     .Some((rg, ty))
 }
 
-priv fn find_param_binding_on_line(line: view str, line_offset: u64, doc_text: str, name: str) -> Option<(quarz_lsp_core.Range, str)> {
+priv fn find_param_binding_on_line(line: view str, line_no: u64, name: str) -> Option<(quarz_lsp_core.Range, str)> {
     let n = line.len()
     let fn_pos = try {
         line.find("fn ")?
@@ -302,9 +409,10 @@ priv fn find_param_binding_on_line(line: view str, line_offset: u64, doc_text: s
             }
             if after_id < paren_close && line.byte(after_id) == ':' && ident == name {
                 let ty = parse_type_after_colon(line, after_id)
+                let start_col = nav_line_utf16_col(line, i)
                 let rg = quarz_lsp_core.Range {
-                    start: quarz_lsp_core.byte_to_utf16_pos(doc_text, line_offset + i),
-                    end: quarz_lsp_core.byte_to_utf16_pos(doc_text, line_offset + id_end),
+                    start: quarz_lsp_core.Position { line: line_no, character: start_col },
+                    end: quarz_lsp_core.Position { line: line_no, character: start_col + (id_end - i) },
                 }
                 break .Some((rg, ty))
             }
@@ -314,11 +422,11 @@ priv fn find_param_binding_on_line(line: view str, line_offset: u64, doc_text: s
     }
 }
 
-priv fn find_local_binding(doc_text: str, name: str, cursor_pos: quarz_lsp_core.Position) -> Option<(quarz_lsp_core.Range, str)> {
+priv fn find_local_binding(doc_text: str, name: str, cursor_line: u64) -> Option<(quarz_lsp_core.Range, str)> {
     let best: Option<(quarz_lsp_core.Range, str)> = .None
     let n = doc_text.len()
     loop (off: u64 = 0, line_no: u64 = 0) {
-        if off >= n || line_no > cursor_pos.line { break }
+        if off >= n || line_no > cursor_line { break }
         let line_end = loop (j: u64 = off) {
             if j >= n { break n }
             if doc_text.byte(j) == '\n' { break j }
@@ -328,35 +436,16 @@ priv fn find_local_binding(doc_text: str, name: str, cursor_pos: quarz_lsp_core.
         let trimmed: view str = line.trim_view()
         if trimmed.starts_with("fn ") || trimmed.starts_with("pub fn ") || trimmed.starts_with("pub(crate) fn ") {
             best = .None
-            if find_param_binding_on_line(line, off, doc_text, name) is .Some(found) {
+            if find_param_binding_on_line(line, line_no, name) is .Some(found) {
                 best = .Some(found)
             }
-        } else if find_let_binding_on_line(line, off, doc_text, name) is .Some(found) {
+        } else if find_let_binding_on_line(line, line_no, name) is .Some(found) {
             best = .Some(found)
         }
         let next_off = if line_end < n { line_end + 1 } else { n }
         continue(next_off, line_no + 1)
     }
     best
-}
-
-priv fn push_matching_methods(mut out: Vec<quarz_lsp_core.SymbolEntry>, idx: quarz_lsp_core.WorkspaceIndex, type_name: str, method_name: str) {
-    let methods = idx.find_methods_of(type_name)
-    for i in 0..methods.len() {
-        let m = methods[i]
-        if m.name == method_name {
-            out.push(m.clone())
-        }
-    }
-    if out.is_empty() {
-        let candidates = idx.find_symbols(method_name)
-        for i in 0..candidates.len() {
-            let s = candidates[i]
-            if s.container == type_name {
-                out.push(s.clone())
-            }
-        }
-    }
 }
 
 priv fn symbol_rank(s: quarz_lsp_core.SymbolEntry, uri: str, preferred_mod: str, preferred_container: str) -> i64 {
@@ -379,58 +468,44 @@ priv fn symbol_rank(s: quarz_lsp_core.SymbolEntry, uri: str, preferred_mod: str,
     score
 }
 
-priv fn resolve_symbols(
+priv struct LookupTarget {
+    name: str
+    preferred_mod: str
+    container: str
+    has_container: bool
+}
+
+/// Resolves lookup target without cloning index Vecs.
+priv fn resolve_lookup_target(
     idx: quarz_lsp_core.WorkspaceIndex,
     doc_text: str,
     uri: str,
     word: str,
-    word_range: quarz_lsp_core.Range,
-) -> Vec<quarz_lsp_core.SymbolEntry> {
-    let (qualifier, is_dot) = extract_qualifier_before(doc_text, word_range.start)
+    cursor_line: u64,
+    word_byte_start: u64,
+) -> LookupTarget {
+    let (qualifier, is_dot) = extract_qualifier_before_byte(doc_text, word_byte_start)
     if !qualifier.is_empty() {
         if is_dot {
-            if find_local_binding(doc_text, qualifier, word_range.start) is .Some((_, raw_ty)) {
+            if find_local_binding(doc_text, qualifier, cursor_line) is .Some((_, raw_ty)) {
                 let tname = extract_type_name(raw_ty)
                 if !tname.is_empty() {
-                    let out: Vec<quarz_lsp_core.SymbolEntry> = []
-                    push_matching_methods(mut out, idx, tname, word)
-                    if !out.is_empty() { return out }
+                    return LookupTarget { name: word.clone(), preferred_mod: "", container: tname, has_container: true }
                 }
             }
         } else {
-            let out: Vec<quarz_lsp_core.SymbolEntry> = []
-            push_matching_methods(mut out, idx, qualifier, word)
-            if !out.is_empty() { return out }
+            return LookupTarget { name: word.clone(), preferred_mod: "", container: qualifier, has_container: true }
         }
     }
-
     let lookup_name = word.clone()
     let preferred_mod = ""
-    if find_import_alias(idx, uri, word) is .Some(imp) {
-        let seg = last_path_segment(imp.path)
+    if find_import_alias_target(idx, uri, word) is .Some((seg, pfx)) {
         if !seg.is_empty() {
             lookup_name = seg
-            preferred_mod = path_module_prefix(imp.path)
+            preferred_mod = pfx
         }
     }
-
-    let hits = idx.find_symbols(lookup_name)
-    if hits.is_empty() && lookup_name != word {
-        hits = idx.find_symbols(word)
-    }
-    let ranked = hits
-    ranked.sort_by { a, b =>
-        let sa = symbol_rank(a, uri, preferred_mod, qualifier)
-        let sb = symbol_rank(b, uri, preferred_mod, qualifier)
-        if sa > sb {
-            .Less
-        } else if sa < sb {
-            .Greater
-        } else {
-            .Equal
-        }
-    }
-    ranked
+    LookupTarget { name: lookup_name, preferred_mod, container: qualifier, has_container: false }
 }
 
 priv fn kind_label(k: quarz_lsp_core.SymbolKind) -> str {
@@ -452,7 +527,7 @@ priv fn kind_label(k: quarz_lsp_core.SymbolKind) -> str {
 }
 
 priv fn build_hover_markdown(sym: quarz_lsp_core.SymbolEntry) -> str {
-    let b = std.bytes.Bytes.with_capacity(256)
+    let b = std.bytes.Bytes.with_capacity(sym.signature.len() + sym.doc.len() + 128)
     b.push_str("```rust\n")
     if !sym.signature.is_empty() {
         b.push_str(sym.signature)
@@ -496,11 +571,21 @@ priv fn build_hover_markdown(sym: quarz_lsp_core.SymbolEntry) -> str {
     (try b.to_str()).ok() ?? sym.name
 }
 
+priv fn build_single_location_response(id_json: str, uri: str, range: quarz_lsp_core.Range) -> str {
+    let b = std.bytes.Bytes.with_capacity(uri.len() + id_json.len() + 128)
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_str(id_json)
+    b.push_str(",\"result\":")
+    push_location_raw(mut b, uri, range)
+    b.push_byte('}')
+    (try b.to_str()).ok() ?? quarz_lsp_core.build_null_response(id_json)
+}
+
 priv fn build_locations_response(id_json: str, locs: Vec<quarz_lsp_core.Location>) -> str {
     if locs.is_empty() {
         return quarz_lsp_core.build_null_response(id_json)
     }
-    let b = std.bytes.Bytes.with_capacity(192)
+    let b = std.bytes.Bytes.with_capacity(locs.len() * 112 + id_json.len() + 64)
     b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
     b.push_str(id_json)
     b.push_str(",\"result\":")
@@ -519,7 +604,7 @@ priv fn build_locations_response(id_json: str, locs: Vec<quarz_lsp_core.Location
 }
 
 priv fn build_references_response(id_json: str, locs: Vec<quarz_lsp_core.Location>) -> str {
-    let b = std.bytes.Bytes.with_capacity(192)
+    let b = std.bytes.Bytes.with_capacity(locs.len() * 112 + id_json.len() + 64)
     b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
     b.push_str(id_json)
     b.push_str(",\"result\":[")
@@ -531,115 +616,272 @@ priv fn build_references_response(id_json: str, locs: Vec<quarz_lsp_core.Locatio
     (try b.to_str()).ok() ?? "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":[]}"
 }
 
+priv fn best_hover_md_from_view(
+    idx: quarz_lsp_core.WorkspaceIndex,
+    lookup_name: str,
+    uri: str,
+    target: LookupTarget,
+    require_container: bool,
+) -> Option<str> {
+    let list = match idx.by_name.get_view(lookup_name) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if list.is_empty() { return .None }
+    if require_container {
+        for i in 0..list.len() {
+            let s = list[i]
+            if s.container == target.container {
+                return .Some(build_hover_markdown(s))
+            }
+        }
+        return .None
+    }
+    if list.len() == 1 {
+        return .Some(build_hover_markdown(list[0]))
+    }
+    let best_i: u64 = 0
+    let best_score = symbol_rank(list[0], uri, target.preferred_mod, target.container)
+    for i in 1..list.len() {
+        let sc = symbol_rank(list[i], uri, target.preferred_mod, target.container)
+        if sc > best_score {
+            best_score = sc
+            best_i = i
+        }
+    }
+    .Some(build_hover_markdown(list[best_i]))
+}
+
 pub fn handle_hover(idx: quarz_lsp_core.WorkspaceIndex, doc_text: str, uri: str, pos: quarz_lsp_core.Position, id_json: str) -> str {
-    let (word, word_range) = match quarz_lsp_core.word_at_position(doc_text, pos) {
-        .Some(pair) => pair,
+    let (word, word_range, word_byte_start) = match word_at_pos_with_byte(doc_text, pos) {
+        .Some(triple) => triple,
         .None => return quarz_lsp_core.build_null_response(id_json),
     }
-    let syms = resolve_symbols(idx, doc_text, uri, word, word_range)
-    if !syms.is_empty() {
-        let md = build_hover_markdown(syms[0])
+    let target = resolve_lookup_target(idx, doc_text, uri, word, pos.line, word_byte_start)
+    if target.has_container {
+        if best_hover_md_from_view(idx, word, uri, target, true) is .Some(md) {
+            return quarz_lsp_core.build_hover_response(id_json, md, .Some(word_range))
+        }
+    }
+    if best_hover_md_from_view(idx, target.name, uri, target, false) is .Some(md) {
         return quarz_lsp_core.build_hover_response(id_json, md, .Some(word_range))
     }
-    if find_local_binding(doc_text, word, pos) is .Some((_, ty)) && !ty.is_empty() {
+    if target.name != word {
+        if best_hover_md_from_view(idx, word, uri, target, false) is .Some(md) {
+            return quarz_lsp_core.build_hover_response(id_json, md, .Some(word_range))
+        }
+    }
+    if find_local_binding(doc_text, word, pos.line) is .Some((_, ty)) && !ty.is_empty() {
         let md = "```rust\nlet $word: $ty\n```"
         return quarz_lsp_core.build_hover_response(id_json, md, .Some(word_range))
     }
     quarz_lsp_core.build_null_response(id_json)
 }
 
-pub fn handle_definition(idx: quarz_lsp_core.WorkspaceIndex, doc_text: str, uri: str, pos: quarz_lsp_core.Position, id_json: str) -> str {
-    let (word, word_range) = match quarz_lsp_core.word_at_position(doc_text, pos) {
-        .Some(pair) => pair,
-        .None => return quarz_lsp_core.build_null_response(id_json),
+priv struct RankedLoc {
+    score: i64
+    loc: quarz_lsp_core.Location
+}
+
+priv fn collect_def_locs_from_view(
+    idx: quarz_lsp_core.WorkspaceIndex,
+    lookup_name: str,
+    uri: str,
+    target: LookupTarget,
+    require_container: bool,
+    only_decl: bool,
+) -> Option<Vec<quarz_lsp_core.Location>> {
+    let list = match idx.by_name.get_view(lookup_name) {
+        .Some(v) => v,
+        .None => return .None,
     }
-    let locs: Vec<quarz_lsp_core.Location> = []
-    let syms = resolve_symbols(idx, doc_text, uri, word, word_range)
-    for i in 0..syms.len() {
-        let s = syms[i]
-        push_unique_location(mut locs, quarz_lsp_core.Location { uri: s.uri.clone(), range: s.selection_range })
+    if list.is_empty() { return .None }
+    let ranked: Vec<RankedLoc> = []
+    for i in 0..list.len() {
+        let s = list[i]
+        if require_container && s.container != target.container {
+            continue
+        }
+        if only_decl && !is_decl_kind(s.kind) {
+            continue
+        }
+        let sc = symbol_rank(s, uri, target.preferred_mod, target.container)
+        ranked.push(RankedLoc {
+            score: sc,
+            loc: quarz_lsp_core.Location { uri: s.uri.clone(), range: s.selection_range },
+        })
     }
-    if locs.is_empty() {
-        if find_local_binding(doc_text, word, pos) is .Some((rg, _)) {
-            push_unique_location(mut locs, quarz_lsp_core.Location { uri: uri.clone(), range: rg })
+    if ranked.is_empty() { return .None }
+    if ranked.len() > 1 {
+        ranked.sort_by { a, b =>
+            if a.score > b.score {
+                .Less
+            } else if a.score < b.score {
+                .Greater
+            } else {
+                .Equal
+            }
         }
     }
-    build_locations_response(id_json, locs)
+    let out: Vec<quarz_lsp_core.Location> = []
+    for i in 0..ranked.len() {
+        let loc = ranked[i].loc
+        push_unique_location(mut out, quarz_lsp_core.Location { uri: loc.uri.clone(), range: loc.range })
+    }
+    .Some(out)
+}
+
+priv fn single_def_response_from_view(
+    idx: quarz_lsp_core.WorkspaceIndex,
+    lookup_name: str,
+    id_json: str,
+    require_container: bool,
+    container: str,
+) -> Option<str> {
+    let list = match idx.by_name.get_view(lookup_name) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if list.len() == 1 {
+        let s = list[0]
+        if !require_container || s.container == container {
+            return .Some(build_single_location_response(id_json, s.uri, s.selection_range))
+        }
+    }
+    .None
+}
+
+pub fn handle_definition(idx: quarz_lsp_core.WorkspaceIndex, doc_text: str, uri: str, pos: quarz_lsp_core.Position, id_json: str) -> str {
+    let (word, _, word_byte_start) = match word_at_pos_with_byte(doc_text, pos) {
+        .Some(triple) => triple,
+        .None => return quarz_lsp_core.build_null_response(id_json),
+    }
+    let target = resolve_lookup_target(idx, doc_text, uri, word, pos.line, word_byte_start)
+    if target.has_container {
+        if single_def_response_from_view(idx, word, id_json, true, target.container) is .Some(resp) {
+            return resp
+        }
+        if collect_def_locs_from_view(idx, word, uri, target, true, false) is .Some(locs) {
+            return build_locations_response(id_json, locs)
+        }
+    }
+    if single_def_response_from_view(idx, target.name, id_json, false, target.container) is .Some(resp) {
+        return resp
+    }
+    if collect_def_locs_from_view(idx, target.name, uri, target, false, false) is .Some(locs) {
+        return build_locations_response(id_json, locs)
+    }
+    if target.name != word {
+        if collect_def_locs_from_view(idx, word, uri, target, false, false) is .Some(locs) {
+            return build_locations_response(id_json, locs)
+        }
+    }
+    if find_local_binding(doc_text, word, pos.line) is .Some((rg, _)) {
+        return build_single_location_response(id_json, uri, rg)
+    }
+    quarz_lsp_core.build_null_response(id_json)
 }
 
 pub fn handle_declaration(idx: quarz_lsp_core.WorkspaceIndex, doc_text: str, uri: str, pos: quarz_lsp_core.Position, id_json: str) -> str {
-    let (word, word_range) = match quarz_lsp_core.word_at_position(doc_text, pos) {
-        .Some(pair) => pair,
+    let (word, _, word_byte_start) = match word_at_pos_with_byte(doc_text, pos) {
+        .Some(triple) => triple,
         .None => return quarz_lsp_core.build_null_response(id_json),
     }
-    let locs: Vec<quarz_lsp_core.Location> = []
-    if find_import_alias(idx, uri, word) is .Some(imp) {
-        let target = last_path_segment(imp.path)
-        let hits = idx.find_symbols(target)
-        for i in 0..hits.len() {
-            let s = hits[i]
-            if is_decl_kind(s.kind) {
-                push_unique_location(mut locs, quarz_lsp_core.Location { uri: s.uri.clone(), range: s.selection_range })
+    if find_import_alias_decl(idx, uri, word) is .Some((imp_target, imp_uri, imp_range)) {
+        let locs: Vec<quarz_lsp_core.Location> = []
+        if idx.by_name.get_view(imp_target) is .Some(hits) {
+            for i in 0..hits.len() {
+                let s = hits[i]
+                if is_decl_kind(s.kind) {
+                    push_unique_location(mut locs, quarz_lsp_core.Location { uri: s.uri.clone(), range: s.selection_range })
+                }
             }
         }
         if locs.is_empty() {
-            push_unique_location(mut locs, quarz_lsp_core.Location { uri: imp.uri.clone(), range: imp.range })
+            push_unique_location(mut locs, quarz_lsp_core.Location { uri: imp_uri, range: imp_range })
         }
         return build_locations_response(id_json, locs)
     }
-    let syms = resolve_symbols(idx, doc_text, uri, word, word_range)
-    for i in 0..syms.len() {
-        let s = syms[i]
-        if is_decl_kind(s.kind) {
-            push_unique_location(mut locs, quarz_lsp_core.Location { uri: s.uri.clone(), range: s.selection_range })
+    let target = resolve_lookup_target(idx, doc_text, uri, word, pos.line, word_byte_start)
+    if target.has_container {
+        if collect_def_locs_from_view(idx, word, uri, target, true, true) is .Some(locs) {
+            return build_locations_response(id_json, locs)
         }
     }
-    if locs.is_empty() {
-        for i in 0..syms.len() {
-            let s = syms[i]
-            push_unique_location(mut locs, quarz_lsp_core.Location { uri: s.uri.clone(), range: s.selection_range })
+    if collect_def_locs_from_view(idx, target.name, uri, target, false, true) is .Some(locs) {
+        return build_locations_response(id_json, locs)
+    }
+    if collect_def_locs_from_view(idx, target.name, uri, target, false, false) is .Some(locs) {
+        return build_locations_response(id_json, locs)
+    }
+    if target.name != word {
+        if collect_def_locs_from_view(idx, word, uri, target, false, true) is .Some(locs) {
+            return build_locations_response(id_json, locs)
         }
     }
-    if locs.is_empty() {
-        if find_local_binding(doc_text, word, pos) is .Some((rg, _)) {
-            push_unique_location(mut locs, quarz_lsp_core.Location { uri: uri.clone(), range: rg })
-        }
+    if find_local_binding(doc_text, word, pos.line) is .Some((rg, _)) {
+        return build_single_location_response(id_json, uri, rg)
     }
-    build_locations_response(id_json, locs)
+    quarz_lsp_core.build_null_response(id_json)
 }
 
 priv fn push_type_locations(mut locs: Vec<quarz_lsp_core.Location>, idx: quarz_lsp_core.WorkspaceIndex, raw_ty: str) {
     let tname = extract_type_name(raw_ty)
     if tname.is_empty() { return }
-    let hits = idx.find_symbols(tname)
-    for i in 0..hits.len() {
-        let s = hits[i]
-        if is_type_kind(s.kind) {
-            push_unique_location(mut locs, quarz_lsp_core.Location { uri: s.uri.clone(), range: s.selection_range })
+    if idx.by_name.get_view(tname) is .Some(hits) {
+        for i in 0..hits.len() {
+            let s = hits[i]
+            if is_type_kind(s.kind) {
+                push_unique_location(mut locs, quarz_lsp_core.Location { uri: s.uri.clone(), range: s.selection_range })
+            }
+        }
+    }
+}
+
+priv fn collect_type_defs_from_view(
+    mut locs: Vec<quarz_lsp_core.Location>,
+    idx: quarz_lsp_core.WorkspaceIndex,
+    lookup_name: str,
+    require_container: bool,
+    container: str,
+) {
+    if idx.by_name.get_view(lookup_name) is .Some(hits) {
+        for i in 0..hits.len() {
+            let s = hits[i]
+            if require_container && s.container != container {
+                continue
+            }
+            if is_type_kind(s.kind) {
+                push_unique_location(mut locs, quarz_lsp_core.Location { uri: s.uri.clone(), range: s.selection_range })
+            } else if !s.return_type.is_empty() {
+                push_type_locations(mut locs, idx, s.return_type)
+            }
         }
     }
 }
 
 pub fn handle_type_definition(idx: quarz_lsp_core.WorkspaceIndex, doc_text: str, uri: str, pos: quarz_lsp_core.Position, id_json: str) -> str {
-    let (word, word_range) = match quarz_lsp_core.word_at_position(doc_text, pos) {
-        .Some(pair) => pair,
+    let (word, _, word_byte_start) = match word_at_pos_with_byte(doc_text, pos) {
+        .Some(triple) => triple,
         .None => return quarz_lsp_core.build_null_response(id_json),
     }
     let locs: Vec<quarz_lsp_core.Location> = []
-    if find_local_binding(doc_text, word, pos) is .Some((_, raw_ty)) && !raw_ty.is_empty() {
+    if find_local_binding(doc_text, word, pos.line) is .Some((_, raw_ty)) && !raw_ty.is_empty() {
         push_type_locations(mut locs, idx, raw_ty)
         if !locs.is_empty() {
             return build_locations_response(id_json, locs)
         }
     }
-    let syms = resolve_symbols(idx, doc_text, uri, word, word_range)
-    for i in 0..syms.len() {
-        let s = syms[i]
-        if is_type_kind(s.kind) {
-            push_unique_location(mut locs, quarz_lsp_core.Location { uri: s.uri.clone(), range: s.selection_range })
-        } else if !s.return_type.is_empty() {
-            push_type_locations(mut locs, idx, s.return_type)
+    let target = resolve_lookup_target(idx, doc_text, uri, word, pos.line, word_byte_start)
+    if target.has_container {
+        collect_type_defs_from_view(mut locs, idx, word, true, target.container)
+        if !locs.is_empty() {
+            return build_locations_response(id_json, locs)
         }
+    }
+    collect_type_defs_from_view(mut locs, idx, target.name, false, target.container)
+    if locs.is_empty() && target.name != word {
+        collect_type_defs_from_view(mut locs, idx, word, false, target.container)
     }
     build_locations_response(id_json, locs)
 }
@@ -649,40 +891,66 @@ priv fn collect_target_locations(
     doc_text: str,
     uri: str,
     word: str,
-    word_range: quarz_lsp_core.Range,
+    cursor_line: u64,
+    word_byte_start: u64,
     include_decl: bool,
 ) -> Vec<quarz_lsp_core.Location> {
     let locs: Vec<quarz_lsp_core.Location> = []
-    let alias_target = if find_import_alias(idx, uri, word) is .Some(imp) {
-        last_path_segment(imp.path)
+    let alias_target = if find_import_alias_target(idx, uri, word) is .Some((seg, _)) {
+        seg
     } else {
         ""
     }
-    let canonical = if !alias_target.is_empty() { alias_target.clone() } else { word.clone() }
+    let canonical = if !alias_target.is_empty() { alias_target } else { word.clone() }
 
     if include_decl {
-        let syms = resolve_symbols(idx, doc_text, uri, word, word_range)
-        for i in 0..syms.len() {
-            let s = syms[i]
-            push_unique_location(mut locs, quarz_lsp_core.Location { uri: s.uri.clone(), range: s.selection_range })
+        let target = resolve_lookup_target(idx, doc_text, uri, word, cursor_line, word_byte_start)
+        let added = false
+        if target.has_container {
+            if collect_def_locs_from_view(idx, word, uri, target, true, false) is .Some(dlocs) {
+                for i in 0..dlocs.len() {
+                    let loc = dlocs[i]
+                    push_unique_location(mut locs, quarz_lsp_core.Location { uri: loc.uri.clone(), range: loc.range })
+                }
+                added = true
+            }
+        }
+        if !added {
+            if collect_def_locs_from_view(idx, target.name, uri, target, false, false) is .Some(dlocs) {
+                for i in 0..dlocs.len() {
+                    let loc = dlocs[i]
+                    push_unique_location(mut locs, quarz_lsp_core.Location { uri: loc.uri.clone(), range: loc.range })
+                }
+                added = true
+            }
+        }
+        if !added && target.name != word {
+            if collect_def_locs_from_view(idx, word, uri, target, false, false) is .Some(dlocs) {
+                for i in 0..dlocs.len() {
+                    let loc = dlocs[i]
+                    push_unique_location(mut locs, quarz_lsp_core.Location { uri: loc.uri.clone(), range: loc.range })
+                }
+            }
         }
         if locs.is_empty() {
-            if find_local_binding(doc_text, word, word_range.start) is .Some((rg, _)) {
+            if find_local_binding(doc_text, word, cursor_line) is .Some((rg, _)) {
                 push_unique_location(mut locs, quarz_lsp_core.Location { uri: uri.clone(), range: rg })
             }
         }
     }
 
-    let refs = idx.find_refs(word)
-    for i in 0..refs.len() {
-        let r = refs[i]
-        push_unique_location(mut locs, quarz_lsp_core.Location { uri: r.uri.clone(), range: r.range })
+    if idx.refs_by_name.get_view(word) is .Some(refs) {
+        for i in 0..refs.len() {
+            let r = refs[i]
+            push_unique_location(mut locs, quarz_lsp_core.Location { uri: r.uri.clone(), range: r.range })
+        }
     }
     if canonical != word {
-        let crefs = idx.find_refs(canonical)
-        for i in 0..crefs.len() {
-            let r = crefs[i]
-            push_unique_location(mut locs, quarz_lsp_core.Location { uri: r.uri.clone(), range: r.range })
+        if idx.refs_by_name.get_view(canonical) is .Some(crefs) {
+            for i in 0..crefs.len() {
+                let r = crefs[i]
+                push_unique_location(mut locs, quarz_lsp_core.Location { uri: r.uri.clone(), range: r.range })
+            }
         }
     }
     locs
@@ -696,26 +964,32 @@ pub fn handle_references(
     include_decl: bool,
     id_json: str,
 ) -> str {
-    let (word, word_range) = match quarz_lsp_core.word_at_position(doc_text, pos) {
-        .Some(pair) => pair,
+    let (word, _, word_byte_start) = match word_at_pos_with_byte(doc_text, pos) {
+        .Some(triple) => triple,
         .None => return "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":[]}",
     }
-    let locs = collect_target_locations(idx, doc_text, uri, word, word_range, include_decl)
+    let locs = collect_target_locations(idx, doc_text, uri, word, pos.line, word_byte_start, include_decl)
     build_references_response(id_json, locs)
 }
 
 pub fn handle_prepare_rename(idx: quarz_lsp_core.WorkspaceIndex, doc_text: str, uri: str, pos: quarz_lsp_core.Position, id_json: str) -> str {
-    let (word, word_range) = match quarz_lsp_core.word_at_position(doc_text, pos) {
-        .Some(pair) => pair,
+    let (word, word_range, word_byte_start) = match word_at_pos_with_byte(doc_text, pos) {
+        .Some(triple) => triple,
         .None => return quarz_lsp_core.build_null_response(id_json),
     }
     if nav_is_rust_keyword(word) || !is_valid_rust_ident(word) {
         return quarz_lsp_core.build_null_response(id_json)
     }
-    let syms = resolve_symbols(idx, doc_text, uri, word, word_range)
-    let has_local = find_local_binding(doc_text, word, pos).is_some()
-    let has_ref = !idx.find_refs(word).is_empty()
-    if syms.is_empty() && !has_local && !has_ref {
+    let target = resolve_lookup_target(idx, doc_text, uri, word, pos.line, word_byte_start)
+    let has_sym = (idx.by_name.get_view(target.name) is .Some(v) && !v.is_empty())
+        || (target.name != word && idx.by_name.get_view(word) is .Some(v2) && !v2.is_empty())
+    let has_ref = idx.refs_by_name.get_view(word) is .Some(rv) && !rv.is_empty()
+    let has_local = if !has_sym && !has_ref {
+        find_local_binding(doc_text, word, pos.line).is_some()
+    } else {
+        false
+    }
+    if !has_sym && !has_local && !has_ref {
         return quarz_lsp_core.build_null_response(id_json)
     }
     let b = std.bytes.Bytes.with_capacity(128)
@@ -737,8 +1011,8 @@ pub fn handle_rename(
     new_name: str,
     id_json: str,
 ) -> str {
-    let (word, word_range) = match quarz_lsp_core.word_at_position(doc_text, pos) {
-        .Some(pair) => pair,
+    let (word, _, word_byte_start) = match word_at_pos_with_byte(doc_text, pos) {
+        .Some(triple) => triple,
         .None => return quarz_lsp_core.build_null_response(id_json),
     }
     if nav_is_rust_keyword(word) {
@@ -747,22 +1021,21 @@ pub fn handle_rename(
     if !is_valid_rust_ident(new_name) || nav_is_rust_keyword(new_name) {
         return quarz_lsp_core.build_error_response(id_json, -32602, "invalid rename identifier: $new_name")
     }
-    let locs = collect_target_locations(idx, doc_text, uri, word, word_range, true)
+    let locs = collect_target_locations(idx, doc_text, uri, word, pos.line, word_byte_start, true)
     if locs.is_empty() {
         return quarz_lsp_core.build_null_response(id_json)
     }
     let grouped: Map<str, Vec<quarz_lsp_core.Range>> = Map.new()
     for i in 0..locs.len() {
         let loc = locs[i]
-        let cur: Vec<quarz_lsp_core.Range> = if grouped.get_view(loc.uri) is .Some(v) {
-            v.to_owned()
-        } else {
-            []
+        let cur: Vec<quarz_lsp_core.Range> = match grouped.remove(loc.uri) {
+            .Some(v) => v,
+            .None => [],
         }
         push_unique_range(mut cur, loc.range)
-        grouped.insert(loc.uri.clone(), cur)
+        grouped.insert(loc.uri.clone(), move cur)
     }
-    let b = std.bytes.Bytes.with_capacity(256)
+    let b = std.bytes.Bytes.with_capacity(locs.len() * 112 + id_json.len() + 96)
     b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
     b.push_str(id_json)
     b.push_str(",\"result\":{\"changes\":{")
@@ -786,7 +1059,7 @@ pub fn handle_rename(
     (try b.to_str()).ok() ?? quarz_lsp_core.build_null_response(id_json)
 }
 
-priv fn push_doc_symbol_json(mut b: std.bytes.Bytes, s: quarz_lsp_core.SymbolEntry, children: Vec<quarz_lsp_core.SymbolEntry>) {
+priv fn push_doc_symbol_head(mut b: std.bytes.Bytes, s: quarz_lsp_core.SymbolEntry) {
     b.push_str("{\"name\":")
     std.json.push_str(mut b, s.name)
     if !s.signature.is_empty() {
@@ -799,16 +1072,6 @@ priv fn push_doc_symbol_json(mut b: std.bytes.Bytes, s: quarz_lsp_core.SymbolEnt
     quarz_lsp_core.push_range_json(mut b, s.range)
     b.push_str(",\"selectionRange\":")
     quarz_lsp_core.push_range_json(mut b, s.selection_range)
-    if !children.is_empty() {
-        b.push_str(",\"children\":[")
-        for i in 0..children.len() {
-            if i > 0 { b.push_byte(',') }
-            let empty: Vec<quarz_lsp_core.SymbolEntry> = []
-            push_doc_symbol_json(mut b, children[i], empty)
-        }
-        b.push_byte(']')
-    }
-    b.push_byte('}')
 }
 
 priv fn is_container_kind(k: quarz_lsp_core.SymbolKind) -> bool {
@@ -819,50 +1082,77 @@ priv fn is_container_kind(k: quarz_lsp_core.SymbolKind) -> bool {
 }
 
 pub fn handle_document_symbol(idx: quarz_lsp_core.WorkspaceIndex, doc_text: str, uri: str, id_json: str) -> str {
-    let syms: Vec<quarz_lsp_core.SymbolEntry> = match idx.files.get_view(uri) {
-        .Some(fi) => fi.symbols.clone(),
-        .None => [],
+    let fi = match idx.files.get_view(uri) {
+        .Some(f) => f,
+        .None => {
+            let fallback = quarz_lsp_core.extract_document_symbols(doc_text)
+            return quarz_lsp_core.build_document_symbols_response(id_json, fallback)
+        },
     }
-    if syms.is_empty() {
+    let sym_count = fi.symbols.len()
+    if sym_count == 0 {
         let fallback = quarz_lsp_core.extract_document_symbols(doc_text)
         return quarz_lsp_core.build_document_symbols_response(id_json, fallback)
     }
-    let tops: Vec<quarz_lsp_core.SymbolEntry> = []
-    let children_in: Vec<quarz_lsp_core.SymbolEntry> = []
-    for i in 0..syms.len() {
-        let s = syms[i]
+    let top_idxs: Vec<u64> = []
+    let child_idxs: Vec<u64> = []
+    let children_by_name: Map<str, Vec<u64>> = Map.new()
+    for i in 0..sym_count {
+        let s = fi.symbols[i]
         if s.container.is_empty() {
-            tops.push(s.clone())
+            top_idxs.push(i)
         } else {
-            children_in.push(s.clone())
+            child_idxs.push(i)
+            let list: Vec<u64> = match children_by_name.remove(s.container) {
+                .Some(v) => v,
+                .None => [],
+            }
+            list.push(i)
+            children_by_name.insert(s.container.clone(), move list)
         }
     }
-    let attached = Vec.filled(children_in.len(), false)
-    let b = std.bytes.Bytes.with_capacity(256)
+    let attached = Vec.filled(sym_count, false)
+    let b = std.bytes.Bytes.with_capacity(sym_count * 140 + id_json.len() + 64)
     b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
     b.push_str(id_json)
     b.push_str(",\"result\":[")
     let emitted: u64 = 0
-    for i in 0..tops.len() {
-        let t = tops[i]
-        let kids: Vec<quarz_lsp_core.SymbolEntry> = []
+    for i in 0..top_idxs.len() {
+        let ti = top_idxs[i]
+        let t = fi.symbols[ti]
+        if emitted > 0 { b.push_byte(',') }
+        push_doc_symbol_head(mut b, t)
         if is_container_kind(t.kind) {
-            for j in 0..children_in.len() {
-                if !attached[j] && children_in[j].container == t.name {
-                    kids.push(children_in[j].clone())
-                    attached[j] = true
+            if children_by_name.get_view(t.name) is .Some(kids) {
+                let wrote_child = false
+                for k in 0..kids.len() {
+                    let ci = kids[k]
+                    if !attached[ci] {
+                        if !wrote_child {
+                            b.push_str(",\"children\":[")
+                            wrote_child = true
+                        } else {
+                            b.push_byte(',')
+                        }
+                        push_doc_symbol_head(mut b, fi.symbols[ci])
+                        b.push_byte('}')
+                        attached[ci] = true
+                    }
+                }
+                if wrote_child {
+                    b.push_byte(']')
                 }
             }
         }
-        if emitted > 0 { b.push_byte(',') }
-        push_doc_symbol_json(mut b, t, kids)
+        b.push_byte('}')
         emitted += 1
     }
-    for j in 0..children_in.len() {
-        if !attached[j] {
+    for j in 0..child_idxs.len() {
+        let ci = child_idxs[j]
+        if !attached[ci] {
             if emitted > 0 { b.push_byte(',') }
-            let empty: Vec<quarz_lsp_core.SymbolEntry> = []
-            push_doc_symbol_json(mut b, children_in[j], empty)
+            push_doc_symbol_head(mut b, fi.symbols[ci])
+            b.push_byte('}')
             emitted += 1
         }
     }
@@ -870,25 +1160,36 @@ pub fn handle_document_symbol(idx: quarz_lsp_core.WorkspaceIndex, doc_text: str,
     (try b.to_str()).ok() ?? "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":[]}"
 }
 
-priv struct ScoredSymbol {
+priv struct ScoredSymRef {
     score: i64
-    sym: quarz_lsp_core.SymbolEntry
+    name: str
+    uri: str
+    sym_idx: u64
 }
 
-priv fn fuzzy_score(name: str, query: str) -> Option<i64> {
-    if query.is_empty() { return .Some(1) }
+priv fn ascii_lower_bytes(s: str) -> Vec<u8> {
+    let n = s.len()
+    let out = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(nav_ascii_lower(s.byte(i)))
+    }
+    out
+}
+
+priv fn fuzzy_score_lower(name: str, query: str, q_lower: Vec<u8>) -> Option<i64> {
+    let qlen = q_lower.len()
+    if qlen == 0 { return .Some(1) }
     if name == query { return .Some(1000) }
     let nlen = name.len()
-    let qlen = query.len()
     if qlen > nlen { return .None }
 
-    let exact_icase = nlen == qlen
-    if exact_icase {
-        for i in 0..qlen {
-            if nav_ascii_lower(name.byte(i)) != nav_ascii_lower(query.byte(i)) {
-                exact_icase = false
-                break
+    if nlen == qlen {
+        let exact_icase = for i in 0..qlen {
+            if nav_ascii_lower(name.byte(i)) != q_lower[i] {
+                break false
             }
+        } else {
+            true
         }
         if exact_icase { return .Some(900) }
     }
@@ -896,7 +1197,7 @@ priv fn fuzzy_score(name: str, query: str) -> Option<i64> {
     if name.starts_with(query) { return .Some(800 - (nlen - qlen).to_i64()) }
 
     let prefix_icase = for i in 0..qlen {
-        if nav_ascii_lower(name.byte(i)) != nav_ascii_lower(query.byte(i)) {
+        if nav_ascii_lower(name.byte(i)) != q_lower[i] {
             break false
         }
     } else {
@@ -904,19 +1205,20 @@ priv fn fuzzy_score(name: str, query: str) -> Option<i64> {
     }
     if prefix_icase { return .Some(700 - (nlen - qlen).to_i64()) }
 
-    if nlen >= qlen {
-        let limit = nlen - qlen + 1
-        for start in 0..limit {
-            let matched = for k in 0..qlen {
-                if nav_ascii_lower(name.byte(start + k)) != nav_ascii_lower(query.byte(k)) {
-                    break false
-                }
-            } else {
-                true
+    let limit = nlen - qlen + 1
+    for start in 0..limit {
+        if nav_ascii_lower(name.byte(start)) != q_lower[0] {
+            continue
+        }
+        let matched = for k in 1..qlen {
+            if nav_ascii_lower(name.byte(start + k)) != q_lower[k] {
+                break false
             }
-            if matched {
-                return .Some(500 - start.to_i64() - (nlen - qlen).to_i64())
-            }
+        } else {
+            true
+        }
+        if matched {
+            return .Some(500 - start.to_i64() - (nlen - qlen).to_i64())
         }
     }
 
@@ -925,7 +1227,7 @@ priv fn fuzzy_score(name: str, query: str) -> Option<i64> {
     let prev_match: Option<u64> = .None
     for ni in 0..nlen {
         if qi >= qlen { break }
-        if nav_ascii_lower(name.byte(ni)) == nav_ascii_lower(query.byte(qi)) {
+        if nav_ascii_lower(name.byte(ni)) == q_lower[qi] {
             if prev_match is .Some(pm) && ni == pm + 1 {
                 score += 15
             }
@@ -947,50 +1249,74 @@ priv fn fuzzy_score(name: str, query: str) -> Option<i64> {
 }
 
 pub fn handle_workspace_symbol(idx: quarz_lsp_core.WorkspaceIndex, query: str, id_json: str) -> str {
-    let matches: Vec<ScoredSymbol> = []
-    idx.files.for_each { _, fi =>
+    let query_empty = query.is_empty()
+    let q_lower = ascii_lower_bytes(query)
+    let matches: Vec<ScoredSymRef> = []
+    idx.files.for_each { f_uri, fi =>
+        if query_empty && matches.len() >= MAX_WORKSPACE_SYMBOLS {
+            return
+        }
         for i in 0..fi.symbols.len() {
-            let s = fi.symbols[i]
-            if query.is_empty() && matches.len() >= MAX_WORKSPACE_SYMBOLS {
+            if query_empty && matches.len() >= MAX_WORKSPACE_SYMBOLS {
                 break
             }
-            if fuzzy_score(s.name, query) is .Some(score) {
-                matches.push(ScoredSymbol { score, sym: s.clone() })
+            let s = fi.symbols[i]
+            if query_empty {
+                matches.push(ScoredSymRef {
+                    score: 1,
+                    name: s.name.clone(),
+                    uri: f_uri.clone(),
+                    sym_idx: i,
+                })
+            } else if fuzzy_score_lower(s.name, query, q_lower) is .Some(score) {
+                matches.push(ScoredSymRef {
+                    score,
+                    name: s.name.clone(),
+                    uri: f_uri.clone(),
+                    sym_idx: i,
+                })
             }
         }
     }
-    matches.sort_by { a, b =>
-        if a.score > b.score {
-            .Less
-        } else if a.score < b.score {
-            .Greater
-        } else if a.sym.name < b.sym.name {
-            .Less
-        } else if a.sym.name > b.sym.name {
-            .Greater
-        } else {
-            .Equal
+    if matches.len() > 1 {
+        matches.sort_by { a, b =>
+            if a.score > b.score {
+                .Less
+            } else if a.score < b.score {
+                .Greater
+            } else if a.name < b.name {
+                .Less
+            } else if a.name > b.name {
+                .Greater
+            } else {
+                .Equal
+            }
         }
     }
     let count = if matches.len() > MAX_WORKSPACE_SYMBOLS { MAX_WORKSPACE_SYMBOLS } else { matches.len() }
-    let b = std.bytes.Bytes.with_capacity(256)
+    let b = std.bytes.Bytes.with_capacity(count * 128 + id_json.len() + 64)
     b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
     b.push_str(id_json)
     b.push_str(",\"result\":[")
+    let emitted: u64 = 0
     for i in 0..count {
-        if i > 0 { b.push_byte(',') }
-        let s = matches[i].sym
-        b.push_str("{\"name\":")
-        std.json.push_str(mut b, s.name)
-        b.push_str(",\"kind\":")
-        b.push_u64(quarz_lsp_core.symbol_kind_code(s.kind))
-        b.push_str(",\"location\":")
-        quarz_lsp_core.push_location_json(mut b, quarz_lsp_core.Location { uri: s.uri.clone(), range: s.selection_range })
-        if !s.container.is_empty() {
-            b.push_str(",\"containerName\":")
-            std.json.push_str(mut b, s.container)
+        let m = matches[i]
+        if idx.files.get_view(m.uri) is .Some(fi) && m.sym_idx < fi.symbols.len() {
+            let s = fi.symbols[m.sym_idx]
+            if emitted > 0 { b.push_byte(',') }
+            b.push_str("{\"name\":")
+            std.json.push_str(mut b, s.name)
+            b.push_str(",\"kind\":")
+            b.push_u64(quarz_lsp_core.symbol_kind_code(s.kind))
+            b.push_str(",\"location\":")
+            push_location_raw(mut b, s.uri, s.selection_range)
+            if !s.container.is_empty() {
+                b.push_str(",\"containerName\":")
+                std.json.push_str(mut b, s.container)
+            }
+            b.push_byte('}')
+            emitted += 1
         }
-        b.push_byte('}')
     }
     b.push_str("]}")
     (try b.to_str()).ok() ?? "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":[]}"
