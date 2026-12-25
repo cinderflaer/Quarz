@@ -109,6 +109,7 @@ priv struct CrateNode {
     spec: CrateSpec
     fwd_deps: Vec<u64>
     rev_deps: Vec<u64>
+    cached_syms: Option<CrateSyms> = .None
 }
 
 @derive(Copy)
@@ -130,8 +131,11 @@ priv struct CrateSyms {
 pub struct UpperSession {
     priv crates: Vec<CrateNode>
     priv crate_index: Map<str, u64>
-    priv files: Map<str, FileUnit>
-    priv file_to_crate: Map<str, str>
+    priv files_vec: Vec<Option<FileUnit>>
+    priv file_index: Map<str, u64>
+    priv file_to_crate_idx: Map<str, u64>
+    priv active_files: u64 = 0
+    priv total_diags: u64 = 0
     priv warm: bool = false
     priv tainted: bool = false
     priv overflowed: bool = false
@@ -161,7 +165,8 @@ priv fn kind_tag(k: ExportedKind) -> u8 {
 
 priv fn compute_sig_hash(exports: Vec<ExportedSig>, imports: Vec<str>, fn_bodies: Vec<FnBody>) -> [u8; 32] {
     let h = std.hash.Blake3.new()
-    let buf = std.bytes.Bytes.new()
+    let cap: u64 = 24 + exports.len() * 64 + imports.len() * 24 + fn_bodies.len() * 24
+    let buf = std.bytes.Bytes.with_capacity(cap)
     buf.push_u64_le(exports.len())
     for ex in exports {
         buf.push_byte(kind_tag(ex.kind))
@@ -187,20 +192,48 @@ priv fn compute_sig_hash(exports: Vec<ExportedSig>, imports: Vec<str>, fn_bodies
     h.finish()
 }
 
+// ASCII character class bitmask table:
+//   1 = whitespace (' ', '\t', '\r', '\n')
+//   2 = ident start ('a'..'z', 'A'..'Z', '_')
+//   4 = ident cont  (ident start | '0'..'9')
+//   8 = digit       ('0'..'9')
+priv const CHAR_CLASS: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0, // 0x00..0x0F (\t=9, \n=10, \r=13)
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0x10..0x1F
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // 0x20..0x2F (' '=32)
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 0, 0, 0, 0, 0, 0, // 0x30..0x3F ('0'..'9')
+    0, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, // 0x40..0x4F ('A'..'O')
+    6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 0, 0, 0, 0, 6, // 0x50..0x5F ('P'..'Z', '_')
+    0, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, // 0x60..0x6F ('a'..'o')
+    6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 0, 0, 0, 0, 0, // 0x70..0x7F ('p'..'z')
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+@inline
 priv fn is_ws(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+    (CHAR_CLASS[b] & 1) != 0
 }
 
+@inline
 priv fn is_ident_start(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+    (CHAR_CLASS[b] & 2) != 0
 }
 
+@inline
 priv fn is_ident_cont(b: u8) -> bool {
-    is_ident_start(b) || (b >= '0' && b <= '9')
+    (CHAR_CLASS[b] & 4) != 0
 }
 
+@inline
 priv fn is_digit(b: u8) -> bool {
-    b >= '0' && b <= '9'
+    (CHAR_CLASS[b] & 8) != 0
 }
 
 priv fn clone_outcome(o: CheckOutcome, kind: CheckPathKind, parsed: u64, checked: u64, crates_chk: u64) -> CheckOutcome {
@@ -384,7 +417,7 @@ priv fn find_matching_delim(src: str, open_pos: u64, open_ch: u8, close_ch: u8) 
 
 priv fn normalize_spaces(s: str) -> str {
     let n = s.len()
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(n)
     let in_space = true
     for i in 0..n {
         let b = s.byte(i)
@@ -486,8 +519,8 @@ priv fn matching_open(close_ch: u8) -> u8 {
 // Checks delimiter balance and string/block-comment termination across the whole file.
 priv fn check_delims(path: str, src: str, mut diags: Vec<FileDiag>) {
     let n = src.len()
-    let stack_ch: Vec<u8> = []
-    let stack_ln: Vec<u64> = []
+    let stack_ch: Vec<u8> = Vec.with_capacity(32)
+    let stack_ln: Vec<u64> = Vec.with_capacity(32)
     let line: u64 = 1
     loop (i: u64 = 0) {
         if i >= n { break }
@@ -832,18 +865,54 @@ pub fn parse_file_unit(path: str, crate_name: str, src: str) -> FileUnit {
 // ---------- Symbol table & body checker ----------
 
 priv fn is_keyword_or_builtin(name: str) -> bool {
-    name == "if" || name == "else" || name == "while" || name == "for" ||
-        name == "match" || name == "loop" || name == "return" || name == "let" ||
-        name == "fn" || name == "in" || name == "as" || name == "mut" ||
-        name == "ref" || name == "move" || name == "async" || name == "await" ||
-        name == "unsafe" || name == "pub" || name == "struct" || name == "enum" ||
-        name == "impl" || name == "trait" || name == "where" || name == "type" ||
-        name == "const" || name == "static" || name == "mod" || name == "use" ||
-        name == "true" || name == "false" || name == "Some" || name == "None" ||
-        name == "Ok" || name == "Err" || name == "drop" || name == "clone" ||
-        name == "String" || name == "Vec" || name == "Option" || name == "Result" ||
-        name == "Box" || name == "Arc" || name == "Rc" || name == "Default" ||
-        name == "size_of" || name == "align_of"
+    let n = name.len()
+    if n < 2 || n > 8 { return false }
+    let b0 = name.byte(0)
+    if n == 2 {
+        return name == "if" || name == "fn" || name == "in" || name == "as" || name == "Ok" || name == "Rc"
+    }
+    if n == 3 {
+        return (b0 == 'l' && name == "let")
+            || (b0 == 'f' && name == "for")
+            || (b0 == 'm' && (name == "mut" || name == "mod"))
+            || (b0 == 'r' && name == "ref")
+            || (b0 == 'p' && name == "pub")
+            || (b0 == 'u' && name == "use")
+            || (b0 == 'E' && name == "Err")
+            || (b0 == 'V' && name == "Vec")
+            || (b0 == 'B' && name == "Box")
+            || (b0 == 'A' && name == "Arc")
+    }
+    if n == 4 {
+        return (b0 == 'e' && (name == "else" || name == "enum"))
+            || (b0 == 'l' && name == "loop")
+            || (b0 == 'm' && name == "move")
+            || (b0 == 'i' && name == "impl")
+            || (b0 == 't' && (name == "type" || name == "true"))
+            || (b0 == 'S' && name == "Some")
+            || (b0 == 'N' && name == "None")
+            || (b0 == 'd' && name == "drop")
+    }
+    if n == 5 {
+        return (b0 == 'w' && (name == "while" || name == "where"))
+            || (b0 == 'm' && name == "match")
+            || (b0 == 'a' && (name == "async" || name == "await"))
+            || (b0 == 't' && name == "trait")
+            || (b0 == 'c' && (name == "const" || name == "clone"))
+            || (b0 == 'f' && name == "false")
+    }
+    if n == 6 {
+        return (b0 == 'r' && name == "return")
+            || (b0 == 'u' && name == "unsafe")
+            || (b0 == 's' && (name == "struct" || name == "static"))
+            || (b0 == 'S' && name == "String")
+            || (b0 == 'O' && name == "Option")
+            || (b0 == 'R' && name == "Result")
+    }
+    if n == 7 {
+        return (b0 == 'D' && name == "Default") || (b0 == 's' && name == "size_of")
+    }
+    b0 == 'a' && name == "align_of"
 }
 
 priv fn insert_sym(mut m: Map<str, SymEntry>, name: str, arity: u32, is_fn: bool) {
@@ -861,15 +930,17 @@ priv fn build_crate_syms(s: UpperSession, crate_idx: u64) -> CrateSyms {
     let dep_names: Set<str> = Set.new()
 
     for fpath in node.spec.files {
-        if s.files.get_view(fpath) is .Some(unit) {
-            for fb in unit.fn_bodies {
-                insert_sym(mut local_fns, fb.name, fb.arity, true)
-            }
-            for ex in unit.exports {
-                if ex.kind == .Fn {
-                    insert_sym(mut local_fns, ex.name, ex.arity, true)
-                } else {
-                    let _ = local_types.insert(ex.name.clone())
+        if s.file_index.get_cloned(fpath) is .Some(fidx) {
+            if s.files_vec[fidx] is .Some(unit) {
+                for fb in unit.fn_bodies {
+                    insert_sym(mut local_fns, fb.name, fb.arity, true)
+                }
+                for ex in unit.exports {
+                    if ex.kind == .Fn {
+                        insert_sym(mut local_fns, ex.name, ex.arity, true)
+                    } else {
+                        let _ = local_types.insert(ex.name.clone())
+                    }
                 }
             }
         }
@@ -882,12 +953,14 @@ priv fn build_crate_syms(s: UpperSession, crate_idx: u64) -> CrateSyms {
         let dfns: Map<str, SymEntry> = Map.new()
         let dtypes: Set<str> = Set.new()
         for fpath in dep_node.spec.files {
-            if s.files.get_view(fpath) is .Some(unit) {
-                for ex in unit.exports {
-                    if ex.kind == .Fn {
-                        insert_sym(mut dfns, ex.name, ex.arity, true)
-                    } else if ex.kind != .Use {
-                        let _ = dtypes.insert(ex.name.clone())
+            if s.file_index.get_cloned(fpath) is .Some(fidx) {
+                if s.files_vec[fidx] is .Some(unit) {
+                    for ex in unit.exports {
+                        if ex.kind == .Fn {
+                            insert_sym(mut dfns, ex.name, ex.arity, true)
+                        } else if ex.kind != .Use {
+                            let _ = dtypes.insert(ex.name.clone())
+                        }
                     }
                 }
             }
@@ -898,29 +971,31 @@ priv fn build_crate_syms(s: UpperSession, crate_idx: u64) -> CrateSyms {
 
     // Populate unqualified imports from `use dep::sym;` or `use dep::*;`.
     for fpath in node.spec.files {
-        if s.files.get_view(fpath) is .Some(unit) {
-            for imp in unit.imports {
-                if (try imp.find("::")).ok() is .Some(sep) {
-                    let dep_v: view str = imp[0..sep]
-                    let dep_str = dep_v.trim()
-                    let rest_v: view str = imp[(sep + 2)..imp.len()]
-                    let sym_str = rest_v.trim()
-                    if dep_fns.get_view(dep_str) is .Some(dfns) {
-                        if sym_str == "*" {
-                            dfns.for_each { k, v =>
-                                imported_fns.insert(k.clone(), v)
+        if s.file_index.get_cloned(fpath) is .Some(fidx) {
+            if s.files_vec[fidx] is .Some(unit) {
+                for imp in unit.imports {
+                    if (try imp.find("::")).ok() is .Some(sep) {
+                        let dep_v: view str = imp[0..sep]
+                        let dep_str = dep_v.trim()
+                        let rest_v: view str = imp[(sep + 2)..imp.len()]
+                        let sym_str = rest_v.trim()
+                        if dep_fns.get_view(dep_str) is .Some(dfns) {
+                            if sym_str == "*" {
+                                dfns.for_each { k, v =>
+                                    imported_fns.insert(k.clone(), v)
+                                }
+                            } else if dfns.get_cloned(sym_str) is .Some(entry) {
+                                imported_fns.insert(sym_str.clone(), entry)
                             }
-                        } else if dfns.get_cloned(sym_str) is .Some(entry) {
-                            imported_fns.insert(sym_str.clone(), entry)
                         }
-                    }
-                    if dep_types.get_view(dep_str) is .Some(dtypes) {
-                        if sym_str == "*" {
-                            for t in dtypes.items_view() {
-                                let _ = imported_types.insert(t.clone())
+                        if dep_types.get_view(dep_str) is .Some(dtypes) {
+                            if sym_str == "*" {
+                                for t in dtypes.items_view() {
+                                    let _ = imported_types.insert(t.clone())
+                                }
+                            } else if dtypes.contains(sym_str) {
+                                let _ = imported_types.insert(sym_str.clone())
                             }
-                        } else if dtypes.contains(sym_str) {
-                            let _ = imported_types.insert(sym_str.clone())
                         }
                     }
                 }
@@ -939,7 +1014,7 @@ priv fn build_crate_syms(s: UpperSession, crate_idx: u64) -> CrateSyms {
     }
 }
 
-priv fn check_imports_in_unit(s: UpperSession, syms: CrateSyms, unit: FileUnit, mut diags: Vec<FileDiag>) {
+priv fn check_imports_in_unit(crate_index: Map<str, u64>, syms: CrateSyms, unit: FileUnit, mut diags: Vec<FileDiag>) {
     for imp in unit.imports {
         let Some_sep = (try imp.find("::")).ok()
         let .Some(sep) = Some_sep else { continue }
@@ -948,7 +1023,7 @@ priv fn check_imports_in_unit(s: UpperSession, syms: CrateSyms, unit: FileUnit, 
         let rest_v: view str = imp[(sep + 2)..imp.len()]
         let sym_name = rest_v.trim()
         // Only validate imports targeting workspace crates.
-        if !s.crate_index.contains(dep_name) { continue }
+        if !crate_index.contains(dep_name) { continue }
         if !syms.dep_names.contains(dep_name) {
             push_diag(mut diags, unit.path, 1, "E0432", "unresolved import `$imp`: crate `$dep_name` is not a dependency")
             continue
@@ -999,48 +1074,21 @@ priv fn is_str_type(ty: str) -> bool {
     ty == "&str" || ty == "&'static str" || ty == "String"
 }
 
-priv fn check_return_type_mismatch(path: str, fb: FnBody, mut diags: Vec<FileDiag>) {
-    let rt = fb.return_type.trim()
-    if rt.is_empty() { return }
+priv fn check_return_expr_at(path: str, fb: FnBody, rt: str, after: u64, line: u64, mut diags: Vec<FileDiag>) {
     let body = fb.text
-    let n = body.len()
-    let line = fb.start_line
-    loop (i: u64 = 0) {
-        if i >= n { break }
-        let b = body.byte(i)
-        if b == '\n' {
-            line += 1
-            continue(i + 1)
-        }
-        if b == '/' && i + 1 < n && body.byte(i + 1) == '/' {
-            continue(skip_line_comment(body, i + 2, mut line))
-        }
-        if b == '"' {
-            let (next_i, ok) = skip_string_lit(body, i + 1, mut line)
-            if !ok { break }
-            continue(next_i)
-        }
-        if is_ident_start(b) {
-            let (tok, after) = read_ident(body, i)
-            if tok == "return" {
-                let expr_start = skip_ws(body, after, mut line)
-                let (semi_pos, next_i) = scan_until_semicolon(body, expr_start, mut line)
-                let ev: view str = body[expr_start..semi_pos]
-                let expr = ev.trim()
-                if rt == "()" && !expr.is_empty() {
-                    push_diag(mut diags, path, line, "E0308", "mismatched types: expected `()`, found value in `${fb.name}`")
-                } else if rt == "bool" && (is_int_lit(expr) || is_str_lit(expr)) {
-                    push_diag(mut diags, path, line, "E0308", "mismatched types: expected `bool` in `${fb.name}`")
-                } else if is_int_type(rt) && (is_bool_lit(expr) || is_str_lit(expr)) {
-                    push_diag(mut diags, path, line, "E0308", "mismatched types: expected `$rt` in `${fb.name}`")
-                } else if is_str_type(rt) && (is_int_lit(expr) || is_bool_lit(expr)) {
-                    push_diag(mut diags, path, line, "E0308", "mismatched types: expected `$rt` in `${fb.name}`")
-                }
-                continue(next_i)
-            }
-            continue(after)
-        }
-        continue(i + 1)
+    let tmp_line = line
+    let expr_start = skip_ws(body, after, mut tmp_line)
+    let (semi_pos, _) = scan_until_semicolon(body, expr_start, mut tmp_line)
+    let ev: view str = body[expr_start..semi_pos]
+    let expr = ev.trim()
+    if rt == "()" && !expr.is_empty() {
+        push_diag(mut diags, path, tmp_line, "E0308", "mismatched types: expected `()`, found value in `${fb.name}`")
+    } else if rt == "bool" && (is_int_lit(expr) || is_str_lit(expr)) {
+        push_diag(mut diags, path, tmp_line, "E0308", "mismatched types: expected `bool` in `${fb.name}`")
+    } else if is_int_type(rt) && (is_bool_lit(expr) || is_str_lit(expr)) {
+        push_diag(mut diags, path, tmp_line, "E0308", "mismatched types: expected `$rt` in `${fb.name}`")
+    } else if is_str_type(rt) && (is_int_lit(expr) || is_bool_lit(expr)) {
+        push_diag(mut diags, path, tmp_line, "E0308", "mismatched types: expected `$rt` in `${fb.name}`")
     }
 }
 
@@ -1055,10 +1103,13 @@ priv fn prev_non_ws_byte(src: str, pos: u64) -> u8 {
     }
 }
 
-priv fn check_calls_in_body(path: str, syms: CrateSyms, fb: FnBody, mut diags: Vec<FileDiag>) {
+// Single-pass fused checker for call resolution, arity, and return-type literal mismatch.
+priv fn check_body_fused(path: str, syms: CrateSyms, fb: FnBody, mut diags: Vec<FileDiag>) {
     let body = fb.text
     let n = body.len()
     let line = fb.start_line
+    let rt = fb.return_type.trim()
+    let check_ret = !rt.is_empty()
     let params: Set<str> = Set.new()
     for p in fb.param_names {
         let _ = params.insert(p.clone())
@@ -1093,6 +1144,11 @@ priv fn check_calls_in_body(path: str, syms: CrateSyms, fb: FnBody, mut diags: V
             let call_line = line
             let prev = prev_non_ws_byte(body, i)
             let (tok, after) = read_ident(body, i)
+            // Check return literal mismatch without skipping any call inside the return expr.
+            if check_ret && tok == "return" {
+                check_return_expr_at(path, fb, rt, after, call_line, mut diags)
+                continue(after)
+            }
             // Skip method calls (`.foo(...)`)
             if prev == '.' {
                 continue(after)
@@ -1194,12 +1250,11 @@ priv fn check_calls_in_body(path: str, syms: CrateSyms, fb: FnBody, mut diags: V
     }
 }
 
-priv fn check_unit_bodies(s: UpperSession, syms: CrateSyms, unit: FileUnit) -> Vec<FileDiag> {
+priv fn check_unit_bodies(crate_index: Map<str, u64>, syms: CrateSyms, unit: FileUnit) -> Vec<FileDiag> {
     let diags: Vec<FileDiag> = []
-    check_imports_in_unit(s, syms, unit, mut diags)
+    check_imports_in_unit(crate_index, syms, unit, mut diags)
     for fb in unit.fn_bodies {
-        check_calls_in_body(unit.path, syms, fb, mut diags)
-        check_return_type_mismatch(unit.path, fb, mut diags)
+        check_body_fused(unit.path, syms, fb, mut diags)
     }
     diags
 }
@@ -1225,15 +1280,30 @@ priv fn render_workspace_outcome(
     crates_checked: u64,
     kind: CheckPathKind,
 ) -> CheckOutcome {
-    let all_diags: Vec<FileDiag> = []
+    if s.total_diags == 0 {
+        let nc = s.crates.len()
+        return CheckOutcome {
+            stdout: "check ok: $nc crates\n",
+            stderr: "",
+            exit_code: 0,
+            files_parsed: files_parsed,
+            files_checked: files_checked,
+            crates_checked: crates_checked,
+            path_kind: kind,
+        }
+    }
+
+    let all_diags: Vec<FileDiag> = Vec.with_capacity(s.total_diags)
     for node in s.crates {
         for fpath in node.spec.files {
-            if s.files.get_view(fpath) is .Some(unit) {
-                for d in unit.file_diags {
-                    all_diags.push(clone_diag(d))
-                }
-                for d in unit.check_diags {
-                    all_diags.push(clone_diag(d))
+            if s.file_index.get_cloned(fpath) is .Some(fidx) {
+                if s.files_vec[fidx] is .Some(unit) {
+                    for d in unit.file_diags {
+                        all_diags.push(clone_diag(d))
+                    }
+                    for d in unit.check_diags {
+                        all_diags.push(clone_diag(d))
+                    }
                 }
             }
         }
@@ -1253,7 +1323,7 @@ priv fn render_workspace_outcome(
         }
     }
 
-    let err_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.with_capacity(all_diags.len() * 80 + 48)
     for d in all_diags {
         err_buf.push_str("${d.path}:${d.line}: error[${d.code}]: ${d.message}\n")
     }
@@ -1276,8 +1346,9 @@ pub fn UpperSession.new() -> UpperSession {
     UpperSession {
         crates: [],
         crate_index: Map.new(),
-        files: Map.new(),
-        file_to_crate: Map.new(),
+        files_vec: [],
+        file_index: Map.new(),
+        file_to_crate_idx: Map.new(),
     }
 }
 
@@ -1285,8 +1356,9 @@ pub fn UpperSession.with_max_splices(max_splices: u32) -> UpperSession {
     UpperSession {
         crates: [],
         crate_index: Map.new(),
-        files: Map.new(),
-        file_to_crate: Map.new(),
+        files_vec: [],
+        file_index: Map.new(),
+        file_to_crate_idx: Map.new(),
         max_splices: max_splices,
     }
 }
@@ -1310,11 +1382,16 @@ pub fn UpperSession.crate_count(s: UpperSession) -> u64 {
 }
 
 pub fn UpperSession.file_count(s: UpperSession) -> u64 {
-    s.files.len()
+    s.active_files
 }
 
 pub fn UpperSession.get_file_unit(s: UpperSession, path: str) -> Option<view FileUnit> {
-    s.files.get_view(path)
+    if s.file_index.get_cloned(path) is .Some(fidx) {
+        if s.files_vec[fidx] is .Some(u) {
+            return .Some(u)
+        }
+    }
+    .None
 }
 
 pub fn UpperSession.reverse_deps_of(s: UpperSession, crate_name: str) -> Vec<str> {
@@ -1364,17 +1441,25 @@ priv fn collect_affected_crates(s: UpperSession, roots: Set<u64>) -> Set<u64> {
 priv fn rebuild_dag(mut s: UpperSession, specs: Vec<CrateSpec>) {
     s.crates = []
     s.crate_index = Map.new()
-    s.file_to_crate = Map.new()
+    s.file_to_crate_idx = Map.new()
+    s.file_index = Map.new()
+    s.files_vec = []
+    s.active_files = 0
+    s.total_diags = 0
     for i in 0..specs.len() {
         let spec = clone_crate_spec(specs[i])
         s.crate_index.insert(spec.name.clone(), i)
         for f in spec.files {
-            s.file_to_crate.insert(f.clone(), spec.name.clone())
+            s.file_to_crate_idx.insert(f.clone(), i)
+            let fidx = s.files_vec.len()
+            s.file_index.insert(f.clone(), fidx)
+            s.files_vec.push(.None)
         }
         s.crates.push(CrateNode {
             spec: spec,
             fwd_deps: [],
             rev_deps: [],
+            cached_syms: .None,
         })
     }
     let nc = s.crates.len()
@@ -1392,6 +1477,51 @@ priv fn rebuild_dag(mut s: UpperSession, specs: Vec<CrateSpec>) {
     }
 }
 
+priv fn unit_diag_count(u: FileUnit) -> u64 {
+    u.file_diags.len() + u.check_diags.len()
+}
+
+priv fn set_file_slot(mut s: UpperSession, fidx: u64, move next_opt: Option<FileUnit>) {
+    if s.files_vec[fidx] is .Some(old_u) {
+        let old_n = unit_diag_count(old_u)
+        if s.total_diags >= old_n {
+            s.total_diags -= old_n
+        } else {
+            s.total_diags = 0
+        }
+        s.active_files -= 1
+    }
+    if next_opt is .Some(new_u) {
+        s.total_diags += unit_diag_count(new_u)
+        s.active_files += 1
+    }
+    s.files_vec[fidx] = next_opt
+}
+
+priv fn check_file_in_place(mut s: UpperSession, ci: u64, fidx: u64) -> bool {
+    if s.crates[ci].cached_syms is .None {
+        let built = build_crate_syms(s, ci)
+        s.crates[ci].cached_syms = .Some(move built)
+    }
+    let slot = std.mem.replace(mut s.files_vec[fidx], .None)
+    let .Some(unit) = slot else { return false }
+    let old_chk = unit.check_diags.len()
+    let new_diags: Vec<FileDiag> = match s.crates[ci].cached_syms {
+        .Some(syms) => check_unit_bodies(s.crate_index, syms, unit),
+        .None => [],
+    }
+    let new_chk = new_diags.len()
+    if s.total_diags >= old_chk {
+        s.total_diags -= old_chk
+    } else {
+        s.total_diags = 0
+    }
+    s.total_diags += new_chk
+    unit.check_diags = new_diags
+    s.files_vec[fidx] = .Some(move unit)
+    true
+}
+
 priv fn check_cold_with_kind(
     mut s: UpperSession,
     workspace_crates: Vec<CrateSpec>,
@@ -1399,28 +1529,33 @@ priv fn check_cold_with_kind(
     kind: CheckPathKind,
 ) -> CheckOutcome {
     rebuild_dag(mut s, workspace_crates)
-    s.files = Map.new()
     let files_parsed: u64 = 0
-    for node in s.crates {
-        for fpath in node.spec.files {
+    let nc = s.crates.len()
+    for ci in 0..nc {
+        let cname = s.crates[ci].spec.name.clone()
+        let fpaths: Vec<str> = []
+        for fp in s.crates[ci].spec.files { fpaths.push(fp.clone()) }
+        for fpath in fpaths {
             if file_reader(fpath) is .Some(src) {
-                let unit = parse_file_unit(fpath, node.spec.name, src)
-                s.files.insert(fpath.clone(), move unit)
+                let unit = parse_file_unit(fpath, cname, src)
+                if s.file_index.get_cloned(fpath) is .Some(fidx) {
+                    set_file_slot(mut s, fidx, move .Some(move unit))
+                }
                 files_parsed += 1
             }
         }
     }
     let files_checked: u64 = 0
-    let nc = s.crates.len()
     for ci in 0..nc {
         let syms = build_crate_syms(s, ci)
+        s.crates[ci].cached_syms = .Some(move syms)
         let fpaths: Vec<str> = []
         for fp in s.crates[ci].spec.files { fpaths.push(fp.clone()) }
         for fp in fpaths {
-            if s.files.remove(fp) is .Some(unit) {
-                unit.check_diags = check_unit_bodies(s, syms, unit)
-                s.files.insert(fp.clone(), move unit)
-                files_checked += 1
+            if s.file_index.get_cloned(fp) is .Some(fidx) {
+                if check_file_in_place(mut s, ci, fidx) {
+                    files_checked += 1
+                }
             }
         }
     }
@@ -1430,6 +1565,43 @@ priv fn check_cold_with_kind(
     s.splices = 0
     let outcome = render_workspace_outcome(s, files_parsed, files_checked, nc, kind)
     s.last_outcome = .Some(clone_outcome(outcome, kind, 0, 0, 0))
+    outcome
+}
+
+priv fn fallback_cold(mut s: UpperSession, file_reader: str -> Option<str>) -> CheckOutcome {
+    let specs: Vec<CrateSpec> = []
+    for node in s.crates {
+        specs.push(clone_crate_spec(node.spec))
+    }
+    check_cold_with_kind(mut s, specs, file_reader, .FallbackCold)
+}
+
+priv fn sig_invalidate_from(
+    mut s: UpperSession,
+    roots: Set<u64>,
+    files_parsed: u64,
+) -> CheckOutcome {
+    let affected = collect_affected_crates(s, roots)
+    let files_checked: u64 = 0
+    let crates_checked: u64 = 0
+    let nc = s.crates.len()
+    for ci in 0..nc {
+        if !affected.contains(ci) { continue }
+        crates_checked += 1
+        let syms = build_crate_syms(s, ci)
+        s.crates[ci].cached_syms = .Some(move syms)
+        let fpaths: Vec<str> = []
+        for fp in s.crates[ci].spec.files { fpaths.push(fp.clone()) }
+        for fp in fpaths {
+            if s.file_index.get_cloned(fp) is .Some(fidx) {
+                if check_file_in_place(mut s, ci, fidx) {
+                    files_checked += 1
+                }
+            }
+        }
+    }
+    let outcome = render_workspace_outcome(s, files_parsed, files_checked, crates_checked, .SigInvalidate)
+    s.last_outcome = .Some(clone_outcome(outcome, .SigInvalidate, 0, 0, 0))
     outcome
 }
 
@@ -1453,11 +1625,7 @@ pub fn UpperSession.check_incremental(
     file_reader: str -> Option<str>,
 ) -> CheckOutcome {
     if !s.warm || s.tainted || s.overflowed {
-        let specs: Vec<CrateSpec> = []
-        for node in s.crates {
-            specs.push(clone_crate_spec(node.spec))
-        }
-        return check_cold_with_kind(mut s, specs, file_reader, .FallbackCold)
+        return fallback_cold(mut s, file_reader)
     }
 
     if dirty_files.is_empty() {
@@ -1469,8 +1637,57 @@ pub fn UpperSession.check_incremental(
         return outcome
     }
 
+    // Single-dirty-file fast path: zero Vec/Set allocations for deduplication or tracking.
+    if dirty_files.len() == 1 {
+        let fpath = dirty_files[0]
+        let .Some(ci) = s.file_to_crate_idx.get_cloned(fpath) else {
+            s.tainted = true
+            return fallback_cold(mut s, file_reader)
+        }
+        let .Some(fidx) = s.file_index.get_cloned(fpath) else {
+            s.tainted = true
+            return fallback_cold(mut s, file_reader)
+        }
+        let old_sig_opt: Option<[u8; 32]> = match s.files_vec[fidx] {
+            .Some(u) => .Some(u.sig_hash),
+            .None => .None,
+        }
+        match file_reader(fpath) {
+            .None => {
+                set_file_slot(mut s, fidx, move .None)
+                let roots: Set<u64> = Set.new()
+                let _ = roots.insert(ci)
+                return sig_invalidate_from(mut s, roots, 0)
+            },
+            .Some(src) => {
+                let cname = s.crates[ci].spec.name
+                let new_unit = parse_file_unit(fpath, cname, src)
+                let sig_same = match old_sig_opt {
+                    .Some(old_sig) => old_sig == new_unit.sig_hash,
+                    .None => false,
+                }
+                if sig_same {
+                    if s.splices >= s.max_splices {
+                        s.tainted = true
+                        return fallback_cold(mut s, file_reader)
+                    }
+                    s.splices += 1
+                    set_file_slot(mut s, fidx, move .Some(move new_unit))
+                    let checked: u64 = if check_file_in_place(mut s, ci, fidx) { 1 } else { 0 }
+                    let outcome = render_workspace_outcome(s, 1, checked, 1, .BodySplice)
+                    s.last_outcome = .Some(clone_outcome(outcome, .BodySplice, 0, 0, 0))
+                    return outcome
+                }
+                set_file_slot(mut s, fidx, move .Some(move new_unit))
+                let roots: Set<u64> = Set.new()
+                let _ = roots.insert(ci)
+                return sig_invalidate_from(mut s, roots, 1)
+            },
+        }
+    }
+
     // Deduplicate dirty files.
-    let unique_dirty: Vec<str> = []
+    let unique_dirty: Vec<str> = Vec.with_capacity(dirty_files.len())
     let seen: Set<str> = Set.new()
     for p in dirty_files {
         if !seen.contains(p) {
@@ -1480,46 +1697,42 @@ pub fn UpperSession.check_incremental(
     }
 
     let sig_changed_crates: Set<u64> = Set.new()
-    let body_only_files: Vec<str> = []
+    let body_only_entries: Vec<(u64, u64)> = []
     let files_parsed: u64 = 0
     let any_sig_change = false
 
     for fpath in unique_dirty {
-        let crate_name_opt = s.file_to_crate.get_cloned(fpath)
-        let .Some(crate_name) = crate_name_opt else {
-            // Unknown / newly added file path: taint and force fallback cold rebuild.
+        let .Some(ci) = s.file_to_crate_idx.get_cloned(fpath) else {
             s.tainted = true
-            let specs: Vec<CrateSpec> = []
-            for node in s.crates {
-                specs.push(clone_crate_spec(node.spec))
-            }
-            return check_cold_with_kind(mut s, specs, file_reader, .FallbackCold)
+            return fallback_cold(mut s, file_reader)
         }
-        let ci_opt = s.crate_index.get_cloned(crate_name)
-        let .Some(ci) = ci_opt else { continue }
+        let .Some(fidx) = s.file_index.get_cloned(fpath) else {
+            s.tainted = true
+            return fallback_cold(mut s, file_reader)
+        }
 
-        let old_sig_opt: Option<[u8; 32]> = match s.files.get_view(fpath) {
+        let old_sig_opt: Option<[u8; 32]> = match s.files_vec[fidx] {
             .Some(u) => .Some(u.sig_hash),
             .None => .None,
         }
 
         match file_reader(fpath) {
             .None => {
-                // File deleted -> signature invalidation on owning crate & dependents.
-                let _ = s.files.remove(fpath)
+                set_file_slot(mut s, fidx, move .None)
                 let _ = sig_changed_crates.insert(ci)
                 any_sig_change = true
             },
             .Some(src) => {
-                let new_unit = parse_file_unit(fpath, crate_name, src)
+                let cname = s.crates[ci].spec.name
+                let new_unit = parse_file_unit(fpath, cname, src)
                 files_parsed += 1
                 let sig_same = match old_sig_opt {
                     .Some(old_sig) => old_sig == new_unit.sig_hash,
                     .None => false,
                 }
-                s.files.insert(fpath.clone(), move new_unit)
+                set_file_slot(mut s, fidx, move .Some(move new_unit))
                 if sig_same {
-                    body_only_files.push(fpath.clone())
+                    body_only_entries.push((ci, fidx))
                 } else {
                     let _ = sig_changed_crates.insert(ci)
                     any_sig_change = true
@@ -1528,30 +1741,20 @@ pub fn UpperSession.check_incremental(
         }
     }
 
-    // Fast path: Body-Only Splice (zero upstream/downstream crates re-checked).
+    // Fast path: Body-Only Splice (zero upstream/downstream crates re-checked, cached CrateSyms reused).
     if !any_sig_change {
         if s.splices >= s.max_splices {
             s.tainted = true
-            let specs: Vec<CrateSpec> = []
-            for node in s.crates {
-                specs.push(clone_crate_spec(node.spec))
-            }
-            return check_cold_with_kind(mut s, specs, file_reader, .FallbackCold)
+            return fallback_cold(mut s, file_reader)
         }
         s.splices += 1
         let files_checked: u64 = 0
         let touched_crates: Set<u64> = Set.new()
-        for fpath in body_only_files {
-            if s.file_to_crate.get_view(fpath) is .Some(cname) {
-                if s.crate_index.get_cloned(cname) is .Some(ci) {
-                    let _ = touched_crates.insert(ci)
-                    let syms = build_crate_syms(s, ci)
-                    if s.files.remove(fpath) is .Some(unit) {
-                        unit.check_diags = check_unit_bodies(s, syms, unit)
-                        s.files.insert(fpath.clone(), move unit)
-                        files_checked += 1
-                    }
-                }
+        for pair in body_only_entries {
+            let (ci, fidx) = pair
+            let _ = touched_crates.insert(ci)
+            if check_file_in_place(mut s, ci, fidx) {
+                files_checked += 1
             }
         }
         let outcome = render_workspace_outcome(s, files_parsed, files_checked, touched_crates.len(), .BodySplice)
@@ -1560,25 +1763,5 @@ pub fn UpperSession.check_incremental(
     }
 
     // Signature invalidation: re-check affected crate + transitive reverse dependents.
-    let affected = collect_affected_crates(s, sig_changed_crates)
-    let files_checked: u64 = 0
-    let crates_checked: u64 = 0
-    let nc = s.crates.len()
-    for ci in 0..nc {
-        if !affected.contains(ci) { continue }
-        crates_checked += 1
-        let syms = build_crate_syms(s, ci)
-        let fpaths: Vec<str> = []
-        for fp in s.crates[ci].spec.files { fpaths.push(fp.clone()) }
-        for fp in fpaths {
-            if s.files.remove(fp) is .Some(unit) {
-                unit.check_diags = check_unit_bodies(s, syms, unit)
-                s.files.insert(fp.clone(), move unit)
-                files_checked += 1
-            }
-        }
-    }
-    let outcome = render_workspace_outcome(s, files_parsed, files_checked, crates_checked, .SigInvalidate)
-    s.last_outcome = .Some(clone_outcome(outcome, .SigInvalidate, 0, 0, 0))
-    outcome
+    sig_invalidate_from(mut s, sig_changed_crates, files_parsed)
 }

@@ -138,14 +138,20 @@ priv fn touch_activity(state: std.sync.Shared<std.sync.Mutex<ServerState>>, now_
     }
 }
 
-priv fn record_run(state: std.sync.Shared<std.sync.Mutex<ServerState>>, dir: str, cached_hit: bool, now_ns: u64) {
+priv fn record_run_with_workspaces(
+    state: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    dir: str,
+    cached_hit: bool,
+    ws_count: u32,
+    now_ns: u64,
+) {
     std.sync.Shared.with_mutex(state) { mut s =>
         s.last_activity_ns = now_ns
         s.requests += 1
         if cached_hit { s.cache_hits += 1 }
+        s.workspaces = ws_count
         if !dir.is_empty() && !s.seen_dirs.contains(dir) {
-            s.seen_dirs.insert(dir.clone())
-            s.workspaces = s.seen_dirs.len().to_u32()
+            let _ = s.seen_dirs.insert(dir.clone())
         }
     }
 }
@@ -168,28 +174,47 @@ priv fn check_idle_expired(state: std.sync.Shared<std.sync.Mutex<ServerState>>, 
     }
 }
 
+priv fn record_run(state: std.sync.Shared<std.sync.Mutex<ServerState>>, dir: str, cached_hit: bool, now_ns: u64) {
+    std.sync.Shared.with_mutex(state) { mut s =>
+        s.last_activity_ns = now_ns
+        s.requests += 1
+        if cached_hit { s.cache_hits += 1 }
+        if !dir.is_empty() && !s.seen_dirs.contains(dir) {
+            s.seen_dirs.insert(dir.clone())
+            s.workspaces = s.seen_dirs.len().to_u32()
+        }
+    }
+}
+
 priv fn handle_client_frame(
+    mut conn: FrameConn,
     fd: std.os.Fd,
-    frame: Frame,
+    hdr: FrameHeader,
+    p_start: u64,
+    p_end: u64,
     state: std.sync.Shared<std.sync.Mutex<ServerState>>,
     dispatch: fn(RunRequest) -> RunResult,
 ) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
-    let seq = frame.header.seq
+    let seq = hdr.seq
     let now_ns = std.sys.Clock.now()
-    match frame.header.kind {
+    match hdr.kind {
         .Ping => {
             touch_activity(state, now_ns)
-            let empty: [u8; 0] = []
-            let hdr = FrameHeader { version: PROTOCOL_VERSION, kind: .Pong, flags: 0, len: 0, seq }
-            write_all_framed(fd, hdr, empty)?
+            frame_conn_send_empty(mut conn, fd, .Pong, seq)?
             true
         },
         .Hello => {
             touch_activity(state, now_ns)
-            match decode_hello(frame.payload.view_of()) {
+            let dec = if hdr.len == 0 {
+                let empty: [u8; 0] = []
+                decode_hello(empty)
+            } else {
+                decode_hello(conn.rx_buf.view_range(p_start, p_end))
+            }
+            match dec {
                 .Ok(h) => {
                     if h.protocol_version != PROTOCOL_VERSION {
-                        send_err_frame(fd, seq, .VersionMismatch, "unsupported protocol version: ${h.protocol_version}")?
+                        frame_conn_send_err(mut conn, fd, seq, .VersionMismatch, "unsupported protocol version: ${h.protocol_version}")?
                         return true
                     }
                     let (pid, cd, ed) = std.sync.Shared.with_mutex(state) { mut s =>
@@ -202,11 +227,13 @@ priv fn handle_client_frame(
                         pid,
                         abi_tag: abi_tag(),
                     })
-                    let hdr = FrameHeader { version: PROTOCOL_VERSION, kind: .Welcome, flags: 0, len: welcome.len().to_u32(), seq }
-                    write_all_framed(fd, hdr, welcome.view_of())?
+                    conn.tx_buf.clear()
+                    append_header_unchecked(mut conn.tx_buf, .Welcome, welcome.len().to_u32(), seq)
+                    conn.tx_buf.push_bytes(welcome.view_of())
+                    frame_conn_flush(mut conn, fd)?
                 },
                 .Err(msg) => {
-                    send_err_frame(fd, seq, .BadRequest, msg)?
+                    frame_conn_send_err(mut conn, fd, seq, .BadRequest, msg)?
                 },
             }
             true
@@ -214,55 +241,50 @@ priv fn handle_client_frame(
         .Status => {
             touch_activity(state, now_ns)
             let st = make_status_reply(state, now_ns)
-            let payload = encode_status_reply(st)
-            let hdr = FrameHeader { version: PROTOCOL_VERSION, kind: .StatusReply, flags: 0, len: payload.len().to_u32(), seq }
-            write_all_framed(fd, hdr, payload.view_of())?
+            conn.tx_buf.clear()
+            append_header_unchecked(mut conn.tx_buf, .StatusReply, STATUS_REPLY_SIZE.to_u32(), seq)
+            encode_status_reply_into(mut conn.tx_buf, st)
+            frame_conn_flush(mut conn, fd)?
             true
         },
         .Stop => {
             request_stop(state, now_ns)
-            let done = encode_done(DoneReply { exit_code: 0, cached_hit: false, elapsed_us: 0 })
-            let hdr = FrameHeader { version: PROTOCOL_VERSION, kind: .Done, flags: 0, len: done.len().to_u32(), seq }
-            write_all_framed(fd, hdr, done.view_of())?
+            frame_conn_send_done(mut conn, fd, seq, DoneReply { exit_code: 0, cached_hit: false, elapsed_us: 0 })?
             false
         },
         .Run => {
-            match decode_run_request(frame.payload.view_of()) {
+            let dec = if hdr.len == 0 {
+                let empty: [u8; 0] = []
+                decode_run_request(empty)
+            } else {
+                decode_run_request(conn.rx_buf.view_range(p_start, p_end))
+            }
+            match dec {
                 .Ok(req) => {
                     let t0 = std.sys.Clock.now()
                     let res = dispatch(req)
                     let t1 = std.sys.Clock.now()
                     let elapsed_us = if t1 >= t0 { (t1 - t0) / 1_000 } else { 0 }
                     record_run(state, req.dir, res.cached_hit, t1)
-                    if !res.stdout.is_empty() {
-                        send_chunks(fd, seq, .StdoutChunk, res.stdout)?
-                    }
-                    if !res.stderr.is_empty() {
-                        send_chunks(fd, seq, .StderrChunk, res.stderr)?
-                    }
-                    let done = encode_done(DoneReply {
+                    frame_conn_send_run_reply(mut conn, fd, seq, res.stdout, res.stderr, DoneReply {
                         exit_code: res.exit_code,
                         cached_hit: res.cached_hit,
                         elapsed_us,
-                    })
-                    let hdr = FrameHeader { version: PROTOCOL_VERSION, kind: .Done, flags: 0, len: done.len().to_u32(), seq }
-                    write_all_framed(fd, hdr, done.view_of())?
+                    })?
                 },
                 .Err(msg) => {
-                    send_err_frame(fd, seq, .BadRequest, msg)?
+                    frame_conn_send_err(mut conn, fd, seq, .BadRequest, msg)?
                 },
             }
             true
         },
         .Cancel => {
             touch_activity(state, now_ns)
-            let done = encode_done(DoneReply { exit_code: 130, cached_hit: false, elapsed_us: 0 })
-            let hdr = FrameHeader { version: PROTOCOL_VERSION, kind: .Done, flags: 0, len: done.len().to_u32(), seq }
-            write_all_framed(fd, hdr, done.view_of())?
+            frame_conn_send_done(mut conn, fd, seq, DoneReply { exit_code: 130, cached_hit: false, elapsed_us: 0 })?
             true
         },
         _ => {
-            send_err_frame(fd, seq, .BadRequest, "unexpected frame kind: ${frame.header.kind}")?
+            frame_conn_send_err(mut conn, fd, seq, .BadRequest, "unexpected frame kind: ${hdr.kind}")?
             true
         },
     }
@@ -278,16 +300,18 @@ priv fn serve_client_fd(
         let _ = try std.sys.Net.close(move fd)
     }
     match try std.sys.Net.set_nonblocking(fd, false) { .Ok(()) => {}, .Err(_) => {} }
+    let conn = frame_conn_new()
     loop {
-        let frame = try recv_frame(fd)
-        match frame {
-            .Ok(f) => {
-                let keep_going = (try handle_client_frame(fd, f, state, dispatch)).ok() ?? false
+        let got = try frame_conn_recv_header_and_range(mut conn, fd)
+        match got {
+            .Ok((hdr, p_start, p_end)) => {
+                let keep_going = (try handle_client_frame(mut conn, fd, hdr, p_start, p_end, state, dispatch)).ok() ?? false
+                frame_conn_reset_if_consumed(mut conn)
                 if !keep_going { break }
             },
             .Err(err) => {
                 if err.kind == .Invalid {
-                    match try send_err_frame(fd, 0, .BadFrame, err.path) { .Ok(()) => {}, .Err(_) => {} }
+                    match try frame_conn_send_err(mut conn, fd, 0, .BadFrame, err.path) { .Ok(()) => {}, .Err(_) => {} }
                 }
                 break
             },
@@ -471,65 +495,55 @@ pub fn run_workspace_server(
         match accepted {
             .Ok(client_fd) => {
                 match try std.sys.Net.set_nonblocking(client_fd, false) { .Ok(()) => {}, .Err(_) => {} }
+                let conn = frame_conn_new()
                 let keep_conn = true
                 loop {
                     if !keep_conn { break }
-                    let frame = try recv_frame(client_fd)
-                    match frame {
-                        .Ok(f) => {
-                            if f.header.kind == .Run {
-                                let seq = f.header.seq
-                                match decode_run_request(f.payload.view_of()) {
+                    let got = try frame_conn_recv_header_and_range(mut conn, client_fd)
+                    match got {
+                        .Ok((hdr, p_start, p_end)) => {
+                            if hdr.kind == .Run {
+                                let seq = hdr.seq
+                                let dec = if hdr.len == 0 {
+                                    let empty: [u8; 0] = []
+                                    decode_run_request(empty)
+                                } else {
+                                    decode_run_request(conn.rx_buf.view_range(p_start, p_end))
+                                }
+                                frame_conn_reset_if_consumed(mut conn)
+                                match dec {
                                     .Ok(req) => {
                                         let t0 = std.sys.Clock.now()
                                         let res = check_workspace_dir(mut mgr, req.dir)
                                         let t1 = std.sys.Clock.now()
                                         let elapsed_us = if t1 >= t0 { (t1 - t0) / 1_000 } else { 0 }
-                                        record_run(state, req.dir, res.cached_hit, t1)
                                         let ws_count = workspace_manager_count(mgr)
-                                        std.sync.Shared.with_mutex(state) { mut s =>
-                                            s.workspaces = ws_count
-                                        }
-                                        if !res.stdout.is_empty() {
-                                            match try send_chunks(client_fd, seq, .StdoutChunk, res.stdout) {
-                                                .Ok(()) => {},
-                                                .Err(_) => { keep_conn = false },
-                                            }
-                                        }
-                                        if keep_conn && !res.stderr.is_empty() {
-                                            match try send_chunks(client_fd, seq, .StderrChunk, res.stderr) {
-                                                .Ok(()) => {},
-                                                .Err(_) => { keep_conn = false },
-                                            }
-                                        }
-                                        if keep_conn {
-                                            let done = encode_done(DoneReply {
-                                                exit_code: res.exit_code,
-                                                cached_hit: res.cached_hit,
-                                                elapsed_us,
-                                            })
-                                            let hdr = FrameHeader { version: PROTOCOL_VERSION, kind: .Done, flags: 0, len: done.len().to_u32(), seq }
-                                            match try write_all_framed(client_fd, hdr, done.view_of()) {
-                                                .Ok(()) => {},
-                                                .Err(_) => { keep_conn = false },
-                                            }
+                                        record_run_with_workspaces(state, req.dir, res.cached_hit, ws_count, t1)
+                                        match try frame_conn_send_run_reply(mut conn, client_fd, seq, res.stdout, res.stderr, DoneReply {
+                                            exit_code: res.exit_code,
+                                            cached_hit: res.cached_hit,
+                                            elapsed_us,
+                                        }) {
+                                            .Ok(()) => {},
+                                            .Err(_) => { keep_conn = false },
                                         }
                                     },
                                     .Err(msg) => {
-                                        match try send_err_frame(client_fd, seq, .BadRequest, msg) {
+                                        match try frame_conn_send_err(mut conn, client_fd, seq, .BadRequest, msg) {
                                             .Ok(()) => {},
                                             .Err(_) => { keep_conn = false },
                                         }
                                     },
                                 }
                             } else {
-                                let k = (try handle_client_frame(client_fd, f, state, default_dispatch_run)).ok() ?? false
+                                let k = (try handle_client_frame(mut conn, client_fd, hdr, p_start, p_end, state, default_dispatch_run)).ok() ?? false
+                                frame_conn_reset_if_consumed(mut conn)
                                 if !k { keep_conn = false }
                             }
                         },
                         .Err(err) => {
                             if err.kind == .Invalid {
-                                match try send_err_frame(client_fd, 0, .BadFrame, err.path) { .Ok(()) => {}, .Err(_) => {} }
+                                match try frame_conn_send_err(mut conn, client_fd, 0, .BadFrame, err.path) { .Ok(()) => {}, .Err(_) => {} }
                             }
                             break
                         },
