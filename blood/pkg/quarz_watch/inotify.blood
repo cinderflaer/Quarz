@@ -557,7 +557,502 @@ priv fn write_dirty_batch(batch: InotifyBatch) needs { std.sys.Stdio } fails { s
     }
 }
 
-/// Runs the `watch <DIR> [--debounce-ms N] [--once]` CLI loop using Linux `inotify`.
+/// Subcommand executed by `quarz_watch watch --cmd <CMD>` on each debounced trigger.
+@derive(Copy, Eq, Show)
+pub enum WatchCommand {
+    Check
+    Lint
+    Fmt
+    Test
+}
+
+/// Returns the CLI subcommand name for a `WatchCommand`.
+pub fn watch_command_name(cmd: WatchCommand) -> str {
+    match cmd {
+        .Check => "check"
+        .Lint => "lint"
+        .Fmt => "fmt"
+        .Test => "test"
+    }
+}
+
+/// Parses a `watch --cmd` value (`check`, `lint`, `fmt`, or `test`).
+pub fn parse_watch_command(raw: str) -> Option<WatchCommand> {
+    if raw == "check" { return .Some(.Check) }
+    if raw == "lint" { return .Some(.Lint) }
+    if raw == "fmt" { return .Some(.Fmt) }
+    if raw == "test" { return .Some(.Test) }
+    .None
+}
+
+/// Configuration for the debounced `inotify` watch loop.
+@derive(Eq, Show)
+pub struct WatchLoopConfig {
+    pub dir: str
+    pub cmd: WatchCommand
+    pub debounce_ms: u64
+    pub poll_ms: u64
+    pub once: bool
+    pub max_runs: u64
+    pub json: bool
+    pub timeout_ms: u64
+}
+
+/// Default configuration for `run_watch_loop`.
+pub fn default_watch_loop_config(dir: str, cmd: WatchCommand) -> WatchLoopConfig {
+    WatchLoopConfig {
+        dir: dir.clone(),
+        cmd: cmd,
+        debounce_ms: 50,
+        poll_ms: 10,
+        once: false,
+        max_runs: 0,
+        json: false,
+        timeout_ms: 0,
+    }
+}
+
+/// Summary returned when `run_watch_loop` exits.
+@derive(Eq, Show, std.Json)
+pub struct WatchLoopSummary {
+    pub runs: u64
+    pub last_exit: u8
+    pub timed_out: bool
+    pub last_paths: Vec<str>
+}
+
+/// JSON event line emitted for each debounced trigger when `--json` is enabled.
+@derive(Eq, Show, std.Json)
+pub struct WatchTriggerEvent {
+    pub run: u64
+    pub cmd: str
+    pub dir: str
+    pub exit_code: u8
+    pub files: Vec<str>
+}
+
+/// Errors produced when parsing `watch` CLI arguments.
+@derive(Copy, Eq, Show)
+pub enum WatchCliError {
+    MissingDir
+    MissingFlagValue
+    InvalidCommand
+    InvalidNumber
+    UnknownFlag
+}
+
+/// Human-readable message for a `WatchCliError`.
+pub fn format_watch_cli_error(err: WatchCliError) -> str {
+    match err {
+        .MissingDir => "watch requires <DIR>"
+        .MissingFlagValue => "watch flag requires a value"
+        .InvalidCommand => "invalid --cmd value (expected check|lint|fmt|test)"
+        .InvalidNumber => "invalid numeric value for watch flag"
+        .UnknownFlag => "unknown flag for watch"
+    }
+}
+
+/// Returns true if a single directory entry name should be skipped during watching.
+pub fn is_ignored_watch_name(name: str) -> bool {
+    if name == "." || name == ".." {
+        return false
+    }
+    if name.starts_with(".") {
+        return true
+    }
+    name == "target" || name == "node_modules"
+}
+
+priv fn relative_subpath(root: str, path: str) -> str {
+    let norm_root = normalize_dir_path(root)
+    if norm_root.is_empty() || !path.starts_with(norm_root) {
+        return path.clone()
+    }
+    let rlen = norm_root.len()
+    if path.len() == rlen {
+        return ""
+    }
+    if norm_root != "/" && path.byte(rlen) != '/' {
+        return path.clone()
+    }
+    let start = if path.byte(rlen) == '/' { rlen + 1 } else { rlen }
+    let out = ""
+    out.push(path[start..path.len()])
+    out
+}
+
+priv fn path_basename(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            let out = ""
+            out.push(path[i + 1..path.len()])
+            return out
+        }
+    }
+    path.clone()
+}
+
+/// Returns true if `path` traverses an ignored or hidden directory relative to `root`.
+pub fn is_ignored_watch_path(root: str, path: str) -> bool {
+    let rel = relative_subpath(root, path)
+    if rel.is_empty() {
+        return false
+    }
+    let parts = rel.split("/")
+    for i in 0..parts.len() {
+        if is_ignored_watch_name(parts[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true if `path` is a watched Rust source or Cargo manifest file.
+pub fn is_watched_source_path(path: str) -> bool {
+    let base = path_basename(path)
+    base.ends_with(".rs") || base == "Cargo.toml"
+}
+
+/// Recursively collects watchable directories under `root`, skipping hidden/VCS/build dirs.
+pub fn collect_watch_dirs(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let norm_root = normalize_dir_path(root)
+    if norm_root.is_empty() {
+        return []
+    }
+    let out: Vec<str> = [norm_root.clone()]
+    let stack: Vec<str> = [norm_root]
+    while !stack.is_empty() {
+        let cur = stack.pop() catch { NotFound => break }
+        let listed = try {
+            std.sys.Fs.list(cur)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        for i in 0..listed.len() {
+            let item = listed[i]
+            if item.kind != .Dir {
+                continue
+            }
+            if is_ignored_watch_name(item.name) {
+                continue
+            }
+            let child = join_path(cur, item.name)
+            out.push(child.clone())
+            stack.push(child)
+        }
+    }
+    out
+}
+
+/// Filters a drained `InotifyBatch` down to non-ignored `.rs` and `Cargo.toml` paths.
+pub fn filter_watch_batch(root: str, batch: InotifyBatch) -> InotifyBatch {
+    let filtered = empty_batch()
+    filtered.overflow = batch.overflow
+    let files = batch.dirty_files.items_view()
+    for i in 0..files.len() {
+        let p = files[i]
+        if is_ignored_watch_path(root, p) {
+            continue
+        }
+        if is_watched_source_path(p) {
+            let _ = filtered.dirty_files.insert(p.clone())
+        }
+    }
+    filtered
+}
+
+/// Returns sorted unique dirty file paths from an `InotifyBatch`.
+pub fn sorted_dirty_paths(batch: InotifyBatch) -> Vec<str> {
+    let files: Vec<str> = []
+    let fv = batch.dirty_files.items_view()
+    for i in 0..fv.len() {
+        files.push(fv[i].clone())
+    }
+    files.sort_by({ a, b => cmp_str(a, b) })
+    files
+}
+
+priv fn watch_new_subdirs(mut w: InotifyWatcher, root: str, batch: InotifyBatch) needs { InotifyLibc, std.sys.Fs } {
+    for i in 0..batch.events.len() {
+        let ev = batch.events[i]
+        if (ev.mask & IN_ISDIR) == 0 {
+            continue
+        }
+        if (ev.mask & (IN_CREATE | IN_MOVED_TO)) == 0 {
+            continue
+        }
+        if ev.name.is_empty() || is_ignored_watch_name(ev.name) {
+            continue
+        }
+        if w.wd_to_dir.lookup(ev.wd) is .Some(parent) {
+            let child = join_path(parent, ev.name)
+            if !is_ignored_watch_path(root, child) {
+                let subdirs = collect_watch_dirs(child)
+                let _ = watch_probe_dirs(mut w, subdirs) catch {
+                    InotifyError.InitFailed => 0
+                    InotifyError.WatchFailed => 0
+                    InotifyError.ReadFailed => 0
+                    InotifyError.Closed => 0
+                    InotifyError.InvalidPath => 0
+                }
+            }
+        }
+    }
+}
+
+priv fn clamp_poll_timeout(base_ms: u64, remaining_debounce_ms: Option<u64>, remaining_total_ms: Option<u64>) -> i32 {
+    let t = if base_ms == 0 { 1 } else { base_ms }
+    if remaining_debounce_ms is .Some(rd) {
+        if rd < t {
+            t = rd
+        }
+    }
+    if remaining_total_ms is .Some(rt) {
+        if rt < t {
+            t = rt
+        }
+    }
+    if t > 2147483647 {
+        2147483647
+    } else {
+        t.to_i32()
+    }
+}
+
+/// Runs the debounced `inotify` watch loop on an already-armed `InotifyWatcher`.
+pub fn run_watch_loop_with_watcher(
+    mut w: InotifyWatcher,
+    config: WatchLoopConfig,
+    on_trigger: (Vec<str>, u64) -> u8,
+) -> WatchLoopSummary needs { InotifyLibc, std.sys.Fs, std.sys.Clock } fails { InotifyError } {
+    let deb = debouncer_new(config.debounce_ms)
+    let start_ns = std.sys.Clock.now()
+    let timeout_ns = config.timeout_ms * 1000000
+    let debounce_ns = config.debounce_ms * 1000000
+    let runs: u64 = 0
+    let last_exit: u8 = 0
+    let last_paths: Vec<str> = []
+
+    loop {
+        let now_ns = std.sys.Clock.now()
+        let rem_total: Option<u64> = if config.timeout_ms > 0 {
+            let elapsed = if now_ns >= start_ns { now_ns - start_ns } else { 0 }
+            if elapsed >= timeout_ns {
+                return WatchLoopSummary {
+                    runs: runs,
+                    last_exit: last_exit,
+                    timed_out: true,
+                    last_paths: last_paths,
+                }
+            }
+            .Some((timeout_ns - elapsed) / 1000000)
+        } else {
+            .None
+        }
+
+        let rem_deb: Option<u64> = if deb.first_event_ns.is_some() {
+            let elapsed_d = if now_ns >= deb.last_event_ns { now_ns - deb.last_event_ns } else { 0 }
+            if elapsed_d >= debounce_ns {
+                .Some(0)
+            } else {
+                .Some((debounce_ns - elapsed_d) / 1000000)
+            }
+        } else {
+            .None
+        }
+
+        let poll_ms = clamp_poll_timeout(config.poll_ms, rem_deb, rem_total)
+        let _ = wait_events(w, poll_ms)?
+        let raw_batch = drain_events(mut w)?
+        watch_new_subdirs(mut w, config.dir, raw_batch)
+        let filtered = filter_watch_batch(config.dir, raw_batch)
+        let push_ns = std.sys.Clock.now()
+        debouncer_push(mut deb, filtered, push_ns)
+
+        if debouncer_is_ready(deb, push_ns) {
+            let flushed = debouncer_flush(mut deb)
+            let paths = sorted_dirty_paths(flushed)
+            runs += 1
+            last_exit = on_trigger(paths.clone(), runs)
+            last_paths = paths
+            if config.once || (config.max_runs > 0 && runs >= config.max_runs) {
+                return WatchLoopSummary {
+                    runs: runs,
+                    last_exit: last_exit,
+                    timed_out: false,
+                    last_paths: last_paths,
+                }
+            }
+        }
+    }
+}
+
+/// Starts a recursive `inotify` watcher for `config.dir` and executes `on_trigger`
+/// once per debounced burst of `.rs` or `Cargo.toml` changes.
+pub fn run_watch_loop(
+    config: WatchLoopConfig,
+    on_trigger: (Vec<str>, u64) -> u8,
+) -> WatchLoopSummary needs { InotifyLibc, std.sys.Fs, std.sys.Clock } fails { InotifyError } {
+    let w = inotify_new()?
+    defer watcher_close(mut w)
+    let dirs = collect_watch_dirs(config.dir)
+    let _ = watch_probe_dirs(mut w, dirs)?
+    run_watch_loop_with_watcher(mut w, config, on_trigger)?
+}
+
+/// Parses arguments passed after the `watch` subcommand.
+/// Accepts flags before or after `<DIR>`.
+pub fn parse_watch_cli_args(args: [str]) -> WatchLoopConfig fails { WatchCliError } {
+    let dir: Option<str> = .None
+    let cmd: WatchCommand = .Check
+    let debounce_ms: u64 = 50
+    let once = false
+    let max_runs: u64 = 0
+    let json = false
+    let timeout_ms: u64 = 0
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--cmd" {
+            if i + 1 >= args.len() { fail .MissingFlagValue }
+            let .Some(parsed) = parse_watch_command(args[i + 1]) else {
+                fail .InvalidCommand
+            }
+            cmd = parsed
+            i += 2
+            continue
+        }
+        if a == "--debounce-ms" {
+            if i + 1 >= args.len() { fail .MissingFlagValue }
+            debounce_ms = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } => fail .InvalidNumber
+                std.Overflow { .. } => fail .InvalidNumber
+            }
+            i += 2
+            continue
+        }
+        if a == "--max-runs" {
+            if i + 1 >= args.len() { fail .MissingFlagValue }
+            max_runs = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } => fail .InvalidNumber
+                std.Overflow { .. } => fail .InvalidNumber
+            }
+            i += 2
+            continue
+        }
+        if a == "--timeout-ms" {
+            if i + 1 >= args.len() { fail .MissingFlagValue }
+            timeout_ms = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } => fail .InvalidNumber
+                std.Overflow { .. } => fail .InvalidNumber
+            }
+            i += 2
+            continue
+        }
+        if a == "--once" {
+            once = true
+            i += 1
+            continue
+        }
+        if a == "--json" {
+            json = true
+            i += 1
+            continue
+        }
+        if a.starts_with("-") {
+            fail .UnknownFlag
+        }
+        if dir.is_none() {
+            dir = .Some(a.clone())
+            i += 1
+            continue
+        }
+        fail .UnknownFlag
+    }
+    let .Some(watch_root) = dir else {
+        fail .MissingDir
+    }
+    WatchLoopConfig {
+        dir: watch_root,
+        cmd: cmd,
+        debounce_ms: debounce_ms,
+        poll_ms: 10,
+        once: once,
+        max_runs: max_runs,
+        json: json,
+        timeout_ms: timeout_ms,
+    }
+}
+
+priv fn exit_code_of(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code
+        .Signal { number } => {
+            let v: u64 = 128 + number.to_u64()
+            if v > 255 { 255 } else { v.to_u8() }
+        }
+        .Unknown => 1
+    }
+}
+
+priv fn run_watch_child(bin: str, cmd_name: str, dir: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let command = std.sys.command(bin)
+    command.args = [cmd_name.clone(), dir.clone()]
+    let output = std.sys.Process.run(command) catch {
+        std.sys.Nonzero { output } => output
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed to execute '$bin $cmd_name $dir'")
+            return 127
+        }
+    }
+    exit_code_of(output.status)
+}
+
+/// Runs the upgraded `watch --cmd check|lint|fmt|test` CLI loop using `std.sys.Process.run`.
+pub fn run_watch_cmd_cli(
+    config: WatchLoopConfig,
+) -> u8 needs { InotifyLibc, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let bin = std.sys.Env.var("QUARZ_BIN") ?? "quarz"
+    let cmd_name = watch_command_name(config.cmd)
+    let summary = run_watch_loop(config, { files, run_idx =>
+        let exit_code = run_watch_child(bin, cmd_name, config.dir)
+        let line = if config.json {
+            let ev = WatchTriggerEvent {
+                run: run_idx,
+                cmd: cmd_name.clone(),
+                dir: config.dir.clone(),
+                exit_code: exit_code,
+                files: files.clone(),
+            }
+            let out = std.json.encode(ev)
+            out.push("\n")
+            out
+        } else {
+            "[watch #$run_idx] quarz $cmd_name ${config.dir} -> exit $exit_code (${files.len()} files)\n"
+        }
+        let wrote = try {
+            std.sys.Stdio.write_out(line)?
+            true
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to write watch output")
+                false
+            }
+        }
+        if !wrote { 2 } else { exit_code }
+    }) catch {
+        err => {
+            let msg = format_inotify_error(err)
+            std.sys.Stdio.eprintln("error: $msg for '${config.dir}'")
+            return 2
+        }
+    }
+    summary.last_exit
+}
+
+/// Runs the legacy `watch <DIR> [--debounce-ms N] [--once]` CLI loop using Linux `inotify`.
 pub fn run_watch_cli(dir: str, debounce_ms: u64, once: bool) -> u8 needs { InotifyLibc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let w = inotify_new() catch {
         err => {

@@ -455,9 +455,9 @@ test "FrameConn live Unix socketpair coalesces StdoutChunk+Done in one TX" {
         let done = DoneReply { exit_code: 2, cached_hit: true, elapsed_us: 123 }
         frame_conn_send_run_reply(mut sconn, tx, 11, "alpha\n", "", done)?
 
-        let (h1, s1, e1) = frame_conn_recv_header_and_range(mut cconn, rx)?
-        assert h1.kind == .StdoutChunk && h1.seq == 11
-        assert ((try std.text.from_utf8_slice(cconn.rx_buf.view_range(s1, e1))).ok() ?? "") == "alpha\n"
+        let span1 = frame_conn_recv_span(mut cconn, rx)?
+        assert span1.header.kind == .StdoutChunk && span1.header.seq == 11
+        assert ((try std.text.from_utf8_slice(cconn.rx_buf.view_range(span1.start, span1.end))).ok() ?? "") == "alpha\n"
         // Done frame already arrived in the same rx_buf read!
         let d_opt = match frame_conn_try_decode_next(mut cconn) {
             .Ok(.Some(v)) => v,
@@ -608,5 +608,155 @@ test "enforce_rss_budget demotes inactive warm workspaces then evicts LRU" {
         assert r_ws2.exit_code == 0 && r_ws2.cached_hit
         assert mgr.last_path_kind == .WarmHit
         assert !workspace_manager_is_cold(mgr, ws2)
+    }
+}
+
+test "virtual Cargo workspace discovery, warm hit, body splice, and cross-crate SigInvalidate" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, quarz_watch.InotifyLibc } {
+        let tmp = std.r#test.TempDir.with_prefix("qrzd-virt-ws")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let ws = std.path.join(tmp.path(), "ws")
+        let cas = std.path.join(tmp.path(), "cas")
+        let math_src = std.path.join(ws, "crates/math_lib/src")
+        let app_src = std.path.join(ws, "crates/app_bin/src")
+        let ign_src = std.path.join(ws, "crates/ignored_pkg/src")
+        std.sys.Fs.make_dir_all(math_src)?
+        std.sys.Fs.make_dir_all(app_src)?
+        std.sys.Fs.make_dir_all(ign_src)?
+
+        std.sys.write_text(
+            std.path.join(ws, "Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\nexclude = [\"crates/ignored_pkg\"]\n",
+        )?
+        std.sys.write_text(
+            std.path.join(ws, "crates/math_lib/Cargo.toml"),
+            "[package]\nname = \"math_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )?
+        let math_lib_rs = std.path.join(math_src, "lib.rs")
+        std.sys.write_text(
+            math_lib_rs,
+            "pub fn add(a: i64, b: i64) -> i64 {\n    return a + b;\n}\n",
+        )?
+
+        std.sys.write_text(
+            std.path.join(ws, "crates/app_bin/Cargo.toml"),
+            "[package]\nname = \"app_bin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nmath_lib = { path = \"../math_lib\" }\n",
+        )?
+        let app_main_rs = std.path.join(app_src, "main.rs")
+        std.sys.write_text(
+            app_main_rs,
+            "use math_lib::add;\npub fn main() -> i64 {\n    return add(2, 3);\n}\n",
+        )?
+
+        std.sys.write_text(
+            std.path.join(ws, "crates/ignored_pkg/Cargo.toml"),
+            "[package]\nname = \"ignored_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )?
+        std.sys.write_text(
+            std.path.join(ign_src, "lib.rs"),
+            "pub fn nope( {\n",
+        )?
+
+        // 1. Discover verifies virtual workspace globs, exclude, internal deps, and watch dirs.
+        let (crates, watch_dirs) = discover_crates_and_dirs(ws)
+        assert crates.len() == 2
+        let found_math = false
+        let found_app = false
+        let app_depends_on_math = false
+        for c in crates {
+            if c.name == "math_lib" {
+                found_math = true
+            } else if c.name == "app_bin" {
+                found_app = true
+                for d in c.deps {
+                    if d == "math_lib" {
+                        app_depends_on_math = true
+                    }
+                }
+            } else {
+                assert false
+            }
+        }
+        assert found_math && found_app && app_depends_on_math
+        assert watch_dirs.contains(ws)
+        assert watch_dirs.contains(std.path.join(ws, "crates/math_lib"))
+        assert watch_dirs.contains(math_src)
+        assert watch_dirs.contains(std.path.join(ws, "crates/app_bin"))
+        assert watch_dirs.contains(app_src)
+
+        let mgr = workspace_manager_default(cas)
+        defer { workspace_manager_close(mut mgr) }
+
+        // 2. Cold check succeeds (ignored_pkg excluded).
+        let r1 = check_workspace_dir(mut mgr, ws)
+        assert r1.exit_code == 0 && !r1.cached_hit
+        assert mgr.last_path_kind == .Cold
+        assert mgr.last_files_parsed == 2
+        assert mgr.last_files_checked == 2
+
+        // 3. Unchanged check -> WarmHit.
+        let r2 = check_workspace_dir(mut mgr, ws)
+        assert r2.exit_code == 0 && r2.cached_hit
+        assert mgr.last_path_kind == .WarmHit
+        assert mgr.last_files_parsed == 0
+        assert mgr.last_files_checked == 0
+
+        // 4. Body-only edit in math_lib -> BodySplice, 1 parsed, 1 checked (no downstream re-check).
+        std.sys.write_text(
+            math_lib_rs,
+            "pub fn add(a: i64, b: i64) -> i64 {\n    return a + b + 1;\n}\n",
+        )?
+        let r3 = check_workspace_dir(mut mgr, ws)
+        assert r3.exit_code == 0 && !r3.cached_hit
+        assert mgr.last_path_kind == .BodySplice
+        assert mgr.last_files_parsed == 1
+        assert mgr.last_files_checked == 1
+
+        // 5. Signature edit in math_lib -> SigInvalidate propagates to app_bin & catches E0061.
+        std.sys.write_text(
+            math_lib_rs,
+            "pub fn add(a: i64, b: i64, c: i64) -> i64 {\n    return a + b + c;\n}\n",
+        )?
+        let r4 = check_workspace_dir(mut mgr, ws)
+        assert r4.exit_code == 1 && !r4.cached_hit
+        assert mgr.last_path_kind == .SigInvalidate
+        assert mgr.last_files_parsed == 1
+        assert mgr.last_files_checked == 2
+        assert r4.stderr.contains("E0061")
+
+        // Verify parity against a fresh cold UpperSession check.
+        let cold_files = read_all_crate_files(crates)
+        let ref_sess = quarz_daemon_session.UpperSession.new()
+        let ref_out = ref_sess.check_cold(crates) { p => cold_files.lookup(p) }
+        assert r4.exit_code == ref_out.exit_code
+        assert r4.stdout == ref_out.stdout
+        assert r4.stderr == ref_out.stderr
+    }
+}
+
+test "single-package Cargo.toml discovery uses package name and watches src" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("qrzd-single-pkg")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let ws = std.path.join(tmp.path(), "solo")
+        let src = std.path.join(ws, "src")
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.write_text(
+            std.path.join(ws, "Cargo.toml"),
+            "[package]\nname = \"solo_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )?
+        std.sys.write_text(
+            std.path.join(src, "lib.rs"),
+            "pub fn id(x: i64) -> i64 {\n    return x;\n}\n",
+        )?
+        let (crates, watch_dirs) = discover_crates_and_dirs(ws)
+        assert crates.len() == 1
+        assert crates[0].name == "solo_crate"
+        assert crates[0].files.len() == 1
+        assert crates[0].deps.is_empty()
+        assert watch_dirs.contains(ws)
+        assert watch_dirs.contains(src)
     }
 }

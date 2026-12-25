@@ -295,6 +295,23 @@ priv fn push_str_lp(mut out: std.bytes.Bytes, s: str, max_len: u64) -> Result<()
     .Ok(())
 }
 
+priv fn skip_str_lp(data: [u8], mut c: Cursor, max_len: u64) -> Result<(), str> {
+    let n = match read_u32_le(data, mut c) {
+        .Ok(v) => v.to_u64(),
+        .Err(e) => return .Err(e),
+    }
+    if n > max_len { return .Err("string length $n exceeds limit $max_len") }
+    if data.len() - c.pos < n { return .Err("truncated string payload") }
+    let start = c.pos
+    c.pos += n
+    try {
+        std.bytes.validate_utf8(data[start..start + n])?
+        .Ok(())
+    } catch {
+        std.Malformed { .. } => .Err("invalid UTF-8 in wire string"),
+    }
+}
+
 priv fn read_str_lp(data: [u8], mut c: Cursor, max_len: u64) -> Result<str, str> {
     let n = match read_u32_le(data, mut c) {
         .Ok(v) => v.to_u64(),
@@ -351,7 +368,7 @@ pub fn encode_hello_into(mut out: std.bytes.Bytes, h: Hello) {
     out.push_u32_le(h.abi_tag)
 }
 
-pub fn encode_hello(h: Hello) -> std.bytes.Bytes {
+priv fn encode_hello(h: Hello) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(HELLO_SIZE)
     encode_hello_into(mut out, h)
     out
@@ -425,6 +442,32 @@ pub fn decode_run_request(data: [u8]) -> Result<RunRequest, str> {
     }
     if c.pos != data.len() { return .Err("trailing bytes in run request") }
     .Ok(RunRequest { cmd, ci, json, timeout_ms, cwd, dir, args, env_delta })
+}
+
+/// Fast-path decoder for `.Run` requests that extracts `(cmd, dir)` without
+/// allocating `cwd`, `Vec<str>` args, or `Vec<EnvDelta>`.
+pub fn decode_run_request_dir_fast(data: [u8]) -> Result<(RunCmd, str), str> {
+    let c = Cursor {}
+    let cmd_raw = match read_u8(data, mut c) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let cmd = match run_cmd_from_u8(cmd_raw) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let _ = match read_bool(data, mut c) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let _ = match read_bool(data, mut c) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let _ = match read_u32_le(data, mut c) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    match skip_str_lp(data, mut c, MAX_PATH_BYTES) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+    let dir = match read_str_lp(data, mut c, MAX_PATH_BYTES) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let nargs = match read_u32_le(data, mut c) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+    if nargs > MAX_ARGS_COUNT { return .Err("too many args in request") }
+    for _ in 0..nargs {
+        match skip_str_lp(data, mut c, MAX_ARG_BYTES) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+    }
+    let nenv = match read_u32_le(data, mut c) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+    if nenv > MAX_ENV_COUNT { return .Err("too many env entries in request") }
+    for _ in 0..nenv {
+        match skip_str_lp(data, mut c, MAX_ENV_BYTES) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+        match skip_str_lp(data, mut c, MAX_ENV_BYTES) { .Ok(()) => {}, .Err(e) => return .Err(e) }
+    }
+    if c.pos != data.len() { return .Err("trailing bytes in run request") }
+    .Ok((cmd, dir))
 }
 
 pub fn encode_done_into(mut out: std.bytes.Bytes, d: DoneReply) {
@@ -758,9 +801,17 @@ pub fn frame_conn_ensure(mut conn: FrameConn, fd: std.os.Fd, need: u64) needs { 
     }
 }
 
-/// Decodes the next complete frame strictly from bytes already buffered in `conn.rx_buf`.
+/// Zero-allocation slice handle pointing into `conn.rx_buf[start..end]`.
+@derive(Copy, Eq)
+pub struct FrameSpan {
+    pub header: FrameHeader
+    pub start: u64
+    pub end: u64
+}
+
+/// Decodes the next complete frame span strictly from bytes already buffered in `conn.rx_buf`.
 /// Returns `.Ok(.None)` when more bytes are needed.
-pub fn frame_conn_try_decode_next(mut conn: FrameConn) -> Result<Option<(FrameHeader, u64, u64)>, str> {
+pub fn frame_conn_try_decode_span(mut conn: FrameConn) -> Result<Option<FrameSpan>, str> {
     let avail = conn.rx_buf.len() - conn.rx_pos
     if avail < HEADER_SIZE { return .Ok(.None) }
     let hdr = match decode_header(conn.rx_buf.view_range(conn.rx_pos, conn.rx_pos + HEADER_SIZE)) {
@@ -772,14 +823,24 @@ pub fn frame_conn_try_decode_next(mut conn: FrameConn) -> Result<Option<(FrameHe
     let start = conn.rx_pos + HEADER_SIZE
     let end = start + hdr.len.to_u64()
     conn.rx_pos = end
-    .Ok(.Some((hdr, start, end)))
+    .Ok(.Some(FrameSpan { header: hdr, start, end }))
 }
 
-/// Receives one frame into `conn.rx_buf` and returns `(header, payload_start, payload_end)`.
-/// Payload bytes remain readable via `conn.rx_buf.view_range(start, end)` until the next recv.
-pub fn frame_conn_recv_header_and_range(mut conn: FrameConn, fd: std.os.Fd) -> (FrameHeader, u64, u64) needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
-    match frame_conn_try_decode_next(mut conn) {
-        .Ok(.Some(v)) => return v,
+/// Decodes the next complete frame strictly from bytes already buffered in `conn.rx_buf`.
+/// Returns `.Ok(.None)` when more bytes are needed.
+priv fn frame_conn_try_decode_next(mut conn: FrameConn) -> Result<Option<(FrameHeader, u64, u64)>, str> {
+    match frame_conn_try_decode_span(mut conn) {
+        .Ok(.Some(s)) => .Ok(.Some((s.header, s.start, s.end))),
+        .Ok(.None) => .Ok(.None),
+        .Err(msg) => .Err(msg.clone()),
+    }
+}
+
+/// Receives one frame into `conn.rx_buf` and returns its zero-copy `FrameSpan`.
+/// Payload bytes remain readable via `conn.rx_buf.view_range(span.start, span.end)` until the next recv.
+pub fn frame_conn_recv_span(mut conn: FrameConn, fd: std.os.Fd) -> FrameSpan needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    match frame_conn_try_decode_span(mut conn) {
+        .Ok(.Some(s)) => return s,
         .Ok(.None) => {},
         .Err(msg) => fail std.sys.io(std.sys.IoKind.Invalid, msg),
     }
@@ -791,26 +852,26 @@ pub fn frame_conn_recv_header_and_range(mut conn: FrameConn, fd: std.os.Fd) -> (
     conn.rx_pos += HEADER_SIZE
     let plen = hdr.len.to_u64()
     if plen == 0 {
-        return (hdr, 0, 0)
+        return FrameSpan { header: hdr, start: 0, end: 0 }
     }
     frame_conn_ensure(mut conn, fd, plen)?
     let start = conn.rx_pos
     let end = start + plen
     conn.rx_pos = end
-    (hdr, start, end)
+    FrameSpan { header: hdr, start, end }
 }
 
 pub fn frame_conn_recv_frame(mut conn: FrameConn, fd: std.os.Fd) -> Frame needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
-    let (hdr, start, end) = frame_conn_recv_header_and_range(mut conn, fd)?
-    let payload = if hdr.len == 0 {
+    let s = frame_conn_recv_span(mut conn, fd)?
+    let payload = if s.header.len == 0 {
         std.bytes.Bytes.new()
     } else {
-        let p = std.bytes.Bytes.with_capacity(end - start)
-        p.push_bytes(conn.rx_buf.view_range(start, end))
+        let p = std.bytes.Bytes.with_capacity(s.end - s.start)
+        p.push_bytes(conn.rx_buf.view_range(s.start, s.end))
         p
     }
     frame_conn_reset_if_consumed(mut conn)
-    Frame { header: hdr, payload }
+    Frame { header: s.header, payload }
 }
 
 pub fn write_all_framed(fd: std.os.Fd, hdr: FrameHeader, payload: [u8]) needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
@@ -864,7 +925,7 @@ pub fn send_chunks(fd: std.os.Fd, seq: u32, kind: FrameKind, text: str) needs { 
     }
 }
 
-pub fn read_exact_bytes(fd: std.os.Fd, need: u64) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+priv fn read_exact_bytes(fd: std.os.Fd, need: u64) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
     let buf = std.bytes.Bytes.with_capacity(need)
     let deadline: u64 = 0
     loop (iters: u64 = 0) {
@@ -885,7 +946,7 @@ pub fn read_exact_bytes(fd: std.os.Fd, need: u64) -> std.bytes.Bytes needs { std
     }
 }
 
-pub fn recv_frame(fd: std.os.Fd) -> Frame needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+priv fn recv_frame(fd: std.os.Fd) -> Frame needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
     let raw_hdr = read_exact_bytes(fd, HEADER_SIZE)?
     let hdr = match decode_header(raw_hdr.view_of()) {
         .Ok(h) => h,

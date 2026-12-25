@@ -241,16 +241,15 @@ priv fn handle_client_frame(
                     let (pid, cd, ed) = std.sync.Shared.with_mutex(state) { mut s =>
                         (s.pid, s.compiler_digest, s.env_digest)
                     }
-                    let welcome = encode_hello(Hello {
+                    conn.tx_buf.clear()
+                    append_header_unchecked(mut conn.tx_buf, .Welcome, HELLO_SIZE.to_u32(), seq)
+                    encode_hello_into(mut conn.tx_buf, Hello {
                         compiler_digest: cd,
                         env_digest: ed,
                         protocol_version: PROTOCOL_VERSION,
                         pid,
                         abi_tag: abi_tag(),
                     })
-                    conn.tx_buf.clear()
-                    append_header_unchecked(mut conn.tx_buf, .Welcome, welcome.len().to_u32(), seq)
-                    conn.tx_buf.push_bytes(welcome.view_of())
                     frame_conn_flush(mut conn, fd)?
                 },
                 .Err(msg) => {
@@ -311,6 +310,126 @@ priv fn handle_client_frame(
     }
 }
 
+priv fn handle_local_frame(
+    mut conn: FrameConn,
+    fd: std.os.Fd,
+    span: FrameSpan,
+    mut state: ServerState,
+    idle_ns: u64,
+    dispatch: fn(RunRequest) -> RunResult,
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    let hdr = span.header
+    let seq = hdr.seq
+    match hdr.kind {
+        .Ping => {
+            if idle_ns > 0 { state.last_activity_ns = std.sys.Clock.now() }
+            frame_conn_send_empty(mut conn, fd, .Pong, seq)?
+            true
+        },
+        .Hello => {
+            if idle_ns > 0 { state.last_activity_ns = std.sys.Clock.now() }
+            let dec = if hdr.len == 0 {
+                let empty: [u8; 0] = []
+                decode_hello(empty)
+            } else {
+                decode_hello(conn.rx_buf.view_range(span.start, span.end))
+            }
+            match dec {
+                .Ok(h) => {
+                    if h.protocol_version != PROTOCOL_VERSION {
+                        frame_conn_send_err(mut conn, fd, seq, .VersionMismatch, "unsupported protocol version: ${h.protocol_version}")?
+                        return true
+                    }
+                    conn.tx_buf.clear()
+                    append_header_unchecked(mut conn.tx_buf, .Welcome, HELLO_SIZE.to_u32(), seq)
+                    encode_hello_into(mut conn.tx_buf, Hello {
+                        compiler_digest: state.compiler_digest,
+                        env_digest: state.env_digest,
+                        protocol_version: PROTOCOL_VERSION,
+                        pid: state.pid,
+                        abi_tag: abi_tag(),
+                    })
+                    frame_conn_flush(mut conn, fd)?
+                },
+                .Err(msg) => {
+                    frame_conn_send_err(mut conn, fd, seq, .BadRequest, msg)?
+                },
+            }
+            true
+        },
+        .Status => {
+            let now_ns = std.sys.Clock.now()
+            state.last_activity_ns = now_ns
+            let uptime_s = if now_ns >= state.started_at_ns {
+                (now_ns - state.started_at_ns) / 1_000_000_000
+            } else {
+                0
+            }
+            let st = StatusReply {
+                pid: state.pid,
+                uptime_s,
+                workspaces: state.workspaces,
+                requests: state.requests,
+                cache_hits: state.cache_hits,
+                rss_bytes: read_self_rss_bytes(),
+                compiler_digest: state.compiler_digest,
+            }
+            conn.tx_buf.clear()
+            append_header_unchecked(mut conn.tx_buf, .StatusReply, STATUS_REPLY_SIZE.to_u32(), seq)
+            encode_status_reply_into(mut conn.tx_buf, st)
+            frame_conn_flush(mut conn, fd)?
+            true
+        },
+        .Stop => {
+            if idle_ns > 0 { state.last_activity_ns = std.sys.Clock.now() }
+            state.stop_flag = true
+            frame_conn_send_done(mut conn, fd, seq, DoneReply { exit_code: 0, cached_hit: false, elapsed_us: 0 })?
+            false
+        },
+        .Run => {
+            let dec = if hdr.len == 0 {
+                let empty: [u8; 0] = []
+                decode_run_request(empty)
+            } else {
+                decode_run_request(conn.rx_buf.view_range(span.start, span.end))
+            }
+            match dec {
+                .Ok(req) => {
+                    let t0 = std.sys.Clock.now()
+                    let res = dispatch(req)
+                    let t1 = std.sys.Clock.now()
+                    let elapsed_us = if t1 >= t0 { (t1 - t0) / 1_000 } else { 0 }
+                    state.last_activity_ns = t1
+                    state.requests += 1
+                    if res.cached_hit { state.cache_hits += 1 }
+                    if !req.dir.is_empty() && !state.seen_dirs.contains(req.dir) {
+                        let _ = state.seen_dirs.insert(req.dir.clone())
+                        state.workspaces = state.seen_dirs.len().to_u32()
+                    }
+                    frame_conn_send_run_reply(mut conn, fd, seq, res.stdout, res.stderr, DoneReply {
+                        exit_code: res.exit_code,
+                        cached_hit: res.cached_hit,
+                        elapsed_us,
+                    })?
+                },
+                .Err(msg) => {
+                    frame_conn_send_err(mut conn, fd, seq, .BadRequest, msg)?
+                },
+            }
+            true
+        },
+        .Cancel => {
+            if idle_ns > 0 { state.last_activity_ns = std.sys.Clock.now() }
+            frame_conn_send_done(mut conn, fd, seq, DoneReply { exit_code: 130, cached_hit: false, elapsed_us: 0 })?
+            true
+        },
+        _ => {
+            frame_conn_send_err(mut conn, fd, seq, .BadRequest, "unexpected frame kind: ${hdr.kind}")?
+            true
+        },
+    }
+}
+
 priv fn serve_client_fd(
     move fd: std.os.Fd,
     move state: std.sync.Shared<std.sync.Mutex<ServerState>>,
@@ -323,10 +442,10 @@ priv fn serve_client_fd(
     match try std.sys.Net.set_nonblocking(fd, false) { .Ok(()) => {}, .Err(_) => {} }
     let conn = frame_conn_new()
     loop {
-        let got = try frame_conn_recv_header_and_range(mut conn, fd)
+        let got = try frame_conn_recv_span(mut conn, fd)
         match got {
-            .Ok((hdr, p_start, p_end)) => {
-                let keep_going = (try handle_client_frame(mut conn, fd, hdr, p_start, p_end, state, dispatch)).ok() ?? false
+            .Ok(span) => {
+                let keep_going = (try handle_client_frame(mut conn, fd, span.header, span.start, span.end, state, dispatch)).ok() ?? false
                 frame_conn_reset_if_consumed(mut conn)
                 if !keep_going { break }
             },
@@ -494,14 +613,13 @@ pub fn run_workspace_server(
     match try std.sys.Net.set_nonblocking(listener, true) { .Ok(()) => {}, .Err(_) => {} }
 
     let now_ns = std.sys.Clock.now()
-    let init_state = ServerState {
+    let state = ServerState {
         pid: std.os.current_pid(),
         started_at_ns: now_ns,
         last_activity_ns: now_ns,
         compiler_digest: cfg.compiler_digest,
         env_digest: cfg.env_digest,
     }
-    let state = std.sync.Shared.new_mutex(move init_state)
     let idle_ns = if cfg.idle_timeout_ns > 0 {
         cfg.idle_timeout_ns
     } else {
@@ -509,8 +627,13 @@ pub fn run_workspace_server(
     }
 
     loop {
-        if is_stopped(state) { break }
-        if check_idle_expired(state, idle_ns, std.sys.Clock.now()) { break }
+        if state.stop_flag { break }
+        if idle_ns > 0 {
+            let check_ns = std.sys.Clock.now()
+            if check_ns >= state.last_activity_ns && (check_ns - state.last_activity_ns) >= idle_ns {
+                break
+            }
+        }
 
         let accepted = try std.sys.Net.accept_nonblocking(listener)
         match accepted {
@@ -520,26 +643,31 @@ pub fn run_workspace_server(
                 let keep_conn = true
                 loop {
                     if !keep_conn { break }
-                    let got = try frame_conn_recv_header_and_range(mut conn, client_fd)
+                    let got = try frame_conn_recv_span(mut conn, client_fd)
                     match got {
-                        .Ok((hdr, p_start, p_end)) => {
-                            if hdr.kind == .Run {
-                                let seq = hdr.seq
-                                let dec = if hdr.len == 0 {
+                        .Ok(span) => {
+                            if span.header.kind == .Run {
+                                let seq = span.header.seq
+                                let dec = if span.header.len == 0 {
                                     let empty: [u8; 0] = []
-                                    decode_run_request(empty)
+                                    decode_run_request_dir_fast(empty)
                                 } else {
-                                    decode_run_request(conn.rx_buf.view_range(p_start, p_end))
+                                    decode_run_request_dir_fast(conn.rx_buf.view_range(span.start, span.end))
                                 }
                                 frame_conn_reset_if_consumed(mut conn)
                                 match dec {
-                                    .Ok(req) => {
+                                    .Ok((_, dir)) => {
                                         let t0 = std.sys.Clock.now()
-                                        let res = check_workspace_dir(mut mgr, req.dir)
+                                        let res = check_workspace_dir(mut mgr, dir)
                                         let t1 = std.sys.Clock.now()
                                         let elapsed_us = if t1 >= t0 { (t1 - t0) / 1_000 } else { 0 }
-                                        let ws_count = workspace_manager_count(mgr)
-                                        record_run_with_workspaces(state, req.dir, res.cached_hit, ws_count, t1)
+                                        state.last_activity_ns = t1
+                                        state.requests += 1
+                                        if res.cached_hit { state.cache_hits += 1 }
+                                        state.workspaces = workspace_manager_count(mgr)
+                                        if !dir.is_empty() && !state.seen_dirs.contains(dir) {
+                                            let _ = state.seen_dirs.insert(dir.clone())
+                                        }
                                         match try frame_conn_send_run_reply(mut conn, client_fd, seq, res.stdout, res.stderr, DoneReply {
                                             exit_code: res.exit_code,
                                             cached_hit: res.cached_hit,
@@ -557,7 +685,7 @@ pub fn run_workspace_server(
                                     },
                                 }
                             } else {
-                                let k = (try handle_client_frame(mut conn, client_fd, hdr, p_start, p_end, state, default_dispatch_run)).ok() ?? false
+                                let k = (try handle_local_frame(mut conn, client_fd, span, mut state, idle_ns, default_dispatch_run)).ok() ?? false
                                 frame_conn_reset_if_consumed(mut conn)
                                 if !k { keep_conn = false }
                             }
@@ -577,13 +705,12 @@ pub fn run_workspace_server(
                     match try std.tasks.sleep(std.time.millis(2)) { .Ok(()) => {}, .Err(_) => break }
                     continue
                 }
-                if is_stopped(state) { break }
+                if state.stop_flag { break }
                 match try std.tasks.sleep(std.time.millis(2)) { .Ok(()) => {}, .Err(_) => break }
             },
         }
     }
 
-    std.sync.Shared.release_mutex(move state)
     .Ok(())
 }
 
@@ -607,10 +734,10 @@ pub fn resolve_socket_from_env(cfg_override: str) -> Result<str, str> needs { st
 priv fn run_control_rpc(sock_path: str, kind: FrameKind) -> Frame needs { std.sys.Clock, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
     let fd = std.sys.Unix.connect(sock_path)?
     defer { let _ = try std.sys.Net.close(move fd) }
-    let empty: [u8; 0] = []
-    let hdr = FrameHeader { version: PROTOCOL_VERSION, kind, flags: 0, len: 0, seq: 1 }
-    write_all_framed(fd, hdr, empty)?
-    recv_frame(fd)?
+    let conn = frame_conn_new()
+    append_header_unchecked(mut conn.tx_buf, kind, 0, 1)
+    frame_conn_flush(mut conn, fd)?
+    frame_conn_recv_frame(mut conn, fd)?
 }
 
 pub fn parse_cli_args(args: Vec<str>) -> Result<CliConfig, str> {
