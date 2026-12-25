@@ -467,3 +467,177 @@ test "cli end-to-end import query diff export" {
         assert(run_cli(["--help"]) == 0)
     }
 }
+
+priv fn git_exec(repo: str, args: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    let full_args: Vec<str> = ["-C", repo.clone()]
+    for i in 0..args.len() {
+        full_args.push(args[i].clone())
+    }
+    cmd.args = full_args
+    let out = std.sys.Process.run(cmd)?
+    out.stdout.trim()
+}
+
+/// Verifies `git-import` and `git-diff` against a real temporary git repo with 3 commits:
+/// c1: initial items, c2: whitespace/formatting/comment-only edits (0 semantic diffs),
+/// c3: add/modify/remove items (exact semantic diffs), plus invalid-rev and option-injection guards.
+test "git-import and git-diff on real temp repo with format-only commit and injection guards" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("qcdb_git_")?
+        defer { tmp.close_quiet() }
+
+        let repo = tmp.join("repo")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        let _ = git_exec(repo, ["init"])?
+        let _ = git_exec(repo, ["config", "user.email", "test@quarz.local"])?
+        let _ = git_exec(repo, ["config", "user.name", "Quarz Test"])?
+
+        // Commit 1: initial Rust items
+        let src_c1 = """
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+
+pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+pub fn obsolete() -> i32 {
+    7
+}
+"""
+        write_file_ensuring_dir(std.path.join(repo, "src/lib.rs"), src_c1)?
+        let _ = git_exec(repo, ["add", "."])?
+        let _ = git_exec(repo, ["commit", "-m", "initial items"])?
+        let c1 = git_exec(repo, ["rev-parse", "HEAD"])?
+
+        // Commit 2: formatting, whitespace, and comment-only changes -> 0 semantic diffs
+        let src_c2 = """
+// header comment added
+pub   struct   Point  {
+        pub   x :  i32 , // inline x
+        pub   y :  i32 ,
+}
+
+/* block comment */
+pub fn add( a:i32 , b:i32 ) -> i32 {
+    a+b
+}
+
+pub fn obsolete()->i32{7}
+"""
+        write_file_ensuring_dir(std.path.join(repo, "src/lib.rs"), src_c2)?
+        let _ = git_exec(repo, ["add", "."])?
+        let _ = git_exec(repo, ["commit", "-m", "format only"])?
+        let c2 = git_exec(repo, ["rev-parse", "HEAD"])?
+
+        // Commit 3: modify add, remove obsolete, add added_fn
+        let src_c3 = """
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+
+pub fn add(a: i32, b: i32) -> i32 {
+    a - b
+}
+
+pub fn added_fn() -> bool {
+    true
+}
+"""
+        write_file_ensuring_dir(std.path.join(repo, "src/lib.rs"), src_c3)?
+        let _ = git_exec(repo, ["add", "."])?
+        let _ = git_exec(repo, ["commit", "-m", "semantic update"])?
+        let c3 = git_exec(repo, ["rev-parse", "HEAD"])?
+
+        // Verify git-import metadata (ViewMode.Git, commit SHA, parent SHA, subject)
+        let db1 = import_git_rev(repo, c1)?
+        assert(db1.history.len() == 1)
+        assert(db1.history[0].view == .Git)
+        assert(db1.history[0].snapshot_id == c1)
+        assert(db1.history[0].parent_id.is_empty())
+        assert(db1.history[0].message == "initial items")
+
+        let db3 = import_git_rev(repo, "HEAD")?
+        assert(db3.history.len() == 1)
+        assert(db3.history[0].view == .Git)
+        assert(db3.history[0].snapshot_id == c3)
+        assert(db3.history[0].parent_id == c2)
+        assert(db3.history[0].message == "semantic update")
+
+        // Format-only commit MUST have 0 semantic diffs
+        let fmt_diffs = diff_git_revs(repo, c1, c2)?
+        assert(fmt_diffs.len() == 0)
+
+        // c1 -> c3 and c2 -> c3 MUST both report exact semantic diffs (Added, Removed, Modified)
+        let diffs_13 = diff_git_revs(repo, c1, c3)?
+        assert(diffs_13.len() == 3)
+        assert(count_diff_kind(diffs_13.view_of(), .Added) == 1)
+        assert(count_diff_kind(diffs_13.view_of(), .Removed) == 1)
+        assert(count_diff_kind(diffs_13.view_of(), .Modified) == 1)
+
+        let diffs_23 = diff_git_revs(repo, c2, c3)?
+        assert(diffs_23.len() == 3)
+        for i in 0..diffs_23.len() {
+            let d = diffs_23[i]
+            match d.kind {
+                .Added => { assert(d.name == "added_fn") }
+                .Removed => { assert(d.name == "obsolete") }
+                .Modified => { assert(d.name == "add") }
+            }
+        }
+
+        // CLI git-import & git-diff
+        let snap_git = tmp.join("head.qcdb")?
+        assert(run_cli_git(["db", "git-import", repo.clone(), c2.clone(), "--out", snap_git.clone()]) == 0)
+        assert(std.sys.Fs.exists(snap_git)?)
+        assert(run_cli_git(["db", "git-diff", repo.clone(), c1.clone(), c2.clone()]) == 0)
+        assert(run_cli_git(["db", "git-diff", repo.clone(), c1.clone(), c3.clone()]) == 0)
+
+        // Restricted run_cli rejects git-import/git-diff without Process cap
+        assert(run_cli(["db", "git-import", repo.clone()]) == 2)
+        assert(run_cli(["db", "git-diff", repo.clone(), c1.clone(), c2.clone()]) == 2)
+
+        // Invalid revision & option-injection rejection
+        let got_empty_rev = false
+        let _ = try { validate_git_rev("")? } catch {
+            e => {
+                got_empty_rev = check_err_eq(e, .InvalidPath)
+            }
+        }
+        assert(got_empty_rev)
+
+        let got_opt_inj = false
+        let _ = try { validate_git_rev("--exec=id")? } catch {
+            e => {
+                got_opt_inj = check_err_eq(e, .InvalidPath)
+            }
+        }
+        assert(got_opt_inj)
+
+        let got_dash_c = false
+        let _ = try { validate_git_rev("-c")? } catch {
+            e => {
+                got_dash_c = check_err_eq(e, .InvalidPath)
+            }
+        }
+        assert(got_dash_c)
+
+        let got_ws = false
+        let _ = try { validate_git_rev("HEAD bad")? } catch {
+            e => {
+                got_ws = check_err_eq(e, .InvalidPath)
+            }
+        }
+        assert(got_ws)
+
+        assert(run_cli_git(["db", "git-import", repo.clone(), "--exec=id"]) == 2)
+        assert(run_cli_git(["db", "git-diff", repo.clone(), "--exec=id", c2.clone()]) == 1)
+        assert(run_cli_git(["db", "git-diff", repo.clone(), c1.clone(), "nonexistent_rev_xyz"]) == 1)
+        assert(run_cli_git(["db", "git-diff", "--bad-repo", c1.clone(), c2.clone()]) == 1)
+    }
+}

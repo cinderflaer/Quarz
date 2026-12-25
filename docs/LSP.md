@@ -53,14 +53,29 @@ Verified directly against `route_message` in `/blood/tools/quarz_lsp_server/main
 Semantic token types: `namespace`, `type`, `class`, `enum`, `interface`, `struct`, `typeParameter`, `parameter`, `variable`, `property`, `enumMember`, `function`, `method`, `macro`, `keyword`, `comment`, `string`, `number`, `operator`.
 Semantic token modifiers: `declaration`, `definition`, `readonly`, `static`, `deprecated`, `public`.
 
-## Verified Latency (Wave 15, `--release --opt 3`)
+## Verified Latency & Memory (`--release --opt 3`)
 
 Measured on Linux 7.3.10 x86_64 (AMD Ryzen 5 7600, 12T) via `quarz lsp bench`:
+
+### Wave 16 RAM Reduction (vs. Wave 15 Baseline)
+
+| Corpus | Wave 15 VmRSS | Wave 16 VmRSS / VmHWM | Cold Index |
+|---|---:|---:|---:|
+| `Alagaësia: World` (175f RO, 4,335 sym) | `67,676 kB` (`64.3 MB` Δ) | **`19,504 kB`** (`16.0 MB` Δ, **-71.2%**) / `19,508 kB` | **`34 ms`** |
+| `ripgrep` (105f, 5,201 sym, Stream 1) | `55,380 kB` | **`25,668 kB`** (**-53.7%**) / `25,668 kB` | **`29 ms`** |
+
+### Wave 15 Query Latency
 
 | Corpus | Cold Index | Hover p50 | Definition p50 | Completion p50 | References p50 | InlayHint p50 / p99 | DocSymbol p50 |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `ripgrep` (105f, 5,201 sym) | **24 ms** (`54.2 MB` RSS Δ) | **1.62 µs** | **1.20 µs** | **10.18 µs** | **6.80 µs** | **48.57 / 403.85 µs** | **4.51 µs** |
 | `Alagaësia: World` (172f, 4,263 sym) | **36 ms** (`64.3 MB` RSS Δ) | **1.33 µs** | **0.59 µs** | **10.98 µs** | **1.94 µs** | **79.27 / 171.64 µs** | **2.88 µs** |
+
+### Wave 17 Roadmap (In Progress)
+
+Not yet merged on base commit `1ff7e752ba`:
+- Expand LSP method coverage from 24 implemented methods toward **25+** LSP 3.17 methods.
+- Further tighten workspace indexing memory footprint toward sub-12 MB RSS.
 
 ## Editor Configurations
 

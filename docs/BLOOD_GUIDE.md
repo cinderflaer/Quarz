@@ -47,6 +47,7 @@ Mandatory conventions:
 3. **Pure Blood only:** Zero `.zig`, `.py`, `.js`, `.c`, `.rs`, `.sh`, or `#!` files in the repository. CI enforces this gate in [`/.github/workflows/ci.yml`](/.github/workflows/ci.yml).
 4. **Markdown links:** Never use `..` segments in Markdown links. Always use repo-root paths starting with `/` (e.g., `/blood/workspace.blood`).
 5. **No wall-clock assertions in tests:** Assert exact functional equivalence in `*_tests.blood`; put timing in `bench` subcommands.
+6. **Current workspace baseline (`1ff7e752ba`):** **111** packages, **455** `.blood` files, **1,035** native tests passing, **0** lint findings.
 
 ## 3. Daily Commands
 
@@ -69,6 +70,8 @@ For isolated single-package checks while sibling packages are in flux, pass a fr
 ```sh
 blood --db /tmp/bs-my_pkg check
 ```
+
+Wave 17 Stream 6 adds `blood/tools/quarz_e2e_suite/` (in progress) to run end-to-end CLI checks against a compiled `quarz-blood` binary inside isolated `TempDir` directories without hardcoded binary paths or wall-clock assertions.
 
 ## 4. Adding a New Package
 

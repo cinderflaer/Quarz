@@ -42,7 +42,7 @@ quarz-blood <command> [args...]
 | `plan` | `quarz_build_host` | Virtual workspace topological build DAG (`--root DIR`, `-p PKG`, `--workspace`, `--features F`, `--release`, `--json`). |
 | `fetch`, `update`, `search` | `quarz_registry` | RFC 2789 Crates.io sparse registry client, SHA-256 + gzip/tar safe unpacker, and crates.io search. |
 | `db` | `quarz_codedb` | Content-addressed AST/call-graph code database (`db import\|query\|diff\|export`). |
-| `mem-profile` | `quarz_blood_driver` | Reports live Linux `VmRSS` / `VmHWM` from `/proc/self/status` (`--json`, optional LSP dir workload) and proc-macro derive count. |
+| `mem-profile` | `quarz_blood_driver` | Reports live Linux `VmRSS` / `VmHWM` from `/proc/self/status` (`--json`, optional LSP dir workload) and proc-macro derive count (`22` built-in derives). |
 
 ## Store, Scaffolding & Diagnostics
 
@@ -64,6 +64,16 @@ quarz-blood <command> [args...]
 | `diff` | `quarz-blood diff <old_file> <new_file>` — prints unified diff with 3 context lines (`quarz_diff`). |
 | `version`, `--version` | Prints `quarz 0.1.0 (pure blood v0.0.23)`. |
 | `help`, `-h`, `--help` | Prints concise usage text and exits `0`. |
+
+## Wave 17 Planned / In-Progress Extensions
+
+Not yet merged on base commit `1ff7e752ba`:
+
+- `quarz-blood db git-import <repo> [rev]` / `quarz-blood db git-diff <repo> <revA> <revB>` — read-only git revision import and semantic item-level diff (Stream 6).
+- `quarz_e2e_suite run <quarz-bin> [--json] [--filter <subcmd>]` — standalone pure-Blood E2E harness exercising every subcommand and error path (Stream 6).
+- `quarz-blood vendor` — offline Cargo dependency vendoring.
+- `quarz-blood lint` / `clippy` — rule expansion from **82** rules toward **105+** rules.
+- Virtual workspace builds (`quarz-blood build --workspace` / `-p PKG`).
 
 ## Environment Variables
 

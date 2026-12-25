@@ -2,12 +2,12 @@ namespace quarz_codedb
 
 priv const SNAPSHOT_VERSION: u8 = 1
 priv const HEADER_LEN: u64 = 52
+priv const QRZC_HEADER_LEN: u64 = 20
 priv const MAX_UNCOMPRESSED_BYTES: u64 = 268435456
 
 priv fn push_str_lp(mut buf: std.bytes.Bytes, s: str) {
-    let raw = std.bytes.of_str(s)
-    buf.push_u32_le(raw.len().to_u32())
-    buf.push_bytes(raw.view_of())
+    buf.push_u32_le(s.len().to_u32())
+    buf.push_str(s)
 }
 
 @derive(Copy)
@@ -200,38 +200,184 @@ priv fn decode_payload(data: [u8]) -> CodeDb fails { DbError } {
     }
 }
 
+priv const LZ4_HASH_LOG: u64 = 12
+priv const LZ4_HASH_SIZE: u64 = 4096
+priv const LZ4_MIN_MATCH: u64 = 4
+priv const LZ4_LAST_LITERALS: u64 = 5
+priv const LZ4_MF_LIMIT: u64 = 12
+priv const LZ4_MAX_DIST: u64 = 65535
+
+@overflow(wrap)
+priv fn lz4_hash4(v: u32) -> u64 {
+    let prod = v * 2654435761
+    (prod >> (32 - LZ4_HASH_LOG.to_u32())).to_u64()
+}
+
+priv fn lz4_push_len_ext(mut out: std.bytes.Bytes, rem_in: u64) {
+    let rem = rem_in
+    while rem >= 255 {
+        out.push_byte(255)
+        rem -= 255
+    }
+    out.push_byte(rem.to_u8())
+}
+
+/// Low-RAM LZ4 block encoder writing directly into `out` without allocating the
+/// worst-case `n + n/255 + 16` scratch buffer required by `quarz_lz4.compress_block_into`.
+/// Produces standard LZ4 blocks decoded directly by `quarz_lz4.decode_frame_into`.
+priv fn encode_lz4_block_into_bytes(src: [u8], mut out: std.bytes.Bytes) {
+    let n = src.len()
+    if n == 0 {
+        return
+    }
+    if n < LZ4_MF_LIMIT {
+        out.push_byte((n << 4).to_u8())
+        out.push_bytes(src[0..n])
+        return
+    }
+    let table: Vec<u32> = Vec.filled(LZ4_HASH_SIZE, 0)
+    let anchor: u64 = 0
+    let ip: u64 = 0
+    let limit = n - LZ4_MF_LIMIT
+    let match_limit = n - LZ4_LAST_LITERALS
+    while ip <= limit {
+        let v = std.bytes.load_u32_le(src, ip)
+        let h = lz4_hash4(v)
+        let ref_idx = table[h].to_u64()
+        table[h] = ip.to_u32()
+        let dist = if ip >= ref_idx { ip - ref_idx } else { LZ4_MAX_DIST + 1 }
+        if ref_idx < ip && dist > 0 && dist <= LZ4_MAX_DIST && std.bytes.load_u32_le(src, ref_idx) == v {
+            let mlen: u64 = LZ4_MIN_MATCH
+            while ip + mlen < match_limit && src[ref_idx + mlen] == src[ip + mlen] {
+                mlen += 1
+            }
+            let lit_len = ip - anchor
+            let lit_tok: u64 = if lit_len >= 15 { 15 } else { lit_len }
+            let m_adj = mlen - LZ4_MIN_MATCH
+            let m_tok: u64 = if m_adj >= 15 { 15 } else { m_adj }
+            out.push_byte(((lit_tok << 4) | m_tok).to_u8())
+            if lit_len >= 15 {
+                lz4_push_len_ext(mut out, lit_len - 15)
+            }
+            if lit_len > 0 {
+                out.push_bytes(src[anchor..ip])
+            }
+            out.push_u16_le(dist.to_u16())
+            if m_adj >= 15 {
+                lz4_push_len_ext(mut out, m_adj - 15)
+            }
+            ip += mlen
+            anchor = ip
+            if ip <= limit {
+                let vh = lz4_hash4(std.bytes.load_u32_le(src, ip - 2))
+                table[vh] = (ip - 2).to_u32()
+            }
+        } else {
+            ip += 1
+        }
+    }
+    let last_lit = n - anchor
+    if last_lit >= 15 {
+        out.push_byte(0xF0)
+        lz4_push_len_ext(mut out, last_lit - 15)
+    } else {
+        out.push_byte((last_lit << 4).to_u8())
+    }
+    if last_lit > 0 {
+        out.push_bytes(src[anchor..n])
+    }
+}
+
+priv fn write_u32_le_at(mut buf: [u8], off: u64, v: u32) {
+    buf[off] = (v & 0xff).to_u8()
+    buf[off + 1] = ((v >> 8) & 0xff).to_u8()
+    buf[off + 2] = ((v >> 16) & 0xff).to_u8()
+    buf[off + 3] = ((v >> 24) & 0xff).to_u8()
+}
+
+priv fn write_u64_le_at(mut buf: [u8], off: u64, v: u64) {
+    write_u32_le_at(mut buf, off, (v & 0xffffffff).to_u32())
+    write_u32_le_at(mut buf, off + 4, (v >> 32).to_u32())
+}
+
+priv fn patch_qcdb_qrzc_headers(
+    mut out: std.bytes.Bytes,
+    payload_len: u64,
+    digest: [u8],
+    use_raw: bool,
+    qrzc_payload_len: u64,
+    csum: u32,
+) {
+    let frame_len = QRZC_HEADER_LEN + qrzc_payload_len
+    let hdr = out.slice_mut(0, HEADER_LEN + QRZC_HEADER_LEN)
+    // QCDB header (52 bytes)
+    hdr[0] = 0x51
+    hdr[1] = 0x43
+    hdr[2] = 0x44
+    hdr[3] = 0x42
+    hdr[4] = SNAPSHOT_VERSION
+    hdr[5] = 0
+    hdr[6] = 0
+    hdr[7] = 0
+    write_u64_le_at(mut hdr, 8, payload_len)
+    for i in 0..32 {
+        hdr[16 + i] = digest[i]
+    }
+    write_u32_le_at(mut hdr, 48, frame_len.to_u32())
+    // QRZC frame header (20 bytes)
+    hdr[52] = 0x51
+    hdr[53] = 0x52
+    hdr[54] = 0x5A
+    hdr[55] = 0x43
+    hdr[56] = 1
+    hdr[57] = if use_raw { 1 } else { 0 }
+    hdr[58] = 0
+    hdr[59] = 0
+    write_u32_le_at(mut hdr, 60, payload_len.to_u32())
+    write_u32_le_at(mut hdr, 64, qrzc_payload_len.to_u32())
+    write_u32_le_at(mut hdr, 68, csum)
+}
+
+priv fn encode_payload_to_snapshot_bytes(payload: Vec<u8>) -> Vec<u8> {
+    let plen = payload.len()
+    let digest = quarz_blake3.hash(payload.view_of())
+    let csum = quarz_lz4.fnv1a_32(payload.view_of())
+    // Reserve 72-byte header and compress straight into `out` (single buffer, 16 KB hash table).
+    let est_out = HEADER_LEN + QRZC_HEADER_LEN + (plen * 42) / 100 + 4096
+    let out = std.bytes.Bytes.with_capacity(est_out)
+    for _ in 0..(HEADER_LEN + QRZC_HEADER_LEN) {
+        out.push_byte(0)
+    }
+    encode_lz4_block_into_bytes(payload.view_of(), mut out)
+    let comp_len = out.len() - (HEADER_LEN + QRZC_HEADER_LEN)
+    if comp_len >= plen {
+        out.clear()
+        for _ in 0..(HEADER_LEN + QRZC_HEADER_LEN) {
+            out.push_byte(0)
+        }
+        out.push_bytes(payload.view_of())
+        patch_qcdb_qrzc_headers(mut out, plen, digest.view_of(), true, plen, csum)
+    } else {
+        patch_qcdb_qrzc_headers(mut out, plen, digest.view_of(), false, comp_len, csum)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Compresses a raw serialized payload and writes it as a `QCDB` snapshot to `path`.
+pub fn save_payload_snapshot(payload: Vec<u8>, path: str) needs { std.sys.Fs } fails { DbError } {
+    let bytes = encode_payload_to_snapshot_bytes(payload)
+    std.sys.Fs.write(path, bytes) catch {
+        _ => { fail .IoError }
+    }
+}
+
 /// Encodes a `CodeDb` into a compact LZ4-compressed `QCDB` snapshot with BLAKE3 integrity digest.
 pub fn encode_snapshot(db: CodeDb) -> Vec<u8> fails { DbError } {
     let payload = encode_payload(db)
-    let digest = quarz_blake3.hash(payload.view_of())
-    let comp = quarz_lz4.new_compressor()
-    let scratch: Vec<u8> = []
-    let frame: Vec<u8> = []
-    quarz_lz4.encode_frame_into(mut comp, payload.view_of(), mut scratch, mut frame) catch {
-        _ => { fail .CompressionError }
+    if payload.len() > MAX_UNCOMPRESSED_BYTES {
+        fail .CorruptData
     }
-
-    let out = std.bytes.Bytes.with_capacity(HEADER_LEN + frame.len())
-    // Magic "QCDB"
-    out.push_byte(0x51)
-    out.push_byte(0x43)
-    out.push_byte(0x44)
-    out.push_byte(0x42)
-    // Version + 3 reserved bytes
-    out.push_byte(SNAPSHOT_VERSION)
-    out.push_byte(0)
-    out.push_byte(0)
-    out.push_byte(0)
-    // Uncompressed length
-    out.push_u64_le(payload.len())
-    // 32-byte BLAKE3 digest of uncompressed payload
-    out.push_bytes(digest.view_of())
-    // Compressed frame length
-    out.push_u32_le(frame.len().to_u32())
-    // LZ4 frame bytes
-    out.push_bytes(frame.view_of())
-
-    std.bytes.Bytes.into_vec(move out)
+    encode_payload_to_snapshot_bytes(payload)
 }
 
 /// Decodes and verifies an LZ4-compressed `QCDB` snapshot.
@@ -283,6 +429,16 @@ pub fn decode_snapshot(data: [u8]) -> CodeDb fails { DbError } {
 /// Writes an encoded `QCDB` snapshot to `path`.
 pub fn save_snapshot(db: CodeDb, path: str) needs { std.sys.Fs } fails { DbError } {
     let bytes = encode_snapshot(db)?
+    std.sys.Fs.write(path, bytes) catch {
+        _ => { fail .IoError }
+    }
+}
+
+/// Consumes `db` while saving its `QCDB` snapshot to `path`, minimizing peak RSS.
+pub fn save_snapshot_consume(move db: CodeDb, path: str) needs { std.sys.Fs } fails { DbError } {
+    let payload = encode_payload(db)
+    let _drop_db = move db
+    let bytes = encode_payload_to_snapshot_bytes(payload)
     std.sys.Fs.write(path, bytes) catch {
         _ => { fail .IoError }
     }
