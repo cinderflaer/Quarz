@@ -13,13 +13,13 @@ All numbers below are the exact `--release --opt 3` results reported by each pac
 | `quarz_lz4` | `raw` / `framed` (1 MiB × 100, fast skip + no redundant table zero + 32B `count_match_len` + `SpareWriter`) | `ratio=245.45x`, `frame=4272 B` (bit-identical `QRZC` v1) | raw: **20,686 / 18,979 MB/s** · framed: **1,131 / 1,115 MB/s** |
 | `quarz_lz4` | `raw` / `framed` (256 KiB × 200) | `ratio=220.65x`, `frame=1188 B` | raw: **9,541 / 14,526 MB/s** · framed: **1,054 / 1,108 MB/s** (up from `620 / 691` framed) |
 | `quarz_lz4` | `raw` / `framed` (64 KiB × 1000) | `frame=417 B`, `ratio=157.16x` | raw: **19,718 / 20,856 MB/s** · framed: **1,131 / 1,134 MB/s** |
-| `quarz_semver` | zero-alloc `parse_version_span` + `parse_req_span` + `matches_span` (`200k` iters, `@budget(max_heap_allocs: 0)`) | `hits=200000`, `5.22 ms` (range `5.22–5.52 ms`) | **38,299,861 ops/s** |
+| `quarz_semver` | zero-alloc `parse_version_span` + `parse_req_span` + `matches_span` (`200k` iters, `@budget(max_heap_allocs: 0)`) | `hits=200000`, `5.22 ms` (range `5.22-5.52 ms`) | **38,299,861 ops/s** |
 | `quarz_lock` | parse + verify (300 pkgs, `66,722 B`, `iters=50`) | `issues=0`; byte-exact on `ripgrep`/`fd` v4 | **189 MB/s** |
 | `quarz_diag_render` | multi-span render (20,000 renders, 8.64 MB) | `60 ms` | **331,672 renders/s** (**143 MB/s**) |
 | `rust_cfg` | parse + eval (`tikv-jemallocator` cfg, `iters=50000`) | `hits=50000` | **619k evals/s** (**130 MB/s**) |
 | `rust_cst` | lossless 32B-node arena CST (`21.7 MB`, `9.15M` nodes) | `191 ms`, `0` errors | **113 MB/s** (**47.9M nodes/s**) |
 | `quarz_fmt` | tokenize + format + double-tokenize guard (256 KiB / 1 MiB × 10) | `23 ms` / `101 ms` | **107.4 / 98.3 MB/s** |
-| `rust_ast_items` | `rust_lex` -> `rust_cst` -> `rust_ast_items` (`17.7 MB`, `330k` items) | run 1: `205 ms`, run 2: `251 ms` | **70–85 MB/s** |
+| `rust_ast_items` | `rust_lex` -> `rust_cst` -> `rust_ast_items` (`17.7 MB`, `330k` items) | run 1: `205 ms`, run 2: `251 ms` | **70-85 MB/s** |
 | `rust_ast_expr` | lex + 32B `ExprNode` Pratt AST (`5.1 MB`, `1.8M` nodes) | `112 ms`, `0` errors | **45 MB/s** (**446k exprs/s**, **16.1M nodes/s**) |
 | `quarz_lsp_core` | frame parse + UTF-16 edit + symbol extract (`50k` ops, `265 KB`) | `23 ms`, `sink=6900000` | **2,155,943 ops/s** |
 | `quarz_pins` | offline lock-update plans (`20,000` plans) | `15 ms` | **1,283,993 plans/s** |
@@ -28,7 +28,7 @@ All numbers below are the exact `--release --opt 3` results reported by each pac
 | `quarz_daemon_client` | 16B hdr + 72B `StatusReply` roundtrip (`100k`, `482 KB`) | `sink=100600000` | **p50=40 ns, p99=50 ns** |
 | `quarz_doctor` | zero-alloc FNV-1a (`--release`, `10k` iters) | `allocs=0` | **8,480 ns** (`0.848 ns/iter`) |
 
-## `blood/compiler/*` (20/20 Packages — 151/151 Tests, 0 Lint Findings)
+## `blood/compiler/*` (20/20 Packages - 151/151 Tests, 0 Lint Findings)
 
 | Sub-area | Package | Tests | Throughput / Latency |
 |---|---|---:|---|
@@ -53,7 +53,7 @@ All numbers below are the exact `--release --opt 3` results reported by each pac
 | Object & Codegen | `quarz_aarch64` | 5 | **1,075 MB/s** (**268M inst/s**) |
 | Object & Codegen | `quarz_wasm_emit` | 6 | **292.3 MB/s** (**1.60M mods/s**) |
 
-## `blood/tools/*` (16/16 Packages — 136/136 Tests, 0 Lint Findings)
+## `blood/tools/*` (16/16 Packages - 136/136 Tests, 0 Lint Findings)
 
 | Package | Tests | Throughput / Latency |
 |---|---:|---|
@@ -64,7 +64,7 @@ All numbers below are the exact `--release --opt 3` results reported by each pac
 | `quarz_nm` | 6 | **860 / 1,101 MB/s** |
 | `quarz_store_journal` | 10 | **381 / 493 MB/s** |
 | `quarz_doc_gen` | 7 | **130 MB/s** |
-| `quarz_lint_cli` | 13 | **112–171 MB/s** |
+| `quarz_lint_cli` | 13 | **112-171 MB/s** |
 | `quarz_lint_core` | 10 | **98.2 MB/s** (39 rules) |
 | `quarz_daemon_session` | 6 | **8.40M ops/s** |
 | `quarz_test_runner` | 6 | **5.99M tests/s** |
@@ -74,15 +74,15 @@ All numbers below are the exact `--release --opt 3` results reported by each pac
 | `quarz_pkg_workspace` | 9 | **122k/s** |
 | `quarz_staticlib_bundle` | 11 | `libquarz_blood.a` (`863 KB`, 15 `@export("quarz_blood_*")` symbols), Clang `-O2` & Zig 0.17.1 verified: `xxh64` **1,252 MB/s**, `lz4` **1,643 / 4,559 MB/s** |
 
-## `blood/libs/*` (29/29 Packages — 0 Lint Findings)
+## `blood/libs/*` (29/29 Packages - 0 Lint Findings)
 
 | Package | Tests | Throughput / Latency |
 |---|---:|---|
 | `quarz_bitset` | 5 | **39,517 MB/s** (dense) |
-| `quarz_tar` | 3 | **8,521–10,375 / 1,830–2,356 MB/s** |
+| `quarz_tar` | 3 | **8,521-10,375 / 1,830-2,356 MB/s** |
 | `quarz_varint` | 6 | **3,315 / 4,802 MB/s** |
-| `quarz_crc` | 4 | **2,530 / 2,510 / 5,058–6,049 / 3,343 MB/s** (IEEE / CRC32C / Adler32 16B `4×4` `NMAX=5552` / SipHash24) |
-| `quarz_utf8` | 6 | **1,457–3,532 MB/s** |
+| `quarz_crc` | 4 | **2,530 / 2,510 / 5,058-6,049 / 3,343 MB/s** (IEEE / CRC32C / Adler32 16B `4×4` `NMAX=5552` / SipHash24) |
+| `quarz_utf8` | 6 | **1,457-3,532 MB/s** |
 | `quarz_hex` | 5 | **2,198 / 2,183 MB/s** |
 | `quarz_base64` | 6 | **1,434 / 1,635 MB/s** |
 | `quarz_csv` | 6 | **1,052 MB/s** (**15.54M rows/s**) |
@@ -90,9 +90,9 @@ All numbers below are the exact `--release --opt 3` results reported by each pac
 | `quarz_blake3` | 6 | **679.95 MB/s** (scalar pure-Blood BLAKE3, 11/11 official vectors + XOF/keyed/KDF) |
 | `quarz_http` | 13 | **610.3 / 750.4 MB/s** HTTP/1.1 req/resp (`2.58M / 5.11M req/s`) · **52.5 / 54.2 GB/s** chunked · **680.0 MB/s** RFC 3986 URI |
 | `quarz_aead` | 10 | **624.8 MB/s** ChaCha20 · **1,620.7 MB/s** Poly1305 · **401.0 / 418.2 MB/s** AEAD · **312.5 MB/s** HMAC-SHA256 |
-| `quarz_zstd` | 5 | **508–544 MB/s** structured (`-3`/`-19`) · **1,293 MB/s** repetitive (RFC 8878, 65/65 `zstd` v1.5.7 interop) |
+| `quarz_zstd` | 5 | **508-544 MB/s** structured (`-3`/`-19`) · **1,293 MB/s** repetitive (RFC 8878, 65/65 `zstd` v1.5.7 interop) |
 | `quarz_ansi` | 5 | **524.8 MB/s** |
-| `quarz_regex` | 12 | **418.7–573 MB/s** (lazy DFA + non-greedy `*?+?` + 1000-`'a'` ReDoS-safe PikeVM) |
+| `quarz_regex` | 12 | **418.7-573 MB/s** (lazy DFA + non-greedy `*?+?` + 1000-`'a'` ReDoS-safe PikeVM) |
 | `quarz_zip` | 5 | **385 / 569 / 556 MB/s** |
 | `quarz_ini` | 5 | **401 MB/s** |
 | `quarz_cbor` | 12 | **257 / 302 MB/s** (RFC 8949 §4.2.1 deterministic encode/decode) |
@@ -113,29 +113,29 @@ Executed on `--release --opt 3`, reading `.rs` files directly from `/mnt/bigdriv
 | `ripgrep` | 105 | 1,989,898 | 464,297 | 4,361 | 0 | 0 | 28 ms | **70 MB/s** |
 | `fd` | 25 | 303,024 | 67,392 | 750 | 0 | 0 | 4 ms | **66 MB/s** |
 | `serde` | 208 | 1,242,424 | 334,883 | 3,577 | 0 | 0 | 18 ms | **68 MB/s** |
-| **Total** | **338** | **3,535,346** | **866,572** | **8,688** | **0** | **0** | **50 ms** | **66–70 MB/s** |
+| **Total** | **338** | **3,535,346** | **866,572** | **8,688** | **0** | **0** | **50 ms** | **66-70 MB/s** |
 
 ## `v0.0.22` → `v0.0.23` Re-Benchmark (Interleaved 3-Run A/B, `--release --opt 3`)
 
 Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 logical CPUs), comparing **Blood `0.0.22` (`#22a8a91f`, store vintage `#97d9c993`)** on the pre-migration tree vs **Blood `0.0.23` (`#304e45c1`, store vintage `#ce5d0f30`)** on `feat/w13-b23-1` (`0e0b1c1c10`).
 
-> **Contention note:** Host `loadavg` was `23.60–27.96` (up to 46 runnable threads across 12 logical CPUs from concurrent builds), so single-run absolute numbers are below the idle `v0.0.22` baseline above. Both toolchains were run **interleaved back-to-back** (3 iterations each) for a fair apples-to-apples `v0.0.22 → v0.0.23` comparison.
+> **Contention note:** Host `loadavg` was `23.60-27.96` (up to 46 runnable threads across 12 logical CPUs from concurrent builds), so single-run absolute numbers are below the idle `v0.0.22` baseline above. Both toolchains were run **interleaved back-to-back** (3 iterations each) for a fair apples-to-apples `v0.0.22 → v0.0.23` comparison.
 
 | Benchmark | `v0.0.22` Best (Intlv) | `v0.0.23` Best (Intlv) | `v0.0.23` Initial Single Run | Binary Size (`v22 → v23`) |
 |---|---:|---:|---:|---|
 | `quarz_lz4` raw (1 MiB × 100, enc / dec) | `10,354 / 11,314 MB/s` | **`13,790 / 16,287 MB/s`** (**+33% / +44%**) | `3,979 / 4,427 MB/s` | `198K → 229K` |
-| `quarz_lz4` framed (1 MiB × 100, enc / dec) | `941 / 1,029 MB/s` | **`965 / 1,087 MB/s`** (**+2.6% / +5.6%**) | `283 / 285 MB/s` | — |
-| `quarz_lz4` raw (64 KiB × 1000, enc / dec) | `16,940 / 14,531 MB/s` | **`15,962 / 23,118 MB/s`** (-5.8% / **+59%**) | `5,605 / 7,519 MB/s` | — |
-| `quarz_lz4` framed (64 KiB × 1000, enc / dec) | `1,097 / 1,082 MB/s` | `1,091 / 1,106 MB/s` | `367 / 289 MB/s` | — |
+| `quarz_lz4` framed (1 MiB × 100, enc / dec) | `941 / 1,029 MB/s` | **`965 / 1,087 MB/s`** (**+2.6% / +5.6%**) | `283 / 285 MB/s` | - |
+| `quarz_lz4` raw (64 KiB × 1000, enc / dec) | `16,940 / 14,531 MB/s` | **`15,962 / 23,118 MB/s`** (-5.8% / **+59%**) | `5,605 / 7,519 MB/s` | - |
+| `quarz_lz4` framed (64 KiB × 1000, enc / dec) | `1,097 / 1,082 MB/s` | `1,091 / 1,106 MB/s` | `367 / 289 MB/s` | - |
 | `quarz_hash` `xxh64` (64 MiB) | `14,293.6 MB/s` (med `6,438.4`) | `12,213.8 MB/s` (med `11,541.9`) | `2,631.1 MB/s` | `177K → 181K` |
-| `quarz_hash` `fnv1a64` / `sha256` (64 MiB) | `1,172.9 / 277.1 MB/s` | `1,119.1 / 252.5 MB/s` | `316.0 / 85.5 MB/s` | — |
-| `quarz_hash` `xxh64` (256 MiB) | `11,261.8 MB/s` | `5,853.5 MB/s` | `8,718.6 MB/s` | — |
-| `quarz_hash` `fnv1a64` / `sha256` (256 MiB) | `982.1 / 183.6 MB/s` | `814.7 / 194.4 MB/s` | `742.7 / 220.7 MB/s` | — |
+| `quarz_hash` `fnv1a64` / `sha256` (64 MiB) | `1,172.9 / 277.1 MB/s` | `1,119.1 / 252.5 MB/s` | `316.0 / 85.5 MB/s` | - |
+| `quarz_hash` `xxh64` (256 MiB) | `11,261.8 MB/s` | `5,853.5 MB/s` | `8,718.6 MB/s` | - |
+| `quarz_hash` `fnv1a64` / `sha256` (256 MiB) | `982.1 / 183.6 MB/s` | `814.7 / 194.4 MB/s` | `742.7 / 220.7 MB/s` | - |
 | `quarz_crc` (IEEE / CRC32C / Adler32 / SipHash24) | `1,832 / 2,033 / 3,778 / 2,190 MB/s` | `1,599 / 1,078 / 2,969 / 2,644 MB/s` | `2,322 / 2,345 / 4,112 / 2,947 MB/s` | `152K → 155K` |
 | `quarz_semver` (200k iters, `hits=200000`) | `17.42M ops/s` (`11.48 ms`) | **`20.23M ops/s`** (`9.88 ms`, **+16%**) | **`22.01M ops/s`** (`9.08 ms`) | `175K → 202K` |
 | `quarz_blake3` (`102400B × 200`) | `332.00 MB/s` | **`384.83 MB/s`** (**+16%**) | **`492.60 MB/s`** | `158K → 162K` |
 | `quarz_zstd` structured `-3` (`200` iters) | `172 MB/s` | **`247 MB/s`** (**+44%**) | **`424 MB/s`** (`-19`: `470 MB/s`) | `202K → 238K` |
-| `quarz_zstd` repetitive `-3` (`200` iters) | `972 MB/s` | `831 MB/s` | **`1,756 MB/s`** | — |
+| `quarz_zstd` repetitive `-3` (`200` iters) | `972 MB/s` | `831 MB/s` | **`1,756 MB/s`** | - |
 
 All checksums and self-checks matched bit-identically across `v0.0.22` and `v0.0.23` (`quarz_lz4` `ratio=245.45x`/`157.16x`, `quarz_hash` `chk=97cfc884bbfe5400`/`719a7c3ded561000`, `quarz_crc` `sink=4049325485056`, `quarz_blake3` `ok`, `quarz_zstd` `sink=12861600`/`36044800`).
 
@@ -151,8 +151,8 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 | `quarz bench-toolchain` (`quarz_rust_parser`) | 11,316 B × 20 | **`426.2 MB/s`** (`min=0.02 ms`, `p50=0.02 ms`, `chk=14795228493849143908`) |
 | `quarz bench-toolchain` (`quarz_fmt`) | 11,316 B × 20 | **`289.7 MB/s`** (`min=0.03 ms`, `p50=0.03 ms`, `chk=1205167081229474468`) |
 | `quarz bench-toolchain` (`quarz_lint_core`, 82 rules) | 11,316 B × 20 | **`247.2 MB/s`** (`min=0.04 ms`, `p50=0.04 ms`, `chk=6324040387027328576`) |
-| `quarz fmt --check` | `ripgrep` (105f, 1.99 MB, 5 runs) | **`4.32 ms` min / `4.70 ms` median** (`423–460 MB/s`) |
-| `quarz lint --json` (82 rules) | `ripgrep` (105f, 1.99 MB, 5 runs) | **`9.87 ms` min / `10.29 ms` median** (`193–201 MB/s`) |
+| `quarz fmt --check` | `ripgrep` (105f, 1.99 MB, 5 runs) | **`4.32 ms` min / `4.70 ms` median** (`423-460 MB/s`) |
+| `quarz lint --json` (82 rules) | `ripgrep` (105f, 1.99 MB, 5 runs) | **`9.87 ms` min / `10.29 ms` median** (`193-201 MB/s`) |
 | `quarz lsp bench` (12T) | `ripgrep` (105f, 5,201 sym) | cold **`24 ms`** (`24,768 µs`, RSS `54.2 MB` Δ), hover **`1.62 µs`** p50, def **`1.20 µs`** p50, comp **`10.18 µs`** p50, refs **`6.80 µs`** p50, inlayHint **`48.57 / 403.85 µs`** (p50/p99), docSym **`4.51 µs`** p50 |
 | `quarz lsp bench` (12T) | `Alagaësia: World` (172f RO, 4,263 sym) | cold **`36 ms`** (`36,718 µs`, RSS `64.3 MB` Δ), hover **`1.33 µs`** p50, def **`0.59 µs`** (`590 ns`) p50, comp **`10.98 µs`** p50, refs **`1.94 µs`** p50, inlayHint **`79.27 / 171.64 µs`** (p50/p99), docSym **`2.88 µs`** p50 |
 | `quarz daemon bench 200` (inproc) | 200 iters | cold `0.524 ms`, warm **`1.1 µs` p50** / `6.2 µs` p99, splice **`20.2 µs` p50** / `53.5 µs` p99 |
@@ -168,9 +168,9 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 | `quarz_crc` | IEEE / CRC32C / Adler32 | `2,488 / 2,485 / 5,494 MB/s` | **`4,421 / 4,832 / 6,095 MB/s`** | **1.78× / 1.94× / 1.11×** |
 | `quarz_zstd` | `-3` / `-19` / rep (65/65 `zstd v1.5.7` interop) | `375 / 600 / 2,020 MB/s` | **`716 / 1,160 / 13,100 MB/s`** | **1.91× / 1.93× / 6.49×** |
 | `quarz_lz4` | 1 MiB / 64 KiB decode | `23.1 / 22.8 GB/s` | **`46.8 / 79.7 GB/s`** | **2.03× / 3.49×** |
-| `quarz_semver` | `parse_version_span` (20M ops) | `40.9–47.3M ops/s` | **`181.2–191.4M ops/s`** | **4.0–4.7×** |
+| `quarz_semver` | `parse_version_span` (20M ops) | `40.9-47.3M ops/s` | **`181.2-191.4M ops/s`** | **4.0-4.7×** |
 | `quarz_cas` | v1 get / v2-raw get / v2-zstd get | `903 / 238 / 240 MB/s` | **`3,356 / 511 / 534 MB/s`** | **3.72× / 2.15× / 2.23×** |
-| `quarz_daemon_server` | `unix-socket` warm p50 / splice p50 | `14–16 µs / 162–193 µs` | **`7.6 µs / 65.1 µs`** | **2.0× / 2.5–3.0×** |
+| `quarz_daemon_server` | `unix-socket` warm p50 / splice p50 | `14-16 µs / 162-193 µs` | **`7.6 µs / 65.1 µs`** | **2.0× / 2.5-3.0×** |
 
 ## Wave 16: RAM-Efficient LSP/Daemon + Workspaces + Crates.io Registry + CodeDB + PE64 (`v0.0.23`)
 
@@ -180,12 +180,12 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 |---|---|---:|---:|
 | `quarz lsp bench` (12T) | `Alagaësia: World` (175f RO, 4,335 sym) | VmRSS `67,676 kB` (`64.3 MB` Δ) | **VmRSS `19,504 kB` (`16.0 MB` Δ, -71.2%)**, **VmHWM `19,508 kB`**, cold **`34 ms`** |
 | `quarz lsp bench` (12T, Stream 1) | `ripgrep` (105f, 5,201 sym) | VmRSS `55,380 kB` | **VmRSS `25,668 kB` (-53.7%)**, **VmHWM `25,668 kB`**, cold **`29 ms`** |
-| `quarz mem-profile` | self (baseline driver) | — | **VmRSS `3,320 kB`**, **VmHWM `3,320 kB`**, `proc_macro_derives: 22` |
-| `quarz plan --workspace` | `ripgrep` (RO, 10 crates) | — | **10-crate topological DAG** (`globset` → `grep-*` → `ignore` → `ripgrep`) |
-| `quarz build --emit pe64` | `hello.rs` → `hello.exe` | — | **`2,048 B` validated PE32+ x86-64 Windows console executable** (3 sections) |
-| `quarz fmt --check --json` | `Alagaësia: World` (175f RO) | — | **175 files checked**, `files_preserved: 0`, `files_changed: 4` |
-| `quarz db import` / `query stats` | content-addressed BLAKE3 `.qcdb` | — | snapshot + item/edge graph verified |
-| `quarz search cfg-if` | live `crates.io` RFC 2789 sparse client | — | live search + SHA-256 + pure-Blood gzip/tar unpack verified |
+| `quarz mem-profile` | self (baseline driver) | - | **VmRSS `3,320 kB`**, **VmHWM `3,320 kB`**, `proc_macro_derives: 22` |
+| `quarz plan --workspace` | `ripgrep` (RO, 10 crates) | - | **10-crate topological DAG** (`globset` → `grep-*` → `ignore` → `ripgrep`) |
+| `quarz build --emit pe64` | `hello.rs` → `hello.exe` | - | **`2,048 B` validated PE32+ x86-64 Windows console executable** (3 sections) |
+| `quarz fmt --check --json` | `Alagaësia: World` (175f RO) | - | **175 files checked**, `files_preserved: 0`, `files_changed: 4` |
+| `quarz db import` / `query stats` | content-addressed BLAKE3 `.qcdb` | - | snapshot + item/edge graph verified |
+| `quarz search cfg-if` | live `crates.io` RFC 2789 sparse client | - | live search + SHA-256 + pure-Blood gzip/tar unpack verified |
 
 ## Wave 17: Real Rust Compiler (74 Parity) + 0-Diff `fmt` + 105 Clippy Rules + Sub-13MB LSP + Master E2E Suite (`v0.0.23`)
 
@@ -198,7 +198,7 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 | `quarz lint --list` | built-in Clippy rules | `82` rules | **`105` rules** (`0` lint findings across workspace) |
 | `quarz_blood_driver` parity suite | live x86-64 ELF64 == `quarz_wasm_vm` | `46` checks | **`74` live parity checks** (`Vec`, `String`, `Box`, `Option`/`Result`+`?`, `trait`, generic structs, capturing closures, `panic!`, virtual workspaces) |
 | `quarz_codedb` (`Alagaësia: World` 175f RO) | Peak RSS | `15,216 kB` (`14.86 MB`) | **`8,044 kB` (`7.86 MB`, -47.1%)** + `git-import`/`git-diff` |
-| `quarz e2e-test run` (`quarz_e2e_suite`) | live compiled `/home/cinder/.local/bin/quarz` | — | **`50/50 passed` (`0 failed`, `0 skipped`)** |
+| `quarz e2e-test run` (`quarz_e2e_suite`) | live compiled `/home/cinder/.local/bin/quarz` | - | **`50/50 passed` (`0 failed`, `0 skipped`)** |
 
 ## Wave 18: Optimizing Codegen (`-O3`), 278 MB/s `fmt`, 130 Clippy Rules, Sub-11MB LSP & Quiet-Host Head-to-Head (`quarz` vs `cargo`/`rustc`/`rustfmt`/`clippy`)
 
@@ -209,15 +209,15 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 | `fmt --check` `ripgrep` (105f, RO) | **`7.15 ms`** (`278.4 MB/s`, `5.00 MB` MaxRSS, **0 diffs**) | `rustfmt`: `480.09 ms` (`4.1 MB/s`, `67.4 MB`) | **67.2× faster**, **13.5× less RAM** |
 | `fmt --check` `serde` (208f, RO) | **`5.71 ms`** (`217.7 MB/s`, `4.63 MB` MaxRSS, **0 diffs**) | `rustfmt`: `441.75 ms` (`2.8 MB/s`, `103.2 MB`) | **77.4× faster**, **22.3× less RAM** |
 | `fmt --check` `Alagaësia: World` (175f, RO) | **`12.19 ms`** (`181.0 MB/s`, `4.75 MB` MaxRSS, **0 diffs**) | `rustfmt`: `1,180.39 ms` (`1.9 MB/s`, `80.5 MB`) | **96.8× faster**, **16.9× less RAM** |
-| `lint` (130 rules) `ripgrep` / `serde` / `Alagaësia` | **`10.95` / `7.65` / `6.00 ms`** (`5.82–7.54 MB` MaxRSS) | standalone `cargo clippy`: `269.86 ms` cold / `53.81 ms` warm vs `quarz` **`1.05 ms`** | **257× cold / 51× warm** |
+| `lint` (130 rules) `ripgrep` / `serde` / `Alagaësia` | **`10.95` / `7.65` / `6.00 ms`** (`5.82-7.54 MB` MaxRSS) | standalone `cargo clippy`: `269.86 ms` cold / `53.81 ms` warm vs `quarz` **`1.05 ms`** | **257× cold / 51× warm** |
 | Compile `fib(35)` (`--release` `-O3`) | **`5.85 ms`** (`5.91 MB` MaxRSS, **`1.1 KB`** bin, `49.44 ms` run) | `rustc -O`: `120.82 ms` (`144.7 MB`, `531.9 KB`, `18.97 ms`) | **20.7× faster compile**, **483× smaller bin** |
 | Compile `sieve(100_000)` (`--release` `-O3`) | **`5.75 ms`** (**`1.3 KB`** bin, **`1.48 ms` run**) | `rustc -O`: `142.69 ms` (`532.2 KB`, `1.37 ms` run) | **24.8× faster compile**, **within 8% of LLVM run** |
 | Compile `vec_sum(1_000_000)` (`--release` `-O3`) | **`9.81 ms`** (**`1.1 KB`** bin, `9.11 ms` run) | `rustc -O`: `143.14 ms` (`532.2 KB`, `4.75 ms` run) | **14.6× faster compile**, **483× smaller bin** |
 | 3-crate virtual workspace `build` (`exit=49`) | **`24.48 ms`** (`6.48 MB` MaxRSS, **`4.4 KB`** bin) | `cargo build --offline`: `256.03 ms` cold / `19.91 ms` warm (`544.3 KB`) | **10.5× faster cold**, **124× smaller bin** |
-| `lsp bench` `ripgrep` (105f, 12T, 30+ methods) | **cold `13 ms`**, **`VmRSS 10,972 kB` (`7.13 MB` Δ)**, def **`970 ns`** | — | Sub-11MB RSS, sub-1µs def |
-| `lsp bench` `Alagaësia: World` (175f RO, 12T) | **cold `20 ms`**, **`VmRSS 11,664 kB` (`7.89 MB` Δ)**, def **`520 ns`** | — | **-82.8% RAM vs W15** |
-| `doc` `ripgrep` / `Alagaësia: World` (RO) | **`21 ms` (`6.49 MB`)** / **`27 ms` (`5.68 MB`)** | — | Streaming HTML + search index |
-| `daemon bench 200` (inproc) | cold `0.542 ms`, **warm `1.0 µs` p50**, splice `33.8 µs` | — | — |
+| `lsp bench` `ripgrep` (105f, 12T, 30+ methods) | **cold `13 ms`**, **`VmRSS 10,972 kB` (`7.13 MB` Δ)**, def **`970 ns`** | - | Sub-11MB RSS, sub-1µs def |
+| `lsp bench` `Alagaësia: World` (175f RO, 12T) | **cold `20 ms`**, **`VmRSS 11,664 kB` (`7.89 MB` Δ)**, def **`520 ns`** | - | **-82.8% RAM vs W15** |
+| `doc` `ripgrep` / `Alagaësia: World` (RO) | **`21 ms` (`6.49 MB`)** / **`27 ms` (`5.68 MB`)** | - | Streaming HTML + search index |
+| `daemon bench 200` (inproc) | cold `0.542 ms`, **warm `1.0 µs` p50**, splice `33.8 µs` | - | - |
 
 ## Wave 19: Fast `-O3` + 10 New Ecosystem Submodules + 5 Real-World Rust Codebases + 217/217 E2E (`v0.0.23`)
 
@@ -227,11 +227,11 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 |---|---|---|---|
 | `fib(35)` (`--release` `-O3`) | **`6.66 ms` compile**, **`1.0 KB`** bin, **`31.19 ms` run** (1.59× faster than W18!) | `rustc -O`: `124.86 ms`, `531.9 KB`, `19.89 ms` | **18.7× faster compile**, **532× smaller bin** |
 | `sieve(100_000)` (`--release` `-O3`) | **`6.16 ms` compile**, **`1.4 KB`** bin, **`1.90 ms` run** | `rustc -O`: `147.53 ms`, `532.2 KB`, `1.71 ms` | **23.9× faster compile**, within 11% of LLVM |
-| 5 Real-World Rust Codebases (`itoa`, `fastrand`, `fnv+crc32`, `hex+rle`, `mini_ecs`) | **`6.40–7.49 ms`** (`6.45–6.91 MB` MaxRSS, **`1.1–3.1 KB`** bins, **5/5 bit-exact stdout**) | `cargo --release`: **`199.8–236.8 ms` cold** / **`19.1–20.3 ms` warm** (`144–156 MB`, `532 KB`) | **27–33× faster than cold `cargo`**, **2.6–3.1× faster than warm `cargo`!** |
-| `quarz udeps --json` (`ripgrep` / `Alagaësia`) | **`5.75 ms` (`5.02 MB`)** / **`8.19 ms` (`4.81 MB`)** | — | `0` unused across both workspaces |
-| `quarz loc --json` (`ripgrep` / `Alagaësia`) | **`8.03 ms` (`4.74 MB`)** / **`13.82 ms` (`4.73 MB`)** | — | Full language/comment/blank breakdown |
-| `quarz bloat` / `expand` / `deny check` | **`5.08 ms`** (`7.9 MB` ELF64) / **`2.15 ms`** / **`1.50 ms`** | — | `4.5–11.7 MB` MaxRSS |
-| `quarz lsp bench` (12T, 35+ methods) | `ripgrep` **13 ms / `9.74 MB` RSS** (`6.35 MB` Δ); `Alagaësia` **19 ms / `10.69 MB` RSS** (`7.24 MB` Δ, **`510 ns` def**) | — | Sub-10MB total RSS on `ripgrep` |
+| 5 Real-World Rust Codebases (`itoa`, `fastrand`, `fnv+crc32`, `hex+rle`, `mini_ecs`) | **`6.40-7.49 ms`** (`6.45-6.91 MB` MaxRSS, **`1.1-3.1 KB`** bins, **5/5 bit-exact stdout**) | `cargo --release`: **`199.8-236.8 ms` cold** / **`19.1-20.3 ms` warm** (`144-156 MB`, `532 KB`) | **27-33× faster than cold `cargo`**, **2.6-3.1× faster than warm `cargo`!** |
+| `quarz udeps --json` (`ripgrep` / `Alagaësia`) | **`5.75 ms` (`5.02 MB`)** / **`8.19 ms` (`4.81 MB`)** | - | `0` unused across both workspaces |
+| `quarz loc --json` (`ripgrep` / `Alagaësia`) | **`8.03 ms` (`4.74 MB`)** / **`13.82 ms` (`4.73 MB`)** | - | Full language/comment/blank breakdown |
+| `quarz bloat` / `expand` / `deny check` | **`5.08 ms`** (`7.9 MB` ELF64) / **`2.15 ms`** / **`1.50 ms`** | - | `4.5-11.7 MB` MaxRSS |
+| `quarz lsp bench` (12T, 35+ methods) | `ripgrep` **13 ms / `9.74 MB` RSS** (`6.35 MB` Δ); `Alagaësia` **19 ms / `10.69 MB` RSS** (`7.24 MB` Δ, **`510 ns` def**) | - | Sub-10MB total RSS on `ripgrep` |
 
 ## Wave 20: AVX2 `-O3` Beating `rustc -O` + 200 Clippy Rules + 317 MB/s `fmt` + 45-Method LSP + 7 New Submodules (`294/294` E2E)
 
@@ -242,11 +242,11 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 | `fib(35)` (`-O3` TCO/TRE, med of 5) | **`20.37 ms` run**, **`8.73 ms` compile**, **`6.78 MB` RSS**, **`1,072 B` bin** | `rustc -O`: `21.30 ms` run, `126.34 ms` compile, `144.6 MB` RSS, `544.7 KB` bin | **1.05× faster run**, **14.5× faster compile**, **508× smaller bin** |
 | `vec_sum(1_000_000)` (`-O3` AVX2 `vpaddq ymm`, med of 5) | **`6.18 ms` run**, **`8.78 ms` compile**, **`6.72 MB` RSS**, **`1,376 B` bin** | `rustc -O`: `7.19 ms` run, `153.35 ms` compile, `155.3 MB` RSS, `545.0 KB` bin | **1.16× faster run**, **17.5× faster compile**, **396× smaller bin** |
 | `sieve(100_000)` (`-O3`, med of 5) | **`3.31 ms` run**, **`8.90 ms` compile**, **`6.57 MB` RSS**, **`1,392 B` bin** | `rustc -O`: `3.02 ms` run, `149.84 ms` compile, `156.2 MB` RSS, `545.0 KB` bin | **16.8× faster compile**, **391× smaller bin**, within 9% of LLVM |
-| `fmt --check` 488 RO files (`ripgrep` / `serde` / `Alagaësia`) | **`9.82` / `8.59` / `15.91 ms`** (`4.89–5.17 MB`, **0/488 diffs**); `bench 1024`: **`316.85 MB/s`** | `rustfmt --edition 2024 --check`: `469.85` / `452.69` / `1,327.26 ms` (`66.5–102.7 MB`) | **47.8–83.4× faster**, **12.9–21.0× less RAM** |
-| `lint` (**200 Clippy rules**) | `bench 500`: **`126.9 MB/s`**; `ripgrep` **`14.33 ms`**, `serde` **`10.42 ms`**, `Alagaësia` **`22.60 ms`** | — | +45 new rules (`155 -> 200`), 0 lint findings |
-| 7 New W20 Submodules (`msrv`, `license`, `fix`, `semver`, `profile`, `asm`, `release`) | `msrv` `10.6–12.9 ms`, `license` `3.2–87.9 ms`, `fix --dry-run` `20.6–25.6 ms`, `semver` `17.7 ms`, `profile` `7.1 ms`, `asm` `3.5 ms` (AVX2 `vpaddq`), `release --dry-run` `9.2 ms` | — | `4.16–9.22 MB` MaxRSS |
-| `lsp bench` (**45 methods**, 12T) | `ripgrep` **cold `12.8 ms`**, `didChange` **`129.97 µs`**, **`10.28 MB` RSS** (`6.61 MB` Δ); `Alagaësia` **cold `20.5 ms`**, `didChange` **`217.72 µs`**, **`10.84 MB` RSS** (`550 ns` def) | — | 6.8–8.9× faster `didChange` |
-| `daemon bench-pipe 2000 16` + `stats --json` | **pipe p50 `1.5 µs`**, **p99 `1.8 µs`**, `cold 0.603 ms`, `stats --json` verified | — | Sub-2µs pipelined RPC |
+| `fmt --check` 488 RO files (`ripgrep` / `serde` / `Alagaësia`) | **`9.82` / `8.59` / `15.91 ms`** (`4.89-5.17 MB`, **0/488 diffs**); `bench 1024`: **`316.85 MB/s`** | `rustfmt --edition 2024 --check`: `469.85` / `452.69` / `1,327.26 ms` (`66.5-102.7 MB`) | **47.8-83.4× faster**, **12.9-21.0× less RAM** |
+| `lint` (**200 Clippy rules**) | `bench 500`: **`126.9 MB/s`**; `ripgrep` **`14.33 ms`**, `serde` **`10.42 ms`**, `Alagaësia` **`22.60 ms`** | - | +45 new rules (`155 -> 200`), 0 lint findings |
+| 7 New W20 Submodules (`msrv`, `license`, `fix`, `semver`, `profile`, `asm`, `release`) | `msrv` `10.6-12.9 ms`, `license` `3.2-87.9 ms`, `fix --dry-run` `20.6-25.6 ms`, `semver` `17.7 ms`, `profile` `7.1 ms`, `asm` `3.5 ms` (AVX2 `vpaddq`), `release --dry-run` `9.2 ms` | - | `4.16-9.22 MB` MaxRSS |
+| `lsp bench` (**45 methods**, 12T) | `ripgrep` **cold `12.8 ms`**, `didChange` **`129.97 µs`**, **`10.28 MB` RSS** (`6.61 MB` Δ); `Alagaësia` **cold `20.5 ms`**, `didChange` **`217.72 µs`**, **`10.84 MB` RSS** (`550 ns` def) | - | 6.8-8.9× faster `didChange` |
+| `daemon bench-pipe 2000 16` + `stats --json` | **pipe p50 `1.5 µs`**, **p99 `1.8 µs`**, `cold 0.603 ms`, `stats --json` verified | - | Sub-2µs pipelined RPC |
 
 ## Wave 21: Native `f64` SSE2/WASM + Bevy 3D Physics + 4-for-4 Clean Sweep vs `rustc -O` + 240 Clippy Rules + 53-Method LSP (`390/390` E2E)
 
@@ -258,11 +258,11 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 | `sieve(100_000)` (`-O3` broadened, `bench-cmp` 5 runs) | **`0.728 ms` run**, **`11.04 ms` compile**, **`6.89 MB` RSS**, **`1,504 B` bin** | `rustc -O`: `1.192 ms` run, `153.71 ms` compile, `155.8 MB` RSS, `545.0 KB` bin | **1.64× faster run**, **13.9× faster compile**, **362× smaller bin** |
 | `vec_sum(1_000_000)` (`-O3` AVX2 `vpaddq ymm`, 5 runs) | **`4.048 ms` run**, **`15.03 ms` compile**, **`6.96 MB` RSS**, **`1,376 B` bin** | `rustc -O`: `5.059 ms` run, `145.11 ms` compile, `155.1 MB` RSS, `545.0 KB` bin | **1.25× faster run**, **9.7× faster compile**, **396× smaller bin** |
 | **Bevy 3D `f64` Physics** (`Vec3`/`Transform`/`Velocity`, `#[derive]`, `#[cfg(feature="gravity")]`, 10k ticks) | **`0.243 ms` run**, **`10.40 ms` compile**, **`8.23 MB` RSS**, **`5,680 B` bin** | `rustc -O`: `0.598 ms` run, `173.69 ms` (`152.3 MB`); `cargo -r`: **`247.76 ms` cold** / **`22.08 ms` warm** (`571.9 KB`) | **2.46× faster run**, **23.8× cold `cargo`**, **2.12× warm `cargo`**, **101× smaller bin** |
-| `fmt` (`rustfmt.toml`, 0/488 RO diffs) | `ripgrep` **`10.97 ms`**, `serde` **`8.75 ms`**, `Alagaësia` **`15.13 ms`**; `bench 1024`: **`312.80 MB/s`** | — | **0/488 RO diffs** |
-| `lint` (**240 Clippy rules** + `clippy.toml`) | `bench 500`: **`114.0 MB/s`**; `ripgrep` **`14.14 ms`**, `serde` **`11.24 ms`**, `Alagaësia` **`21.58 ms`** | — | +40 rules (`200 -> 240`), 0 lint findings |
-| `audit_pro` / `task` / `package` / `db stats` | `audit Alagaësia` (`576` pkgs) **`4.35 ms`** (`6.47 MB`); `task` **`5.79 ms`**; `package` **`4.37/8.43 ms`**; `db stats` **`16.16 ms`** (**`4.24 MB`** RSS) | — | `<4.5 MB` RSS `db stats` |
-| `lsp bench` (**53 methods**, 12T) | `ripgrep` **cold `13.9 ms`**, `didChange` **`115.23 µs`**, **`9.73 MB` RSS** (`6.05 MB` Δ); `Alagaësia` **cold `21.1 ms`**, `didChange` **`199.56 µs`**, **`10.71 MB` RSS** (`560 ns` def) | — | **Sub-10MB RSS** on `ripgrep`, +8 LSP methods |
-| `daemon bench-pipe 2000 16` | **pipe p50 `1.4 µs`**, **p99 `2.2 µs`**, `warm p50 7.3 µs` | — | Sub-1.5µs pipelined RPC |
+| `fmt` (`rustfmt.toml`, 0/488 RO diffs) | `ripgrep` **`10.97 ms`**, `serde` **`8.75 ms`**, `Alagaësia` **`15.13 ms`**; `bench 1024`: **`312.80 MB/s`** | - | **0/488 RO diffs** |
+| `lint` (**240 Clippy rules** + `clippy.toml`) | `bench 500`: **`114.0 MB/s`**; `ripgrep` **`14.14 ms`**, `serde` **`11.24 ms`**, `Alagaësia` **`21.58 ms`** | - | +40 rules (`200 -> 240`), 0 lint findings |
+| `audit_pro` / `task` / `package` / `db stats` | `audit Alagaësia` (`576` pkgs) **`4.35 ms`** (`6.47 MB`); `task` **`5.79 ms`**; `package` **`4.37/8.43 ms`**; `db stats` **`16.16 ms`** (**`4.24 MB`** RSS) | - | `<4.5 MB` RSS `db stats` |
+| `lsp bench` (**53 methods**, 12T) | `ripgrep` **cold `13.9 ms`**, `didChange` **`115.23 µs`**, **`9.73 MB` RSS** (`6.05 MB` Δ); `Alagaësia` **cold `21.1 ms`**, `didChange` **`199.56 µs`**, **`10.71 MB` RSS** (`560 ns` def) | - | **Sub-10MB RSS** on `ripgrep`, +8 LSP methods |
+| `daemon bench-pipe 2000 16` | **pipe p50 `1.4 µs`**, **p99 `2.2 µs`**, `warm p50 7.3 µs` | - | Sub-1.5µs pipelined RPC |
 
 ## Wave 22: Standalone CLI Apps (`mini_wc`/`mini_grep`), 280 Clippy Rules, 58-Method LSP, ARM64 ELF64, `deadcode`/`sbom`/`ws`/`db grep` (`501/501` E2E)
 
@@ -272,13 +272,13 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 |---|---|---|---|
 | **`mini_wc`** (10,000-line file, `args`+`fs`+`HashSet`, bit-exact stdout) | **`9.31 ms` compile**, **`7.98 MB` RSS**, **`6,016 B` bin**, `6.87 ms` run | `cargo -r`: **`340.46 ms` cold** / **`22.39 ms` warm** (`181.9 MB`, `562.3 KB`); `rustc -O`: `247.04 ms` | **36.6× cold `cargo`**, **2.41× warm `cargo`**, **93.5× smaller bin** |
 | **`mini_grep`** (10,000-line file, `args`+`fs`+`BTreeMap`+`exit`, bit-exact) | **`8.88 ms` compile**, **`8.16 MB` RSS**, **`5,936 B` bin**, `3.30 ms` run | `cargo -r`: **`369.72 ms` cold** / **`23.12 ms` warm** (`181.1 MB`, `564.0 KB`); `rustc -O`: `264.79 ms` | **41.6× cold `cargo`**, **2.60× warm `cargo`**, **95.0× smaller bin** |
-| `quarz deadcode --json` (`Alagaësia` / `ripgrep` / `serde`) | **`14.97` / `10.71` / `10.47 ms`** (`4.96–5.20 MB` RSS) | — | Whole-workspace unused symbol scan |
-| `quarz sbom` CycloneDX 1.5 / SPDX 2.3 (`Alagaësia` 576 pkgs / `ripgrep`) | **`6.10 / 6.98 ms`** (`Alagaësia`) · **`3.73 / 3.93 ms`** (`ripgrep`) | — | Full SBOM generation in `<7 ms` |
-| `quarz ws` (`list --json` / `graph --mermaid`) & `db grep` | `ws`: **`6.86–10.92 ms`**; `db grep` `Alagaësia`: **`21.28 ms`** (`4.90 MB`, 331 hits) | — | Monorepo orchestration + snapshot grep |
-| `lint` (**280 Clippy rules**) & `fmt` (`reorder_imports`, 0/488 RO diffs) | `lint bench 500`: **`121.6 MB/s`** (`96 ms`); `fmt bench 1024`: **`319.49 MB/s`** (**0/488 RO diffs**) | — | +40 Clippy rules (`240 -> 280`), faster than W21! |
-| `build --target aarch64-unknown-linux-gnu` (`EM_AARCH64`) | **`8.53 ms` compile**, **`4,324 B`** valid ARM64 ELF64 + pure-Blood simulator | — | 4 native targets (`x86-64`, `AArch64`, `PE64`, `WASM`) |
-| `lsp bench` (**58 methods**, 12T) | `ripgrep` **cold `12.5 ms`**, `comp` **`21.39 µs`**, `didChange` **`110.70 µs`**, **`9.91 MB` RSS**; `Alagaësia` **cold `19.0 ms`**, `comp` **`23.86 µs`**, `def` **`500 ns`** | — | **Sub-10MB RSS** on `ripgrep`, `comp <25 µs` |
-| `daemon bench-pipe 2000 16` (`--persist-dir` LZ4+BLAKE3) | **pipe p50 `1.6 µs`**, **p99 `1.9 µs`**, `cold 1.279 ms` | — | Persistent warm workspace cache |
+| `quarz deadcode --json` (`Alagaësia` / `ripgrep` / `serde`) | **`14.97` / `10.71` / `10.47 ms`** (`4.96-5.20 MB` RSS) | - | Whole-workspace unused symbol scan |
+| `quarz sbom` CycloneDX 1.5 / SPDX 2.3 (`Alagaësia` 576 pkgs / `ripgrep`) | **`6.10 / 6.98 ms`** (`Alagaësia`) · **`3.73 / 3.93 ms`** (`ripgrep`) | - | Full SBOM generation in `<7 ms` |
+| `quarz ws` (`list --json` / `graph --mermaid`) & `db grep` | `ws`: **`6.86-10.92 ms`**; `db grep` `Alagaësia`: **`21.28 ms`** (`4.90 MB`, 331 hits) | - | Monorepo orchestration + snapshot grep |
+| `lint` (**280 Clippy rules**) & `fmt` (`reorder_imports`, 0/488 RO diffs) | `lint bench 500`: **`121.6 MB/s`** (`96 ms`); `fmt bench 1024`: **`319.49 MB/s`** (**0/488 RO diffs**) | - | +40 Clippy rules (`240 -> 280`), faster than W21! |
+| `build --target aarch64-unknown-linux-gnu` (`EM_AARCH64`) | **`8.53 ms` compile**, **`4,324 B`** valid ARM64 ELF64 + pure-Blood simulator | - | 4 native targets (`x86-64`, `AArch64`, `PE64`, `WASM`) |
+| `lsp bench` (**58 methods**, 12T) | `ripgrep` **cold `12.5 ms`**, `comp` **`21.39 µs`**, `didChange` **`110.70 µs`**, **`9.91 MB` RSS**; `Alagaësia` **cold `19.0 ms`**, `comp` **`23.86 µs`**, `def` **`500 ns`** | - | **Sub-10MB RSS** on `ripgrep`, `comp <25 µs` |
+| `daemon bench-pipe 2000 16` (`--persist-dir` LZ4+BLAKE3) | **pipe p50 `1.6 µs`**, **p99 `1.9 µs`**, `cold 1.279 ms` | - | Persistent warm workspace cache |
 
 ## Wave 23: 3-File Multi-Module Crate, 300 Clippy Rules, 359 MB/s `fmt`, 62-Method LSP + SSR, `complexity`/`hack`/`info`/`fuzz_pro`/`db log` (`606/606` E2E)
 
@@ -287,11 +287,11 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 | Benchmark | `quarz` (Wave 23) | Rust Toolchain (`1.95.0`) | Delta / Speedup |
 |---|---|---|---|
 | **3-File Rust INI Crate** (`main.rs`+`lexer.rs`+`parser.rs`, 1k entries) | **`9.70 ms` compile**, **`8.20 MB` RSS**, **`8,312 B` bin**, **`0.360 ms` run** | `cargo -r`: **`375.75 ms` cold** / **`21.13 ms` warm** (`183.2 MB`, `560.2 KB`); `rustc -O`: `410.81 ms`, `0.594 ms` run | **1.65× faster run**, **38.7× cold `cargo`**, **2.18× warm `cargo`**, **67.4× smaller bin** |
-| **`fmt bench 1024`** & 488 RO `--check` | **`359.37 MB/s`** (`27 ms`) · `8.40–16.22 ms` (**0/488 RO diffs**) | — | **New all-time peak (`359.4 MB/s`!)** |
-| **`lint` (300 Clippy Rules!)** | `bench 500`: **`124.3 MB/s`** (`94 ms`); RO: `11.23–24.38 ms` | — | **300-rule milestone**, faster than W22! |
-| `complexity` / `hack` / `fuzz 5000` / `db log` | `complexity` **`10.2–12.7 ms`**; `hack` **`6.7–10.3 ms`**; `fuzz --target all --runs 5000` **`63.5 ms`** (`202` features, **`0` crashes**); `db log` **`19.6 ms`** | — | Full coverage-guided pure-Blood fuzzer |
-| `lsp bench` (**62 methods** + SSR, 12T) | `ripgrep` **cold `13.6 ms`**, `comp` **`21.18 µs`**, `didChange` **`116.62 µs`**, **`10.09 MB` RSS**; `Alagaësia` **cold `22.4 ms`**, `def` **`820 ns`**, **`10.80 MB` RSS** | — | +4 LSP methods (`58 -> 62`) + `rust-analyzer/ssr` |
-| `daemon bench-pipe 2000 16` + `stats --json` | **pipe p50 `1.6 µs`**, **p99 `3.4 µs`**, `persisted_reloads` metric live | — | Persistent warm reload telemetry |
+| **`fmt bench 1024`** & 488 RO `--check` | **`359.37 MB/s`** (`27 ms`) · `8.40-16.22 ms` (**0/488 RO diffs**) | - | **New all-time peak (`359.4 MB/s`!)** |
+| **`lint` (300 Clippy Rules!)** | `bench 500`: **`124.3 MB/s`** (`94 ms`); RO: `11.23-24.38 ms` | - | **300-rule milestone**, faster than W22! |
+| `complexity` / `hack` / `fuzz 5000` / `db log` | `complexity` **`10.2-12.7 ms`**; `hack` **`6.7-10.3 ms`**; `fuzz --target all --runs 5000` **`63.5 ms`** (`202` features, **`0` crashes**); `db log` **`19.6 ms`** | - | Full coverage-guided pure-Blood fuzzer |
+| `lsp bench` (**62 methods** + SSR, 12T) | `ripgrep` **cold `13.6 ms`**, `comp` **`21.18 µs`**, `didChange` **`116.62 µs`**, **`10.09 MB` RSS**; `Alagaësia` **cold `22.4 ms`**, `def` **`820 ns`**, **`10.80 MB` RSS** | - | +4 LSP methods (`58 -> 62`) + `rust-analyzer/ssr` |
+| `daemon bench-pipe 2000 16` + `stats --json` | **pipe p50 `1.6 µs`**, **p99 `3.4 µs`**, `persisted_reloads` metric live | - | Persistent warm reload telemetry |
 
 ## Wave 24: Pure-Blood Dynamic ELF64 (`libc`/`libm`), Live `build.rs` + `$OUT_DIR`, `quarz_resolve`, `core`/`std` Completeness & Crates.io Scoreboard (`626/626` E2E)
 
@@ -300,7 +300,7 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 | Benchmark | `quarz` (Wave 24) | Rust Toolchain (`1.95.0`) | Delta / Speedup |
 |---|---|---|---|
 | **Dynamic ELF64 `libm.so.6`** (`sin`/`cos`/`pow` × 10k, bit-exact `149.925989`, ZERO `gcc`/`clang`/`ld`) | **`14.86 ms` compile**, **`19.9 MB` RSS**, **`8,464 B` bin**, **`0.836 ms` med run** | `rustc -O`: `131.86 ms` compile, `145.4 MB` RSS, `571.9 KB` bin, `0.936 ms` med run | **1.12× faster run**, **8.9× faster compile**, **7.3× less RAM**, **67.6× smaller bin** |
-| **Unmodified Crates.io Scoreboard** (12 live crates, `quarz scoreboard`) | **FETCH `12/12`**, **LINT `12/12`**, **FMT `6/12`**, **CHECK `1/12`** (`cfg-if`), **NATIVE_BUILD `0/12`** | — | Honest baseline recorded in `docs/CRATES_IO_SCOREBOARD.md` |
+| **Unmodified Crates.io Scoreboard** (12 live crates, `quarz scoreboard`) | **FETCH `12/12`**, **LINT `12/12`**, **FMT `6/12`**, **CHECK `1/12`** (`cfg-if`), **NATIVE_BUILD `0/12`** | - | Honest baseline recorded in `docs/CRATES_IO_SCOREBOARD.md` |
 
 ## Wave 25: 12/12 Crates.io `CHECK`, 10/12 `FMT`, 379 MB/s `fmt`, 2,074 Native Tests & `678/678` E2E
 
@@ -325,13 +325,13 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 | **`lint --bench 500`** (300 Clippy Rules) | **`124.6 MB/s`** (`94 ms`, `280,000` findings, `72,000` autofixes) | `121.5 MB/s` (`96 ms`) | **+2.5% faster**, `12/12` crates.io `PASS` |
 | **Test & E2E Suites** | **`2,148/2,148` native tests** · **`734/734` live E2E** · **`0` lint findings** | `2,074/2,074` native · `678/678` E2E | **+74 native tests, +56 live E2E!** |
 
-## Wave 27: 4/12 Live Unmodified Crates.io `NATIVE_BUILD` + `RUN_PARITY` (`cfg-if`, `fnv`, `adler2`, `unicode-ident` — `16.30×` Mean Speedup / `76.38×` Smaller), 2,185 Tests & `790/790` E2E
+## Wave 27: 4/12 Live Unmodified Crates.io `NATIVE_BUILD` + `RUN_PARITY` (`cfg-if`, `fnv`, `adler2`, `unicode-ident` - `16.30×` Mean Speedup / `76.38×` Smaller), 2,185 Tests & `790/790` E2E
 
 Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 logical CPUs), **Blood `0.0.23`**, quiet host, unified `--release --opt 3` binary (`13 MB`, **2,185/2,185 native tests passing, 0 lint findings, 790/790 master E2E suite passing**).
 
 | Benchmark | `quarz` (Wave 27) | `rustc 1.95.0` / Wave 26 | Delta / Milestone |
 |---|---|---|---|
-| **4 Live Unmodified Crates.io Crates** (`cfg-if 1.0.0`, `fnv 1.0.7`, `adler2 2.0.0`, `unicode-ident 1.0.18`) | **`49 ms` total build** (`6`/`8`/`9`/`26 ms`), **`4.6–27.0 KB` ELF64**, **`4/4 RUN_PARITY: PASS`** | `rustc 1.95.0`: `603 ms` total (`136`/`147`/`163`/`157 ms`), `545–559 KB` bins | **`16.30×` mean speedup (`22.7×` peak)**, **`76.38×` mean smaller (`118.1×` peak)**, **100% bit-exact!** |
+| **4 Live Unmodified Crates.io Crates** (`cfg-if 1.0.0`, `fnv 1.0.7`, `adler2 2.0.0`, `unicode-ident 1.0.18`) | **`49 ms` total build** (`6`/`8`/`9`/`26 ms`), **`4.6-27.0 KB` ELF64**, **`4/4 RUN_PARITY: PASS`** | `rustc 1.95.0`: `603 ms` total (`136`/`147`/`163`/`157 ms`), `545-559 KB` bins | **`16.30×` mean speedup (`22.7×` peak)**, **`76.38×` mean smaller (`118.1×` peak)**, **100% bit-exact!** |
 | **Unmodified Crates.io Scoreboard** (`quarz scoreboard --check-rustfmt --verify-rustc`) | **FETCH `12/12`**, **CHECK `12/12`**, **LINT `12/12`**, **FMT `10/12`** (**`0 FMT_MISMATCH`**), **NATIVE_BUILD `4/12`**, **RUN_PARITY `4/12`**, **RUSTC_ORACLE `12/12`** | W26: `1/12` BUILD, `1/12` PARITY | **`+3` live crates (incl. first Tier-2 crate `unicode-ident`!)** |
 | **`fmt bench 1024`** & 488 RO `--check` | **`369.16 MB/s`** (`27 ms`) · **`0/488` RO diffs** (`Alagaësia` 175f, `ripgrep` 105f, `serde` 208f) | `362.91 MB/s` · `0/488` RO diffs | **+1.7% faster**, `0` diffs on 488 RO files |
 | **`lint --bench 500`** (300 Clippy Rules) | **`128.4 MB/s`** (`91 ms`, `280,000` findings, `72,000` autofixes) | `124.6 MB/s` (`94 ms`) | **New peak `128.4 MB/s` (+3.0%!)** |
@@ -343,11 +343,23 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 
 | Benchmark | `quarz` (Wave 28) | `rustc 1.95.0` / Wave 27 | Delta / Milestone |
 |---|---|---|---|
-| **4 Live Unmodified Crates.io Crates** (`cfg-if`, `fnv`, `adler2`, `unicode-ident`) | **`42 ms` total build** (`6`/`7`/`9`/`20 ms`), **`4.6–27.0 KB` ELF64**, **`4/4 RUN_PARITY: PASS`** | `rustc 1.95.0`: `615 ms` total (`138`/`144`/`168`/`165 ms`), `545–559 KB` bins | **`17.62×` mean speedup (`23.0×` peak)**, **`76.38×` mean smaller (`118.1×` peak)** |
+| **4 Live Unmodified Crates.io Crates** (`cfg-if`, `fnv`, `adler2`, `unicode-ident`) | **`42 ms` total build** (`6`/`7`/`9`/`20 ms`), **`4.6-27.0 KB` ELF64**, **`4/4 RUN_PARITY: PASS`** | `rustc 1.95.0`: `615 ms` total (`138`/`144`/`168`/`165 ms`), `545-559 KB` bins | **`17.62×` mean speedup (`23.0×` peak)**, **`76.38×` mean smaller (`118.1×` peak)** |
 | **Extended 18-Crate Scoreboard** (`--extended --check-rustfmt --verify-rustc`) | **FETCH `18/18`**, **CHECK `17/18`**, **LINT `18/18`**, **FMT `15/18`**, **NATIVE_BUILD `4/18`**, **RUN_PARITY `4/18`**, **RUSTC_ORACLE `18/18`** | New in Wave 28 (6 Tier-4 ecosystem crates) | **100% `18/18` `rustc` oracle + `17/18` `CHECK` + `18/18` `LINT`!** |
 | **`fmt bench 1024`** & 488 RO `--check` | **`353.33 MB/s`** (`28 ms`) · **`0/488` RO diffs** (`Alagaësia` 175f, `ripgrep` 105f, `serde` 208f) | `369.16 MB/s` · `0/488` RO diffs | `0/488` RO diffs + `0` canonical `FMT_MISMATCH` |
 | **`lint --bench 500`** (300 Clippy Rules) | **`125.7 MB/s`** (`93 ms`, `280,000` findings, `72,000` autofixes) | `128.4 MB/s` (`91 ms`) | `18/18` extended crates.io `PASS` |
 | **Test & E2E Suites** | **`2,216/2,216` native tests** · **`854/854` live E2E** · **`0` lint findings** | `2,185/2,185` native · `790/790` E2E | **2,200+ native test milestone (+31 tests, +64 E2E!)** |
+
+## Wave 29: `18/18` `CHECK` + `0 FMT_MISMATCH` Across 18 Crates, `5/12` (`6/18`) Live `NATIVE_BUILD` (`18.09x` / `82.95x`), 2,251 Tests & `918/918` E2E
+
+Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 logical CPUs), **Blood `0.0.23`**, quiet host, unified `--release --opt 3` binary (`13 MB`, **2,251/2,251 native tests passing, 0 lint findings, 918/918 master E2E suite passing**).
+
+| Benchmark | `quarz` (Wave 29) | `rustc 1.95.0` / Wave 28 | Delta / Milestone |
+|---|---|---|---|
+| **Canonical 12-Crate Scoreboard** (`5/12` `NATIVE_BUILD`, `4/12` `RUN_PARITY`) | **`55 ms` total build** (`6`/`7`/`10`/`22`/`10 ms`), **`4.6-27.0 KB` ELF64**, `once_cell 1.21.3` (`10/214 ms`, `21.4x`) | `rustc 1.95.0`: `854 ms` total, `545-559 KB` bins | **`18.09x` mean speedup**, **`82.95x` mean smaller** |
+| **Extended 18-Crate Scoreboard** (`--extended --check-rustfmt --verify-rustc`) | **FETCH `18/18`**, **CHECK `18/18`**, **LINT `18/18`**, **FMT `16/18` (`0 FMT_MISMATCH`)**, **NATIVE_BUILD `6/18`** (`+byteorder` `30/213 ms`, `7.1x`), **RUSTC_ORACLE `18/18`** | W28: `17/18` CHECK, `1 FMT_MISMATCH`, `4/18` BUILD | **100% CHECK/LINT/ORACLE + `0` `FMT_MISMATCH` across all 18 crates!** |
+| **`fmt bench 1024`** & 488 RO `--check` | **`356.60 MB/s`** (`28 ms`) · **`0/488` RO diffs** | `353.33 MB/s` · `0/488` RO diffs | `0/488` RO diffs + `0` `FMT_MISMATCH` on 18 crates |
+| **`lint --bench 500`** (300 Clippy Rules) | **`117.5 MB/s`** (`99 ms`, `280,000` findings, `72,000` autofixes) | `125.7 MB/s` (`93 ms`) | `18/18` extended crates.io `PASS` |
+| **Test & E2E Suites** | **`2,251/2,251` native tests** · **`918/918` live E2E** · **`0` lint findings** | `2,216/2,216` native · `854/854` E2E | **900+ E2E milestone (+35 tests, +64 E2E!)** |
 
 ## Reproducing a Benchmark
 

@@ -1,6 +1,6 @@
 # CLI Reference
 
-Concise, categorized reference for `quarz` (binary built from [`/blood/quarz_blood_driver/`](/blood/quarz_blood_driver/), version `quarz 0.1.0 (pure blood v0.0.23)`). Every verb below is verified directly against `blood/quarz_blood_driver/lib.blood` and its command modules (`cli_cmds.blood`, `w16_cmds.blood`, `w19_cmds.blood`–`w24_cmds.blood`).
+Concise, categorized reference for `quarz` (binary built from [`/blood/quarz_blood_driver/`](/blood/quarz_blood_driver/), version `quarz 0.1.0 (pure blood v0.0.23)`). Every verb below is verified directly against `blood/quarz_blood_driver/lib.blood` and its command modules (`cli_cmds.blood`, `w16_cmds.blood`, `w19_cmds.blood`-`w24_cmds.blood`).
 
 ```sh
 quarz <command> [args...]

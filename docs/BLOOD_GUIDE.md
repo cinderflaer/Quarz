@@ -12,9 +12,9 @@ nix develop
 
 The devShell configures:
 - `BLOOD_TOOLCHAIN=local`
-- `BLOOD_CC` — dual-target `blood-cc` wrapper routing `wasm32*` to `llvmPackages_21.clang-unwrapped` and native targets to `clangUseLLVM` (Linux) or `llvmPackages_21.clang` (Darwin).
-- `BLOOD_WASM_LD` — `llvmPackages_21.lld` `wasm-ld`.
-- `BLOOD_STD_STORE` — writable cache unpacked into `${XDG_CACHE_HOME:-$HOME/.cache}/blood/std-store-0.0.23` to preserve archive mtimes.
+- `BLOOD_CC` - dual-target `blood-cc` wrapper routing `wasm32*` to `llvmPackages_21.clang-unwrapped` and native targets to `clangUseLLVM` (Linux) or `llvmPackages_21.clang` (Darwin).
+- `BLOOD_WASM_LD` - `llvmPackages_21.lld` `wasm-ld`.
+- `BLOOD_STD_STORE` - writable cache unpacked into `${XDG_CACHE_HOME:-$HOME/.cache}/blood/std-store-0.0.23` to preserve archive mtimes.
 
 > **Why `nix develop`?** Blood `v0.0.23` verifies its prebuilt `std-store` K2 sysroot manifest against `/proc/self/exe`. The official binary is kept byte-identical (`dontFixup = true`, `dontStrip = true`), so invoke `blood` directly via `nix develop` / `build-quarz-blood` rather than inside pure Nix build sandboxes without `nix-ld`.
 

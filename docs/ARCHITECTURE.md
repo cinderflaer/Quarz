@@ -94,8 +94,8 @@ Message kinds include `RUN` (`2`), `PING` (`3`), `PONG` (`4`), `STDOUT` (`8`), `
 
 ## Related Docs
 
-- [`/docs/GETTING_STARTED.md`](/docs/GETTING_STARTED.md) — build, install, first project, and editor LSP setup
-- [`/docs/CLI_REFERENCE.md`](/docs/CLI_REFERENCE.md) — categorized CLI reference
-- [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) — live crates.io compilation scoreboard
-- [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md) — ecosystem replacement status
-- [`/docs/ROADMAP_TO_100_PERCENT.md`](/docs/ROADMAP_TO_100_PERCENT.md) — active parity roadmap
+- [`/docs/GETTING_STARTED.md`](/docs/GETTING_STARTED.md) - build, install, first project, and editor LSP setup
+- [`/docs/CLI_REFERENCE.md`](/docs/CLI_REFERENCE.md) - categorized CLI reference
+- [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) - live crates.io compilation scoreboard
+- [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md) - ecosystem replacement status
+- [`/docs/ROADMAP_TO_100_PERCENT.md`](/docs/ROADMAP_TO_100_PERCENT.md) - active parity roadmap

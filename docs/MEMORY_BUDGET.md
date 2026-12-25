@@ -80,10 +80,10 @@ Target ceiling for `quarz_codedb` import and `stats --json` on read-only `<works
 
 | Operation | Before (KB) | After (KB) | Budget (KB) | Notes |
 |---|---:|---:|---:|---|
-| `db import` | 4,264 | 4,040–4,356 | 4,608 | 3 consecutive runs (`4,356`, `4,040`, `4,144 KB`, ~`4.0–4.25 MiB`); unique call edges deduped via `edge_seen: Set<DigestKey>` and streamed through a temp `.edges` file (zero in-RAM `Vec<CallEdge>`); `16 KiB` chunks / `12 KiB` flush |
-| `stats --json` | n/a (new) | 2,860–2,952 | 4,608 | 3 consecutive runs (`2,860`, `2,940`, `2,952 KB`, ~`2.8–2.9 MiB`); streaming LZ4 decoder + `PayloadScanner` state machine (`~161 KB` heap); verifies FNV-1a + BLAKE3 without loading `CodeDb` into RAM |
-| `db grep` (W22) | — | 5,018 (`4.90 MB`) | — | Wave 22 streaming grep on `Alagaësia: World`: `21.28 ms`, 331 hits |
-| `db log` (W23 target) | — | *(in progress)* | 4,096 | Target `< 4.0 MiB` (`< 4,096 KB`) Peak RSS without decompressing item blobs |
+| `db import` | 4,264 | 4,040-4,356 | 4,608 | 3 consecutive runs (`4,356`, `4,040`, `4,144 KB`, ~`4.0-4.25 MiB`); unique call edges deduped via `edge_seen: Set<DigestKey>` and streamed through a temp `.edges` file (zero in-RAM `Vec<CallEdge>`); `16 KiB` chunks / `12 KiB` flush |
+| `stats --json` | n/a (new) | 2,860-2,952 | 4,608 | 3 consecutive runs (`2,860`, `2,940`, `2,952 KB`, ~`2.8-2.9 MiB`); streaming LZ4 decoder + `PayloadScanner` state machine (`~161 KB` heap); verifies FNV-1a + BLAKE3 without loading `CodeDb` into RAM |
+| `db grep` (W22) | - | 5,018 (`4.90 MB`) | - | Wave 22 streaming grep on `Alagaësia: World`: `21.28 ms`, 331 hits |
+| `db log` (W23 target) | - | *(in progress)* | 4,096 | Target `< 4.0 MiB` (`< 4,096 KB`) Peak RSS without decompressing item blobs |
 
 Sample `stats --json` output on read-only `<workspace>` (`Alagaësia: World`):
 

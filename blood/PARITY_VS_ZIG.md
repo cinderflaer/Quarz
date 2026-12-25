@@ -31,7 +31,7 @@ Every figure below is either directly measured on this machine or copied verbati
 | `nm` | `blood/tools/quarz_nm` (1,280) | **859.9 MB/s** ELF64 / **1,101.2 MB/s** Mach-O64 (`254 KB` binary) | `/compiler/src/base/nm.zig` (319) | not standalone-benchmarked (couples to `tool.zig`) |
 | `ar` | `blood/tools/quarz_ar` (1,123) | **23,803 / 3,339 MB/s** | Zig archive helper (no standalone `ar.zig`) | not applicable |
 | `fmt` | `blood/utils/quarz_fmt` (858) | **107.4 MB/s** (256 KiB × 10) / **98.3 MB/s** (1 MiB × 10) incl. double-tokenize `verify_preserved` | `/compiler/src/cli/fmt_cmd.zig` (1,112) | not standalone-benchmarked (CLI wrapper; formatting engine in `rust/syntax`) |
-| `lint` | `blood/tools/quarz_lint_core` (5,518) + `quarz_lint_cli` (2,201) | core: **98.2 MB/s** (39 rules) · CLI: **112–171 MB/s** | `/compiler/src/project/rust_lint.zig` (1,311) + `rust_lint_rules.zig` (1,159) + `cli/lint_cmd.zig` (1,937) | not standalone-benchmarked |
+| `lint` | `blood/tools/quarz_lint_core` (5,518) + `quarz_lint_cli` (2,201) | core: **98.2 MB/s** (39 rules) · CLI: **112-171 MB/s** | `/compiler/src/project/rust_lint.zig` (1,311) + `rust_lint_rules.zig` (1,159) + `cli/lint_cmd.zig` (1,937) | not standalone-benchmarked |
 | `glob` | `blood/pkg/quarz_glob` (729) | 0 lint, workspace-gated (no built-in MB/s bench) | `/compiler/src/base/glob.zig` (134) | not standalone-benchmarked (imports `tool.zig`, `regex.zig`) |
 | `semver` | `blood/pkg/quarz_semver` (970+) | **38,299,861 ops/s** (200k zero-alloc `SpanVersion`/`SpanReq`/`matches_span`, `5.22 ms`, `0` lint) | `/compiler/src/rust/package/semver.zig` (302) | **17,767,558 ops/s** (200k `Version.parse` + `Req.parse` + `matches`) |
 | `daemon_wire` | `blood/utils/quarz_daemon_client` (956) | **p50=40 ns, p99=50 ns** (100k 16B hdr + 72B `StatusReply` roundtrips, `482 KB` binary) | `/compiler/src/project/daemon_wire.zig` (953) | not standalone-benchmarked (`rust/host/bench.zig` measures host RPC separately) |
@@ -47,25 +47,25 @@ Every figure below is either directly measured on this machine or copied verbati
 | `quarz_daemon_client` | Blood (`--release --opt 3`) | **482 KB** | `QRZD`+`BLZD` wire client + Unix socket helper |
 | `libquarz_ffi.a` | Blood (`staticlib`) | **644 KiB** | 3 `@export` C-ABI symbols (links w/ Clang & Zig) |
 | `libquarz_blood.a` | Blood (`staticlib`, `--rt-prefix quarz_blood`) | **863 KB** | 15 `@export("quarz_blood_*")` symbols (links w/ Clang & Zig) |
-| `quarz_elf64` / `quarz_x86_64` / `quarz_pe64` / `quarz_wasm_emit` | Blood (`--release --opt 3`) | **158 KB – 202 KB** | Standalone object/codegen emitters |
+| `quarz_elf64` / `quarz_x86_64` / `quarz_pe64` / `quarz_wasm_emit` | Blood (`--release --opt 3`) | **158 KB - 202 KB** | Standalone object/codegen emitters |
 | `compiler/tools/bin/dev` | Zig | **12 MB** | Combined multi-command dev driver (`rules`, `jank`, `round`, etc.) |
 | `compiler/zig-out/bin/quarz-user` | Zig | **355 MB** | Full production Rust compiler + daemon + host tools binary (not directly comparable to single-purpose Blood CLIs) |
 
 ## 4. Key Takeaways
 
 1. **Where Blood Beats Zig `-OReleaseFast` (Wave 10):**
-   - **CRC-32 IEEE:** `quarz_crc` hits **`2,530 MB/s`** (`2,710` peak) — **`4.50×` faster** than Zig `std.hash.Crc32` (`562.2 MB/s`).
-   - **Adler-32:** `quarz_crc` (16B `4×4` `NMAX=5552`) hits **`5,058 MB/s`** (`6,049` peak) — **`1.09×–1.31×` faster** than Zig `std.hash.Adler32` (`4,621.5 MB/s`).
-   - **LZ4 1 MiB × 100:** `quarz_lz4` raw hits **`20,686 / 18,979 MB/s`** — **`1.89×` faster encode and `1.59×` faster decode** than Zig (`10,973.5 / 11,949.5 MB/s`).
-   - **LZ4 64 KiB block:** `quarz_lz4` raw hits **`19,718 / 20,856 MB/s`** — **`1.09×` faster encode and `1.51×` faster decode** than Zig (`18,081.9 / 13,814.6 MB/s`).
-   - **SemVer parse + match (200k iters):** zero-alloc `quarz_semver` hits **`38.30M ops/s`** (`5.22 ms`, `@budget(max_heap_allocs: 0)`) — **`2.16×` faster** than Zig (`17.77M ops/s`).
-   - Standalone Blood binaries stay tiny (**158 KB – 482 KB** for single tools, **176 KB** for `quarz_hash`, **863 KB** for the 15-symbol `libquarz_blood.a` staticlib).
+   - **CRC-32 IEEE:** `quarz_crc` hits **`2,530 MB/s`** (`2,710` peak) - **`4.50×` faster** than Zig `std.hash.Crc32` (`562.2 MB/s`).
+   - **Adler-32:** `quarz_crc` (16B `4×4` `NMAX=5552`) hits **`5,058 MB/s`** (`6,049` peak) - **`1.09×-1.31×` faster** than Zig `std.hash.Adler32` (`4,621.5 MB/s`).
+   - **LZ4 1 MiB × 100:** `quarz_lz4` raw hits **`20,686 / 18,979 MB/s`** - **`1.89×` faster encode and `1.59×` faster decode** than Zig (`10,973.5 / 11,949.5 MB/s`).
+   - **LZ4 64 KiB block:** `quarz_lz4` raw hits **`19,718 / 20,856 MB/s`** - **`1.09×` faster encode and `1.51×` faster decode** than Zig (`18,081.9 / 13,814.6 MB/s`).
+   - **SemVer parse + match (200k iters):** zero-alloc `quarz_semver` hits **`38.30M ops/s`** (`5.22 ms`, `@budget(max_heap_allocs: 0)`) - **`2.16×` faster** than Zig (`17.77M ops/s`).
+   - Standalone Blood binaries stay tiny (**158 KB - 482 KB** for single tools, **176 KB** for `quarz_hash`, **863 KB** for the 15-symbol `libquarz_blood.a` staticlib).
 2. **Remaining Zig Advantages:** hardware SHA-NI `Sha256` (`1,766.4` vs scalar `351.2 MB/s`, `5.03×`), AVX2 `Blake3` (`4,398.61` vs scalar `679.95 MB/s`, `6.47×`), and SIMD-lane `XxHash64` (`20,003.7` vs `15,603.1 MB/s` @ 256 MiB, `1.28×`). Framed `quarz_lz4` (`1,131 / 1,134 MB/s`) is limited by its bit-identical serial `fnv1a_32` checksum.
 3. **Historical Architecture Boundary (Pre-Cutover, `archive/zig-v0.17.1-final`):** Prior to the Wave 14 100% Pure-Blood cutover (`archive/zig-v0.17.1-final`), Blood `0.0.22` delivered zero-RC, zero-lint, memory-safe standalone CLIs, codecs, and C-ABI libraries linkable from both Clang 21 and Zig `0.17.1`, while Zig hosted the legacy `/compiler/src/` runtime. As of Wave 14 (`feat/b14-pure-blood-unified`), the repository is 100% Pure Blood `0.0.23` with zero Zig source files.
 
 ## 5. `v0.0.23` Re-Benchmark Delta (Interleaved A/B, `--release --opt 3`)
 
-Re-measured with **Blood `0.0.23` (`#304e45c1`, store vintage `#ce5d0f30`)** vs **Blood `0.0.22` (`#22a8a91f`, store vintage `#97d9c993`)** on the same Ryzen 5 7600 host. Because concurrent swarm builds kept `loadavg` at `23.60–27.96` (vs idle for the `v0.0.22` table above), only **interleaved back-to-back** deltas (3 runs each, best-of-3) are compared here — idle `v0.0.23` ratios against Zig should be re-run on a quiet host:
+Re-measured with **Blood `0.0.23` (`#304e45c1`, store vintage `#ce5d0f30`)** vs **Blood `0.0.22` (`#22a8a91f`, store vintage `#97d9c993`)** on the same Ryzen 5 7600 host. Because concurrent swarm builds kept `loadavg` at `23.60-27.96` (vs idle for the `v0.0.22` table above), only **interleaved back-to-back** deltas (3 runs each, best-of-3) are compared here - idle `v0.0.23` ratios against Zig should be re-run on a quiet host:
 
 - **`quarz_lz4` (1 MiB × 100):** raw `10,354 / 11,314` → **`13,790 / 16,287 MB/s`** (**+33% / +44%**); framed `941 / 1,029` → **`965 / 1,087 MB/s`**.
 - **`quarz_lz4` (64 KiB × 1000):** raw `16,940 / 14,531` → **`15,962 / 23,118 MB/s`** (raw decode **+59%**, exceeding Zig's idle `13,814.6 MB/s` even under load).

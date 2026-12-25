@@ -147,9 +147,9 @@ Configure a generic stdio LSP client extension to launch `quarz` with args `["ls
 
 ## Next Steps
 
-- [`/docs/CLI_REFERENCE.md`](/docs/CLI_REFERENCE.md) — categorized reference of all commands and flags
-- [`/docs/ARCHITECTURE.md`](/docs/ARCHITECTURE.md) — workspace layout, compiler pipeline, and native backends
-- [`/docs/LSP.md`](/docs/LSP.md) — LSP methods, capabilities, and latency benchmarks
-- [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) — head-to-head results vs `rustc 1.95.0`
-- [`/docs/MEMORY_BUDGET.md`](/docs/MEMORY_BUDGET.md) — binary size and peak RSS profile
-- [`/skills/quarz/SKILL.md`](/skills/quarz/SKILL.md) — AI coding agent skill for Quarz
+- [`/docs/CLI_REFERENCE.md`](/docs/CLI_REFERENCE.md) - categorized reference of all commands and flags
+- [`/docs/ARCHITECTURE.md`](/docs/ARCHITECTURE.md) - workspace layout, compiler pipeline, and native backends
+- [`/docs/LSP.md`](/docs/LSP.md) - LSP methods, capabilities, and latency benchmarks
+- [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) - head-to-head results vs `rustc 1.95.0`
+- [`/docs/MEMORY_BUDGET.md`](/docs/MEMORY_BUDGET.md) - binary size and peak RSS profile
+- [`/skills/quarz/SKILL.md`](/skills/quarz/SKILL.md) - AI coding agent skill for Quarz

@@ -94,28 +94,28 @@ Measured on Linux 7.3.10 x86_64 (AMD Ryzen 5 7600, 12T) via `quarz lsp bench`:
 
 | Corpus | Cold Index | `completion` | `didChange` | `VmRSS` | `definition` |
 |---|---:|---:|---:|---:|---:|
-| `ripgrep` (105f, 5,201 sym) | **`12.5 ms`** | **`21.39 µs`** | **`110.70 µs`** | **`9.91 MB`** (sub-10 MB) | — |
-| `Alagaësia: World` (175f RO, 4,335 sym) | **`19.0 ms`** | **`23.86 µs`** | — | — | **`500 ns`** |
+| `ripgrep` (105f, 5,201 sym) | **`12.5 ms`** | **`21.39 µs`** | **`110.70 µs`** | **`9.91 MB`** (sub-10 MB) | - |
+| `Alagaësia: World` (175f RO, 4,335 sym) | **`19.0 ms`** | **`23.86 µs`** | - | - | **`500 ns`** |
 
 ### Wave 21 Quiet-Host `lsp bench` (12T, 53 Routed Methods)
 
 | Corpus | Cold Index | `didChange` | `VmRSS` | `RSS Δ` | `definition` |
 |---|---:|---:|---:|---:|---:|
-| `ripgrep` (105f, 5,201 sym) | **`13.9 ms`** | **`115.23 µs`** | **`9.73 MB`** (sub-10 MB) | **`6.05 MB`** | — |
-| `Alagaësia: World` (175f RO, 4,335 sym) | **`21.1 ms`** | **`199.56 µs`** | **`10.71 MB`** | — | **`560 ns`** |
+| `ripgrep` (105f, 5,201 sym) | **`13.9 ms`** | **`115.23 µs`** | **`9.73 MB`** (sub-10 MB) | **`6.05 MB`** | - |
+| `Alagaësia: World` (175f RO, 4,335 sym) | **`21.1 ms`** | **`199.56 µs`** | **`10.71 MB`** | - | **`560 ns`** |
 
 ### Wave 20 Quiet-Host `lsp bench` (12T, 45 Routed Methods)
 
 | Corpus | Cold Index | `didChange` | `VmRSS` | `RSS Δ` | `definition` |
 |---|---:|---:|---:|---:|---:|
-| `ripgrep` (105f, 5,201 sym) | **`12.8 ms`** | **`129.97 µs`** | **`10.28 MB`** | **`6.61 MB`** | — |
-| `Alagaësia: World` (175f RO, 4,335 sym) | **`20.5 ms`** | **`217.72 µs`** | **`10.84 MB`** | — | **`550 ns`** |
+| `ripgrep` (105f, 5,201 sym) | **`12.8 ms`** | **`129.97 µs`** | **`10.28 MB`** | **`6.61 MB`** | - |
+| `Alagaësia: World` (175f RO, 4,335 sym) | **`20.5 ms`** | **`217.72 µs`** | **`10.84 MB`** | - | **`550 ns`** |
 
 ### Wave 19 Quiet-Host `lsp bench` (12T, 41 Routed Methods)
 
 | Corpus | Cold Index | `VmRSS` | `RSS Δ` | `definition` |
 |---|---:|---:|---:|---:|
-| `ripgrep` (105f, 5,201 sym) | **`13 ms`** | **`9.74 MB`** | **`6.35 MB`** | — |
+| `ripgrep` (105f, 5,201 sym) | **`13 ms`** | **`9.74 MB`** | **`6.35 MB`** | - |
 | `Alagaësia: World` (175f RO, 4,335 sym) | **`19 ms`** | **`10.69 MB`** | **`7.24 MB`** | **`510 ns`** |
 
 ### Wave 18 Quiet-Host `lsp bench` (12T, 37 Routed Methods)
@@ -130,7 +130,7 @@ Measured on Linux 7.3.10 x86_64 (AMD Ryzen 5 7600, 12T) via `quarz lsp bench`:
 | Corpus | Wave 15 VmRSS | Wave 16 VmRSS / VmHWM | Wave 17 VmRSS / VmHWM | Cold Index (W17) |
 |---|---:|---:|---:|---:|
 | `Alagaësia: World` (175f RO, 4,335 sym) | `67,676 kB` (`64.3 MB` Δ) | `19,504 kB` (`16.0 MB` Δ) / `19,508 kB` | **`12,696 kB` (`9.05 MB` Δ, -34.9% vs W16 / -81.2% vs W15)** / **`12,700 kB`** | **`26 ms`** (`docSym` **`1.29 µs`**) |
-| `ripgrep` (105f, 5,201 sym, W16 Stream 1) | `55,380 kB` | `25,668 kB` (-53.7%) / `25,668 kB` | — | `29 ms` (W16) |
+| `ripgrep` (105f, 5,201 sym, W16 Stream 1) | `55,380 kB` | `25,668 kB` (-53.7%) / `25,668 kB` | - | `29 ms` (W16) |
 
 ### Wave 15 Query Latency Baseline
 

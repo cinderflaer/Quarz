@@ -40,10 +40,10 @@ quarz vendor [DIR]
 
 Use `quarz` directly for its **daily-ready** workflows (verified on real corpora including `ripgrep`, `serde`, and the canonical crates.io scoreboard):
 
-- **Formatting (`quarz fmt`)**: 353–379 MB/s, 0/488 mismatches against `rustfmt` on tested read-only corpora, and 0 canonical mismatches on the 12-crate scoreboard.
-- **Linting (`quarz lint` / `quarz clippy`)**: 300 built-in rules (`125–128 MB/s`), `clippy.toml` support, JSON output for agents.
-- **Static checking & LSP (`quarz check`, `quarz lsp serve`)**: `12/12` canonical crates.io `CHECK`, 62 routed LSP 3.17 methods in ~10–13 MB RSS, plus `quarz daemon` (`QRZD` v1 Unix socket).
-- **Standalone & Tier-1/2 native builds**: `x86-64` ELF64 (static and dynamic `libc`/`libm`), `AArch64` ELF64, `WASM`, and `Win64` PE32+. On Wave 28 (`794ebe3399`), 4/12 unmodified canonical crates (`cfg-if`, `fnv`, `adler2`, `unicode-ident`) build natively and pass bit-exact `RUN_PARITY` at 6–20 ms (`17.62×` mean speedup, `76.38×` mean smaller binaries vs `rustc 1.95.0`).
+- **Formatting (`quarz fmt`)**: 353-379 MB/s, 0/488 mismatches against `rustfmt` on tested read-only corpora, and 0 canonical mismatches on the 12-crate scoreboard.
+- **Linting (`quarz lint` / `quarz clippy`)**: 300 built-in rules (`125-128 MB/s`), `clippy.toml` support, JSON output for agents.
+- **Static checking & LSP (`quarz check`, `quarz lsp serve`)**: `12/12` canonical crates.io `CHECK`, 62 routed LSP 3.17 methods in ~10-13 MB RSS, plus `quarz daemon` (`QRZD` v1 Unix socket).
+- **Standalone & Tier-1/2 native builds**: `x86-64` ELF64 (static and dynamic `libc`/`libm`), `AArch64` ELF64, `WASM`, and `Win64` PE32+. On Wave 28 (`794ebe3399`), 4/12 unmodified canonical crates (`cfg-if`, `fnv`, `adler2`, `unicode-ident`) build natively and pass bit-exact `RUN_PARITY` at 6-20 ms (`17.62×` mean speedup, `76.38×` mean smaller binaries vs `rustc 1.95.0`).
 - **Registry & repo utilities**: `add`, `fetch`, `update`, `vendor`, `remove`, `tree`, `search`, `loc`, `doc`, `audit`, `deny`, `license`, `sbom`, `udeps`, `deadcode`, `ws`, `complexity`, `hack`, `info`, `db`, and `scoreboard`.
 
 Fall back to `cargo` / `rustc` when the project requires features that are **still in progress** in `quarz`:
@@ -65,8 +65,8 @@ Always report truthfully which tool ran (`quarz` vs `cargo`/`rustc`) and surface
 
 ## Further Reading
 
-- [references/commands.md](references/commands.md) — Portable CLI command and flag reference
-- [references/architecture.md](references/architecture.md) — Compiler pipeline, backends, daemon, and workspace map
-- [/docs/CRATES_IO_SCOREBOARD.md](/docs/CRATES_IO_SCOREBOARD.md) — Live unmodified crates.io scoreboard results
-- [/docs/TOOL_REPLACEMENT_MATRIX.md](/docs/TOOL_REPLACEMENT_MATRIX.md) — Ecosystem tool replacement status
-- [/docs/ROADMAP_TO_100_PERCENT.md](/docs/ROADMAP_TO_100_PERCENT.md) — Active milestones toward full `rustc`/`cargo` parity
+- [references/commands.md](references/commands.md) - Portable CLI command and flag reference
+- [references/architecture.md](references/architecture.md) - Compiler pipeline, backends, daemon, and workspace map
+- [/docs/CRATES_IO_SCOREBOARD.md](/docs/CRATES_IO_SCOREBOARD.md) - Live unmodified crates.io scoreboard results
+- [/docs/TOOL_REPLACEMENT_MATRIX.md](/docs/TOOL_REPLACEMENT_MATRIX.md) - Ecosystem tool replacement status
+- [/docs/ROADMAP_TO_100_PERCENT.md](/docs/ROADMAP_TO_100_PERCENT.md) - Active milestones toward full `rustc`/`cargo` parity

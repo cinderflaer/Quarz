@@ -10,29 +10,29 @@ quarz-blood <command> [args...]
 
 | Command | Usage & Flags |
 |---|---|
-| `run` | `quarz-blood run [--release\|-O0..-O3] <file.rs\|dir\|Cargo.toml>` — expands `mod` declarations, supports virtual Cargo workspaces, compiles to ELF64 in a temp path (`--release` sets `-O3`), executes, and forwards stdout/stderr/exit code. |
-| `build` | `quarz-blood build <file.rs\|dir\|Cargo.toml> [-o <out>] [--release\|-O0..-O3] [--emit elf64\|wasm\|aarch64\|pe64\|mir\|ssa\|ast] [--target TRIPLE] [--link-mode single\|multi-obj]` — defaults to `--emit elf64`, `-O0`, and `--link-mode single` (`--release` sets `-O3` for ELF64 optimizing codegen). Auto-detects virtual Cargo workspaces for `--emit elf64` (`build_cargo_workspace_multi_obj`). `--emit pe64` / `--target x86_64-pc-windows-msvc` emits a validated standalone Windows x86-64 PE32+ executable (`quarz_pe64`). `--link-mode=multi-obj` only supports `--emit elf64`. |
-| `test` | `quarz-blood test [--doc\|--no-skip\|--all] <file.rs\|dir\|Cargo.toml>` — extracts `#[test] fn` items, uses `quarz_test_runner` transitive BLAKE3 skip cache (bypass with `--no-skip` or `--all`), compiles to ELF64, and reports `passed` / `failed` / `skipped`. `--doc` executes fenced Rust doctests via `quarz_doc_gen`. |
-| `check` | `quarz-blood check [path] [--no-daemon] [--socket PATH]` — defaults to `.`. Attempts the resident `QRZD` daemon unless `--no-daemon` is set; otherwise runs the compiler frontend/borrow check and `quarz_lint_cli` across up to 10,000 `.rs` files (max depth 32, skipping `.git`, `target`, `.blood`, `.quarz`). |
-| `compile` | `quarz-blood compile <file.rs> [--emit ast\|mir\|ssa\|elf64\|wasm\|aarch64\|pe64] [--target TRIPLE] [-o out]` — defaults to `--emit ast`. Binary targets (`elf64`, `wasm`, `aarch64`, `pe64`) require `-o <output-path>`. |
+| `run` | `quarz-blood run [--release\|-O0..-O3] <file.rs\|dir\|Cargo.toml>` - expands `mod` declarations, supports virtual Cargo workspaces, compiles to ELF64 in a temp path (`--release` sets `-O3`), executes, and forwards stdout/stderr/exit code. |
+| `build` | `quarz-blood build <file.rs\|dir\|Cargo.toml> [-o <out>] [--release\|-O0..-O3] [--emit elf64\|wasm\|aarch64\|pe64\|mir\|ssa\|ast] [--target TRIPLE] [--link-mode single\|multi-obj]` - defaults to `--emit elf64`, `-O0`, and `--link-mode single` (`--release` sets `-O3` for ELF64 optimizing codegen). Auto-detects virtual Cargo workspaces for `--emit elf64` (`build_cargo_workspace_multi_obj`). `--emit pe64` / `--target x86_64-pc-windows-msvc` emits a validated standalone Windows x86-64 PE32+ executable (`quarz_pe64`). `--link-mode=multi-obj` only supports `--emit elf64`. |
+| `test` | `quarz-blood test [--doc\|--no-skip\|--all] <file.rs\|dir\|Cargo.toml>` - extracts `#[test] fn` items, uses `quarz_test_runner` transitive BLAKE3 skip cache (bypass with `--no-skip` or `--all`), compiles to ELF64, and reports `passed` / `failed` / `skipped`. `--doc` executes fenced Rust doctests via `quarz_doc_gen`. |
+| `check` | `quarz-blood check [path] [--no-daemon] [--socket PATH]` - defaults to `.`. Attempts the resident `QRZD` daemon unless `--no-daemon` is set; otherwise runs the compiler frontend/borrow check and `quarz_lint_cli` across up to 10,000 `.rs` files (max depth 32, skipping `.git`, `target`, `.blood`, `.quarz`). |
+| `compile` | `quarz-blood compile <file.rs> [--emit ast\|mir\|ssa\|elf64\|wasm\|aarch64\|pe64] [--target TRIPLE] [-o out]` - defaults to `--emit ast`. Binary targets (`elf64`, `wasm`, `aarch64`, `pe64`) require `-o <output-path>`. |
 
 ## LSP, Daemon & File Watcher
 
 | Command | Usage & Flags |
 |---|---|
-| `lsp` | `quarz-blood lsp [serve\|bench <DIR> [--threads N]\|self-test]` — defaults to `serve` when called with no arguments (**58** routed LSP 3.17 methods). See [`/docs/LSP.md`](/docs/LSP.md). |
-| `daemon` | `quarz-blood daemon <start\|stop\|status\|stats\|__serve\|ping\|bench\|bench-pipe> [--socket PATH] [--persist-dir DIR] [--idle-secs N] [--json]` — `ping` delegates to `quarz_daemon_client`; all other verbs delegate to `quarz_daemon_server` (`--persist-dir` LZ4+BLAKE3 warm cache, `bench-pipe 2000 16`: **`1.6 µs` p50**). |
-| `watch` | `quarz-blood watch <DIR> [--cmd check\|lint\|fmt\|test] [--debounce-ms N] [--once] [--json]` — Linux `inotify` watcher (`quarz_watch`, daemon-connected via `run_watch_cmd_cli_with_daemon`). Default debounce is `50` ms. |
+| `lsp` | `quarz-blood lsp [serve\|bench <DIR> [--threads N]\|self-test]` - defaults to `serve` when called with no arguments (**58** routed LSP 3.17 methods). See [`/docs/LSP.md`](/docs/LSP.md). |
+| `daemon` | `quarz-blood daemon <start\|stop\|status\|stats\|__serve\|ping\|bench\|bench-pipe> [--socket PATH] [--persist-dir DIR] [--idle-secs N] [--json]` - `ping` delegates to `quarz_daemon_client`; all other verbs delegate to `quarz_daemon_server` (`--persist-dir` LZ4+BLAKE3 warm cache, `bench-pipe 2000 16`: **`1.6 µs` p50**). |
+| `watch` | `quarz-blood watch <DIR> [--cmd check\|lint\|fmt\|test] [--debounce-ms N] [--once] [--json]` - Linux `inotify` watcher (`quarz_watch`, daemon-connected via `run_watch_cmd_cli_with_daemon`). Default debounce is `50` ms. |
 
 ## Formatting, Linting, Docs & E2E
 
 | Command | Usage & Flags |
 |---|---|
-| `fmt` | `quarz-blood fmt [--check] [--diff] [--stdin] [--emit stdout\|files] [--json] [--jobs N\|-j N] [--config FILE] [--edition 2021\|2024] [--tab-spaces N] [--max-width N] [bench [KB] \| FILE\|DIR...]` — `--diff` forwards to `quarz_cargo_ops fmt-diff`. Passing a single `.rs` file formats directly to stdout. |
-| `lint`, `clippy` | `quarz-blood lint [--list\|--rules] [--bench [ITERS]] [--fix] [--dry-run] [--deny-warnings] [--allow\|--warn\|--deny\|--forbid NAME] [--json] <file.rs\|dir...>` — runs all **280** rules in `quarz_lint_core` (`RULE_COUNT = 280`) with `clippy.toml` support. Defaults target to `.` and `--bench` iterations to `12`. Exits `1` if any `Deny` or `Forbid` finding occurs. |
-| `doc` | `quarz-blood doc <file.rs\|dir> [--format html\|md] [--out DIR] [--name NAME]` — extracts `//!`/`///` doc comments via `quarz_doc_gen`. Passing a directory or `--out DIR` generates a multi-file HTML site (`index.html`, inline CSS, `search-index.json`, default `target/doc`). |
-| `e2e-test` | `quarz-blood e2e-test run <quarz-bin> [--json] [--filter <subcmd>]` — executes `quarz_e2e_suite` against a compiled `quarz` binary inside isolated `TempDir` directories (**501/501** passing in W22; expanding to **570+** in W23). |
-| `rules` | `quarz-blood rules [repo_dir]` — runs `git ls-files` in `repo_dir` (default `.`) and reports tracked file count. |
+| `fmt` | `quarz-blood fmt [--check] [--diff] [--stdin] [--emit stdout\|files] [--json] [--jobs N\|-j N] [--config FILE] [--edition 2021\|2024] [--tab-spaces N] [--max-width N] [bench [KB] \| FILE\|DIR...]` - `--diff` forwards to `quarz_cargo_ops fmt-diff`. Passing a single `.rs` file formats directly to stdout. |
+| `lint`, `clippy` | `quarz-blood lint [--list\|--rules] [--bench [ITERS]] [--fix] [--dry-run] [--deny-warnings] [--allow\|--warn\|--deny\|--forbid NAME] [--json] <file.rs\|dir...>` - runs all **280** rules in `quarz_lint_core` (`RULE_COUNT = 280`) with `clippy.toml` support. Defaults target to `.` and `--bench` iterations to `12`. Exits `1` if any `Deny` or `Forbid` finding occurs. |
+| `doc` | `quarz-blood doc <file.rs\|dir> [--format html\|md] [--out DIR] [--name NAME]` - extracts `//!`/`///` doc comments via `quarz_doc_gen`. Passing a directory or `--out DIR` generates a multi-file HTML site (`index.html`, inline CSS, `search-index.json`, default `target/doc`). |
+| `e2e-test` | `quarz-blood e2e-test run <quarz-bin> [--json] [--filter <subcmd>]` - executes `quarz_e2e_suite` against a compiled `quarz` binary inside isolated `TempDir` directories (**501/501** passing in W22; expanding to **570+** in W23). |
+| `rules` | `quarz-blood rules [repo_dir]` - runs `git ls-files` in `repo_dir` (default `.`) and reports tracked file count. |
 
 ## Registry, Cargo & Build Host Operations
 
@@ -60,24 +60,24 @@ quarz-blood <command> [args...]
 
 | Command | Usage & Flags |
 |---|---|
-| `store` | `quarz-blood store <status\|gc> [--store DIR] [--max-size SIZE] [--max-age-days N] [--dry-run] [--json]` — `status` passes `--dry-run` to `quarz_store_gc`. |
-| `gc` | `quarz-blood gc [store_dir]` — dry-run store size report (reads `QUARZ_STORE_DIR`, defaults to `.quarz/store`). |
-| `new`, `init`, `clean` | `quarz-blood <new\|init\|clean> [path] [--bin\|--lib\|--workspace\|--cli\|--ecs\|--wasm] [--with-deny] [--force]` — defaults to `.` (`quarz_scaffold`, 6 Edition 2024 templates). |
-| `doctor` | `quarz-blood doctor [--store PATH] [--json] [--bench] [--iters N]` — checks store layout, environment, live daemon ping latency, and standalone LSP binary health. Reads `QUARZ_STORE_DIR` (defaults to `.quarz/store`). |
+| `store` | `quarz-blood store <status\|gc> [--store DIR] [--max-size SIZE] [--max-age-days N] [--dry-run] [--json]` - `status` passes `--dry-run` to `quarz_store_gc`. |
+| `gc` | `quarz-blood gc [store_dir]` - dry-run store size report (reads `QUARZ_STORE_DIR`, defaults to `.quarz/store`). |
+| `new`, `init`, `clean` | `quarz-blood <new\|init\|clean> [path] [--bin\|--lib\|--workspace\|--cli\|--ecs\|--wasm] [--with-deny] [--force]` - defaults to `.` (`quarz_scaffold`, 6 Edition 2024 templates). |
+| `doctor` | `quarz-blood doctor [--store PATH] [--json] [--bench] [--iters N]` - checks store layout, environment, live daemon ping latency, and standalone LSP binary health. Reads `QUARZ_STORE_DIR` (defaults to `.quarz/store`). |
 
 ## Fuzzing, Benchmarks & Utilities
 
 | Command | Usage & Flags |
 |---|---|
-| `fuzz` | `quarz-blood fuzz [--json] [--seed N] [--extra N]` — forwards to `quarz_fuzz_bench fuzz`. |
-| `bench-toolchain` | `quarz-blood bench-toolchain [--iters N] [--compare] [--json]` — forwards to `quarz_fuzz_bench bench`. |
-| `bench` | `quarz-blood bench <samples_file> [--json]` — summarizes numeric latency/throughput samples via `quarz_bench`. |
-| `find` | `quarz-blood find [root]` — walks files from `root` (default `.`) using `quarz_find`. |
-| `diff` | `quarz-blood diff <old_file> <new_file>` — prints unified diff with 3 context lines (`quarz_diff`). |
+| `fuzz` | `quarz-blood fuzz [--json] [--seed N] [--extra N]` - forwards to `quarz_fuzz_bench fuzz`. |
+| `bench-toolchain` | `quarz-blood bench-toolchain [--iters N] [--compare] [--json]` - forwards to `quarz_fuzz_bench bench`. |
+| `bench` | `quarz-blood bench <samples_file> [--json]` - summarizes numeric latency/throughput samples via `quarz_bench`. |
+| `find` | `quarz-blood find [root]` - walks files from `root` (default `.`) using `quarz_find`. |
+| `diff` | `quarz-blood diff <old_file> <new_file>` - prints unified diff with 3 context lines (`quarz_diff`). |
 | `version`, `--version` | Prints `quarz 0.1.0 (pure blood v0.0.23)`. |
 | `help`, `-h`, `--help` | Prints concise usage text and exits `0`. |
 
-## Wave 20–22 Ecosystem Commands (Landed)
+## Wave 20-22 Ecosystem Commands (Landed)
 
 Wired in `blood/quarz_blood_driver/w20_cmds.blood`, `w21_cmds.blood`, and `w22_cmds.blood` on `f52d0ad18d`:
 
