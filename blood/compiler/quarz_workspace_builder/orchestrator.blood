@@ -1169,3 +1169,348 @@ pub fn build_single_library_crate(
         code_size: mir_res.code_size,
     })
 }
+
+/// Options for compiling a multi-crate synthetic workspace through the LLVM backend.
+pub struct LlvmWorkspaceOptions {
+    pub cache_dir: str
+    pub target_triple: str
+    pub opt_level: i64
+    pub lto_thin: bool
+    pub embed_metadata: bool
+    pub trim_paths: str
+}
+
+/// Builds a multi-crate synthetic workspace using the LLVM backend, content-addressed
+/// `.rlib` caching via `quarz_crate_cache`, native LLVM `build.rs` execution, and
+/// `clang`/`lld` linking into a runnable ELF64 executable.
+pub fn build_llvm_synthetic_workspace(
+    crates: Vec<quarz_crate_cache.WorkspaceCrateSpec>,
+    llvm_build_scripts: Vec<LlvmBuildScriptRequest>,
+    opts: LlvmWorkspaceOptions,
+) -> Result<WorkspaceBuildReport, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let target_triple = orch_default_target_triple(opts.target_triple)
+    let cache_dir = if opts.cache_dir.trim().is_empty() {
+        ".quarz-cache"
+    } else {
+        opts.cache_dir.clone()
+    }
+    let clamped_opt = lw_clamp_opt(opts.opt_level)
+    let mode_str = lw_codegen_mode(clamped_opt)
+    let llvm_work_dir = std.path.join(cache_dir, "llvm-o${clamped_opt}")
+
+    let cfg_by_crate: Map<str, Vec<str>> = Map.new()
+    let env_by_crate: Map<str, Vec<str>> = Map.new()
+    let out_dir_by_crate: Map<str, str> = Map.new()
+    let extra_link_libs: Vec<str> = []
+    let seen_libs: Set<str> = Set.new()
+    let extra_link_search: Vec<str> = []
+    let seen_search: Set<str> = Set.new()
+    let build_scripts_run: i64 = 0
+
+    for bi in 0..llvm_build_scripts.len() {
+        let bs = llvm_build_scripts[bi]
+        let bs_work_dir = if bs.work_dir.trim().is_empty() {
+            std.path.join(llvm_work_dir, "build-rs")
+        } else {
+            bs.work_dir.clone()
+        }
+        let bs_out_dir = if bs.out_dir.trim().is_empty() {
+            std.path.join(std.path.join(cache_dir, "out"), bs.crate_name)
+        } else {
+            bs.out_dir.clone()
+        }
+        let bs_req = LlvmBuildScriptRequest {
+            crate_name: bs.crate_name.clone(),
+            crate_version: bs.crate_version.clone(),
+            manifest_dir: bs.manifest_dir.clone(),
+            build_rs_source: bs.build_rs_source.clone(),
+            out_dir: bs_out_dir.clone(),
+            work_dir: bs_work_dir,
+        }
+        let outcome = compile_and_run_rust_build_script_llvm(bs_req)?
+        if outcome.ran {
+            build_scripts_run += 1
+        }
+        if !outcome.out_dir.is_empty() {
+            out_dir_by_crate.insert(bs.crate_name.clone(), outcome.out_dir.clone())
+        }
+        if !outcome.cfg_flags.is_empty() {
+            let existing = match cfg_by_crate.lookup(bs.crate_name) {
+                .Some(prev) => prev,
+                .None => [],
+            }
+            orch_append_str_vec(mut existing, outcome.cfg_flags.view_of())
+            cfg_by_crate.insert(bs.crate_name.clone(), existing)
+        }
+        if !outcome.env_vars.is_empty() {
+            let existing_env = match env_by_crate.lookup(bs.crate_name) {
+                .Some(prev) => prev,
+                .None => [],
+            }
+            orch_append_str_vec(mut existing_env, outcome.env_vars.view_of())
+            env_by_crate.insert(bs.crate_name.clone(), existing_env)
+        }
+        orch_merge_unique(mut extra_link_libs, mut seen_libs, outcome.link_libs.view_of())
+        orch_merge_unique(mut extra_link_search, mut seen_search, outcome.link_search.view_of())
+    }
+
+    let processed: Vec<quarz_crate_cache.WorkspaceCrateSpec> = []
+    let seen_pkgs: Set<str> = Set.new()
+    let lib_units: i64 = 0
+    let bin_units: i64 = 0
+
+    for ci in 0..crates.len() {
+        let spec = crates[ci]
+        seen_pkgs.insert(spec.crate_name.clone())
+        if spec.is_bin {
+            bin_units += 1
+        } else {
+            lib_units += 1
+        }
+
+        let crate_out_dir = out_dir_by_crate.lookup(spec.crate_name) ?? ""
+        let crate_envs = env_by_crate.lookup(spec.crate_name) ?? []
+        let sub_sources: Vec<quarz_crate_cache.SourceFileEntry> = Vec.with_capacity(spec.sources.len())
+        for si in 0..spec.sources.len() {
+            let entry = spec.sources[si]
+            let content = if !crate_out_dir.is_empty() || !crate_envs.is_empty() {
+                substitute_cargo_env_macros(entry.content, crate_out_dir, crate_envs)
+            } else {
+                entry.content.clone()
+            }
+            sub_sources.push(quarz_crate_cache.SourceFileEntry {
+                rel_path: entry.rel_path.clone(),
+                content: content,
+            })
+        }
+
+        let cfgs = spec.cfg_flags.clone()
+        if cfg_by_crate.lookup(spec.crate_name) is .Some(bs_cfgs) {
+            orch_append_str_vec(mut cfgs, bs_cfgs.view_of())
+        }
+
+        let extracted_meta = extract_crate_exports_from_sources(
+            spec.crate_name,
+            spec.crate_version,
+            sub_sources,
+        )
+        let chosen_meta = if orch_meta_item_count(extracted_meta) >= orch_meta_item_count(spec.meta) {
+            extracted_meta
+        } else {
+            spec.meta.clone()
+        }
+
+        processed.push(quarz_crate_cache.WorkspaceCrateSpec {
+            crate_name: spec.crate_name.clone(),
+            crate_version: spec.crate_version.clone(),
+            is_bin: spec.is_bin,
+            sources: sub_sources,
+            cfg_flags: cfgs,
+            dep_names: spec.dep_names.clone(),
+            meta: chosen_meta,
+        })
+    }
+
+    let total_waves = orch_compute_synthetic_waves(crates.view_of())
+    let bs_count = llvm_build_scripts.len().to_i64()
+
+    let lto_tag = if opts.lto_thin && clamped_opt >= 2 { "lto1" } else { "lto0" }
+    let meta_tag = if opts.embed_metadata { "meta1" } else { "meta0" }
+    let abi_version = "quarz-w34-llvm-o${clamped_opt}-${lto_tag}-${meta_tag}-${opts.trim_paths}"
+
+    let cache_opts = quarz_crate_cache.CacheBuildOptions {
+        cache_dir: cache_dir.clone(),
+        target_triple: target_triple.clone(),
+        opt_level: clamped_opt,
+        compiler_abi_version: abi_version,
+    }
+    let build_res = quarz_crate_cache.execute_workspace_build(processed, cache_opts)?
+
+    let spec_idx_by_name: Map<str, u64> = Map.new()
+    for si in 0..processed.len() {
+        spec_idx_by_name.insert(processed[si].crate_name.clone(), si)
+    }
+
+    let modes: Vec<CrateCodegenMode> = []
+    let rlib_paths: Vec<str> = []
+    let rlib_crate_names: Vec<str> = []
+    let bin_name = ""
+    let bin_obj_path = ""
+
+    for ai in 0..build_res.artifacts.len() {
+        let art = build_res.artifacts[ai]
+        let .Some(si) = spec_idx_by_name.lookup(art.crate_name) else {
+            continue
+        }
+        let spec = processed[si]
+        let joined_src = orch_join_sources(spec.sources.view_of())
+        let crate_mode = mode_str.clone()
+        let crate_code_size: u64 = 0
+        let crate_func_count = spec.meta.fns.len()
+
+        if spec.is_bin {
+            let expected_obj = std.path.join(llvm_work_dir, "${spec.crate_name}.o")
+            let obj_exists = lw_path_exists(expected_obj)
+            if !art.cached || !obj_exists {
+                let ir_text = lower_rust_crate_to_llvm_ir(
+                    spec.crate_name,
+                    joined_src,
+                    spec.dep_names,
+                    true,
+                )?
+                let comp_spec = LlvmCompileSpec {
+                    crate_name: spec.crate_name.clone(),
+                    llvm_ir: ir_text,
+                    opt_level: clamped_opt,
+                    lto_thin: opts.lto_thin,
+                    embed_metadata: opts.embed_metadata,
+                    trim_paths: opts.trim_paths.clone(),
+                    target_triple: target_triple.clone(),
+                    work_dir: llvm_work_dir.clone(),
+                }
+                let obj_res = compile_llvm_ir_to_obj(comp_spec)?
+                crate_mode = obj_res.codegen_mode
+                crate_code_size = obj_res.obj_bytes.len()
+                if bin_name.is_empty() {
+                    bin_name = spec.crate_name.clone()
+                    bin_obj_path = obj_res.obj_path
+                }
+            } else if bin_name.is_empty() {
+                bin_name = spec.crate_name.clone()
+                bin_obj_path = expected_obj
+            }
+        } else {
+            if !art.cached && !art.rlib_path.is_empty() {
+                let orig_qmeta: Option<Vec<u8>> = .None
+                let orig_rlib = std.sys.Fs.read(art.rlib_path) catch {
+                    std.sys.IoError { .. } => [],
+                }
+                if !orig_rlib.is_empty() {
+                    if quarz_crate_cache.extract_rlib_qmeta(orig_rlib.view_of()) is .Ok(qm) {
+                        orig_qmeta = .Some(move qm)
+                    }
+                }
+                let ir_text = lower_rust_crate_to_llvm_ir(
+                    spec.crate_name,
+                    joined_src,
+                    spec.dep_names,
+                    false,
+                )?
+                let comp_spec = LlvmCompileSpec {
+                    crate_name: spec.crate_name.clone(),
+                    llvm_ir: ir_text,
+                    opt_level: clamped_opt,
+                    lto_thin: opts.lto_thin,
+                    embed_metadata: opts.embed_metadata,
+                    trim_paths: opts.trim_paths.clone(),
+                    target_triple: target_triple.clone(),
+                    work_dir: llvm_work_dir.clone(),
+                }
+                let rlib_res = build_llvm_rlib(comp_spec, spec.meta, art.rlib_path)?
+                if orig_qmeta is .Some(preserved_qm) {
+                    if quarz_crate_cache.build_rlib_bytes(
+                        spec.crate_name,
+                        rlib_res.obj_bytes,
+                        preserved_qm,
+                    ) is .Ok(merged_rlib) {
+                        let wr_err: Option<str> = .None
+                        std.sys.Fs.write(art.rlib_path, merged_rlib) catch {
+                            std.sys.IoError { kind, path } => {
+                                wr_err = .Some("failed to write llvm rlib '$path': $kind")
+                            }
+                        }
+                        if wr_err is .Some(msg) {
+                            return .Err(msg)
+                        }
+                    }
+                }
+                crate_mode = rlib_res.codegen_mode
+                crate_code_size = rlib_res.obj_bytes.len()
+            }
+            if !art.rlib_path.is_empty() {
+                rlib_paths.push(art.rlib_path.clone())
+                rlib_crate_names.push(spec.crate_name.clone())
+            }
+        }
+
+        modes.push(CrateCodegenMode {
+            crate_name: spec.crate_name.clone(),
+            codegen_mode: crate_mode,
+            code_size: crate_code_size,
+            func_count: crate_func_count,
+        })
+    }
+
+    let final_elf_path = ""
+    let final_elf_bytes: i64 = 0
+    let final_link_mode = ""
+    if !bin_name.is_empty() && !bin_obj_path.is_empty() {
+        let out_bin_path = std.path.join(cache_dir, bin_name)
+        let link_inp = LlvmLinkInput {
+            bin_name: bin_name.clone(),
+            bin_obj_path: bin_obj_path,
+            rlib_paths: rlib_paths,
+            rlib_crate_names: rlib_crate_names,
+            link_libs: extra_link_libs.clone(),
+            link_search: extra_link_search.clone(),
+            opt_level: clamped_opt,
+            lto_thin: opts.lto_thin,
+            work_dir: llvm_work_dir,
+            out_bin_path: out_bin_path,
+        }
+        let link_res = link_llvm_rlibs_and_bin(link_inp)?
+        final_elf_path = link_res.bin_path
+        final_elf_bytes = link_res.bin_bytes
+        final_link_mode = mode_str.clone()
+    }
+
+    let upstream_metas: Vec<quarz_crate_cache.CrateMeta> = []
+    for ai in 0..build_res.artifacts.len() {
+        upstream_metas.push(build_res.artifacts[ai].meta.clone())
+    }
+    let shlibs: Vec<str> = []
+    let seen_shlibs: Set<str> = Set.new()
+    if processed.is_empty() {
+        let base_shlibs = orch_resolve_base_shlibs(extra_link_libs, target_triple)
+        orch_merge_unique(mut shlibs, mut seen_shlibs, base_shlibs.view_of())
+    } else {
+        for si in 0..processed.len() {
+            let link_inp = CrateLinkInput {
+                crate_name: processed[si].crate_name.clone(),
+                crate_version: processed[si].crate_version.clone(),
+                sources: processed[si].sources.clone(),
+                upstream_metas: upstream_metas.clone(),
+                extra_link_libs: extra_link_libs.clone(),
+                target_triple: target_triple.clone(),
+            }
+            let link_res = resolve_crate_symbols_and_shlibs(link_inp)
+            orch_merge_unique(mut shlibs, mut seen_shlibs, link_res.resolved_shlibs.view_of())
+        }
+    }
+
+    .Ok(WorkspaceBuildReport {
+        workspace_dir: "",
+        total_packages: seen_pkgs.len().to_i64(),
+        total_waves: total_waves,
+        total_units: crates.len().to_i64() + bs_count,
+        proc_macro_units: 0,
+        build_script_units: bs_count,
+        lib_units: lib_units,
+        bin_units: bin_units,
+        cache_hits: build_res.cache_hits,
+        rebuilt: build_res.rebuilt,
+        derives_expanded: 0,
+        build_scripts_run: build_scripts_run,
+        resolved_shlibs: shlibs,
+        link_order: build_res.link_order,
+        final_bin_path: build_res.final_bin_path,
+        final_bin_bytes: build_res.final_bin_bundle_bytes,
+        dry_run: false,
+        crate_codegen_modes: modes,
+        mir_elf64_crates: 0,
+        stub_meta_crates: 0,
+        final_elf_path: final_elf_path,
+        final_elf_bytes: final_elf_bytes,
+        final_link_mode: final_link_mode,
+    })
+}

@@ -1,0 +1,1576 @@
+namespace quarz_workspace_builder
+
+// Distro-agnostic LLVM IR (.ll) -> .o/.rlib compilation, clang/lld multi-crate
+// linking, native LLVM build.rs execution, and multi-crate Rust-to-LLVM-IR lowering.
+
+/// Input specification for compiling an LLVM IR module to a native object file or rlib.
+pub struct LlvmCompileSpec {
+    pub crate_name: str,
+    pub llvm_ir: str,
+    pub opt_level: i64,
+    pub lto_thin: bool,
+    pub embed_metadata: bool,
+    pub trim_paths: str,
+    pub target_triple: str,
+    pub work_dir: str,
+}
+
+/// Output produced by compiling an LLVM IR module to a relocatable object file.
+pub struct LlvmObjResult {
+    pub crate_name: str,
+    pub obj_path: str,
+    pub obj_bytes: Vec<u8>,
+    pub codegen_mode: str,
+    pub opt_level: i64,
+}
+
+/// Output produced by bundling an LLVM-compiled object and metadata into an `.rlib`.
+pub struct LlvmRlibResult {
+    pub crate_name: str,
+    pub rlib_path: str,
+    pub rlib_bytes: Vec<u8>,
+    pub obj_bytes: Vec<u8>,
+    pub qmeta_bytes: Vec<u8>,
+    pub codegen_mode: str,
+    pub opt_level: i64,
+}
+
+/// Input specification for linking a binary object and upstream `.rlib` archives.
+pub struct LlvmLinkInput {
+    pub bin_name: str,
+    pub bin_obj_path: str,
+    pub rlib_paths: Vec<str>,
+    pub rlib_crate_names: Vec<str>,
+    pub link_libs: Vec<str>,
+    pub link_search: Vec<str>,
+    pub opt_level: i64,
+    pub lto_thin: bool,
+    pub work_dir: str,
+    pub out_bin_path: str,
+}
+
+/// Output produced by linking a native executable via clang/lld.
+pub struct LlvmLinkResult {
+    pub bin_path: str,
+    pub bin_bytes: i64,
+    pub objs_linked: i64,
+    pub linker_used: str,
+}
+
+/// Input specification for compiling and executing a Rust `build.rs` script via LLVM.
+pub struct LlvmBuildScriptRequest {
+    pub crate_name: str,
+    pub crate_version: str,
+    pub manifest_dir: str,
+    pub build_rs_source: str,
+    pub out_dir: str,
+    pub work_dir: str,
+}
+
+// ---------------------------------------------------------------------------
+// Utility & UTF-8 helpers
+// ---------------------------------------------------------------------------
+
+priv fn lw_utf8_step(s: str, idx: u64) -> u64 {
+    let n = s.len()
+    if idx >= n {
+        return 0
+    }
+    let dec = std.text.decode_char(s, idx)
+    let step = if dec.len == 0 { 1 } else { dec.len }
+    if idx + step > n {
+        return n - idx
+    }
+    step
+}
+
+priv fn lw_clamp_opt(opt_level: i64) -> i64 {
+    if opt_level < 0 {
+        return 0
+    }
+    if opt_level > 3 {
+        return 3
+    }
+    opt_level
+}
+
+priv fn lw_codegen_mode(opt_level: i64) -> str {
+    let o = lw_clamp_opt(opt_level)
+    "llvm-o${o}"
+}
+
+priv fn lw_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn lw_ensure_dir(dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    if dir.is_empty() {
+        return .Ok(())
+    }
+    let err_msg: Option<str> = .None
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { kind, path } => {
+            err_msg = .Some("failed to create directory '$path': $kind")
+        }
+    }
+    if err_msg is .Some(msg) {
+        return .Err(msg)
+    }
+    .Ok(())
+}
+
+priv fn lw_find_on_path(bin_name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path_env) = std.sys.Env.var("PATH") else {
+        return .None
+    }
+    let parts = path_env.split(":")
+    for i in 0..parts.len() {
+        let dir = parts[i].trim()
+        if dir.is_empty() {
+            continue
+        }
+        let candidate = std.path.join(dir, bin_name)
+        if lw_path_exists(candidate) {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+priv fn lw_resolve_env_tool(env_name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(val) = std.sys.Env.var(env_name) else {
+        return .None
+    }
+    let trimmed = val.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if trimmed.contains("/") {
+        if lw_path_exists(trimmed) {
+            return .Some(trimmed)
+        }
+        return .None
+    }
+    lw_find_on_path(trimmed)
+}
+
+/// Discovers a C/LLVM compiler driver in a distro-agnostic way.
+/// Checks `$QUARZ_CC`, `$CC`, `$BLOOD_CC`, then `PATH` for `clang`, `clang-19`, `clang-18`, `cc`.
+pub fn discover_llvm_clang() -> str needs { std.sys.Env, std.sys.Fs } {
+    let env_vars: Vec<str> = ["QUARZ_CC", "CC", "BLOOD_CC"]
+    for i in 0..env_vars.len() {
+        if lw_resolve_env_tool(env_vars[i]) is .Some(found) {
+            return found
+        }
+    }
+    let candidates: Vec<str> = ["clang", "clang-19", "clang-18", "cc"]
+    for i in 0..candidates.len() {
+        if lw_find_on_path(candidates[i]) is .Some(found) {
+            return found
+        }
+    }
+    ""
+}
+
+/// Discovers the LLVM linker (`ld.lld` or `lld`) in a distro-agnostic way.
+pub fn discover_llvm_lld() -> str needs { std.sys.Env, std.sys.Fs } {
+    if lw_resolve_env_tool("QUARZ_LLD") is .Some(found) {
+        return found
+    }
+    let candidates: Vec<str> = ["ld.lld", "lld"]
+    for i in 0..candidates.len() {
+        if lw_find_on_path(candidates[i]) is .Some(found) {
+            return found
+        }
+    }
+    ""
+}
+
+priv fn lw_is_elf_magic(bytes: [u8]) -> bool {
+    if bytes.len() < 4 {
+        return false
+    }
+    bytes[0] == 0x7f && bytes[1] == 'E' && bytes[2] == 'L' && bytes[3] == 'F'
+}
+
+priv fn lw_hex_digit(n: u8) -> u8 {
+    if n < 10 {
+        '0' + n
+    } else {
+        'A' + (n - 10)
+    }
+}
+
+priv fn lw_escape_llvm_c_string(s: str) -> (str, u64) {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b >= 0x20 && b <= 0x7e && b != '"' && b != '\\' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('\\')
+            out.push_byte(lw_hex_digit(b / 16))
+            out.push_byte(lw_hex_digit(b % 16))
+        }
+    }
+    out.push_str("\\00")
+    let escaped = std.bytes.Bytes.into_vec(move out)
+    let text = std.text.from_utf8(escaped) catch {
+        std.Malformed { .. } => "\\00",
+    }
+    (text, raw.len() + 1)
+}
+
+priv fn lw_strip_link_prefix(raw: str) -> str {
+    let eq = raw.find("=") catch {
+        NotFound => { return raw.clone() }
+    }
+    raw[(eq + 1)..raw.len()].clone()
+}
+
+// ---------------------------------------------------------------------------
+// LLVM IR -> .o and .rlib compilation
+// ---------------------------------------------------------------------------
+
+/// Compiles LLVM IR text to a relocatable object file (`.o`) via `clang -x ir -c`.
+pub fn compile_llvm_ir_to_obj(
+    spec: LlvmCompileSpec,
+) -> Result<LlvmObjResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if spec.crate_name.is_empty() {
+        return .Err("compile_llvm_ir_to_obj: crate_name must not be empty")
+    }
+    let clang = discover_llvm_clang()
+    if clang.is_empty() {
+        return .Err("compile_llvm_ir_to_obj: no clang/cc compiler found in env or PATH")
+    }
+    let clamped_opt = lw_clamp_opt(spec.opt_level)
+    let mode = lw_codegen_mode(clamped_opt)
+
+    lw_ensure_dir(spec.work_dir)?
+    let ll_path = std.path.join(spec.work_dir, "${spec.crate_name}.ll")
+    let obj_path = std.path.join(spec.work_dir, "${spec.crate_name}.o")
+
+    let write_err: Option<str> = .None
+    std.sys.write_text(ll_path, spec.llvm_ir) catch {
+        std.sys.IoError { kind, path } => {
+            write_err = .Some("failed to write LLVM IR '$path': $kind")
+        }
+    }
+    if write_err is .Some(msg) {
+        return .Err(msg)
+    }
+
+    let cmd = std.sys.command(clang)
+    cmd.args.push("-x")
+    cmd.args.push("ir")
+    cmd.args.push("-c")
+    cmd.args.push("-O${clamped_opt}")
+    cmd.args.push("-fPIC")
+    cmd.args.push("-Wno-override-module")
+    if !spec.target_triple.is_empty() {
+        cmd.args.push("-target")
+        cmd.args.push(spec.target_triple.clone())
+    }
+    if spec.lto_thin && clamped_opt >= 2 {
+        cmd.args.push("-flto=thin")
+    }
+    if !spec.trim_paths.is_empty() {
+        cmd.args.push("-ffile-prefix-map=${spec.trim_paths}=.")
+    }
+    cmd.args.push(ll_path.clone())
+    cmd.args.push("-o")
+    cmd.args.push(obj_path.clone())
+
+    let _out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            return .Err("clang failed compiling '${spec.crate_name}' (${mode}): ${output.stderr}")
+        }
+        std.sys.IoError { kind, path } => {
+            return .Err("failed to spawn compiler '$path': $kind")
+        }
+    }
+
+    let obj_bytes = try { std.sys.Fs.read(obj_path)? } catch {
+        std.sys.IoError { kind, path } => {
+            return .Err("failed to read object file '$path': $kind")
+        }
+    }
+    if obj_bytes.is_empty() {
+        return .Err("compiled object file is empty: $obj_path")
+    }
+    if !(spec.lto_thin && clamped_opt >= 2) && !lw_is_elf_magic(obj_bytes.view_of()) {
+        return .Err("compiled object file is missing ELF magic header: $obj_path")
+    }
+
+    .Ok(LlvmObjResult {
+        crate_name: spec.crate_name.clone(),
+        obj_path: obj_path,
+        obj_bytes: obj_bytes,
+        codegen_mode: mode,
+        opt_level: clamped_opt,
+    })
+}
+
+priv fn lw_ensure_parent_dir(file_path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(file_path)?) } catch {
+        NotFound => .None,
+    }
+    if parent_opt is .Some(parent_dir) {
+        if !parent_dir.is_empty() {
+            lw_ensure_dir(parent_dir)?
+        }
+    }
+    .Ok(())
+}
+
+/// Compiles LLVM IR to `.o` and bundles it with `.qmeta` into a Unix `!<arch>\n` `.rlib`.
+pub fn build_llvm_rlib(
+    spec: LlvmCompileSpec,
+    meta: quarz_crate_cache.CrateMeta,
+    rlib_out_path: str,
+) -> Result<LlvmRlibResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let embed_meta = spec.embed_metadata
+    let obj_res = compile_llvm_ir_to_obj(spec)?
+    let qmeta_bytes: Vec<u8> = if embed_meta {
+        quarz_crate_cache.encode_qmeta(meta)
+    } else {
+        []
+    }
+    let rlib_bytes = quarz_crate_cache.build_rlib_bytes(
+        obj_res.crate_name,
+        obj_res.obj_bytes,
+        qmeta_bytes,
+    )?
+
+    if !rlib_out_path.is_empty() {
+        lw_ensure_parent_dir(rlib_out_path)?
+        let write_err: Option<str> = .None
+        std.sys.Fs.write(rlib_out_path, rlib_bytes) catch {
+            std.sys.IoError { kind, path } => {
+                write_err = .Some("failed to write rlib '$path': $kind")
+            }
+        }
+        if write_err is .Some(msg) {
+            return .Err(msg)
+        }
+    }
+
+    .Ok(LlvmRlibResult {
+        crate_name: obj_res.crate_name,
+        rlib_path: rlib_out_path.clone(),
+        rlib_bytes: rlib_bytes,
+        obj_bytes: obj_res.obj_bytes,
+        qmeta_bytes: qmeta_bytes,
+        codegen_mode: obj_res.codegen_mode,
+        opt_level: obj_res.opt_level,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Multi-crate .rlib + binary linking via clang/lld
+// ---------------------------------------------------------------------------
+
+/// Extracts `lib<crate>.o` from each `.rlib` and links all objects into a runnable executable.
+pub fn link_llvm_rlibs_and_bin(
+    inp: LlvmLinkInput,
+) -> Result<LlvmLinkResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if inp.rlib_paths.len() != inp.rlib_crate_names.len() {
+        return .Err("link_llvm_rlibs_and_bin: rlib_paths and rlib_crate_names length mismatch")
+    }
+    if inp.bin_obj_path.is_empty() {
+        return .Err("link_llvm_rlibs_and_bin: bin_obj_path must not be empty")
+    }
+    if inp.out_bin_path.is_empty() {
+        return .Err("link_llvm_rlibs_and_bin: out_bin_path must not be empty")
+    }
+    let clang = discover_llvm_clang()
+    if clang.is_empty() {
+        return .Err("link_llvm_rlibs_and_bin: no clang/cc compiler found in env or PATH")
+    }
+    let lld = discover_llvm_lld()
+    let clamped_opt = lw_clamp_opt(inp.opt_level)
+
+    lw_ensure_dir(inp.work_dir)?
+    lw_ensure_parent_dir(inp.out_bin_path)?
+
+    let extracted_objs: Vec<str> = []
+    for i in 0..inp.rlib_paths.len() {
+        let rlib_path = inp.rlib_paths[i]
+        let crate_name = inp.rlib_crate_names[i]
+        let rlib_bytes = try { std.sys.Fs.read(rlib_path)? } catch {
+            std.sys.IoError { kind, path } => {
+                return .Err("failed to read rlib '$path': $kind")
+            }
+        }
+        let obj_bytes = quarz_crate_cache.extract_rlib_object(rlib_bytes.view_of(), crate_name)?
+        let out_obj_path = std.path.join(inp.work_dir, "lib${crate_name}.o")
+        let write_err: Option<str> = .None
+        std.sys.Fs.write(out_obj_path, obj_bytes) catch {
+            std.sys.IoError { kind, path } => {
+                write_err = .Some("failed to write extracted object '$path': $kind")
+            }
+        }
+        if write_err is .Some(msg) {
+            return .Err(msg)
+        }
+        extracted_objs.push(out_obj_path)
+    }
+
+    let cmd = std.sys.command(clang)
+    cmd.args.push("-O${clamped_opt}")
+    let linker_used = if !lld.is_empty() {
+        cmd.args.push("-fuse-ld=lld")
+        "lld"
+    } else {
+        "default"
+    }
+    if inp.lto_thin && clamped_opt >= 2 {
+        cmd.args.push("-flto=thin")
+    }
+    cmd.args.push(inp.bin_obj_path.clone())
+    for i in 0..extracted_objs.len() {
+        cmd.args.push(extracted_objs[i].clone())
+    }
+    for i in 0..inp.link_search.len() {
+        let search_dir = lw_strip_link_prefix(inp.link_search[i])
+        if !search_dir.is_empty() {
+            cmd.args.push("-L${search_dir}")
+        }
+    }
+    for i in 0..inp.link_libs.len() {
+        let lib_name = lw_strip_link_prefix(inp.link_libs[i])
+        if !lib_name.is_empty() {
+            cmd.args.push("-l${lib_name}")
+        }
+    }
+    cmd.args.push("-o")
+    cmd.args.push(inp.out_bin_path.clone())
+
+    let _out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            return .Err("linker failed for '${inp.bin_name}': ${output.stderr}")
+        }
+        std.sys.IoError { kind, path } => {
+            return .Err("failed to spawn linker '$path': $kind")
+        }
+    }
+
+    let bin_bytes = try { std.sys.Fs.read(inp.out_bin_path)? } catch {
+        std.sys.IoError { kind, path } => {
+            return .Err("failed to stat linked binary '$path': $kind")
+        }
+    }
+    let objs_linked: i64 = 1 + extracted_objs.len().to_i64()
+
+    .Ok(LlvmLinkResult {
+        bin_path: inp.out_bin_path.clone(),
+        bin_bytes: bin_bytes.len().to_i64(),
+        objs_linked: objs_linked,
+        linker_used: linker_used,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Native LLVM build.rs compilation and execution
+// ---------------------------------------------------------------------------
+
+priv struct LwFsWriteAction {
+    target_path: str,
+    content: str,
+}
+
+priv fn lw_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn lw_is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+}
+
+priv fn lw_skip_ws(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = start
+    while i < n && lw_is_ws(src.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn lw_read_rust_string_lit(src: str, start: u64) -> Option<(str, u64)> {
+    let n = src.len()
+    if start >= n || src.byte(start) != '"' {
+        return .None
+    }
+    let i = start + 1
+    let out = ""
+    while i < n {
+        let b = src.byte(i)
+        if b == '\\' && i + 1 < n {
+            let next = src.byte(i + 1)
+            match next {
+                'n' => out.push("\n"),
+                'r' => out.push("\r"),
+                't' => out.push("\t"),
+                '"' => out.push("\""),
+                '\\' => out.push("\\"),
+                _ => out.push(src[i..(i + 2)]),
+            }
+            i += 2
+            continue
+        }
+        if b == '"' {
+            return .Some((out, i + 1))
+        }
+        let step = lw_utf8_step(src, i)
+        out.push(src[i..(i + step)])
+        i += step
+    }
+    .None
+}
+
+priv fn lw_resolve_build_rs_path_expr(raw_expr: str, out_dir: str) -> Option<str> {
+    let expr = raw_expr.trim()
+    if expr.is_empty() {
+        return .None
+    }
+    if expr.byte(0) == '"' {
+        if lw_read_rust_string_lit(expr, 0) is .Some((lit, _)) {
+            return .Some(lit)
+        }
+        return .None
+    }
+    if expr.contains("format!(") && expr.contains("{}/") {
+        let q_idx = expr.find("\"") catch {
+            NotFound => { return .None }
+        }
+        if lw_read_rust_string_lit(expr, q_idx) is .Some((tmpl, _)) {
+            if tmpl.starts_with("{}/") && !out_dir.is_empty() {
+                return .Some(std.path.join(out_dir, tmpl[3..tmpl.len()].clone()))
+            }
+            return .Some(tmpl)
+        }
+    }
+    if expr.contains(".join(") {
+        let j_idx = expr.find(".join(") catch {
+            NotFound => { return .None }
+        }
+        let arg_start = lw_skip_ws(expr, j_idx + 6)
+        if lw_read_rust_string_lit(expr, arg_start) is .Some((rel, _)) {
+            if !out_dir.is_empty() {
+                return .Some(std.path.join(out_dir, rel))
+            }
+            return .Some(rel)
+        }
+    }
+    .None
+}
+
+priv fn lw_find_matching_paren(src: str, open_idx: u64) -> Option<u64> {
+    let n = src.len()
+    if open_idx >= n || src.byte(open_idx) != '(' {
+        return .None
+    }
+    let depth: i64 = 1
+    let i = open_idx + 1
+    while i < n {
+        let b = src.byte(i)
+        if b == '"' {
+            if lw_read_rust_string_lit(src, i) is .Some((_, end_i)) {
+                i = end_i
+                continue
+            }
+            return .None
+        }
+        if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            depth -= 1
+            if depth == 0 {
+                return .Some(i)
+            }
+        }
+        i += lw_utf8_step(src, i)
+    }
+    .None
+}
+
+priv fn lw_split_top_level_comma(src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = src.len()
+    let start: u64 = 0
+    let depth: i64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if b == '"' {
+            if lw_read_rust_string_lit(src, i) is .Some((_, end_i)) {
+                i = end_i
+                continue
+            }
+            break
+        }
+        if b == '(' || b == '[' || b == '{' {
+            depth += 1
+        } else if b == ')' || b == ']' || b == '}' {
+            depth -= 1
+        } else if b == ',' && depth == 0 {
+            out.push(src[start..i].trim())
+            start = i + 1
+        }
+        i += lw_utf8_step(src, i)
+    }
+    if start < n {
+        let tail = src[start..n].trim()
+        if !tail.is_empty() {
+            out.push(tail)
+        }
+    }
+    out
+}
+
+priv fn lw_extract_build_rs_actions(src: str, out_dir: str) -> (Vec<str>, Vec<LwFsWriteAction>) {
+    let prints: Vec<str> = []
+    let writes: Vec<LwFsWriteAction> = []
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            i += 2
+            while i < n && src.byte(i) != '\n' {
+                i += lw_utf8_step(src, i)
+            }
+            continue
+        }
+        if b == '"' {
+            if lw_read_rust_string_lit(src, i) is .Some((_, end_i)) {
+                i = end_i
+                continue
+            }
+            i += 1
+            continue
+        }
+        if src[i..n].starts_with("println!(") {
+            let open_idx = i + 8
+            if lw_find_matching_paren(src, open_idx) is .Some(close_idx) {
+                let inner = src[(open_idx + 1)..close_idx].trim()
+                if lw_read_rust_string_lit(inner, 0) is .Some((lit, _)) {
+                    prints.push(lit)
+                }
+                i = close_idx + 1
+                continue
+            }
+        }
+        if src[i..n].starts_with("std::fs::write(") || src[i..n].starts_with("fs::write(") {
+            let prefix_len: u64 = if src[i..n].starts_with("std::fs::write(") { 15 } else { 10 }
+            let open_idx = i + prefix_len - 1
+            if lw_find_matching_paren(src, open_idx) is .Some(close_idx) {
+                let inner = src[(open_idx + 1)..close_idx]
+                let args = lw_split_top_level_comma(inner)
+                if args.len() >= 2 {
+                    if lw_resolve_build_rs_path_expr(args[0], out_dir) is .Some(target_path) {
+                        let content_arg = args[1].trim()
+                        let content_slice = if content_arg.starts_with("b\"") {
+                            content_arg[1..content_arg.len()].clone()
+                        } else {
+                            content_arg.clone()
+                        }
+                        if lw_read_rust_string_lit(content_slice, 0) is .Some((content, _)) {
+                            writes.push(LwFsWriteAction {
+                                target_path: target_path,
+                                content: content,
+                            })
+                        }
+                    }
+                }
+                i = close_idx + 1
+                continue
+            }
+        }
+        i += lw_utf8_step(src, i)
+    }
+    (prints, writes)
+}
+
+priv fn lw_emit_build_rs_llvm_ir(prints: Vec<str>, writes: Vec<LwFsWriteAction>) -> str {
+    let globals: Vec<str> = []
+    let body: Vec<str> = []
+    let str_idx: u64 = 0
+
+    globals.push("@.lw_mode_w = private unnamed_addr constant [2 x i8] c\"w\\00\"")
+
+    for i in 0..prints.len() {
+        let (esc, blen) = lw_escape_llvm_c_string(prints[i])
+        let gname = "@.lw_str_${str_idx}"
+        str_idx += 1
+        globals.push("$gname = private unnamed_addr constant [$blen x i8] c\"$esc\"")
+        body.push("  call i32 @puts(ptr $gname)")
+    }
+
+    for i in 0..writes.len() {
+        let w = writes[i]
+        let (p_esc, p_len) = lw_escape_llvm_c_string(w.target_path)
+        let p_name = "@.lw_path_${str_idx}"
+        str_idx += 1
+        globals.push("$p_name = private unnamed_addr constant [$p_len x i8] c\"$p_esc\"")
+
+        let (c_esc, c_len) = lw_escape_llvm_c_string(w.content)
+        let c_bytes = if c_len > 0 { c_len - 1 } else { 0 }
+        let c_name = "@.lw_data_${str_idx}"
+        str_idx += 1
+        globals.push("$c_name = private unnamed_addr constant [$c_len x i8] c\"$c_esc\"")
+
+        let fp = "%fp_${i}"
+        body.push("  $fp = call ptr @fopen(ptr $p_name, ptr @.lw_mode_w)")
+        let cmp = "%ok_${i}"
+        let lbl_w = "write_${i}"
+        let lbl_d = "done_${i}"
+        body.push("  $cmp = icmp ne ptr $fp, null")
+        body.push("  br i1 $cmp, label %$lbl_w, label %$lbl_d")
+        body.push("$lbl_w:")
+        body.push("  call i64 @fwrite(ptr $c_name, i64 1, i64 $c_bytes, ptr $fp)")
+        body.push("  call i32 @fclose(ptr $fp)")
+        body.push("  br label %$lbl_d")
+        body.push("$lbl_d:")
+    }
+
+    let lines: Vec<str> = []
+    lines.push("declare i32 @puts(ptr)")
+    lines.push("declare ptr @fopen(ptr, ptr)")
+    lines.push("declare i64 @fwrite(ptr, i64, i64, ptr)")
+    lines.push("declare i32 @fclose(ptr)")
+    lines.push("")
+    for i in 0..globals.len() {
+        lines.push(globals[i].clone())
+    }
+    lines.push("")
+    lines.push("define i32 @main() {")
+    lines.push("entry:")
+    for i in 0..body.len() {
+        lines.push(body[i].clone())
+    }
+    lines.push("  ret i32 0")
+    lines.push("}")
+    std.text.join(lines, "\n")
+}
+
+/// Lowers a Rust `build.rs` script to LLVM IR, compiles it via `clang`, executes it
+/// with Cargo environment variables, and parses its `cargo:` directives.
+pub fn compile_and_run_rust_build_script_llvm(
+    req: LlvmBuildScriptRequest,
+) -> Result<BuildScriptOutcome, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let clang = discover_llvm_clang()
+    if clang.is_empty() {
+        return .Err("compile_and_run_rust_build_script_llvm: no clang/cc compiler found")
+    }
+    lw_ensure_dir(req.work_dir)?
+    if !req.out_dir.is_empty() {
+        lw_ensure_dir(req.out_dir)?
+    }
+
+    let (prints, writes) = lw_extract_build_rs_actions(req.build_rs_source, req.out_dir)
+    let ir_text = lw_emit_build_rs_llvm_ir(prints, writes)
+    let ll_path = std.path.join(req.work_dir, "${req.crate_name}_build.ll")
+    let exe_path = std.path.join(req.work_dir, "${req.crate_name}_build")
+
+    let write_err: Option<str> = .None
+    std.sys.write_text(ll_path, ir_text) catch {
+        std.sys.IoError { kind, path } => {
+            write_err = .Some("failed to write build.rs LLVM IR '$path': $kind")
+        }
+    }
+    if write_err is .Some(msg) {
+        return .Err(msg)
+    }
+
+    let compile_cmd = std.sys.command(clang)
+    compile_cmd.args.push("-x")
+    compile_cmd.args.push("ir")
+    compile_cmd.args.push("-O0")
+    compile_cmd.args.push("-Wno-override-module")
+    compile_cmd.args.push(ll_path.clone())
+    compile_cmd.args.push("-o")
+    compile_cmd.args.push(exe_path.clone())
+
+    let _comp_out = std.sys.Process.run(compile_cmd) catch {
+        std.sys.Nonzero { output } => {
+            return .Err("failed compiling build.rs for '${req.crate_name}': ${output.stderr}")
+        }
+        std.sys.IoError { kind, path } => {
+            return .Err("failed spawning compiler '$path': $kind")
+        }
+    }
+
+    let run_cmd = std.sys.command(exe_path)
+    if !req.manifest_dir.is_empty() {
+        run_cmd.cwd = req.manifest_dir.clone()
+    }
+    let env_entries: Vec<str> = [
+        "OUT_DIR=${req.out_dir}",
+        "CARGO_MANIFEST_DIR=${req.manifest_dir}",
+        "CARGO_PKG_NAME=${req.crate_name}",
+        "CARGO_PKG_VERSION=${req.crate_version}",
+    ]
+    run_cmd.env = .Some(env_entries)
+
+    let run_out = std.sys.Process.run(run_cmd) catch {
+        std.sys.Nonzero { output } => {
+            return .Err("build.rs exited non-zero for '${req.crate_name}': ${output.stderr}")
+        }
+        std.sys.IoError { kind, path } => {
+            return .Err("failed executing build.rs '$path': $kind")
+        }
+    }
+
+    let parsed = quarz_build_script.parse_build_directives(run_out.stdout)
+    let link_libs: Vec<str> = []
+    for i in 0..parsed.link_libs.len() {
+        let lib = parsed.link_libs[i]
+        if lib.kind.is_empty() {
+            link_libs.push(lib.name.clone())
+        } else {
+            link_libs.push("${lib.kind}=${lib.name}")
+        }
+    }
+    let link_search: Vec<str> = []
+    for i in 0..parsed.link_searches.len() {
+        let ls = parsed.link_searches[i]
+        if ls.kind.is_empty() {
+            link_search.push(ls.path.clone())
+        } else {
+            link_search.push("${ls.kind}=${ls.path}")
+        }
+    }
+    let env_vars: Vec<str> = []
+    for i in 0..parsed.envs.len() {
+        let entry = parsed.envs[i]
+        env_vars.push("${entry.key}=${entry.val}")
+    }
+
+    .Ok(BuildScriptOutcome {
+        crate_name: req.crate_name.clone(),
+        out_dir: req.out_dir.clone(),
+        cfg_flags: parsed.cfgs.clone(),
+        link_libs: link_libs,
+        link_search: link_search,
+        env_vars: env_vars,
+        rerun_if_changed: parsed.rerun_if_changed.clone(),
+        ran: true,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Multi-crate Rust -> LLVM IR lowering
+// ---------------------------------------------------------------------------
+
+priv struct LwExternDecl {
+    symbol: str,
+    arity: u64,
+}
+
+priv struct LwEmitCtx {
+    crate_name: str,
+    next_tmp: u64,
+    next_lbl: u64,
+    next_str: u64,
+    globals: Vec<str>,
+    externs: Vec<LwExternDecl>,
+    lines: Vec<str>,
+    locals: Map<str, str>,
+    dep_set: Set<str>,
+    local_fns: Set<str>,
+}
+
+priv fn lw_new_emit_ctx(crate_name: str, deps: Vec<str>) -> LwEmitCtx {
+    let dep_set: Set<str> = Set.new()
+    for i in 0..deps.len() {
+        dep_set.insert(deps[i].clone())
+    }
+    LwEmitCtx {
+        crate_name: crate_name.clone(),
+        next_tmp: 0,
+        next_lbl: 0,
+        next_str: 0,
+        globals: [],
+        externs: [],
+        lines: [],
+        locals: Map.new(),
+        dep_set: dep_set,
+        local_fns: Set.new(),
+    }
+}
+
+priv fn lw_fresh_tmp(mut ctx: LwEmitCtx) -> str {
+    let id = ctx.next_tmp
+    ctx.next_tmp += 1
+    "%t${id}"
+}
+
+priv fn lw_fresh_lbl(mut ctx: LwEmitCtx, prefix: str) -> str {
+    let id = ctx.next_lbl
+    ctx.next_lbl += 1
+    "${prefix}_${id}"
+}
+
+priv fn lw_add_global_str(mut ctx: LwEmitCtx, text: str) -> str {
+    let (esc, blen) = lw_escape_llvm_c_string(text)
+    let id = ctx.next_str
+    ctx.next_str += 1
+    let gname = "@.lw_fmt_${id}"
+    ctx.globals.push("$gname = private unnamed_addr constant [$blen x i8] c\"$esc\"")
+    gname
+}
+
+priv fn lw_register_extern(mut ctx: LwEmitCtx, sym: str, arity: u64) {
+    for i in 0..ctx.externs.len() {
+        if ctx.externs[i].symbol == sym {
+            return
+        }
+    }
+    ctx.externs.push(LwExternDecl { symbol: sym.clone(), arity: arity })
+}
+
+priv fn lw_strip_comments_rust(src: str) -> str {
+    let out = ""
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            i += 2
+            while i < n && src.byte(i) != '\n' {
+                i += lw_utf8_step(src, i)
+            }
+            continue
+        }
+        if b == '"' {
+            let start = i
+            if lw_read_rust_string_lit(src, i) is .Some((_, end_i)) {
+                out.push(src[start..end_i])
+                i = end_i
+                continue
+            }
+        }
+        let step = lw_utf8_step(src, i)
+        out.push(src[i..(i + step)])
+        i += step
+    }
+    out
+}
+
+priv fn lw_read_ident(src: str, start: u64) -> (str, u64) {
+    let n = src.len()
+    let i = start
+    while i < n && lw_is_ident_byte(src.byte(i)) {
+        i += 1
+    }
+    (src[start..i].clone(), i)
+}
+
+priv fn lw_find_matching_brace(src: str, open_idx: u64) -> Option<u64> {
+    let n = src.len()
+    if open_idx >= n || src.byte(open_idx) != '{' {
+        return .None
+    }
+    let depth: i64 = 1
+    let i = open_idx + 1
+    while i < n {
+        let b = src.byte(i)
+        if b == '"' {
+            if lw_read_rust_string_lit(src, i) is .Some((_, end_i)) {
+                i = end_i
+                continue
+            }
+            return .None
+        }
+        if b == '{' {
+            depth += 1
+        } else if b == '}' {
+            depth -= 1
+            if depth == 0 {
+                return .Some(i)
+            }
+        }
+        i += lw_utf8_step(src, i)
+    }
+    .None
+}
+
+priv fn lw_parse_fn_params(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = lw_split_top_level_comma(raw)
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.is_empty() {
+            continue
+        }
+        let colon_pos = p.find(":") catch {
+            NotFound => p.len(),
+        }
+        let name = p[0..colon_pos].trim()
+        if name.starts_with("mut ") {
+            name = name[4..name.len()].trim()
+        }
+        if !name.is_empty() {
+            out.push(name)
+        }
+    }
+    out
+}
+
+priv struct LwExprCursor {
+    src: str,
+    pos: u64,
+}
+
+priv fn lw_cur_skip_ws(mut cur: LwExprCursor) {
+    cur.pos = lw_skip_ws(cur.src, cur.pos)
+}
+
+priv fn lw_cur_peek(cur: LwExprCursor) -> u8 {
+    if cur.pos < cur.src.len() {
+        cur.src.byte(cur.pos)
+    } else {
+        0
+    }
+}
+
+priv fn lw_cur_starts_with(cur: LwExprCursor, pat: str) -> bool {
+    cur.src[cur.pos..cur.src.len()].starts_with(pat)
+}
+
+priv fn lw_emit_call_expr(
+    mut ctx: LwEmitCtx,
+    mut cur: LwExprCursor,
+    callee: str,
+) -> Result<str, str> {
+    lw_cur_skip_ws(mut cur)
+    if lw_cur_peek(cur) != '(' {
+        return .Err("expected '(' after call target '$callee'")
+    }
+    cur.pos += 1
+    let arg_vals: Vec<str> = []
+    lw_cur_skip_ws(mut cur)
+    while cur.pos < cur.src.len() && lw_cur_peek(cur) != ')' {
+        let val = lw_emit_expr(mut ctx, mut cur)?
+        arg_vals.push(val)
+        lw_cur_skip_ws(mut cur)
+        if lw_cur_peek(cur) == ',' {
+            cur.pos += 1
+            lw_cur_skip_ws(mut cur)
+        } else {
+            break
+        }
+    }
+    if lw_cur_peek(cur) != ')' {
+        return .Err("unterminated argument list in call to '$callee'")
+    }
+    cur.pos += 1
+
+    let sym = ""
+    let is_extern = false
+    if callee.contains("::") {
+        let sep = callee.find("::") catch {
+            NotFound => { return .Err("invalid path callee '$callee'") }
+        }
+        let dep = callee[0..sep].trim()
+        let fn_name = callee[(sep + 2)..callee.len()].trim()
+        sym = "${dep}__${fn_name}"
+        is_extern = true
+    } else {
+        sym = "${ctx.crate_name}__${callee}"
+        if !ctx.local_fns.contains(callee) {
+            is_extern = true
+        }
+    }
+    if is_extern {
+        lw_register_extern(mut ctx, sym, arg_vals.len())
+    }
+
+    let arg_list: Vec<str> = []
+    for i in 0..arg_vals.len() {
+        arg_list.push("i64 ${arg_vals[i]}")
+    }
+    let tmp = lw_fresh_tmp(mut ctx)
+    ctx.lines.push("  $tmp = call i64 @$sym(${std.text.join(arg_list, ", ")})")
+    .Ok(tmp)
+}
+
+priv fn lw_emit_primary(mut ctx: LwEmitCtx, mut cur: LwExprCursor) -> Result<str, str> {
+    lw_cur_skip_ws(mut cur)
+    let b = lw_cur_peek(cur)
+    if b == '(' {
+        cur.pos += 1
+        let val = lw_emit_expr(mut ctx, mut cur)?
+        lw_cur_skip_ws(mut cur)
+        if lw_cur_peek(cur) == ')' {
+            cur.pos += 1
+        }
+        return .Ok(val)
+    }
+    if b == '-' {
+        cur.pos += 1
+        let inner = lw_emit_primary(mut ctx, mut cur)?
+        let tmp = lw_fresh_tmp(mut ctx)
+        ctx.lines.push("  $tmp = sub i64 0, $inner")
+        return .Ok(tmp)
+    }
+    if b >= '0' && b <= '9' {
+        let start = cur.pos
+        let digits = ""
+        while cur.pos < cur.src.len() {
+            let c = cur.src.byte(cur.pos)
+            if (c >= '0' && c <= '9') {
+                digits.push(cur.src[cur.pos..(cur.pos + 1)])
+                cur.pos += 1
+            } else if c == '_' {
+                cur.pos += 1
+            } else {
+                break
+            }
+        }
+        if digits.is_empty() {
+            return .Err("invalid integer literal at offset $start")
+        }
+        return .Ok(digits)
+    }
+    if lw_is_ident_byte(b) {
+        let (ident, next_pos) = lw_read_ident(cur.src, cur.pos)
+        cur.pos = next_pos
+        if ident == "if" {
+            return lw_emit_if_expr(mut ctx, mut cur)
+        }
+        lw_cur_skip_ws(mut cur)
+        if lw_cur_starts_with(cur, "::") {
+            cur.pos += 2
+            let (member, m_end) = lw_read_ident(cur.src, cur.pos)
+            cur.pos = m_end
+            return lw_emit_call_expr(mut ctx, mut cur, "${ident}::${member}")
+        }
+        if lw_cur_peek(cur) == '(' {
+            return lw_emit_call_expr(mut ctx, mut cur, ident)
+        }
+        if ctx.locals.get_view(ident) is .Some(slot) {
+            let tmp = lw_fresh_tmp(mut ctx)
+            ctx.lines.push("  $tmp = load i64, ptr $slot")
+            return .Ok(tmp)
+        }
+        return .Err("unknown identifier '$ident'")
+    }
+    .Err("unexpected token in expression at offset ${cur.pos}")
+}
+
+priv fn lw_emit_mul(mut ctx: LwEmitCtx, mut cur: LwExprCursor) -> Result<str, str> {
+    let lhs = lw_emit_primary(mut ctx, mut cur)?
+    loop {
+        lw_cur_skip_ws(mut cur)
+        let b = lw_cur_peek(cur)
+        let op = match b {
+            '*' => "mul",
+            '/' => "sdiv",
+            '%' => "srem",
+            _ => "",
+        }
+        if op.is_empty() {
+            break
+        }
+        cur.pos += 1
+        let rhs = lw_emit_primary(mut ctx, mut cur)?
+        let tmp = lw_fresh_tmp(mut ctx)
+        ctx.lines.push("  $tmp = $op i64 $lhs, $rhs")
+        lhs = tmp
+    }
+    .Ok(lhs)
+}
+
+priv fn lw_emit_add(mut ctx: LwEmitCtx, mut cur: LwExprCursor) -> Result<str, str> {
+    let lhs = lw_emit_mul(mut ctx, mut cur)?
+    loop {
+        lw_cur_skip_ws(mut cur)
+        let b = lw_cur_peek(cur)
+        let op = match b {
+            '+' => "add",
+            '-' => "sub",
+            _ => "",
+        }
+        if op.is_empty() {
+            break
+        }
+        cur.pos += 1
+        let rhs = lw_emit_mul(mut ctx, mut cur)?
+        let tmp = lw_fresh_tmp(mut ctx)
+        ctx.lines.push("  $tmp = $op i64 $lhs, $rhs")
+        lhs = tmp
+    }
+    .Ok(lhs)
+}
+
+priv fn lw_emit_expr(mut ctx: LwEmitCtx, mut cur: LwExprCursor) -> Result<str, str> {
+    lw_emit_add(mut ctx, mut cur)
+}
+
+priv fn lw_emit_cond(mut ctx: LwEmitCtx, mut cur: LwExprCursor) -> Result<str, str> {
+    let lhs = lw_emit_expr(mut ctx, mut cur)?
+    lw_cur_skip_ws(mut cur)
+    let pred = ""
+    if lw_cur_starts_with(cur, "==") {
+        pred = "eq"
+        cur.pos += 2
+    } else if lw_cur_starts_with(cur, "!=") {
+        pred = "ne"
+        cur.pos += 2
+    } else if lw_cur_starts_with(cur, "<=") {
+        pred = "sle"
+        cur.pos += 2
+    } else if lw_cur_starts_with(cur, ">=") {
+        pred = "sge"
+        cur.pos += 2
+    } else if lw_cur_peek(cur) == '<' {
+        pred = "slt"
+        cur.pos += 1
+    } else if lw_cur_peek(cur) == '>' {
+        pred = "sgt"
+        cur.pos += 1
+    }
+    if pred.is_empty() {
+        let tmp = lw_fresh_tmp(mut ctx)
+        ctx.lines.push("  $tmp = icmp ne i64 $lhs, 0")
+        return .Ok(tmp)
+    }
+    let rhs = lw_emit_expr(mut ctx, mut cur)?
+    let tmp = lw_fresh_tmp(mut ctx)
+    ctx.lines.push("  $tmp = icmp $pred i64 $lhs, $rhs")
+    .Ok(tmp)
+}
+
+priv fn lw_emit_if_expr(mut ctx: LwEmitCtx, mut cur: LwExprCursor) -> Result<str, str> {
+    let cond = lw_emit_cond(mut ctx, mut cur)?
+    lw_cur_skip_ws(mut cur)
+    let .Some(then_close) = lw_find_matching_brace(cur.src, cur.pos) else {
+        return .Err("expected '{' for if branch")
+    }
+    let then_body = cur.src[(cur.pos + 1)..then_close].trim()
+    cur.pos = then_close + 1
+    lw_cur_skip_ws(mut cur)
+    if !lw_cur_starts_with(cur, "else") {
+        return .Err("expected 'else' branch in if expression")
+    }
+    cur.pos += 4
+    lw_cur_skip_ws(mut cur)
+    let .Some(else_close) = lw_find_matching_brace(cur.src, cur.pos) else {
+        return .Err("expected '{' for else branch")
+    }
+    let else_body = cur.src[(cur.pos + 1)..else_close].trim()
+    cur.pos = else_close + 1
+
+    let slot = lw_fresh_tmp(mut ctx)
+    ctx.lines.push("  $slot = alloca i64")
+    let then_lbl = lw_fresh_lbl(mut ctx, "then")
+    let else_lbl = lw_fresh_lbl(mut ctx, "else")
+    let merge_lbl = lw_fresh_lbl(mut ctx, "merge")
+    ctx.lines.push("  br i1 $cond, label %$then_lbl, label %$else_lbl")
+
+    ctx.lines.push("$then_lbl:")
+    let then_cur = LwExprCursor { src: then_body, pos: 0 }
+    let then_val = lw_emit_expr(mut ctx, mut then_cur)?
+    ctx.lines.push("  store i64 $then_val, ptr $slot")
+    ctx.lines.push("  br label %$merge_lbl")
+
+    ctx.lines.push("$else_lbl:")
+    let else_cur = LwExprCursor { src: else_body, pos: 0 }
+    let else_val = lw_emit_expr(mut ctx, mut else_cur)?
+    ctx.lines.push("  store i64 $else_val, ptr $slot")
+    ctx.lines.push("  br label %$merge_lbl")
+
+    ctx.lines.push("$merge_lbl:")
+    let res = lw_fresh_tmp(mut ctx)
+    ctx.lines.push("  $res = load i64, ptr $slot")
+    .Ok(res)
+}
+
+priv fn lw_split_statements(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = body.len()
+    let start: u64 = 0
+    let depth: i64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = body.byte(i)
+        if b == '"' {
+            if lw_read_rust_string_lit(body, i) is .Some((_, end_i)) {
+                i = end_i
+                continue
+            }
+            break
+        }
+        if b == '{' || b == '(' || b == '[' {
+            depth += 1
+        } else if b == '}' || b == ')' || b == ']' {
+            depth -= 1
+        } else if b == ';' && depth == 0 {
+            let stmt = body[start..i].trim()
+            if !stmt.is_empty() {
+                out.push(stmt)
+            }
+            start = i + 1
+        }
+        i += lw_utf8_step(body, i)
+    }
+    if start < n {
+        let tail = body[start..n].trim()
+        if !tail.is_empty() {
+            out.push(tail)
+        }
+    }
+    out
+}
+
+priv fn lw_emit_println_stmt(mut ctx: LwEmitCtx, stmt: str) -> Result<(), str> {
+    let open_idx = stmt.find("(") catch {
+        NotFound => { return .Err("malformed println! statement") }
+    }
+    let .Some(close_idx) = lw_find_matching_paren(stmt, open_idx) else {
+        return .Err("unterminated println! call")
+    }
+    let inner = stmt[(open_idx + 1)..close_idx].trim()
+    let args = lw_split_top_level_comma(inner)
+    if args.is_empty() {
+        let g = lw_add_global_str(mut ctx, "")
+        ctx.lines.push("  call i32 @puts(ptr $g)")
+        return .Ok(())
+    }
+    let .Some((fmt_lit, _)) = lw_read_rust_string_lit(args[0], 0) else {
+        return .Err("println! format argument must be a string literal")
+    }
+    if args.len() == 1 && !fmt_lit.contains("{}") {
+        let g = lw_add_global_str(mut ctx, fmt_lit)
+        ctx.lines.push("  call i32 @puts(ptr $g)")
+        return .Ok(())
+    }
+    let c_fmt = fmt_lit.replace("{}", "%lld")
+    c_fmt.push("\n")
+    let g = lw_add_global_str(mut ctx, c_fmt)
+    let call_args: Vec<str> = ["ptr $g"]
+    for i in 1..args.len() {
+        let cur = LwExprCursor { src: args[i].clone(), pos: 0 }
+        let val = lw_emit_expr(mut ctx, mut cur)?
+        call_args.push("i64 $val")
+    }
+    ctx.lines.push("  call i32 (ptr, ...) @printf(${std.text.join(call_args, ", ")})")
+    .Ok(())
+}
+
+priv struct LwParsedFn {
+    name: str,
+    params: Vec<str>,
+    body: str,
+    has_i64_ret: bool,
+}
+
+priv fn lw_parse_rust_fns(src: str) -> Vec<LwParsedFn> {
+    let cleaned = lw_strip_comments_rust(src)
+    let fns: Vec<LwParsedFn> = []
+    let n = cleaned.len()
+    let i: u64 = 0
+    while i < n {
+        let is_fn_kw = cleaned[i..n].starts_with("fn ")
+            && (i == 0 || !lw_is_ident_byte(cleaned.byte(i - 1)))
+        if !is_fn_kw {
+            i += lw_utf8_step(cleaned, i)
+            continue
+        }
+        let name_start = lw_skip_ws(cleaned, i + 3)
+        let (fn_name, after_name) = lw_read_ident(cleaned, name_start)
+        let p_open = lw_skip_ws(cleaned, after_name)
+        if fn_name.is_empty() || p_open >= n || cleaned.byte(p_open) != '(' {
+            i += 3
+            continue
+        }
+        let .Some(p_close) = lw_find_matching_paren(cleaned, p_open) else {
+            break
+        }
+        let params = lw_parse_fn_params(cleaned[(p_open + 1)..p_close])
+        let sig_tail_start = p_close + 1
+        let brace_pos = sig_tail_start
+        while brace_pos < n && cleaned.byte(brace_pos) != '{' {
+            brace_pos += 1
+        }
+        if brace_pos >= n {
+            break
+        }
+        let ret_slice = cleaned[sig_tail_start..brace_pos].trim()
+        let has_i64_ret = ret_slice.contains("->")
+        let .Some(b_close) = lw_find_matching_brace(cleaned, brace_pos) else {
+            break
+        }
+        let body = cleaned[(brace_pos + 1)..b_close].trim()
+        fns.push(LwParsedFn {
+            name: fn_name,
+            params: params,
+            body: body,
+            has_i64_ret: has_i64_ret,
+        })
+        i = b_close + 1
+    }
+    fns
+}
+
+priv fn lw_emit_fn(mut ctx: LwEmitCtx, func: LwParsedFn, is_bin: bool) -> Result<(), str> {
+    ctx.locals = Map.new()
+    let is_entry = is_bin && func.name == "main"
+    let sym = if is_entry { "main" } else { "${ctx.crate_name}__${func.name}" }
+    let ret_ty = if is_entry { "i32" } else { "i64" }
+
+    let param_sig: Vec<str> = []
+    for i in 0..func.params.len() {
+        param_sig.push("i64 %arg_${i}")
+    }
+    ctx.lines.push("define $ret_ty @$sym(${std.text.join(param_sig, ", ")}) {")
+    ctx.lines.push("entry:")
+
+    for i in 0..func.params.len() {
+        let slot = lw_fresh_tmp(mut ctx)
+        ctx.lines.push("  $slot = alloca i64")
+        ctx.lines.push("  store i64 %arg_${i}, ptr $slot")
+        ctx.locals.insert(func.params[i].clone(), slot)
+    }
+
+    let stmts = lw_split_statements(func.body)
+    let returned = false
+    let last_val = "0"
+
+    for i in 0..stmts.len() {
+        let stmt = stmts[i].trim()
+        if stmt.starts_with("let ") {
+            let rest = stmt[4..stmt.len()].trim()
+            if rest.starts_with("mut ") {
+                rest = rest[4..rest.len()].trim()
+            }
+            let eq_idx = rest.find("=") catch {
+                NotFound => { return .Err("expected '=' in let binding '$stmt'") }
+            }
+            let lhs_part = rest[0..eq_idx].trim()
+            let rhs_part = rest[(eq_idx + 1)..rest.len()].trim()
+            let colon_idx = lhs_part.find(":") catch {
+                NotFound => lhs_part.len(),
+            }
+            let var_name = lhs_part[0..colon_idx].trim()
+            let cur = LwExprCursor { src: rhs_part, pos: 0 }
+            let val = lw_emit_expr(mut ctx, mut cur)?
+            let slot = lw_fresh_tmp(mut ctx)
+            ctx.lines.push("  $slot = alloca i64")
+            ctx.lines.push("  store i64 $val, ptr $slot")
+            ctx.locals.insert(var_name, slot)
+            last_val = val
+        } else if stmt.starts_with("println!(") {
+            lw_emit_println_stmt(mut ctx, stmt)?
+        } else if stmt.starts_with("return ") {
+            let expr_part = stmt[7..stmt.len()].trim()
+            let cur = LwExprCursor { src: expr_part, pos: 0 }
+            let val = lw_emit_expr(mut ctx, mut cur)?
+            if is_entry {
+                let code = lw_fresh_tmp(mut ctx)
+                ctx.lines.push("  $code = trunc i64 $val to i32")
+                ctx.lines.push("  ret i32 $code")
+            } else {
+                ctx.lines.push("  ret i64 $val")
+            }
+            returned = true
+            break
+        } else {
+            let handled_assign = false
+            let eq_opt: Option<u64> = try { .Some(stmt.find("=")?) } catch { NotFound => .None }
+            if eq_opt is .Some(eq_idx) {
+                let prev_b: u8 = if eq_idx > 0 { stmt.byte(eq_idx - 1) } else { 0 }
+                let next_b: u8 = if eq_idx + 1 < stmt.len() { stmt.byte(eq_idx + 1) } else { 0 }
+                if prev_b != '=' && prev_b != '!' && prev_b != '<' && prev_b != '>' && next_b != '=' {
+                    let var_name = stmt[0..eq_idx].trim()
+                    if ctx.locals.get_view(var_name) is .Some(slot) {
+                        let rhs_part = stmt[(eq_idx + 1)..stmt.len()].trim()
+                        let cur = LwExprCursor { src: rhs_part, pos: 0 }
+                        let val = lw_emit_expr(mut ctx, mut cur)?
+                        ctx.lines.push("  store i64 $val, ptr $slot")
+                        last_val = val
+                        handled_assign = true
+                    }
+                }
+            }
+            if !handled_assign {
+                let cur = LwExprCursor { src: stmt, pos: 0 }
+                last_val = lw_emit_expr(mut ctx, mut cur)?
+            }
+        }
+    }
+
+    if !returned {
+        if is_entry {
+            if func.has_i64_ret {
+                let code = lw_fresh_tmp(mut ctx)
+                ctx.lines.push("  $code = trunc i64 $last_val to i32")
+                ctx.lines.push("  ret i32 $code")
+            } else {
+                ctx.lines.push("  ret i32 0")
+            }
+        } else {
+            ctx.lines.push("  ret i64 $last_val")
+        }
+    }
+    ctx.lines.push("}")
+    ctx.lines.push("")
+    .Ok(())
+}
+
+/// Lowers a multi-crate Rust source file into valid LLVM IR (`.ll`) with
+/// cross-crate `dep::fn` declarations/calls, integer arithmetic, `let` bindings,
+/// `if/else` expressions, and `println!` support.
+pub fn lower_rust_crate_to_llvm_ir(
+    crate_name: str,
+    src: str,
+    dep_crate_names: Vec<str>,
+    is_bin: bool,
+) -> Result<str, str> {
+    if crate_name.is_empty() {
+        return .Err("lower_rust_crate_to_llvm_ir: crate_name must not be empty")
+    }
+    let ctx = lw_new_emit_ctx(crate_name, dep_crate_names)
+    let fns = lw_parse_rust_fns(src)
+    for i in 0..fns.len() {
+        ctx.local_fns.insert(fns[i].name.clone())
+    }
+    for i in 0..fns.len() {
+        lw_emit_fn(mut ctx, fns[i], is_bin)?
+    }
+
+    let out: Vec<str> = []
+    out.push("; generated by quarz_workspace_builder.lower_rust_crate_to_llvm_ir")
+    out.push("declare i32 @puts(ptr)")
+    out.push("declare i32 @printf(ptr, ...)")
+    for i in 0..ctx.externs.len() {
+        let ext = ctx.externs[i]
+        let tys: Vec<str> = []
+        for _ in 0..ext.arity {
+            tys.push("i64")
+        }
+        out.push("declare i64 @${ext.symbol}(${std.text.join(tys, ", ")})")
+    }
+    out.push("")
+    for i in 0..ctx.globals.len() {
+        out.push(ctx.globals[i].clone())
+    }
+    if !ctx.globals.is_empty() {
+        out.push("")
+    }
+    for i in 0..ctx.lines.len() {
+        out.push(ctx.lines[i].clone())
+    }
+    .Ok(std.text.join(out, "\n"))
+}
