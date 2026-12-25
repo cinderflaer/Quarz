@@ -1,0 +1,366 @@
+namespace quarz_crate_cache
+
+// Pure-Blood Unix `!<arch>\n` archive writer and reader for `.rlib`/`.a` bundles.
+// Emits deterministic 60-byte ASCII headers (mtime=0, uid=0, gid=0, mode=100644),
+// 2-byte newline alignment padding for odd-sized members, and a GNU `//` extended
+// filename table whenever any member name exceeds 15 bytes.
+
+pub struct ArchiveMember {
+    pub name: str
+    pub data: Vec<u8>
+}
+
+priv const AR_HEADER_LEN: u64 = 60
+priv const AR_NAME_FIELD_LEN: u64 = 16
+priv const AR_SIZE_FIELD_LEN: u64 = 10
+priv const AR_MAX_MEMBER_SIZE: u64 = 9999999999
+
+priv fn ar_validate_name(name: str) -> Result<(), str> {
+    if name.len() == 0 {
+        return .Err("archive member name must not be empty")
+    }
+    let n = name.len()
+    for i in 0..n {
+        let b = name.byte(i)
+        if b == '/' || b == '\n' || b == 0 {
+            return .Err("archive member name contains invalid character")
+        }
+    }
+    .Ok(())
+}
+
+priv fn ar_push_magic(mut out: std.bytes.Bytes) {
+    out.push_byte('!')
+    out.push_byte('<')
+    out.push_byte('a')
+    out.push_byte('r')
+    out.push_byte('c')
+    out.push_byte('h')
+    out.push_byte('>')
+    out.push_byte('\n')
+}
+
+priv fn ar_check_magic(bytes: [u8]) -> bool {
+    if bytes.len() < 8 {
+        return false
+    }
+    bytes[0] == '!'
+        && bytes[1] == '<'
+        && bytes[2] == 'a'
+        && bytes[3] == 'r'
+        && bytes[4] == 'c'
+        && bytes[5] == 'h'
+        && bytes[6] == '>'
+        && bytes[7] == '\n'
+}
+
+priv fn ar_push_padded_ascii(mut out: std.bytes.Bytes, text: str, width: u64) -> Result<(), str> {
+    if text.len() > width {
+        return .Err("archive header field exceeds fixed width")
+    }
+    out.push_str(text)
+    let pad = width - text.len()
+    for _ in 0..pad {
+        out.push_byte(' ')
+    }
+    .Ok(())
+}
+
+priv fn ar_write_header(
+    mut out: std.bytes.Bytes,
+    name_field: str,
+    size: u64,
+) -> Result<(), str> {
+    if size > AR_MAX_MEMBER_SIZE {
+        return .Err("archive member size exceeds 10-digit header limit")
+    }
+    ar_push_padded_ascii(mut out, name_field, AR_NAME_FIELD_LEN)?
+    ar_push_padded_ascii(mut out, "0", 12)?
+    ar_push_padded_ascii(mut out, "0", 6)?
+    ar_push_padded_ascii(mut out, "0", 6)?
+    ar_push_padded_ascii(mut out, "100644", 8)?
+    let size_text = "${size}"
+    ar_push_padded_ascii(mut out, size_text, AR_SIZE_FIELD_LEN)?
+    out.push_byte('`')
+    out.push_byte('\n')
+    .Ok(())
+}
+
+priv fn ar_trim_right_spaces(bytes: [u8]) -> [u8] {
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] == ' ' {
+        end -= 1
+    }
+    bytes[0..end]
+}
+
+priv fn ar_parse_decimal_u64(field: [u8]) -> Result<u64, str> {
+    let trimmed = ar_trim_right_spaces(field)
+    if trimmed.len() == 0 {
+        return .Err("empty decimal field in archive header")
+    }
+    let start: u64 = 0
+    while start < trimmed.len() && trimmed[start] == ' ' {
+        start += 1
+    }
+    if start >= trimmed.len() {
+        return .Err("blank decimal field in archive header")
+    }
+    let acc: u64 = 0
+    let max_div10: u64 = std.u64.MAX / 10
+    for i in start..trimmed.len() {
+        let b = trimmed[i]
+        if b < '0' || b > '9' {
+            return .Err("non-digit byte in archive header decimal field")
+        }
+        let digit = (b - '0').to_u64()
+        if acc > max_div10 || (acc == max_div10 && digit > std.u64.MAX % 10) {
+            return .Err("integer overflow in archive header decimal field")
+        }
+        acc = acc * 10 + digit
+    }
+    .Ok(acc)
+}
+
+priv fn ar_copy_slice(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn ar_bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ar_is_symtab_name(name: [u8]) -> bool {
+    if name.len() == 1 && name[0] == '/' {
+        return true
+    }
+    if name.len() == 7
+        && name[0] == '/'
+        && name[1] == 'S'
+        && name[2] == 'Y'
+        && name[3] == 'M'
+        && name[4] == '6'
+        && name[5] == '4'
+        && name[6] == '/'
+    {
+        return true
+    }
+    false
+}
+
+priv fn ar_is_strtab_name(name: [u8]) -> bool {
+    name.len() == 2 && name[0] == '/' && name[1] == '/'
+}
+
+priv fn ar_resolve_long_name(strtab: [u8], offset_bytes: [u8]) -> Result<str, str> {
+    let offset = ar_parse_decimal_u64(offset_bytes)?
+    if offset >= strtab.len() {
+        return .Err("extended archive filename offset out of bounds")
+    }
+    let pos = offset
+    let found_end = false
+    let end = offset
+    while pos < strtab.len() {
+        let b = strtab[pos]
+        if b == '\n' {
+            end = pos
+            found_end = true
+            break
+        }
+        pos += 1
+    }
+    if !found_end {
+        end = strtab.len()
+    }
+    if end > offset && strtab[end - 1] == '/' {
+        end -= 1
+    }
+    if end == offset {
+        return .Err("extended archive filename resolved to empty name")
+    }
+    let name = std.text.from_utf8_slice(strtab[offset..end]) catch {
+        Malformed { .. } => return .Err("extended archive filename is not valid UTF-8"),
+    }
+    ar_validate_name(name)?
+    .Ok(name)
+}
+
+pub fn write_ar_archive(members: Vec<ArchiveMember>) -> Result<Vec<u8>, str> {
+    let long_table = std.bytes.Bytes.new()
+    let name_fields: Vec<str> = Vec.with_capacity(members.len())
+    let count = members.len()
+    for i in 0..count {
+        let name = members[i].name
+        ar_validate_name(name)?
+        if name.len() <= 15 {
+            let field = ""
+            field.push(name)
+            field.push("/")
+            name_fields.push(move field)
+        } else {
+            let offset = long_table.len()
+            let field = "/${offset}"
+            if field.len() > AR_NAME_FIELD_LEN {
+                return .Err("extended archive filename offset exceeds header width")
+            }
+            long_table.push_str(name)
+            long_table.push_byte('/')
+            long_table.push_byte('\n')
+            name_fields.push(move field)
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    ar_push_magic(mut out)
+
+    if long_table.len() > 0 {
+        let table_view = long_table.view_of()
+        ar_write_header(mut out, "//", table_view.len())?
+        out.push_bytes(table_view)
+        if table_view.len() % 2 == 1 {
+            out.push_byte('\n')
+        }
+    }
+
+    for i in 0..count {
+        let payload = members[i].data.view_of()
+        ar_write_header(mut out, name_fields[i], payload.len())?
+        if payload.len() > 0 {
+            out.push_bytes(payload)
+        }
+        if payload.len() % 2 == 1 {
+            out.push_byte('\n')
+        }
+    }
+
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn read_ar_archive(bytes: [u8]) -> Result<Vec<ArchiveMember>, str> {
+    if !ar_check_magic(bytes) {
+        return .Err("invalid archive magic header")
+    }
+
+    let pos: u64 = 8
+    let total = bytes.len()
+    let has_strtab = false
+    let strtab_start: u64 = 0
+    let strtab_end: u64 = 0
+    let members: Vec<ArchiveMember> = []
+
+    while pos < total {
+        if total - pos < AR_HEADER_LEN {
+            return .Err("truncated archive member header")
+        }
+        if bytes[pos + 58] != '`' || bytes[pos + 59] != '\n' {
+            return .Err("invalid archive member header terminator")
+        }
+
+        let size = ar_parse_decimal_u64(bytes[(pos + 48)..(pos + 58)])?
+        let data_start = pos + AR_HEADER_LEN
+        if size > total - data_start {
+            return .Err("truncated archive member payload")
+        }
+        let data_end = data_start + size
+        let next_pos = data_end
+        if size % 2 == 1 {
+            if total - data_end < 1 {
+                return .Err("missing alignment padding byte after odd-sized member")
+            }
+            if bytes[data_end] != '\n' {
+                return .Err("invalid alignment padding byte after odd-sized member")
+            }
+            next_pos = data_end + 1
+        }
+
+        let raw_name = ar_trim_right_spaces(bytes[pos..(pos + AR_NAME_FIELD_LEN)])
+        if ar_is_strtab_name(raw_name) {
+            if has_strtab {
+                return .Err("duplicate extended filename table in archive")
+            }
+            has_strtab = true
+            strtab_start = data_start
+            strtab_end = data_end
+        } else if ar_is_symtab_name(raw_name) {
+            // Skip standard archive symbol tables.
+        } else if raw_name.len() > 1 && raw_name[0] == '/' && raw_name[1] >= '0' && raw_name[1] <= '9' {
+            if !has_strtab {
+                return .Err("archive references extended filename table before it appears")
+            }
+            let name = ar_resolve_long_name(bytes[strtab_start..strtab_end], raw_name[1..raw_name.len()])?
+            let data = ar_copy_slice(bytes[data_start..data_end])
+            members.push(ArchiveMember { name: move name, data: move data })
+        } else {
+            let name_end = raw_name.len()
+            if name_end > 0 && raw_name[name_end - 1] == '/' {
+                name_end -= 1
+            }
+            let name = std.text.from_utf8_slice(raw_name[0..name_end]) catch {
+                Malformed { .. } => return .Err("archive member name is not valid UTF-8"),
+            }
+            ar_validate_name(name)?
+            let data = ar_copy_slice(bytes[data_start..data_end])
+            members.push(ArchiveMember { name: move name, data: move data })
+        }
+
+        pos = next_pos
+    }
+
+    .Ok(move members)
+}
+
+pub fn find_ar_member(members: Vec<ArchiveMember>, name: str) -> Option<Vec<u8>> {
+    let target = std.bytes.of_str(name)
+    let count = members.len()
+    for i in 0..count {
+        let member_bytes = std.bytes.of_str(members[i].name)
+        if ar_bytes_equal(member_bytes.view_of(), target.view_of()) {
+            return .Some(ar_copy_slice(members[i].data.view_of()))
+        }
+    }
+    .None
+}
+
+pub fn build_rlib_bytes(
+    crate_name: str,
+    obj_bytes: Vec<u8>,
+    qmeta_bytes: Vec<u8>,
+) -> Result<Vec<u8>, str> {
+    ar_validate_name(crate_name)?
+    let obj_name = "lib${crate_name}.o"
+    let members: Vec<ArchiveMember> = [
+        ArchiveMember { name: move obj_name, data: ar_copy_slice(obj_bytes.view_of()) },
+        ArchiveMember { name: "lib.qmeta", data: ar_copy_slice(qmeta_bytes.view_of()) },
+    ]
+    write_ar_archive(members)
+}
+
+pub fn extract_rlib_qmeta(rlib_bytes: [u8]) -> Result<Vec<u8>, str> {
+    let members = read_ar_archive(rlib_bytes)?
+    match find_ar_member(members, "lib.qmeta") {
+        .Some(data) => .Ok(move data),
+        .None => .Err("missing lib.qmeta member in rlib archive"),
+    }
+}
+
+pub fn extract_rlib_object(rlib_bytes: [u8], crate_name: str) -> Result<Vec<u8>, str> {
+    ar_validate_name(crate_name)?
+    let obj_name = "lib${crate_name}.o"
+    let members = read_ar_archive(rlib_bytes)?
+    match find_ar_member(members, obj_name) {
+        .Some(data) => .Ok(move data),
+        .None => .Err("missing object member in rlib archive"),
+    }
+}
