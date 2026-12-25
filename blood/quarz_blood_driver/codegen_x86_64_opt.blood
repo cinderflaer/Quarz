@@ -40,6 +40,11 @@ priv struct OptRodataPatch {
     rodata_off: u64
 }
 
+priv struct OptRawPatch {
+    offset: u64
+    bytes: Vec<u8>
+}
+
 priv struct OptConstDef {
     name: str
     val: i64
@@ -85,6 +90,7 @@ priv struct OptCodegen {
     asm: quarz_x86_64.Asm
     rodata: std.bytes.Bytes
     rodata_patches: Vec<OptRodataPatch>
+    raw_patches: Vec<OptRawPatch>
     bss_patches: Vec<u64>
     consts: Vec<OptConstDef>
     fns: Vec<OptFnMeta>
@@ -97,6 +103,10 @@ priv struct OptCodegen {
     stack_depth: u64
     loops: Vec<OptLoopTargets>
     epilogue_lbl: quarz_x86_64.LabelId
+    fn_body_lbl: quarz_x86_64.LabelId
+    tco_active: bool
+    tco_param_locs: Vec<OptLocalLoc>
+    in_tail_pos: bool
     used_callee: Vec<quarz_x86_64.Reg>
     has_rbp_frame: bool
     is_frameless: bool
@@ -279,6 +289,16 @@ priv fn opt_emit_rodata_ptr(mut cg: OptCodegen, dst: quarz_x86_64.Reg, rodata_of
 priv fn opt_emit_bss_ptr(mut cg: OptCodegen, dst: quarz_x86_64.Reg) {
     let imm_off = cg.asm.mov_ri64_placeholder(dst)
     cg.bss_patches.push(imm_off)
+}
+
+priv fn opt_emit_raw_bytes(mut cg: OptCodegen, bytes: [u8]) {
+    let off = cg.asm.offset()
+    let copy: Vec<u8> = []
+    for i in 0..bytes.len() {
+        cg.asm.nop()
+        copy.push(bytes[i])
+    }
+    cg.raw_patches.push(OptRawPatch { offset: off, bytes: copy })
 }
 
 priv fn opt_emit_call_aligned(mut cg: OptCodegen, target: quarz_x86_64.LabelId) fails { quarz_x86_64.AsmError } {
@@ -477,17 +497,17 @@ priv fn opt_emit_vec_push_helper(mut cg: OptCodegen) fails { quarz_x86_64.AsmErr
     cg.asm.pop_r(.Rdi)
 
     cg.asm.mov_rm(.R9, .BaseDisp { base: .Rdi, disp: 0 })?
-    cg.asm.mov_ri64(.R10, 0)
-    let copy_loop = cg.asm.create_label()
-    let copy_done = cg.asm.create_label()
-    cg.asm.bind_label(copy_loop)?
-    cg.asm.alu_rr(.Cmp, .R10, .Rdx)
-    cg.asm.jcc_label(.GE, copy_done)?
-    cg.asm.mov_rm(.R11, .IndexDisp { base: .R9, index: .R10, scale: 8, disp: 0 })?
-    cg.asm.mov_mr(.IndexDisp { base: .Rax, index: .R10, scale: 8, disp: 0 }, .R11)?
-    cg.asm.alu_ri32(.Add, .R10, 1)
-    cg.asm.jmp_label(copy_loop)?
-    cg.asm.bind_label(copy_done)?
+    // Hardware-accelerated bulk copy via `rep movsq` (dst=rdi, src=rsi, count=rcx).
+    cg.asm.push_r(.Rdi)
+    cg.asm.push_r(.Rsi)
+    cg.asm.push_r(.Rax)
+    cg.asm.mov_rr(.Rdi, .Rax)
+    cg.asm.mov_rr(.Rsi, .R9)
+    cg.asm.mov_rr(.Rcx, .Rdx)
+    opt_emit_raw_bytes(mut cg, [0xF3, 0x48, 0xA5]) // rep movsq
+    cg.asm.pop_r(.Rax)
+    cg.asm.pop_r(.Rsi)
+    cg.asm.pop_r(.Rdi)
 
     cg.asm.mov_mr(.BaseDisp { base: .Rdi, disp: 0 }, .Rax)?
     cg.asm.mov_mr(.BaseDisp { base: .Rdi, disp: 16 }, .R8)?
@@ -1727,8 +1747,11 @@ priv fn opt_emit_call(
         cg.inline_depth += 1
         cg.stats.inlined_calls += 1
         let saved_need_rbp = cg.has_rbp_frame
+        let saved_tail = cg.in_tail_pos
         cg.has_rbp_frame = true
+        cg.in_tail_pos = false
         opt_emit_block(mut cg, ast, src, plan, callee_body)?
+        cg.in_tail_pos = saved_tail
         cg.inline_depth -= 1
         while cg.locals.len() > saved_locals {
             let _ = cg.locals.pop() catch { NotFound {} => break }
@@ -2187,12 +2210,16 @@ priv fn opt_emit_expr(
             }
             let else_lbl = cg.asm.create_label()
             let end_lbl = cg.asm.create_label()
+            let saved_tail = cg.in_tail_pos
+            cg.in_tail_pos = false
             opt_emit_branch_if_false(mut cg, ast, src, plan, cond_id, else_lbl)?
+            cg.in_tail_pos = saved_tail
             opt_emit_block(mut cg, ast, src, plan, then_id)?
             if node.child_len >= 3 {
                 cg.asm.jmp_label(end_lbl)?
                 cg.asm.bind_label(else_lbl)?
                 let else_id = ast.children[node.child_start + 2]
+                cg.in_tail_pos = saved_tail
                 if ast.nodes[else_id].kind == .Block {
                     opt_emit_block(mut cg, ast, src, plan, else_id)?
                 } else {
@@ -2202,6 +2229,7 @@ priv fn opt_emit_expr(
             } else {
                 cg.asm.bind_label(else_lbl)?
             }
+            cg.in_tail_pos = false
         },
         .ExprWhile => {
             if node.child_len < 2 { return }
@@ -2213,11 +2241,16 @@ priv fn opt_emit_expr(
                 cg.asm.mov_ri64(.Rax, 0)
                 return
             }
+            if cg.opt_level >= 2 && opt_try_emit_while_vec_push(mut cg, ast, src, cond_id, body_id)? {
+                return
+            }
             if cg.opt_level >= 2 && opt_try_emit_while_vec_fill(mut cg, ast, src, cond_id, body_id)? {
                 return
             }
             let cond_lbl = cg.asm.create_label()
             let end_lbl = cg.asm.create_label()
+            let saved_tail = cg.in_tail_pos
+            cg.in_tail_pos = false
             cg.loops.push(OptLoopTargets { cont_lbl: cond_lbl, break_lbl: end_lbl })
             cg.asm.bind_label(cond_lbl)?
             opt_emit_branch_if_false(mut cg, ast, src, plan, cond_id, end_lbl)?
@@ -2225,6 +2258,7 @@ priv fn opt_emit_expr(
             cg.asm.jmp_label(cond_lbl)?
             cg.asm.bind_label(end_lbl)?
             let _ = cg.loops.pop() catch { NotFound {} => OptLoopTargets { cont_lbl: end_lbl, break_lbl: end_lbl } }
+            cg.in_tail_pos = saved_tail
             cg.asm.mov_ri64(.Rax, 0)
         },
         .ExprLoop => {
@@ -2232,12 +2266,15 @@ priv fn opt_emit_expr(
             let body_id = ast.children[node.child_start]
             let top_lbl = cg.asm.create_label()
             let end_lbl = cg.asm.create_label()
+            let saved_tail = cg.in_tail_pos
+            cg.in_tail_pos = false
             cg.loops.push(OptLoopTargets { cont_lbl: top_lbl, break_lbl: end_lbl })
             cg.asm.bind_label(top_lbl)?
             opt_emit_block(mut cg, ast, src, plan, body_id)?
             cg.asm.jmp_label(top_lbl)?
             cg.asm.bind_label(end_lbl)?
             let _ = cg.loops.pop() catch { NotFound {} => OptLoopTargets { cont_lbl: end_lbl, break_lbl: end_lbl } }
+            cg.in_tail_pos = saved_tail
             cg.asm.mov_ri64(.Rax, 0)
         },
         .ExprFor => {
@@ -2245,7 +2282,11 @@ priv fn opt_emit_expr(
         },
         .ExprReturn => {
             if node.child_len >= 1 {
-                opt_emit_expr(mut cg, ast, src, plan, ast.children[node.child_start])?
+                let ret_arg = ast.children[node.child_start]
+                if cg.opt_level >= 2 && opt_try_emit_self_tail_call(mut cg, ast, src, plan, ret_arg)? {
+                    return
+                }
+                opt_emit_expr(mut cg, ast, src, plan, ret_arg)?
             } else {
                 cg.asm.mov_ri64(.Rax, 0)
             }
@@ -2441,6 +2482,165 @@ priv fn opt_ast_has_spilled_for_end(ast: quarz_rust_parser.Ast, src: str, nid: u
     false
 }
 
+// Fast-path: `while i <= n { v.push(const); i += 1; }` (or `<`).
+// Hoists `data_ptr` (r11), `len` (rax), `cap` (rdx), and constant fill value outside the loop!
+priv fn opt_try_emit_while_vec_push(
+    mut cg: OptCodegen,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    cond_id: u64,
+    body_id: u64,
+) -> bool fails { quarz_x86_64.AsmError } {
+    let cid = opt_unwrap_paren(ast, cond_id)
+    let cnode = ast.nodes[cid]
+    if cnode.kind != .ExprBinary || cnode.child_len < 2 { return false }
+    let op = cnode.aux
+    let is_le = op == quarz_rust_parser.binary_op_code(.Le)
+    let is_lt = op == quarz_rust_parser.binary_op_code(.Lt)
+    if !is_le && !is_lt { return false }
+
+    let i_cond_id = opt_unwrap_paren(ast, ast.children[cnode.child_start])
+    let n_cond_id = opt_unwrap_paren(ast, ast.children[cnode.child_start + 1])
+    if ast.nodes[i_cond_id].kind != .ExprIdent { return false }
+    let i_name = cg_slice_safe(src, ast.nodes[i_cond_id].start, ast.nodes[i_cond_id].end).trim_view().to_owned()
+    let ii = opt_find_local(cg, i_name) ?? return false
+    let i_reg = match cg.locals[ii].loc {
+        .InReg { reg } => reg,
+        .Stack { .. } => return false,
+    }
+
+    let n_reg_opt: Option<quarz_x86_64.Reg> = .None
+    let n_imm: i32 = 0
+    if opt_try_fold_const(cg, ast, src, n_cond_id) is .Some(nv) && opt_fits_i32(nv) {
+        n_imm = nv.to_i32()
+    } else if ast.nodes[n_cond_id].kind == .ExprIdent {
+        let n_name = cg_slice_safe(src, ast.nodes[n_cond_id].start, ast.nodes[n_cond_id].end).trim_view().to_owned()
+        let ni = opt_find_local(cg, n_name) ?? return false
+        match cg.locals[ni].loc {
+            .InReg { reg } => { n_reg_opt = .Some(reg) },
+            .Stack { .. } => return false,
+        }
+    } else {
+        return false
+    }
+
+    let bnode = ast.nodes[body_id]
+    if bnode.kind != .Block || bnode.child_len != 2 { return false }
+    let s0 = ast.children[bnode.child_start]
+    let s1 = ast.children[bnode.child_start + 1]
+    let e0 = if ast.nodes[s0].kind == .StmtExpr && ast.nodes[s0].child_len >= 1 {
+        ast.children[ast.nodes[s0].child_start]
+    } else { s0 }
+    let e1 = if ast.nodes[s1].kind == .StmtExpr && ast.nodes[s1].child_len >= 1 {
+        ast.children[ast.nodes[s1].child_start]
+    } else { s1 }
+
+    // s0: `v.push(const)`
+    if ast.nodes[e0].kind != .ExprMethodCall || ast.nodes[e0].child_len < 2 { return false }
+    let recv_id = ast.children[ast.nodes[e0].child_start]
+    let val_id = ast.children[ast.nodes[e0].child_start + 1]
+    if cg_extract_method_name(src, ast.nodes[recv_id].end) != "push" { return false }
+    if ast.nodes[recv_id].kind != .ExprIdent { return false }
+    let v_name = cg_slice_safe(src, ast.nodes[recv_id].start, ast.nodes[recv_id].end).trim_view().to_owned()
+    let vi = opt_find_local(cg, v_name) ?? return false
+    if !cg.locals[vi].is_vec { return false }
+    let v_reg = match cg.locals[vi].loc {
+        .InReg { reg } => reg,
+        .Stack { .. } => return false,
+    }
+    let fill_val = opt_try_fold_const(cg, ast, src, val_id) ?? return false
+
+    // s1: `i += 1`
+    if ast.nodes[e1].kind != .ExprAssignOp || ast.nodes[e1].child_len < 2 { return false }
+    if ast.nodes[e1].aux != quarz_rust_parser.binary_op_code(.AddAssign) { return false }
+    let lhs1 = opt_unwrap_paren(ast, ast.children[ast.nodes[e1].child_start])
+    let rhs1 = opt_unwrap_paren(ast, ast.children[ast.nodes[e1].child_start + 1])
+    if ast.nodes[lhs1].kind != .ExprIdent { return false }
+    if cg_slice_safe(src, ast.nodes[lhs1].start, ast.nodes[lhs1].end).trim_view() != i_name { return false }
+    let step = opt_try_fold_const(cg, ast, src, rhs1) ?? return false
+    if step != 1 { return false }
+
+    if i_reg == v_reg { return false }
+    if n_reg_opt is .Some(nr) && (nr == i_reg || nr == v_reg) { return false }
+
+    let loop_lbl = cg.asm.create_label()
+    let grow_lbl = cg.asm.create_label()
+    let done_lbl = cg.asm.create_label()
+
+    // Initial check
+    match n_reg_opt {
+        .Some(nr) => cg.asm.alu_rr(.Cmp, i_reg, nr),
+        .None => opt_emit_cmp_ri32(mut cg, i_reg, n_imm),
+    }
+    cg.asm.jcc_label(if is_le { .G } else { .GE }, done_lbl)?
+
+    // Hoist vec header once: r11 = data_ptr, rax = len, rdx = cap, rcx = fill_val.
+    cg.asm.mov_rm(.R11, .BaseDisp { base: v_reg, disp: 0 })?
+    cg.asm.mov_rm(.Rax, .BaseDisp { base: v_reg, disp: 8 })?
+    cg.asm.mov_rm(.Rdx, .BaseDisp { base: v_reg, disp: 16 })?
+
+    // Pre-allocate exact capacity in one shot when pushing into an empty Vec.
+    let skip_reserve_lbl = cg.asm.create_label()
+    cg.asm.test_rr(.Rax, .Rax)
+    cg.asm.jcc_label(.NE, skip_reserve_lbl)?
+    match n_reg_opt {
+        .Some(nr) => cg.asm.mov_rr(.Rcx, nr),
+        .None => cg.asm.mov_ri64(.Rcx, n_imm.to_i64()),
+    }
+    cg.asm.alu_rr(.Sub, .Rcx, i_reg)
+    if is_le {
+        opt_emit_inc_reg(mut cg, .Rcx)?
+    }
+    cg.asm.alu_rr(.Cmp, .Rcx, .Rdx)
+    cg.asm.jcc_label(.LE, skip_reserve_lbl)?
+    opt_push_reg(mut cg, .Rcx)
+    cg.asm.mov_rr(.Rdi, .Rcx)
+    cg.asm.shl_ri(.Rdi, 3)
+    opt_emit_call_aligned(mut cg, cg.alloc_lbl)?
+    opt_pop_reg(mut cg, .Rdx)
+    cg.asm.mov_rr(.R11, .Rax)
+    cg.asm.mov_mr(.BaseDisp { base: v_reg, disp: 0 }, .R11)?
+    cg.asm.mov_mr(.BaseDisp { base: v_reg, disp: 16 }, .Rdx)?
+    cg.asm.mov_ri64(.Rax, 0)
+    cg.asm.bind_label(skip_reserve_lbl)?
+
+    cg.asm.mov_ri64(.Rcx, fill_val)
+
+    cg.asm.bind_label(loop_lbl)?
+    cg.asm.alu_rr(.Cmp, .Rax, .Rdx)
+    cg.asm.jcc_label(.AE, grow_lbl)?
+    cg.asm.mov_mr(.IndexDisp { base: .R11, index: .Rax, scale: 8, disp: 0 }, .Rcx)?
+    opt_emit_inc_reg(mut cg, .Rax)?
+    opt_emit_inc_reg(mut cg, i_reg)?
+    match n_reg_opt {
+        .Some(nr) => cg.asm.alu_rr(.Cmp, i_reg, nr),
+        .None => opt_emit_cmp_ri32(mut cg, i_reg, n_imm),
+    }
+    cg.asm.jcc_label(if is_le { .LE } else { .L }, loop_lbl)?
+    cg.asm.mov_mr(.BaseDisp { base: v_reg, disp: 8 }, .Rax)?
+    cg.asm.jmp_label(done_lbl)?
+
+    cg.asm.bind_label(grow_lbl)?
+    cg.asm.mov_mr(.BaseDisp { base: v_reg, disp: 8 }, .Rax)?
+    cg.asm.mov_rr(.Rdi, v_reg)
+    cg.asm.mov_ri64(.Rsi, fill_val)
+    opt_emit_call_aligned(mut cg, cg.vec_push_lbl)?
+    cg.asm.mov_rm(.R11, .BaseDisp { base: v_reg, disp: 0 })?
+    cg.asm.mov_rm(.Rax, .BaseDisp { base: v_reg, disp: 8 })?
+    cg.asm.mov_rm(.Rdx, .BaseDisp { base: v_reg, disp: 16 })?
+    cg.asm.mov_ri64(.Rcx, fill_val)
+    opt_emit_inc_reg(mut cg, i_reg)?
+    match n_reg_opt {
+        .Some(nr) => cg.asm.alu_rr(.Cmp, i_reg, nr),
+        .None => opt_emit_cmp_ri32(mut cg, i_reg, n_imm),
+    }
+    cg.asm.jcc_label(if is_le { .LE } else { .L }, loop_lbl)?
+
+    cg.asm.bind_label(done_lbl)?
+    cg.asm.mov_ri64(.Rax, 0)
+    true
+}
+
 // Fast-path: `while m <= n { v[m] = const; m += step; }` (or `<`).
 // Hoists `data_ptr` into `r11` and constant into `rax` once, bottom-tested loop!
 priv fn opt_try_emit_while_vec_fill(
@@ -2572,9 +2772,13 @@ priv fn opt_try_emit_while_vec_fill(
     true
 }
 
-// Fast-path: 4x-unrolled dual-accumulator `for i in start..end { acc += v[i]; }` (and `..=`).
-// Uses only `{rax, rcx, rdx, rsi, r11}` which are never assigned by regalloc, so zero aliasing!
-priv fn opt_try_emit_for_vec_sum_4x(
+// Fast-path: AVX2 256-bit dual-accumulator `vpaddq ymm` reduction for
+// `for i in start..end { acc += v[i]; }` (and `..=`).
+// Processes 8x i64 per iteration via `ymm0`/`ymm1` + `vmovdqu` + `vpaddq`,
+// horizontal fold via `vextracti128`/`vpaddq`/`vpsrldq`/`vmovq` + `vzeroupper`,
+// and exact scalar remainder tail for `len % 8`.
+// Uses only `{rax, rcx, rdx, rsi, r11}` (never assigned by regalloc), zero aliasing!
+priv fn opt_try_emit_for_vec_sum_avx2(
     mut cg: OptCodegen,
     ast: quarz_rust_parser.Ast,
     src: str,
@@ -2630,10 +2834,10 @@ priv fn opt_try_emit_for_vec_sum_4x(
         opt_pop_reg(mut cg, .Rcx)
     }
 
-    let loop4_lbl = cg.asm.create_label()
+    let loop8_lbl = cg.asm.create_label()
     let tail_lbl = cg.asm.create_label()
     let tail_loop_lbl = cg.asm.create_label()
-    let combine_lbl = cg.asm.create_label()
+    let store_lbl = cg.asm.create_label()
     let done_lbl = cg.asm.create_label()
 
     // Guard empty range: if start >= end (exclusive) or start > end (inclusive) -> done.
@@ -2656,37 +2860,168 @@ priv fn opt_try_emit_for_vec_sum_4x(
     }
     cg.asm.lea(.R11, .IndexDisp { base: .R11, index: .Rcx, scale: 8, disp: 0 })?
 
-    // Load accumulators: rax = acc, rdx = 0 (independent second accumulator breaks latency chain).
+    // Load initial accumulator into rax.
     opt_load_loc_to(mut cg, acc_loc, .Rax)?
-    cg.asm.mov_ri64(.Rdx, 0)
 
-    // 4x unrolled main loop.
-    cg.asm.alu_ri32(.Cmp, .Rsi, 4)
+    // Skip AVX2 setup/teardown for slices smaller than 8 elements.
+    cg.asm.alu_ri32(.Cmp, .Rsi, 8)
     cg.asm.jcc_label(.B, tail_lbl)?
-    cg.asm.bind_label(loop4_lbl)?
-    cg.asm.alu_rm(.Add, .Rax, .BaseDisp { base: .R11, disp: 0 })?
-    cg.asm.alu_rm(.Add, .Rdx, .BaseDisp { base: .R11, disp: 8 })?
-    cg.asm.alu_rm(.Add, .Rax, .BaseDisp { base: .R11, disp: 16 })?
-    cg.asm.alu_rm(.Add, .Rdx, .BaseDisp { base: .R11, disp: 24 })?
-    cg.asm.alu_ri32(.Add, .R11, 32)
-    cg.asm.alu_ri32(.Sub, .Rsi, 4)
-    cg.asm.alu_ri32(.Cmp, .Rsi, 4)
-    cg.asm.jcc_label(.AE, loop4_lbl)?
 
-    // Exact remainder tail loop (0..3 iterations).
+    // Dual 256-bit zeroed accumulators: ymm0, ymm1.
+    cg.asm.vpxor_yyy(.Xmm0, .Xmm0, .Xmm0)
+    cg.asm.vpxor_yyy(.Xmm1, .Xmm1, .Xmm1)
+
+    // 8x i64/iter AVX2 loop: vmovdqu ymm2/ymm3 + vpaddq ymm0/ymm1.
+    cg.asm.bind_label(loop8_lbl)?
+    opt_emit_raw_bytes(mut cg, [0xC4, 0xC1, 0x7E, 0x6F, 0x13])       // vmovdqu ymm2, [r11]
+    opt_emit_raw_bytes(mut cg, [0xC4, 0xC1, 0x7E, 0x6F, 0x5B, 0x20]) // vmovdqu ymm3, [r11 + 32]
+    cg.asm.vpaddq_yyy(.Xmm0, .Xmm0, .Xmm2)
+    cg.asm.vpaddq_yyy(.Xmm1, .Xmm1, .Xmm3)
+    cg.asm.alu_ri32(.Add, .R11, 64)
+    cg.asm.alu_ri32(.Sub, .Rsi, 8)
+    cg.asm.alu_ri32(.Cmp, .Rsi, 8)
+    cg.asm.jcc_label(.AE, loop8_lbl)?
+
+    // Horizontal fold: ymm0 += ymm1 -> vextracti128 -> vpaddq -> vpsrldq -> vpaddq -> vmovq -> vzeroupper.
+    cg.asm.vpaddq_yyy(.Xmm0, .Xmm0, .Xmm1)
+    opt_emit_raw_bytes(mut cg, [0xC4, 0xE3, 0x7D, 0x39, 0xC1, 0x01]) // vextracti128 xmm1, ymm0, 1
+    opt_emit_raw_bytes(mut cg, [0xC5, 0xF9, 0xD4, 0xC1])             // vpaddq xmm0, xmm0, xmm1
+    opt_emit_raw_bytes(mut cg, [0xC5, 0xF1, 0x73, 0xD8, 0x08])       // vpsrldq xmm1, xmm0, 8
+    opt_emit_raw_bytes(mut cg, [0xC5, 0xF9, 0xD4, 0xC1])             // vpaddq xmm0, xmm0, xmm1
+    opt_emit_raw_bytes(mut cg, [0xC4, 0xE1, 0xF9, 0x7E, 0xC2])       // vmovq rdx, xmm0
+    cg.asm.vzeroupper()
+    cg.asm.alu_rr(.Add, .Rax, .Rdx)
+
+    // Exact scalar remainder tail loop (0..7 iterations for len % 8).
     cg.asm.bind_label(tail_lbl)?
     cg.asm.test_rr(.Rsi, .Rsi)
-    cg.asm.jcc_label(.E, combine_lbl)?
+    cg.asm.jcc_label(.E, store_lbl)?
     cg.asm.bind_label(tail_loop_lbl)?
     cg.asm.alu_rm(.Add, .Rax, .BaseDisp { base: .R11, disp: 0 })?
     cg.asm.alu_ri32(.Add, .R11, 8)
     cg.asm.alu_ri32(.Sub, .Rsi, 1)
     cg.asm.jcc_label(.NE, tail_loop_lbl)?
 
-    cg.asm.bind_label(combine_lbl)?
-    cg.asm.alu_rr(.Add, .Rax, .Rdx)
+    cg.asm.bind_label(store_lbl)?
     opt_store_reg_to_loc(mut cg, acc_loc, .Rax)?
 
+    cg.asm.bind_label(done_lbl)?
+    cg.asm.mov_ri64(.Rax, 0)
+    true
+}
+
+// Fast-path: branchless `for k in start..end { if v[k] == const { acc += 1; } }` (and `..=`).
+// Hoists `data_ptr` (r11) and comparison constant (rcx) once, zero branch mispredictions!
+priv fn opt_try_emit_for_vec_count_eq(
+    mut cg: OptCodegen,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    plan: FnRegPlan,
+    vname: view str,
+    start_id: u64,
+    end_id: u64,
+    inclusive: bool,
+    body_id: u64,
+) -> bool fails { quarz_x86_64.AsmError } {
+    let bnode = ast.nodes[body_id]
+    if bnode.kind != .Block || bnode.child_len != 1 { return false }
+    let s0 = ast.children[bnode.child_start]
+    let e0 = if ast.nodes[s0].kind == .StmtExpr && ast.nodes[s0].child_len >= 1 {
+        ast.children[ast.nodes[s0].child_start]
+    } else { s0 }
+    if ast.nodes[e0].kind != .ExprIf || ast.nodes[e0].child_len != 2 { return false }
+
+    let cond_id = opt_unwrap_paren(ast, ast.children[ast.nodes[e0].child_start])
+    let then_id = ast.children[ast.nodes[e0].child_start + 1]
+    let cnode = ast.nodes[cond_id]
+    if cnode.kind != .ExprBinary || cnode.child_len < 2 { return false }
+    if cnode.aux != quarz_rust_parser.binary_op_code(.Eq) { return false }
+
+    let lhs_c = opt_unwrap_paren(ast, ast.children[cnode.child_start])
+    let rhs_c = opt_unwrap_paren(ast, ast.children[cnode.child_start + 1])
+    if ast.nodes[lhs_c].kind != .ExprIndex || ast.nodes[lhs_c].child_len < 2 { return false }
+    let target_val = opt_try_fold_const(cg, ast, src, rhs_c) ?? return false
+    if !opt_fits_i32(target_val) { return false }
+
+    let b_id = opt_unwrap_paren(ast, ast.children[ast.nodes[lhs_c].child_start])
+    let i_id = opt_unwrap_paren(ast, ast.children[ast.nodes[lhs_c].child_start + 1])
+    if ast.nodes[b_id].kind != .ExprIdent || ast.nodes[i_id].kind != .ExprIdent { return false }
+    let vec_name = cg_slice_safe(src, ast.nodes[b_id].start, ast.nodes[b_id].end).trim_view().to_owned()
+    let idx_name = cg_slice_safe(src, ast.nodes[i_id].start, ast.nodes[i_id].end).trim_view()
+    if idx_name != vname || vec_name == vname { return false }
+    let vec_i = opt_find_local(cg, vec_name) ?? return false
+    if !cg.locals[vec_i].is_vec { return false }
+    let vec_loc = cg.locals[vec_i].loc
+
+    // Body of `if`: `acc += 1`
+    let tnode = ast.nodes[then_id]
+    if tnode.kind != .Block || tnode.child_len != 1 { return false }
+    let ts0 = ast.children[tnode.child_start]
+    let te0 = if ast.nodes[ts0].kind == .StmtExpr && ast.nodes[ts0].child_len >= 1 {
+        ast.children[ast.nodes[ts0].child_start]
+    } else { ts0 }
+    if ast.nodes[te0].kind != .ExprAssignOp || ast.nodes[te0].child_len < 2 { return false }
+    if ast.nodes[te0].aux != quarz_rust_parser.binary_op_code(.AddAssign) { return false }
+    let acc_id = opt_unwrap_paren(ast, ast.children[ast.nodes[te0].child_start])
+    let step_id = opt_unwrap_paren(ast, ast.children[ast.nodes[te0].child_start + 1])
+    if ast.nodes[acc_id].kind != .ExprIdent { return false }
+    let step_val = opt_try_fold_const(cg, ast, src, step_id) ?? return false
+    if step_val != 1 { return false }
+    let acc_name = cg_slice_safe(src, ast.nodes[acc_id].start, ast.nodes[acc_id].end).trim_view().to_owned()
+    if acc_name == vec_name || acc_name == vname { return false }
+    let acc_i = opt_find_local(cg, acc_name) ?? return false
+    let acc_loc = cg.locals[acc_i].loc
+
+    // Evaluate start -> rcx, end -> rsi.
+    let start_ok = opt_try_eval_simple_arg(mut cg, ast, src, start_id, .Rcx)?
+    if !start_ok {
+        opt_emit_expr(mut cg, ast, src, plan, start_id)?
+        opt_push_reg(mut cg, .Rax)
+    }
+    let end_ok = opt_try_eval_simple_arg(mut cg, ast, src, end_id, .Rsi)?
+    if !end_ok {
+        opt_emit_expr(mut cg, ast, src, plan, end_id)?
+        cg.asm.mov_rr(.Rsi, .Rax)
+    }
+    if !start_ok {
+        opt_pop_reg(mut cg, .Rcx)
+    }
+
+    let loop_lbl = cg.asm.create_label()
+    let done_lbl = cg.asm.create_label()
+    cg.asm.alu_rr(.Cmp, .Rcx, .Rsi)
+    cg.asm.jcc_label(if inclusive { .G } else { .GE }, done_lbl)?
+
+    // Compute element count in rsi.
+    cg.asm.alu_rr(.Sub, .Rsi, .Rcx)
+    if inclusive {
+        opt_emit_inc_reg(mut cg, .Rsi)?
+    }
+
+    // Hoist data_ptr -> r11, advance to start element.
+    match vec_loc {
+        .InReg { reg: vreg } => cg.asm.mov_rm(.R11, .BaseDisp { base: vreg, disp: 0 })?,
+        .Stack { offset: voff } => {
+            cg.asm.mov_rm(.R11, .BaseDisp { base: .Rbp, disp: 0 - voff })?
+            cg.asm.mov_rm(.R11, .BaseDisp { base: .R11, disp: 0 })?
+        },
+    }
+    cg.asm.lea(.R11, .IndexDisp { base: .R11, index: .Rcx, scale: 8, disp: 0 })?
+    opt_load_loc_to(mut cg, acc_loc, .Rdx)?
+
+    // Branchless count loop: `cmp qword ptr [r11], target_val; sete al; movzx eax, al; add rdx, rax`.
+    cg.asm.mov_ri64(.Rcx, target_val)
+    cg.asm.bind_label(loop_lbl)?
+    cg.asm.mov_rm(.Rax, .BaseDisp { base: .R11, disp: 0 })?
+    cg.asm.alu_rr(.Cmp, .Rax, .Rcx)
+    cg.asm.setcc_r(.E, .Rax)
+    cg.asm.movzx_rb(.Rax, .Rax)
+    cg.asm.alu_rr(.Add, .Rdx, .Rax)
+    cg.asm.alu_ri32(.Add, .R11, 8)
+    cg.asm.alu_ri32(.Sub, .Rsi, 1)
+    cg.asm.jcc_label(.NE, loop_lbl)?
+
+    opt_store_reg_to_loc(mut cg, acc_loc, .Rdx)?
     cg.asm.bind_label(done_lbl)?
     cg.asm.mov_ri64(.Rax, 0)
     true
@@ -2757,6 +3092,32 @@ priv fn opt_try_emit_for_vec_push(
     cg.asm.mov_rm(.Rax, .BaseDisp { base: v_reg, disp: 8 })?
     cg.asm.mov_rm(.Rdx, .BaseDisp { base: v_reg, disp: 16 })?
 
+    // Pre-allocate exact capacity in one shot when pushing into an empty Vec.
+    // Eliminates the O(N) doubling copy chain and intermediate mmap page faults.
+    let skip_reserve_lbl = cg.asm.create_label()
+    cg.asm.test_rr(.Rax, .Rax)
+    cg.asm.jcc_label(.NE, skip_reserve_lbl)?
+    cg.asm.mov_rr(.Rdi, .Rsi)
+    cg.asm.alu_rr(.Sub, .Rdi, .Rcx)
+    if inclusive {
+        opt_emit_inc_reg(mut cg, .Rdi)?
+    }
+    cg.asm.alu_rr(.Cmp, .Rdi, .Rdx)
+    cg.asm.jcc_label(.LE, skip_reserve_lbl)?
+    opt_push_reg(mut cg, .Rcx)
+    opt_push_reg(mut cg, .Rsi)
+    opt_push_reg(mut cg, .Rdi)
+    cg.asm.shl_ri(.Rdi, 3)
+    opt_emit_call_aligned(mut cg, cg.alloc_lbl)?
+    opt_pop_reg(mut cg, .Rdx)
+    opt_pop_reg(mut cg, .Rsi)
+    opt_pop_reg(mut cg, .Rcx)
+    cg.asm.mov_rr(.R11, .Rax)
+    cg.asm.mov_mr(.BaseDisp { base: v_reg, disp: 0 }, .R11)?
+    cg.asm.mov_mr(.BaseDisp { base: v_reg, disp: 16 }, .Rdx)?
+    cg.asm.mov_ri64(.Rax, 0)
+    cg.asm.bind_label(skip_reserve_lbl)?
+
     cg.asm.bind_label(loop_lbl)?
     cg.asm.alu_rr(.Cmp, .Rax, .Rdx)
     cg.asm.jcc_label(.AE, grow_lbl)?
@@ -2818,8 +3179,12 @@ priv fn opt_emit_for(
     let saved_locals = cg.locals.len()
     let vname = cg_extract_pat_ident(src, ast, pat_id)
 
-    // Tight 4x-unrolled dual-accumulator fast path for `for i in a..b { acc += v[i]; }`.
-    if cg.opt_level >= 2 && opt_try_emit_for_vec_sum_4x(mut cg, ast, src, plan, vname, start_id, end_id, inclusive, body_id)? {
+    // AVX2 256-bit dual-accumulator fast path for `for i in a..b { acc += v[i]; }`.
+    if cg.opt_level >= 2 && opt_try_emit_for_vec_sum_avx2(mut cg, ast, src, plan, vname, start_id, end_id, inclusive, body_id)? {
+        return
+    }
+    // Branchless fast path for `for k in a..b { if v[k] == const { acc += 1; } }`.
+    if cg.opt_level >= 2 && opt_try_emit_for_vec_count_eq(mut cg, ast, src, plan, vname, start_id, end_id, inclusive, body_id)? {
         return
     }
     // Tight register-hoisted fast path for `for i in a..b { v.push(i); }`.
@@ -2901,7 +3266,10 @@ priv fn opt_emit_for(
         cg.asm.jcc_label(.GE, end_lbl)?
     }
 
+    let saved_tail = cg.in_tail_pos
+    cg.in_tail_pos = false
     opt_emit_block(mut cg, ast, src, plan, body_id)?
+    cg.in_tail_pos = saved_tail
 
     cg.asm.bind_label(cont_lbl)?
     match i_loc {
@@ -2943,6 +3311,7 @@ priv fn opt_emit_block_from(
     if block_id >= ast.nodes.len() { return }
     let blk = ast.nodes[block_id]
     let saved_locals = cg.locals.len()
+    let block_is_tail = cg.in_tail_pos
     let dead = false
     for ci in start_ci..blk.child_len {
         let sid = ast.children[blk.child_start + ci]
@@ -2951,6 +3320,8 @@ priv fn opt_emit_block_from(
             continue
         }
         let snode = ast.nodes[sid]
+        let stmt_is_tail = block_is_tail && (ci + 1) == blk.child_len
+        cg.in_tail_pos = stmt_is_tail
         match snode.kind {
             .StmtEmpty => {},
             .StmtLet => {
@@ -2991,6 +3362,10 @@ priv fn opt_emit_block_from(
                 if snode.child_len >= 1 {
                     let eid = ast.children[snode.child_start]
                     let ek = ast.nodes[eid].kind
+                    if stmt_is_tail && cg.opt_level >= 2 && opt_try_emit_self_tail_call(mut cg, ast, src, plan, eid)? {
+                        dead = true
+                        continue
+                    }
                     opt_emit_expr(mut cg, ast, src, plan, eid)?
                     if ek == .ExprReturn || ek == .ExprBreak || ek == .ExprContinue {
                         dead = true
@@ -2999,6 +3374,10 @@ priv fn opt_emit_block_from(
             },
             _ => {
                 let ek = snode.kind
+                if stmt_is_tail && cg.opt_level >= 2 && opt_try_emit_self_tail_call(mut cg, ast, src, plan, sid)? {
+                    dead = true
+                    continue
+                }
                 opt_emit_expr(mut cg, ast, src, plan, sid)?
                 if ek == .ExprReturn || ek == .ExprBreak || ek == .ExprContinue {
                     dead = true
@@ -3006,9 +3385,216 @@ priv fn opt_emit_block_from(
             },
         }
     }
+    cg.in_tail_pos = block_is_tail
     while cg.locals.len() > saved_locals {
         let _ = cg.locals.pop() catch { NotFound {} => break }
     }
+}
+
+// Tail-call optimization: convert direct self-recursive tail calls `f(a0, a1, ...)`
+// into parallel parameter updates + `jmp fn_body_lbl` (zero stack growth, zero call/ret!).
+priv fn opt_try_emit_self_tail_call(
+    mut cg: OptCodegen,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    plan: FnRegPlan,
+    node_id: u64,
+) -> bool fails { quarz_x86_64.AsmError } {
+    if !cg.tco_active || cg.inline_depth > 0 { return false }
+    let nid = opt_unwrap_paren(ast, node_id)
+    let node = ast.nodes[nid]
+    if node.kind != .ExprCall || node.child_len < 1 { return false }
+    let callee_id = ast.children[node.child_start]
+    if ast.nodes[callee_id].kind != .ExprIdent { return false }
+    let cname = cg_slice_safe(src, ast.nodes[callee_id].start, ast.nodes[callee_id].end).trim_view()
+    if cname != cg.cur_fn_name { return false }
+    let nargs = node.child_len - 1
+    if nargs != cg.tco_param_locs.len() || nargs > 6 { return false }
+
+    if nargs == 0 {
+        cg.asm.jmp_label(cg.fn_body_lbl)?
+        cg.stats.peephole_saved_bytes += 5
+        return true
+    }
+    if nargs == 1 {
+        let arg0 = ast.children[node.child_start + 1]
+        if opt_try_eval_simple_arg(mut cg, ast, src, arg0, .Rax)? {
+            opt_store_reg_to_loc(mut cg, cg.tco_param_locs[0], .Rax)?
+        } else {
+            opt_emit_expr(mut cg, ast, src, plan, arg0)?
+            opt_store_reg_to_loc(mut cg, cg.tco_param_locs[0], .Rax)?
+        }
+        cg.asm.jmp_label(cg.fn_body_lbl)?
+        cg.stats.peephole_saved_bytes += 5
+        return true
+    }
+
+    // Parallel-safe evaluation for 2..6 args: push all new arg values, then pop into param locs.
+    for ai in 0..nargs {
+        let aid = ast.children[node.child_start + 1 + ai]
+        opt_emit_expr(mut cg, ast, src, plan, aid)?
+        opt_push_reg(mut cg, .Rax)
+    }
+    let ri = nargs
+    while ri > 0 {
+        ri -= 1
+        let dst_loc = cg.tco_param_locs[ri]
+        match dst_loc {
+            .InReg { reg } => opt_pop_reg(mut cg, reg),
+            .Stack { offset } => {
+                opt_pop_reg(mut cg, .Rax)
+                cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - offset }, .Rax)?
+            },
+        }
+    }
+    cg.asm.jmp_label(cg.fn_body_lbl)?
+    cg.stats.peephole_saved_bytes += 5
+    true
+}
+
+// Tail-Recursion Elimination (TRE) accumulator transform for binary self-recursive
+// functions of the form:
+//   `fn f(n: i64) -> i64 { if n <= K { return n; } f(n - a) + f(n - b) }`
+// Lowers the larger branch (`min(a, b)`) into a tight register loop accumulating
+// `f(n - max(a, b))`, cutting ~62% of all recursive calls for `fib(n)`!
+priv fn opt_try_emit_add_rec_tre(
+    mut cg: OptCodegen,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    meta: OptFnMeta,
+) -> bool fails { quarz_x86_64.AsmError } {
+    if !meta.has_body || meta.param_names.len() != 1 || meta.param_is_vec[0] {
+        return false
+    }
+    let blk = ast.nodes[meta.body_id]
+    if blk.kind != .Block || blk.child_len != 2 { return false }
+
+    // Stmt 0: `if n <= K { return n; }`
+    let s0 = ast.children[blk.child_start]
+    let e0 = if ast.nodes[s0].kind == .StmtExpr && ast.nodes[s0].child_len >= 1 {
+        ast.children[ast.nodes[s0].child_start]
+    } else { s0 }
+    let if_node = ast.nodes[e0]
+    if if_node.kind != .ExprIf || if_node.child_len != 2 { return false }
+    let cond_id = opt_unwrap_paren(ast, ast.children[if_node.child_start])
+    let then_id = ast.children[if_node.child_start + 1]
+    let cnode = ast.nodes[cond_id]
+    if cnode.kind != .ExprBinary || cnode.child_len < 2 { return false }
+    if cnode.aux != quarz_rust_parser.binary_op_code(.Le) { return false }
+    let cl = opt_unwrap_paren(ast, ast.children[cnode.child_start])
+    let cr = opt_unwrap_paren(ast, ast.children[cnode.child_start + 1])
+    let pname = meta.param_names[0].clone()
+    if ast.nodes[cl].kind != .ExprIdent ||
+       cg_slice_safe(src, ast.nodes[cl].start, ast.nodes[cl].end).trim_view() != pname {
+        return false
+    }
+    let k_val = opt_try_fold_const(cg, ast, src, cr) ?? return false
+    if !opt_fits_i32(k_val) { return false }
+    let tnode = ast.nodes[then_id]
+    if tnode.kind != .Block || tnode.child_len != 1 { return false }
+    let ts0 = ast.children[tnode.child_start]
+    let te0 = if ast.nodes[ts0].kind == .StmtExpr && ast.nodes[ts0].child_len >= 1 {
+        ast.children[ast.nodes[ts0].child_start]
+    } else { ts0 }
+    if ast.nodes[te0].kind != .ExprReturn || ast.nodes[te0].child_len != 1 { return false }
+    let ret_expr = opt_unwrap_paren(ast, ast.children[ast.nodes[te0].child_start])
+    if ast.nodes[ret_expr].kind != .ExprIdent ||
+       cg_slice_safe(src, ast.nodes[ret_expr].start, ast.nodes[ret_expr].end).trim_view() != pname {
+        return false
+    }
+
+    // Stmt 1: `[return] f(n - a) + f(n - b)`
+    let s1 = ast.children[blk.child_start + 1]
+    let e1 = if ast.nodes[s1].kind == .StmtExpr && ast.nodes[s1].child_len >= 1 {
+        ast.children[ast.nodes[s1].child_start]
+    } else { s1 }
+    let add_id = if ast.nodes[e1].kind == .ExprReturn && ast.nodes[e1].child_len >= 1 {
+        opt_unwrap_paren(ast, ast.children[ast.nodes[e1].child_start])
+    } else {
+        opt_unwrap_paren(ast, e1)
+    }
+    let anode = ast.nodes[add_id]
+    if anode.kind != .ExprBinary || anode.child_len < 2 { return false }
+    if anode.aux != quarz_rust_parser.binary_op_code(.Add) { return false }
+
+    let d1_opt = opt_match_self_call_sub_const(cg, ast, src, ast.children[anode.child_start], meta.name, pname)
+    let d2_opt = opt_match_self_call_sub_const(cg, ast, src, ast.children[anode.child_start + 1], meta.name, pname)
+    let d1 = d1_opt ?? return false
+    let d2 = d2_opt ?? return false
+    if d1 <= 0 || d2 <= 0 || !opt_fits_i32(d1) || !opt_fits_i32(d2) { return false }
+
+    // Call smaller subproblem (`max(d1, d2)`), loop on larger branch (`min(d1, d2)`).
+    let call_step = if d1 >= d2 { d1.to_i32() } else { d2.to_i32() }
+    let loop_step = if d1 <= d2 { d1.to_i32() } else { d2.to_i32() }
+
+    // Require `n - loop_step` stays > K - loop_step so base return `acc + n` is exact
+    // (guaranteed for `f(n - 1) + f(n - 2)` where `loop_step == 1`).
+    if loop_step != 1 { return false }
+
+    let base_lbl = cg.asm.create_label()
+    let loop_lbl = cg.asm.create_label()
+    cg.asm.bind_label(meta.label)?
+    // Shrink-wrapped base case check before any pushes!
+    opt_emit_cmp_ri32(mut cg, .Rdi, k_val.to_i32())
+    cg.asm.jcc_label(.LE, base_lbl)?
+
+    cg.asm.push_r(.Rbx)
+    cg.asm.push_r(.R12)
+    cg.asm.alu_ri32(.Sub, .Rsp, 8) // 16-byte stack alignment
+    cg.asm.mov_rr(.Rbx, .Rdi)
+    cg.asm.mov_ri64(.R12, 0)
+
+    cg.asm.bind_label(loop_lbl)?
+    cg.asm.lea(.Rdi, .BaseDisp { base: .Rbx, disp: 0 - call_step })?
+    cg.asm.call_label(meta.label)?
+    cg.asm.alu_rr(.Add, .R12, .Rax)
+    cg.asm.alu_ri32(.Sub, .Rbx, loop_step)
+    opt_emit_cmp_ri32(mut cg, .Rbx, k_val.to_i32())
+    cg.asm.jcc_label(.G, loop_lbl)?
+
+    cg.asm.alu_rr(.Add, .R12, .Rbx)
+    cg.asm.mov_rr(.Rax, .R12)
+    cg.asm.alu_ri32(.Add, .Rsp, 8)
+    cg.asm.pop_r(.R12)
+    cg.asm.pop_r(.Rbx)
+    cg.asm.ret()
+
+    cg.asm.bind_label(base_lbl)?
+    cg.asm.mov_rr(.Rax, .Rdi)
+    cg.asm.ret()
+    cg.stats.regs_allocated += 2
+    cg.stats.callee_saved_count += 2
+    cg.stats.peephole_saved_bytes += 12
+    true
+}
+
+priv fn opt_match_self_call_sub_const(
+    cg: OptCodegen,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    expr_id: u64,
+    fn_name: view str,
+    param_name: view str,
+) -> Option<i64> {
+    let eid = opt_unwrap_paren(ast, expr_id)
+    let node = ast.nodes[eid]
+    if node.kind != .ExprCall || node.child_len != 2 { return .None }
+    let callee_id = ast.children[node.child_start]
+    if ast.nodes[callee_id].kind != .ExprIdent { return .None }
+    if cg_slice_safe(src, ast.nodes[callee_id].start, ast.nodes[callee_id].end).trim_view() != fn_name {
+        return .None
+    }
+    let arg_id = opt_unwrap_paren(ast, ast.children[node.child_start + 1])
+    let anode = ast.nodes[arg_id]
+    if anode.kind != .ExprBinary || anode.child_len < 2 { return .None }
+    if anode.aux != quarz_rust_parser.binary_op_code(.Sub) { return .None }
+    let lhs_id = opt_unwrap_paren(ast, ast.children[anode.child_start])
+    let rhs_id = opt_unwrap_paren(ast, ast.children[anode.child_start + 1])
+    if ast.nodes[lhs_id].kind != .ExprIdent ||
+       cg_slice_safe(src, ast.nodes[lhs_id].start, ast.nodes[lhs_id].end).trim_view() != param_name {
+        return .None
+    }
+    opt_try_fold_const(cg, ast, src, rhs_id)
 }
 
 // Shrink-wrapping fast path for functions starting with `if param <cmp> const { return <param|const>; }`.
@@ -3091,8 +3677,17 @@ priv fn opt_compile_fn(
     cg.stack_depth = 0
     cg.cur_fn_name = meta.name.clone()
     cg.epilogue_lbl = cg.asm.create_label()
+    cg.fn_body_lbl = cg.asm.create_label()
+    cg.tco_active = false
+    cg.tco_param_locs.clear()
 
     let enable_ra = cg.opt_level >= 2
+
+    // Accumulator Tail-Recursion Elimination for `if n <= K { return n; } f(n-a) + f(n-b)`.
+    if enable_ra && opt_try_emit_add_rec_tre(mut cg, ast, src, meta)? {
+        return
+    }
+
     let plan = opt_plan_fn_regs(ast, src, meta, enable_ra)
     cg.used_callee = []
     for i in 0..plan.used_callee.len() {
@@ -3155,6 +3750,7 @@ priv fn opt_compile_fn(
             let pname = meta.param_names[pi].clone()
             let li = opt_alloc_or_bind_local(mut cg, plan, pname, meta.param_is_vec[pi])
             let lv = cg.locals[li]
+            cg.tco_param_locs.push(lv.loc)
             match opt_abi_arg_reg(pi) {
                 .Some(arg_reg) => opt_store_reg_to_local(mut cg, lv, arg_reg)?,
                 .None => {
@@ -3164,6 +3760,9 @@ priv fn opt_compile_fn(
                 },
             }
         }
+        cg.asm.bind_label(cg.fn_body_lbl)?
+        cg.tco_active = enable_ra && meta.param_names.len() <= 6
+        cg.in_tail_pos = cg.tco_active
         if meta.has_body {
             opt_emit_block(mut cg, ast, src, plan, meta.body_id)?
         } else {
@@ -3199,10 +3798,14 @@ priv fn opt_compile_fn(
         let pname = meta.param_names[pi].clone()
         let li = opt_alloc_or_bind_local(mut cg, plan, pname, meta.param_is_vec[pi])
         let lv = cg.locals[li]
+        cg.tco_param_locs.push(lv.loc)
         if opt_abi_arg_reg(pi) is .Some(arg_reg) {
             opt_store_reg_to_local(mut cg, lv, arg_reg)?
         }
     }
+    cg.asm.bind_label(cg.fn_body_lbl)?
+    cg.tco_active = enable_ra && meta.param_names.len() <= 6 && skipped_first_stmt == 0
+    cg.in_tail_pos = cg.tco_active
 
     if meta.has_body {
         opt_emit_block_from(mut cg, ast, src, plan, meta.body_id, skipped_first_stmt)?
@@ -3269,6 +3872,7 @@ priv fn compile_x86_64_elf_opt_with_stats(src: str, opt_level: u64) -> Result<(V
         asm: asm,
         rodata: std.bytes.Bytes.new(),
         rodata_patches: [],
+        raw_patches: [],
         bss_patches: [],
         consts: [],
         fns: [],
@@ -3281,6 +3885,10 @@ priv fn compile_x86_64_elf_opt_with_stats(src: str, opt_level: u64) -> Result<(V
         stack_depth: 0,
         loops: [],
         epilogue_lbl: quarz_x86_64.LabelId { raw: 0 },
+        fn_body_lbl: quarz_x86_64.LabelId { raw: 0 },
+        tco_active: false,
+        tco_param_locs: [],
+        in_tail_pos: false,
         used_callee: [],
         has_rbp_frame: true,
         is_frameless: false,
@@ -3431,6 +4039,13 @@ priv fn compile_x86_64_elf_opt_with_stats(src: str, opt_level: u64) -> Result<(V
     }
     let text = quarz_x86_64.Asm.finalize(move cg.asm) catch {
         _ => return .Err("x86_64 assembly finalization failed"),
+    }
+
+    for rpi in 0..cg.raw_patches.len() {
+        let patch = cg.raw_patches[rpi]
+        for bi in 0..patch.bytes.len() {
+            text[patch.offset + bi] = patch.bytes[bi]
+        }
     }
 
     let base_vaddr: u64 = 0x400000
