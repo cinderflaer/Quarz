@@ -1,6 +1,6 @@
 # CLI Reference (`quarz-blood`)
 
-`quarz-blood` (also reported as `quarz 0.1.0 (pure blood v0.0.23)`) is built from [`/blood/quarz_blood_driver/`](/blood/quarz_blood_driver/). Every command, flag, and default below is verified against `blood/quarz_blood_driver/lib.blood`, `w19_cmds.blood`, `cli_cmds.blood`, `w16_cmds.blood`, `daemon_check.blood`, and the delegated tool entrypoints on base commit `16e961dc02`.
+`quarz-blood` (also reported as `quarz 0.1.0 (pure blood v0.0.23)`) is built from [`/blood/quarz_blood_driver/`](/blood/quarz_blood_driver/). Every command, flag, and default below is verified against `blood/quarz_blood_driver/lib.blood`, `w20_cmds.blood`, `w19_cmds.blood`, `cli_cmds.blood`, `w16_cmds.blood`, `daemon_check.blood`, and the delegated tool entrypoints on base commit `e81bf5d24a`.
 
 ```sh
 quarz-blood <command> [args...]
@@ -20,8 +20,8 @@ quarz-blood <command> [args...]
 
 | Command | Usage & Flags |
 |---|---|
-| `lsp` | `quarz-blood lsp [serve\|bench <DIR> [--threads N]\|self-test]` — defaults to `serve` when called with no arguments (**41** routed LSP 3.17 methods). See [`/docs/LSP.md`](/docs/LSP.md). |
-| `daemon` | `quarz-blood daemon <start\|stop\|status\|__serve\|ping\|bench> [--socket PATH] [--idle-secs N] [--json]` — `ping` delegates to `quarz_daemon_client`; all other verbs delegate to `quarz_daemon_server`. |
+| `lsp` | `quarz-blood lsp [serve\|bench <DIR> [--threads N]\|self-test]` — defaults to `serve` when called with no arguments (**45** routed LSP 3.17 methods). See [`/docs/LSP.md`](/docs/LSP.md). |
+| `daemon` | `quarz-blood daemon <start\|stop\|status\|stats\|__serve\|ping\|bench\|bench-pipe> [--socket PATH] [--idle-secs N] [--json]` — `ping` delegates to `quarz_daemon_client`; all other verbs delegate to `quarz_daemon_server` (`bench-pipe 2000 16`: **`1.5 µs` p50**). |
 | `watch` | `quarz-blood watch <DIR> [--cmd check\|lint\|fmt\|test] [--debounce-ms N] [--once] [--json]` — Linux `inotify` watcher (`quarz_watch`, daemon-connected via `run_watch_cmd_cli_with_daemon`). Default debounce is `50` ms. |
 
 ## Formatting, Linting, Docs & E2E
@@ -29,9 +29,9 @@ quarz-blood <command> [args...]
 | Command | Usage & Flags |
 |---|---|
 | `fmt` | `quarz-blood fmt [--check] [--diff] [--stdin] [--emit stdout\|files] [--json] [--jobs N\|-j N] [--config FILE] [--edition 2021\|2024] [--tab-spaces N] [--max-width N] [bench [KB] \| FILE\|DIR...]` — `--diff` forwards to `quarz_cargo_ops fmt-diff`. Passing a single `.rs` file formats directly to stdout. |
-| `lint`, `clippy` | `quarz-blood lint [--list\|--rules] [--bench [ITERS]] [--fix] [--dry-run] [--deny-warnings] [--allow\|--warn\|--deny\|--forbid NAME] [--json] <file.rs\|dir...>` — runs all **155** rules in `quarz_lint_core` (`RULE_COUNT = 155`). Defaults target to `.` and `--bench` iterations to `12`. Exits `1` if any `Deny` or `Forbid` finding occurs. |
+| `lint`, `clippy` | `quarz-blood lint [--list\|--rules] [--bench [ITERS]] [--fix] [--dry-run] [--deny-warnings] [--allow\|--warn\|--deny\|--forbid NAME] [--json] <file.rs\|dir...>` — runs all **200** rules in `quarz_lint_core` (`RULE_COUNT = 200`). Defaults target to `.` and `--bench` iterations to `12`. Exits `1` if any `Deny` or `Forbid` finding occurs. |
 | `doc` | `quarz-blood doc <file.rs\|dir> [--format html\|md] [--out DIR] [--name NAME]` — extracts `//!`/`///` doc comments via `quarz_doc_gen`. Passing a directory or `--out DIR` generates a multi-file HTML site (`index.html`, inline CSS, `search-index.json`, default `target/doc`). |
-| `e2e-test` | `quarz-blood e2e-test run <quarz-bin> [--json] [--filter <subcmd>]` — executes `quarz_e2e_suite` against a compiled `quarz` binary inside isolated `TempDir` directories (**217/217** passing in W19; expanding to **265+** in W20). |
+| `e2e-test` | `quarz-blood e2e-test run <quarz-bin> [--json] [--filter <subcmd>]` — executes `quarz_e2e_suite` against a compiled `quarz` binary inside isolated `TempDir` directories (**294/294** passing in W20; expanding to **355+** in W21). |
 | `rules` | `quarz-blood rules [repo_dir]` — runs `git ls-files` in `repo_dir` (default `.`) and reports tracked file count. |
 
 ## Registry, Cargo & Build Host Operations
@@ -53,7 +53,7 @@ quarz-blood <command> [args...]
 | `loc`, `stats`, `tokei` | `quarz_loc` | Wave 19 streaming `.gitignore`-aware line/code/comment counter (`run_loc_cli`). |
 | `metadata` | `quarz_build_host` | Forwarded as `quarz-build-host metadata [args...]`. |
 | `plan` | `quarz_build_host` | Virtual workspace topological build DAG (`--root DIR`, `--target-dir DIR`, `-p PKG`, `--workspace`, `--lib\|--bins\|--bin NAME`, `--features F\|--all-features\|--no-default-features`, `--release`, `--json`). |
-| `db` | `quarz_codedb` | Content-addressed AST/call-graph code database (`db import\|query\|symbols\|blame\|diff\|export\|git-import\|git-diff`). |
+| `db` | `quarz_codedb` | Content-addressed AST/call-graph code database (`db import\|query\|symbols\|blame\|diff\|export\|git-import\|git-diff\|stats [--json]`). |
 | `mem-profile` | `quarz_blood_driver` | Reports live Linux `VmRSS` / `VmHWM` from `/proc/self/status` (`--json`, optional LSP dir workload) and proc-macro derive count (`22` built-in derives). |
 
 ## Store, Scaffolding & Diagnostics
@@ -62,7 +62,7 @@ quarz-blood <command> [args...]
 |---|---|
 | `store` | `quarz-blood store <status\|gc> [--store DIR] [--max-size SIZE] [--max-age-days N] [--dry-run] [--json]` — `status` passes `--dry-run` to `quarz_store_gc`. |
 | `gc` | `quarz-blood gc [store_dir]` — dry-run store size report (reads `QUARZ_STORE_DIR`, defaults to `.quarz/store`). |
-| `new`, `init`, `clean` | `quarz-blood <new\|init\|clean> [path]` — defaults to `.` (`quarz_scaffold`). |
+| `new`, `init`, `clean` | `quarz-blood <new\|init\|clean> [path] [--bin\|--lib\|--workspace\|--cli\|--ecs\|--wasm] [--with-deny] [--force]` — defaults to `.` (`quarz_scaffold`, 6 Edition 2024 templates). |
 | `doctor` | `quarz-blood doctor [--store PATH] [--json] [--bench] [--iters N]` — checks store layout, environment, live daemon ping latency, and standalone LSP binary health. Reads `QUARZ_STORE_DIR` (defaults to `.quarz/store`). |
 
 ## Fuzzing, Benchmarks & Utilities
@@ -77,14 +77,21 @@ quarz-blood <command> [args...]
 | `version`, `--version` | Prints `quarz 0.1.0 (pure blood v0.0.23)`. |
 | `help`, `-h`, `--help` | Prints concise usage text and exits `0`. |
 
-## Wave 20 Additions (In Progress)
+## Wave 20 Ecosystem Commands (Landed)
 
-Planned on Wave 20 feature branches (not yet merged on `16e961dc02`):
+Wired in `blood/quarz_blood_driver/w20_cmds.blood` on `e81bf5d24a`:
 
-- New commands: `asm`, `fix`, `semver`, `profile`, `msrv`, `license`, and `release`.
-- Upgraded `blood/utils/quarz_scaffold` with 6 Rust Edition 2024 templates (`--bin`, `--lib`, `--workspace`, `--cli`, `--ecs`, `--wasm`, `--with-deny`, `--force`, strict project-name validation).
-- `quarz_e2e_suite` expansion from **217** to **265+** live compiled-binary E2E tests.
-- See [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md) for the full ecosystem replacement status.
+| Command | Delegated Package | Notes |
+|---|---|---|
+| `asm` | `quarz_asm` | Disassembly (`--wasm`, `--bytes`, `--json`; AVX2 `vpaddq` verified). |
+| `fix` | `quarz_fix` | Automated lint/edition fixes (`--dry-run`, `--diff`, `--edition`, `--rule`, `--json`). |
+| `semver`, `semver-checks` | `quarz_semver_check` | Public API SemVer breaking-change checker (`--baseline-rev`). |
+| `profile`, `flamegraph` | `quarz_profile` | Folded-stack profiler & SVG flamegraph (`--folded --svg`, `--runs`, `--json`). |
+| `msrv` | `quarz_msrv` | Minimum supported Rust version detector (`--verify`). |
+| `license`, `licenses`, `about` | `quarz_license` | SPDX license audit and notice generator (`--json`, `--notices`). |
+| `release` | `quarz_release` | Version bump & release planner (`patch`/`minor`/`major`/`--set`, `--dry-run`, `--execute`). |
+
+See [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md) for the full ecosystem replacement matrix and [`/docs/MEMORY_BUDGET.md`](/docs/MEMORY_BUDGET.md) for the Wave 21 memory audit.
 
 ## Environment Variables
 

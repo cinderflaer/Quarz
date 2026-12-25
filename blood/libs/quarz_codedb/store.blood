@@ -395,12 +395,75 @@ priv fn hash_item_semantic_raw(
     quarz_blake3.hash(buf.view_of())
 }
 
-priv fn ingest_source_stream(
-    fd: std.os.Fd,
+priv fn edge_digest_key(caller: str, callee: str, mut buf: std.bytes.Bytes) -> DigestKey {
+    buf.clear()
+    buf.push_str(caller)
+    buf.push_byte(0)
+    buf.push_str(callee)
+    let digest = quarz_blake3.hash(buf.view_of())
+    digest_key_of(digest.view_of())
+}
+
+priv fn push_file_edges_to_fd(
+    edge_fd: std.os.Fd,
+    mut edge_chunk: std.bytes.Bytes,
+    mut edge_seen: Set<DigestKey>,
+    mut file_edges: Vec<CallEdge>,
+    mut buf: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { DbError } {
+    for i in 0..file_edges.len() {
+        let e = file_edges[i]
+        let key = edge_digest_key(e.caller, e.callee, mut buf)
+        if edge_seen.insert(key) {
+            push_str_lp(mut edge_chunk, e.caller)
+            push_str_lp(mut edge_chunk, e.callee)
+            if edge_chunk.len() >= 12288 {
+                std.sys.Fs.write_all(edge_fd, edge_chunk.view_of()) catch {
+                    _ => { fail .IoError }
+                }
+                edge_chunk.clear()
+            }
+        }
+    }
+    file_edges.clear()
+}
+
+priv fn copy_edges_fd_to_chunk(
+    edge_fd: std.os.Fd,
+    out_fd: std.os.Fd,
     mut chunk: std.bytes.Bytes,
     mut written: u64,
+    edge_count: u64,
+) needs { std.sys.Fs } fails { DbError } {
+    chunk.push_u32_le(edge_count.to_u32())
+    flush_chunk(out_fd, mut chunk, mut written)?
+    let copy_buf = std.bytes.Bytes.with_capacity(16384)
+    let pos: u64 = 0
+    while true {
+        copy_buf.clear()
+        let got = std.sys.Fs.read_at(edge_fd, pos, 16384, mut copy_buf) catch {
+            _ => { fail .IoError }
+        }
+        if got == 0 {
+            break
+        }
+        std.sys.Fs.write_all(out_fd, copy_buf.view_of()) catch {
+            _ => { fail .IoError }
+        }
+        written += got
+        pos += got
+    }
+}
+
+priv fn ingest_source_stream(
+    fd: std.os.Fd,
+    edge_fd: std.os.Fd,
+    mut chunk: std.bytes.Bytes,
+    mut edge_chunk: std.bytes.Bytes,
+    mut written: u64,
     mut seen: Set<DigestKey>,
-    mut edges: Vec<CallEdge>,
+    mut edge_seen: Set<DigestKey>,
+    mut file_edges: Vec<CallEdge>,
     mut files: Vec<DirectFile>,
     mut all_hashes: std.bytes.Bytes,
     rel_path: str,
@@ -435,8 +498,8 @@ priv fn ingest_source_stream(
                     mut buf,
                 )
                 let dkey = digest_key_of(digest.view_of())
-                let h_hex = quarz_blake3.to_hex(digest.view_of())
                 if seen.insert(dkey) {
+                    let h_hex = quarz_blake3.to_hex(digest.view_of())
                     let byte_start = toks[i].start
                     let byte_end = toks[item_end - 1].end
                     let line = line_at(src, mut lcur, byte_start)
@@ -448,13 +511,13 @@ priv fn ingest_source_stream(
                     push_str_lp(mut chunk, src[byte_start..byte_end])
                     chunk.push_u64_le(order)
                     chunk.push_u64_le(line)
-                    if chunk.len() >= 49152 {
+                    if chunk.len() >= 12288 {
                         flush_chunk(fd, mut chunk, mut written)?
                     }
                 }
                 all_hashes.push_bytes(digest.view_of())
                 file_item_count += 1
-                extract_edges_from_item(src, toks.view_of(), kind, name, kw_idx, item_end, mut edges)
+                extract_edges_from_item(src, toks.view_of(), kind, name, kw_idx, item_end, mut file_edges)
                 order += 1
                 i = if item_end > i { item_end } else { i + 1 }
             }
@@ -476,9 +539,7 @@ priv fn ingest_source_stream(
         }
     }
 
-    if edges.len() > 2048 {
-        dedup_and_sort_edges(mut edges)
-    }
+    push_file_edges_to_fd(edge_fd, mut edge_chunk, mut edge_seen, mut file_edges, mut buf)?
 
     buf.clear()
     push_toks_into(src, toks.view_of(), 0, n, mut buf)
@@ -498,19 +559,32 @@ priv fn build_payload_file_stream(
     message: str,
     raw_path: str,
 ) -> (u64, DbStats) needs { std.sys.Fs } fails { DbError } {
+    let edges_path = raw_path.clone()
+    edges_path.push(".edges")
     let fd = std.sys.Fs.open(raw_path, .ReadWriteCreateTrunc) catch {
         _ => { fail .IoError }
     }
+    let edge_fd = std.sys.Fs.open(edges_path, .ReadWriteCreateTrunc) catch {
+        _ => {
+            std.sys.Fs.close_quiet(move fd)
+            let _ = remove_temp_best_effort(raw_path)
+            fail .IoError
+        }
+    }
     let res = try {
-        let pair = build_payload_fd_stream(dir, view, message, fd)?
+        let pair = build_payload_fd_stream(dir, view, message, fd, edge_fd)?
         pair
     } catch {
         e => {
+            std.sys.Fs.close_quiet(move edge_fd)
             std.sys.Fs.close_quiet(move fd)
+            let _ = remove_temp_best_effort(edges_path)
             let _ = remove_temp_best_effort(raw_path)
             fail e
         }
     }
+    std.sys.Fs.close_quiet(move edge_fd)
+    let _ = remove_temp_best_effort(edges_path)
     std.sys.Fs.close(move fd) catch { _ => { fail .IoError } }
     res
 }
@@ -520,17 +594,20 @@ priv fn build_payload_fd_stream(
     view: ViewMode,
     message: str,
     fd: std.os.Fd,
+    edge_fd: std.os.Fd,
 ) -> (u64, DbStats) needs { std.sys.Fs } fails { DbError } {
     let rel_paths: Vec<str> = []
     let _ = collect_rs_files(dir, "", mut rel_paths)?
     rel_paths.sort_by { a, b => compare_str(a, b) }
 
-    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let chunk = std.bytes.Bytes.with_capacity(16384)
+    let edge_chunk = std.bytes.Bytes.with_capacity(16384)
     let written: u64 = 0
     chunk.push_u32_le(0)
 
     let seen: Set<DigestKey> = Set.new()
-    let edges: Vec<CallEdge> = []
+    let edge_seen: Set<DigestKey> = Set.new()
+    let file_edges: Vec<CallEdge> = []
     let files: Vec<DirectFile> = []
     let all_hashes = std.bytes.Bytes.new()
     let src_buf = std.bytes.Bytes.new()
@@ -549,10 +626,13 @@ priv fn build_payload_fd_stream(
         }
         ingest_source_stream(
             fd,
+            edge_fd,
             mut chunk,
+            mut edge_chunk,
             mut written,
             mut seen,
-            mut edges,
+            mut edge_seen,
+            mut file_edges,
             mut files,
             mut all_hashes,
             rel,
@@ -562,27 +642,26 @@ priv fn build_payload_fd_stream(
         )?
     }
 
+    if edge_chunk.len() > 0 {
+        std.sys.Fs.write_all(edge_fd, edge_chunk.view_of()) catch {
+            _ => { fail .IoError }
+        }
+        edge_chunk.clear()
+    }
+
     files.sort_by { a, b => compare_str(a.path, b.path) }
-    dedup_and_sort_edges(mut edges)
     let tree_hash = compute_tree_hash_direct(files.view_of())
     let snapshot_id = compute_snapshot_id(tree_hash, "", message)
 
     let unique_items = seen.len()
+    let edge_count = edge_seen.len()
     let item_count: u64 = 0
     for i in 0..files.len() {
         item_count += files[i].item_count
     }
 
-    // Call edges
-    chunk.push_u32_le(edges.len().to_u32())
-    for i in 0..edges.len() {
-        let e = edges[i]
-        push_str_lp(mut chunk, e.caller)
-        push_str_lp(mut chunk, e.callee)
-        if chunk.len() >= 49152 {
-            flush_chunk(fd, mut chunk, mut written)?
-        }
-    }
+    // Call edges streamed straight from edge_fd (zero in-RAM Vec<CallEdge>)
+    copy_edges_fd_to_chunk(edge_fd, fd, mut chunk, mut written, edge_count)?
 
     // File manifests (convert raw 32-byte digests to 64-byte hex on the fly)
     chunk.push_u32_le(files.len().to_u32())
@@ -598,7 +677,7 @@ priv fn build_payload_fd_stream(
             let h_hex = quarz_blake3.to_hex(raw_view[off..off + 32])
             chunk.push_u32_le(64)
             chunk.push_str(h_hex)
-            if chunk.len() >= 49152 {
+            if chunk.len() >= 12288 {
                 flush_chunk(fd, mut chunk, mut written)?
             }
         }
@@ -624,7 +703,7 @@ priv fn build_payload_fd_stream(
         file_count: files.len(),
         item_count: item_count,
         unique_items: unique_items,
-        edge_count: edges.len(),
+        edge_count: edge_count,
         snapshot_count: 1,
         head_snapshot: move snapshot_id,
         tree_hash: move tree_hash,

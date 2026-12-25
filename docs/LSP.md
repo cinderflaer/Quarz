@@ -15,12 +15,12 @@ quarz-blood lsp self-test                   # built-in initialize -> didOpen -> 
 - **Core state & index (`quarz_lsp_core`):** Tracks server lifecycle (`Uninitialized`, `Initialized`, `ShuttingDown`, `Exited`), open UTF-16 documents, diagnostics, and `WorkspaceIndex`.
 - **Workspace scanning:** `initialize` reads `rootUri`, `rootPath`, or `workspaceFolders[0].uri` and runs `WorkspaceIndex.scan_workspace(root_dir, 12)` (`DEFAULT_SCAN_THREADS = 12`).
 - **Incremental sync:** Advertises `textDocumentSync: { openClose: true, change: 2, save: { includeText: true } }`. Every `didOpen`, `didChange`, and `didSave` re-indexes the document and pushes `textDocument/publishDiagnostics`.
-- **Formatting & lint integration:** Uses `quarz_fmt` (**0 diffs** across 105 `ripgrep`, 208 `serde`, and 175 `Alagaësia: World` files) for document/range formatting and `quarz_lint_core` (**155** rules) for diagnostics.
+- **Formatting & lint integration:** Uses `quarz_fmt` (**0 diffs** across 488 RO files, **`316.85 MB/s`** `bench 1024`) for document/range formatting and `quarz_lint_core` (**200** rules) for diagnostics.
 - **Cancellation:** Honors `$/cancelRequest` and returns JSON-RPC error `-32800` for cancelled requests.
 
-## Supported LSP Methods (41 Routed)
+## Supported LSP Methods (45 Routed)
 
-Verified directly against `route_message` in `/blood/tools/quarz_lsp_server/main.blood` on base commit `16e961dc02`:
+Verified directly against `route_message` in `/blood/tools/quarz_lsp_server/main.blood` on base commit `e81bf5d24a`:
 
 | Category | Method | Server Capability / Notes |
 |---|---|---|
@@ -59,6 +59,10 @@ Verified directly against `route_message` in `/blood/tools/quarz_lsp_server/main
 | Structure | `textDocument/selectionRange` | Nested syntactic selection expansion |
 | Structure | `textDocument/linkedEditingRange` | Synchronized editing ranges for local symbols |
 | Lens | `textDocument/codeLens` | Item code lenses |
+| Lens | `codeLens/resolve` | Resolves code lens commands (W20) |
+| Workspace | `workspace/willRenameFiles` | File rename import/path updates (W20) |
+| Macros | `rust-analyzer/runnables` | Runnable binaries/tests at cursor (W20) |
+| Macros | `rust-analyzer/relatedTests` | Related tests for item at cursor (W20) |
 | Hierarchy | `textDocument/prepareCallHierarchy` | Resolves call hierarchy item at cursor |
 | Hierarchy | `callHierarchy/incomingCalls` | Incoming callers across workspace index |
 | Hierarchy | `callHierarchy/outgoingCalls` | Outgoing callees from item |
@@ -72,6 +76,13 @@ Semantic token modifiers: `declaration`, `definition`, `readonly`, `static`, `de
 ## Verified Latency & Memory (`--release --opt 3`)
 
 Measured on Linux 7.3.10 x86_64 (AMD Ryzen 5 7600, 12T) via `quarz lsp bench`:
+
+### Wave 20 Quiet-Host `lsp bench` (12T, 45 Routed Methods)
+
+| Corpus | Cold Index | `didChange` | `VmRSS` | `RSS Δ` | `definition` |
+|---|---:|---:|---:|---:|---:|
+| `ripgrep` (105f, 5,201 sym) | **`12.8 ms`** | **`129.97 µs`** | **`10.28 MB`** | **`6.61 MB`** | — |
+| `Alagaësia: World` (175f RO, 4,335 sym) | **`20.5 ms`** | **`217.72 µs`** | **`10.84 MB`** | — | **`550 ns`** |
 
 ### Wave 19 Quiet-Host `lsp bench` (12T, 41 Routed Methods)
 
