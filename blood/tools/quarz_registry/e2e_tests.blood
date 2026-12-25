@@ -1,0 +1,247 @@
+// End-to-end tests for `quarz_registry`:
+// - Offline mock sparse index (parse, select, solve, lockfile render)
+// - Tar-slip, absolute path, backslash, and symlink/hardlink rejection
+// - SHA-256 mismatch rejection
+// - Yanked version skipping
+// - Feature unification (features + features2 merging & solver activation)
+// - ETag 304 cache round-trip
+// - Parallel unpack/verify via `fetch_crates_parallel` + `quarz_par`
+// - CLI argument handling
+// - LIVE real `index.crates.io` fetch/verify/unpack of `cfg-if` in `/tmp` (cleaned up)
+
+priv fn e2e_make_file_entry(path: str, content: str) -> quarz_tar.Entry {
+    quarz_tar.Entry {
+        path: path.clone(),
+        kind: .File,
+        data: std.bytes.of_str(content),
+    }
+}
+
+priv fn e2e_make_symlink_entry(path: str, linkname: str) -> quarz_tar.Entry {
+    quarz_tar.Entry {
+        path: path.clone(),
+        kind: .Symlink,
+        linkname: linkname.clone(),
+    }
+}
+
+priv fn sample_index_jsonl() -> str {
+    let l1 = "{\"name\":\"demo\",\"vers\":\"0.1.0\",\"deps\":[],\"cksum\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"features\":{\"default\":[\"std\"],\"std\":[]},\"yanked\":false,\"v\":2}"
+    let l2 = "{\"name\":\"demo\",\"vers\":\"0.2.0\",\"deps\":[{\"name\":\"helper\",\"req\":\"^1.0\",\"features\":[],\"optional\":false,\"default_features\":true,\"target\":null,\"kind\":\"normal\"}],\"cksum\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"features\":{\"default\":[]},\"features2\":{\"extra\":[\"dep:helper\"]},\"yanked\":true,\"v\":2}"
+    let l3 = "{\"name\":\"demo\",\"vers\":\"0.1.2\",\"deps\":[{\"name\":\"helper\",\"req\":\"^1.0\",\"features\":[\"fast\"],\"optional\":false,\"default_features\":true,\"target\":null,\"kind\":\"normal\"}],\"cksum\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"features\":{\"default\":[\"std\"],\"std\":[]},\"features2\":{\"extra\":[\"std\"]},\"yanked\":false,\"v\":2}"
+    "$l1\n$l2\n$l3\n"
+}
+
+priv fn sample_helper_jsonl() -> str {
+    "{\"name\":\"helper\",\"vers\":\"1.0.0\",\"deps\":[],\"cksum\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"features\":{\"default\":[],\"fast\":[]},\"yanked\":false,\"v\":2}\n"
+}
+
+test "e2e offline sparse index skips yanked and merges features2" {
+    provide { std.sys.Host } {
+        let entries = parse_index_jsonl(sample_index_jsonl())?
+        assert entries.len() == 3
+
+        let picked = select_version(entries, .None)?
+        assert picked.name == "demo"
+        assert picked.version == "0.1.2"
+        assert picked.yanked_skipped >= 1
+        assert picked.features.contains("std")
+        assert picked.features.contains("extra")
+    }
+}
+
+test "e2e feature unification and Cargo.lock render" {
+    let demo_entries = parse_index_jsonl(sample_index_jsonl())?
+    let helper_entries = parse_index_jsonl(sample_helper_jsonl())?
+    let index_map: Map<str, Vec<IndexEntry>> = Map.new()
+    index_map.insert("demo", demo_entries)
+    index_map.insert("helper", helper_entries)
+
+    let checksums: Map<str, str> = Map.new()
+    checksums.insert("demo@0.1.2", "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")
+    checksums.insert("helper@1.0.0", "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd")
+
+    let root_deps: Vec<quarz_pkg_solve.DepSpec> = [
+        quarz_pkg_solve.DepSpec {
+            package: "demo",
+            req: "^0.1",
+            features: ["extra"],
+        },
+        quarz_pkg_solve.DepSpec {
+            package: "helper",
+            req: "^1.0",
+            features: [],
+        },
+    ]
+
+    let lf = solve_to_lockfile("app", "0.1.0", root_deps, index_map, checksums)?
+    let rendered = render_cargo_lock(lf)
+    assert rendered.contains("name = \"demo\"")
+    assert rendered.contains("version = \"0.1.2\"")
+    assert rendered.contains("name = \"helper\"")
+    assert rendered.contains("version = \"1.0.0\"")
+}
+
+test "e2e sha256 mismatch rejected" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("quarz-reg-cksum-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("reg")?
+
+        let entries: Vec<quarz_tar.Entry> = [e2e_make_file_entry("badpkg-1.0.0/Cargo.toml", "[package]\nname = \"badpkg\"\nversion = \"1.0.0\"\n")]
+        let tarball = build_test_crate_tarball(entries)?
+        let wrong = "0000000000000000000000000000000000000000000000000000000000000000"
+        let got_mismatch = try {
+            let _ = verify_and_unpack_crate_bytes(root, CrateRef { name: "badpkg", version: "1.0.0", cksum: wrong }, tarball.view_of())?
+            false
+        } catch {
+            RegistryError.ChecksumMismatch { .. } => true,
+            e => fail e,
+        }
+        assert got_mismatch
+    }
+}
+
+test "e2e tar-slip and symlink rejected" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("quarz-reg-slip-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("reg")?
+
+        let bad_paths = [
+            "slippkg-1.0.0/../../escape.txt",
+            "/etc/passwd",
+            "slippkg-1.0.0\\evil",
+            "other-1.0.0/src/lib.rs",
+        ]
+        for i in 0..bad_paths.len() {
+            let rejected = try {
+                let _ = validate_crate_entry_path("slippkg-1.0.0", bad_paths[i])?
+                false
+            } catch {
+                RegistryError.UnsafePath { .. } => true,
+                e => fail e,
+            }
+            assert rejected
+        }
+
+        let slip_entries: Vec<quarz_tar.Entry> = [e2e_make_file_entry("slippkg-1.0.0/../../escape.txt", "pwned")]
+        let builder_rejected = try {
+            let _ = build_test_crate_tarball(slip_entries)?
+            false
+        } catch {
+            RegistryError.TarError { .. } => true,
+            RegistryError.UnsafePath { .. } => true,
+            e => fail e,
+        }
+        assert builder_rejected
+
+        let sym_entries: Vec<quarz_tar.Entry> = [e2e_make_symlink_entry("sympkg-1.0.0/link", "Cargo.toml")]
+        let sym_tar = build_test_crate_tarball(sym_entries)?
+        let sym_cksum = sha256_hex(sym_tar.view_of())
+        let sym_rejected = try {
+            let _ = verify_and_unpack_crate_bytes(root, CrateRef { name: "sympkg", version: "1.0.0", cksum: sym_cksum }, sym_tar.view_of())?
+            false
+        } catch {
+            RegistryError.UnsafePath { .. } => true,
+            RegistryError.TarError { .. } => true,
+            e => fail e,
+        }
+        assert sym_rejected
+    }
+}
+
+test "e2e etag 304 cache roundtrip" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("quarz-reg-etag-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("reg")?
+
+        let body = sample_helper_jsonl()
+        write_cached_index(root, "helper", body, .Some("\"etag-v1\""))?
+        let etag = read_cached_etag(root, "helper")
+        assert etag is .Some("\"etag-v1\"")
+        let cached = read_cached_index(root, "helper")
+        assert cached is .Some(_)
+
+        let raw_304 = "HTTP/2 304\r\netag: \"etag-v1\"\r\n\r\n"
+        let (status, hdr_etag) = parse_http_headers(raw_304)
+        assert status == 304
+        assert hdr_etag is .Some("\"etag-v1\"")
+
+        let cfg = RegistryConfig { root_dir: root, offline: true }
+        let fetched = fetch_index(cfg, "helper")?
+        assert fetched.from_cache
+        assert fetched.entries.len() == 1
+        assert fetched.entries[0].vers == "1.0.0"
+    }
+}
+
+test "e2e parallel fetch unpack cached" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("quarz-reg-par-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("reg")?
+
+        let names = ["alpha", "beta", "gamma"]
+        let refs: Vec<CrateRef> = []
+        for i in 0..names.len() {
+            let nm = names[i]
+            let entries: Vec<quarz_tar.Entry> = [e2e_make_file_entry("$nm-0.1.0/src/lib.rs", "pub fn id() -> u32 { ${i + 1} }\n")]
+            let tarball = build_test_crate_tarball(entries)?
+            let cksum = sha256_hex(tarball.view_of())
+            let cpath = crate_cache_path(root, nm, "0.1.0")
+            ensure_parent_dir(cpath)?
+            std.sys.Fs.write(cpath, tarball)?
+            refs.push(CrateRef { name: nm.clone(), version: "0.1.0", cksum })
+        }
+
+        let cfg = RegistryConfig { root_dir: root.clone(), offline: true, workers: 2 }
+        let results = fetch_crates_parallel(cfg, refs)?
+        assert results.len() == 3
+        for i in 0..names.len() {
+            assert is_crate_unpacked(root, names[i], "0.1.0")
+            assert results[i].files_extracted >= 1
+        }
+    }
+}
+
+test "e2e cli help and errors" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        assert run_cli(["help"]) == 0
+        assert run_cli(["--help"]) == 0
+        assert run_cli(["not-a-command"]) == 2
+        assert run_cli(["fetch", "only-one-arg"]) == 2
+        assert run_cli(["add"]) == 2
+    }
+}
+
+test "e2e live crates.io cfg-if fetch verify unpack" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("quarz-reg-live-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.join("reg")?
+
+        let cfg = RegistryConfig {
+            root_dir: root.clone(),
+            timeout_secs: 30,
+            max_retries: 2,
+            workers: 2,
+            offline: false,
+        }
+
+        let latest = lookup_latest_for_add(cfg, "cfg-if", .Some("^1.0"))?
+        assert latest.name == "cfg-if"
+        assert latest.version.starts_with("1.")
+        assert latest.cksum.len() == 64
+
+        let stats = fetch_and_unpack_crate(cfg, "cfg-if", latest.version, latest.cksum)?
+        assert stats.files_extracted >= 1
+        assert is_crate_unpacked(root, "cfg-if", latest.version)
+        assert std.sys.Fs.exists(std.path.join(stats.dest_dir, "Cargo.toml"))?
+        assert std.sys.Fs.exists(std.path.join(stats.dest_dir, "src/lib.rs"))?
+
+        let cached_stats = fetch_and_unpack_crate(cfg, "cfg-if", latest.version, latest.cksum)?
+        assert cached_stats.from_cache
+    }
+}

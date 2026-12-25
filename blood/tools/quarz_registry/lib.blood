@@ -1,0 +1,552 @@
+// High-level API and CLI entrypoint for `quarz_registry` (RFC 2789 Crates.io Sparse Registry).
+// Wires `sparse`, `store`, and `resolve` into fetch/update/search/add/info operations.
+
+priv const MAX_TRANSITIVE_CRATES: u64 = 512
+
+priv fn format_registry_error(err: RegistryError) -> str {
+    match err {
+        .InvalidCrateName { name } => "invalid crate name: $name",
+        .HttpFailed { status, url, detail } => "http $status for $url: $detail",
+        .NetworkError { detail } => "network error: $detail",
+        .ParseError { detail } => "parse error: $detail",
+        .ChecksumMismatch { crate_name, version, expected, actual } =>
+            "checksum mismatch for $crate_name-$version: expected $expected, got $actual",
+        .DecompressError { detail } => "decompress error: $detail",
+        .TarError { detail } => "tar error: $detail",
+        .UnsafePath { path, detail } => "unsafe archive path '$path': $detail",
+        .IoError { detail } => "io error: $detail",
+        .NotFound { detail } => "not found: $detail",
+        .SolveError { detail } => "solve error: $detail",
+    }
+}
+
+priv fn read_file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { RegistryError } {
+    std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, path: p } => fail .IoError { detail: "read $p: $kind" },
+    }
+}
+
+priv fn cache_key(name: str, version: str) -> str {
+    "$name@$version"
+}
+
+priv fn ensure_crate_downloaded(
+    cfg: RegistryConfig,
+    root: str,
+    cref: CrateRef
+) -> (str, bool) needs { std.sys.Fs, std.sys.Process } fails { RegistryError } {
+    let cache_path = crate_cache_path(root, cref.name, cref.version)
+    if std.sys.Fs.exists(cache_path) catch { std.sys.IoError { .. } => false } {
+        if cref.cksum.is_empty() {
+            return (cache_path, true)
+        }
+        let existing = read_file_bytes(cache_path)?
+        let valid = try {
+            verify_sha256(cref.name, cref.version, existing.view_of(), cref.cksum)?
+            true
+        } catch {
+            RegistryError.ChecksumMismatch { .. } => false,
+            e => fail e,
+        }
+        if valid {
+            return (cache_path, true)
+        }
+    }
+    if cfg.offline {
+        fail .NetworkError { detail: "offline mode and ${cref.name}-${cref.version} is not cached" }
+    }
+    ensure_parent_dir(cache_path)?
+    let url = crate_download_url(cfg, cref.name, cref.version)?
+    http_download_file(url, cfg, cache_path)?
+    (cache_path, false)
+}
+
+/// Download (if missing), SHA-256 verify, decompress, and safely unpack a single `.crate`.
+pub fn fetch_and_unpack_crate(
+    cfg: RegistryConfig,
+    name: str,
+    version: str,
+    expected_cksum: str
+) -> UnpackStats needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { RegistryError } {
+    let clean_name = validate_crate_name(name)?
+    let root = resolve_registry_root(cfg)
+    if is_crate_unpacked(root, clean_name, version) {
+        return UnpackStats {
+            crate_name: clean_name.clone(),
+            version: version.clone(),
+            dest_dir: crate_src_dir(root, clean_name, version),
+            from_cache: true,
+        }
+    }
+    let (cache_path, was_cached) = ensure_crate_downloaded(
+        cfg,
+        root,
+        CrateRef { name: clean_name.clone(), version: version.clone(), cksum: expected_cksum.clone() }
+    )?
+    let bytes = read_file_bytes(cache_path)?
+    let stats = verify_and_unpack_crate_bytes(
+        root,
+        CrateRef { name: clean_name.clone(), version: version.clone(), cksum: expected_cksum.clone() },
+        bytes.view_of()
+    )?
+    if was_cached {
+        return UnpackStats {
+            crate_name: stats.crate_name,
+            version: stats.version,
+            dest_dir: stats.dest_dir,
+            files_extracted: stats.files_extracted,
+            dirs_created: stats.dirs_created,
+            bytes_written: stats.bytes_written,
+            from_cache: true,
+        }
+    }
+    stats
+}
+
+/// Fetch missing `.crate` archives and verify/unpack them in parallel using `quarz_par`.
+pub fn fetch_crates_parallel(
+    cfg: RegistryConfig,
+    crates: Vec<CrateRef>
+) -> Vec<UnpackStats> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Threads } fails { RegistryError } {
+    let n = crates.len()
+    if n == 0 {
+        return []
+    }
+    let root = resolve_registry_root(cfg)
+    let workers = quarz_par.clamp_workers(cfg.workers, n)
+    let _ranges = quarz_par.split_ranges(n, workers)
+
+    let out: Vec<UnpackStats> = Vec.with_capacity(n)
+    let pending: Vec<CrateRef> = []
+    let pending_indices: Vec<u64> = []
+    let from_cache_flags: Vec<bool> = []
+
+    for i in 0..n {
+        let item = crates.get_view(i)
+        let .Some(cref) = item else { continue }
+        let clean_name = validate_crate_name(cref.name)?
+        if is_crate_unpacked(root, clean_name, cref.version) {
+            out.push(UnpackStats {
+                crate_name: clean_name.clone(),
+                version: cref.version.clone(),
+                dest_dir: crate_src_dir(root, clean_name, cref.version),
+                from_cache: true,
+            })
+        } else {
+            let (_path, was_cached) = ensure_crate_downloaded(
+                cfg,
+                root,
+                CrateRef { name: clean_name.clone(), version: cref.version.clone(), cksum: cref.cksum.clone() }
+            )?
+            let placeholder_idx = out.len()
+            out.push(UnpackStats {
+                crate_name: clean_name.clone(),
+                version: cref.version.clone(),
+                dest_dir: crate_src_dir(root, clean_name, cref.version),
+                from_cache: was_cached,
+            })
+            pending.push(CrateRef {
+                name: clean_name,
+                version: cref.version.clone(),
+                cksum: cref.cksum.clone(),
+            })
+            pending_indices.push(placeholder_idx)
+            from_cache_flags.push(was_cached)
+        }
+    }
+
+    let final_out: Vec<UnpackStats> = Vec.with_capacity(n)
+    if !pending.is_empty() {
+        let unpack_workers = quarz_par.clamp_workers(cfg.workers, pending.len())
+        let unpacked = unpack_crates_parallel(root, pending, unpack_workers)?
+        let mut_u: u64 = 0
+        for i in 0..out.len() {
+            let is_pending = mut_u < pending_indices.len() && pending_indices[mut_u] == i
+            if is_pending {
+                if unpacked.get_cloned(mut_u) is .Some(stats) {
+                    let cached_flag = from_cache_flags.get_cloned(mut_u) ?? false
+                    final_out.push(UnpackStats {
+                        crate_name: stats.crate_name,
+                        version: stats.version,
+                        dest_dir: stats.dest_dir,
+                        files_extracted: stats.files_extracted,
+                        dirs_created: stats.dirs_created,
+                        bytes_written: stats.bytes_written,
+                        from_cache: cached_flag,
+                    })
+                } else {
+                    final_out.push(out[i].clone())
+                }
+                mut_u += 1
+            } else {
+                final_out.push(out[i].clone())
+            }
+        }
+        return final_out
+    }
+    out
+}
+
+/// Fetch sparse index for `crate_name` and pick the latest non-yanked matching version.
+pub fn lookup_latest_for_add(
+    cfg: RegistryConfig,
+    crate_name: str,
+    req_opt: Option<str>
+) -> AddLookupResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { RegistryError } {
+    let clean_name = validate_crate_name(crate_name)?
+    let fetched = fetch_index(cfg, clean_name)?
+    select_version(fetched.entries, req_opt)?
+}
+
+/// Query crates.io search API and parse results.
+pub fn search_crates(
+    cfg: RegistryConfig,
+    query: str,
+    per_page: u64
+) -> SearchResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { RegistryError } {
+    let limit = if per_page == 0 { 10 } else { per_page }
+    let body = http_search_crates(cfg, query, limit)?
+    parse_search_response(body)?
+}
+
+/// Fetch transitive sparse index entries for `root_deps` and solve to a `quarz_lock.Lockfile`.
+pub fn update_lockfile_from_deps(
+    cfg: RegistryConfig,
+    root_name: str,
+    root_version: str,
+    root_deps: Vec<quarz_pkg_solve.DepSpec>
+) -> quarz_lock.Lockfile needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { RegistryError } {
+    let index_map: Map<str, Vec<IndexEntry>> = Map.new()
+    let checksums: Map<str, str> = Map.new()
+    let visited: Set<str> = Set.new()
+    let queue: Vec<str> = []
+
+    for i in 0..root_deps.len() {
+        if root_deps.get_view(i) is .Some(dep) {
+            let pkg = validate_crate_name(dep.package)?
+            if pkg != root_name && !visited.contains(pkg) {
+                visited.insert(pkg.clone())
+                queue.push(pkg)
+            }
+        }
+    }
+
+    let cursor: u64 = 0
+    while cursor < queue.len() {
+        if cursor >= MAX_TRANSITIVE_CRATES {
+            fail .SolveError { detail: "transitive dependency fetch cap exceeded ($MAX_TRANSITIVE_CRATES)" }
+        }
+        let pkg = queue[cursor].clone()
+        cursor += 1
+        let fetched = fetch_index(cfg, pkg)?
+        let entries = fetched.entries
+        for ei in 0..entries.len() {
+            if entries.get_view(ei) is .Some(entry) {
+                if !entry.cksum.is_empty() {
+                    checksums.insert(cache_key(entry.name, entry.vers), entry.cksum.clone())
+                }
+                if !entry.yanked {
+                    for di in 0..entry.deps.len() {
+                        if entry.deps.get_view(di) is .Some(d) {
+                            if d.optional || d.kind == "dev" {
+                                continue
+                            }
+                            let dep_name = d.package.clone() ?? d.name.clone()
+                            let clean_dep = validate_crate_name(dep_name) catch {
+                                RegistryError.InvalidCrateName { .. } => continue,
+                                e => fail e,
+                            }
+                            if clean_dep != root_name && !visited.contains(clean_dep) {
+                                visited.insert(clean_dep.clone())
+                                queue.push(clean_dep)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        index_map.insert(pkg, entries)
+    }
+
+    solve_to_lockfile(root_name, root_version, root_deps, index_map, checksums)?
+}
+
+priv fn usage_text() -> str {
+    "usage: quarz-registry <command> [options] [args]\n\ncommands:\n  fetch <name> <version> [cksum]     Download, verify SHA-256, and unpack a crate\n  update [root] [ver] [dep:req...]   Resolve deps from sparse index and emit Cargo.lock\n  search <query> [--limit N]         Search crates.io API\n  add <name> [req]                   Resolve latest matching non-yanked version\n  info <name> [req]                  Show version, checksum, and features for a crate\n  help                               Show this message\n\noptions:\n  --root <dir>       Override registry cache root\n  --index-url <url>  Override sparse index base URL\n  --dl-url <url>     Override crate download base URL\n  --api-url <url>    Override crates.io API base URL\n  --workers <n>      Parallel worker count\n  --timeout <sec>    HTTP timeout in seconds\n  --offline          Do not perform network requests"
+}
+
+priv struct ParsedCli {
+    cfg: RegistryConfig
+    subcmd: str
+    positionals: Vec<str>
+    limit: u64
+}
+
+priv fn parse_cli_args(args: [str]) -> ParsedCli fails { RegistryError } {
+    let cfg = RegistryConfig.defaults()
+    let positionals: Vec<str> = []
+    let subcmd = ""
+    let limit: u64 = 10
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--root" {
+            i += 1
+            if i >= args.len() {
+                fail .ParseError { detail: "missing value for --root" }
+            }
+            cfg.root_dir = args[i].clone()
+        } else if a == "--index-url" {
+            i += 1
+            if i >= args.len() {
+                fail .ParseError { detail: "missing value for --index-url" }
+            }
+            cfg.index_url = args[i].clone()
+        } else if a == "--dl-url" {
+            i += 1
+            if i >= args.len() {
+                fail .ParseError { detail: "missing value for --dl-url" }
+            }
+            cfg.dl_url = args[i].clone()
+        } else if a == "--api-url" {
+            i += 1
+            if i >= args.len() {
+                fail .ParseError { detail: "missing value for --api-url" }
+            }
+            cfg.api_url = args[i].clone()
+        } else if a == "--workers" {
+            i += 1
+            if i >= args.len() {
+                fail .ParseError { detail: "missing value for --workers" }
+            }
+            cfg.workers = std.num.parse_u64(args[i]) catch {
+                _ => fail .ParseError { detail: "invalid --workers value: ${args[i]}" },
+            }
+        } else if a == "--timeout" {
+            i += 1
+            if i >= args.len() {
+                fail .ParseError { detail: "missing value for --timeout" }
+            }
+            cfg.timeout_secs = std.num.parse_u64(args[i]) catch {
+                _ => fail .ParseError { detail: "invalid --timeout value: ${args[i]}" },
+            }
+        } else if a == "--limit" {
+            i += 1
+            if i >= args.len() {
+                fail .ParseError { detail: "missing value for --limit" }
+            }
+            limit = std.num.parse_u64(args[i]) catch {
+                _ => fail .ParseError { detail: "invalid --limit value: ${args[i]}" },
+            }
+        } else if a == "--offline" {
+            cfg.offline = true
+        } else if subcmd.is_empty() {
+            subcmd = a.clone()
+        } else {
+            positionals.push(a.clone())
+        }
+        i += 1
+    }
+    ParsedCli { cfg, subcmd, positionals, limit }
+}
+
+priv fn write_stdout_line(line: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("$line\n")?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("stdout error ($path): $kind")
+            1
+        },
+    }
+}
+
+priv fn parse_dep_arg(spec: str) -> quarz_pkg_solve.DepSpec fails { RegistryError } {
+    let colon_pos = spec.find(":") catch {
+        NotFound => {
+            let pkg = validate_crate_name(spec)?
+            return quarz_pkg_solve.DepSpec { package: pkg, req: "*" }
+        },
+    }
+    let name = spec[0..colon_pos].clone()
+    let req = spec[(colon_pos + 1)..spec.len()].clone()
+    let pkg = validate_crate_name(name)?
+    quarz_pkg_solve.DepSpec {
+        package: pkg,
+        req: if req.is_empty() { "*" } else { req.clone() },
+    }
+}
+
+/// CLI entrypoint (`quarz fetch|update|search|add|info ...`).
+pub fn run_cli(
+    args: [str]
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads } {
+    let parsed = try {
+        parse_cli_args(args)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${format_registry_error(e)}")
+            return 2
+        },
+    }
+
+    let cmd = parsed.subcmd
+    if cmd.is_empty() || cmd == "help" || cmd == "--help" || cmd == "-h" {
+        return write_stdout_line(usage_text())
+    }
+
+    if cmd == "fetch" {
+        if parsed.positionals.len() < 2 {
+            std.sys.Stdio.eprintln("usage: fetch <name> <version> [cksum]")
+            return 2
+        }
+        let name = parsed.positionals[0]
+        let version = parsed.positionals[1]
+        let cksum = if parsed.positionals.len() >= 3 { parsed.positionals[2] } else { "" }
+        let stats = try {
+            fetch_and_unpack_crate(parsed.cfg, name, version, cksum)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${format_registry_error(e)}")
+                return 1
+            },
+        }
+        let src_tag = if stats.from_cache { "cache" } else { "network" }
+        return write_stdout_line(
+            "${stats.crate_name}-${stats.version} unpacked (${src_tag}) -> ${stats.dest_dir} (${stats.files_extracted} files, ${stats.bytes_written} bytes)"
+        )
+    }
+
+    if cmd == "fetch-batch" {
+        if parsed.positionals.is_empty() {
+            std.sys.Stdio.eprintln("usage: fetch-batch <name@version[:cksum]>...")
+            return 2
+        }
+        let batch: Vec<CrateRef> = []
+        for bi in 0..parsed.positionals.len() {
+            let spec = parsed.positionals[bi]
+            let at_pos = spec.find("@") catch {
+                NotFound => {
+                    std.sys.Stdio.eprintln("error: expected name@version[:cksum], got $spec")
+                    return 2
+                },
+            }
+            let nm = spec[0..at_pos].clone()
+            let rest = spec[(at_pos + 1)..spec.len()]
+            let (ver, cksum) = match try rest.find(":") {
+                .Ok(cp) => (rest[0..cp].clone(), rest[(cp + 1)..rest.len()].clone()),
+                .Err(_) => (rest.clone(), ""),
+            }
+            batch.push(CrateRef { name: nm, version: ver, cksum })
+        }
+        let results = try {
+            fetch_crates_parallel(parsed.cfg, batch)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${format_registry_error(e)}")
+                return 1
+            },
+        }
+        return write_stdout_line("fetched ${results.len()} crate(s)")
+    }
+
+    if cmd == "add" {
+        if parsed.positionals.is_empty() {
+            std.sys.Stdio.eprintln("usage: add <name> [req]")
+            return 2
+        }
+        let name = parsed.positionals[0]
+        let req_opt: Option<str> = if parsed.positionals.len() >= 2 {
+            .Some(parsed.positionals[1].clone())
+        } else {
+            .None
+        }
+        let res = try {
+            lookup_latest_for_add(parsed.cfg, name, req_opt)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${format_registry_error(e)}")
+                return 1
+            },
+        }
+        return write_stdout_line("${res.name} = \"${res.version}\"")
+    }
+
+    if cmd == "info" {
+        if parsed.positionals.is_empty() {
+            std.sys.Stdio.eprintln("usage: info <name> [req]")
+            return 2
+        }
+        let name = parsed.positionals[0]
+        let req_opt: Option<str> = if parsed.positionals.len() >= 2 {
+            .Some(parsed.positionals[1].clone())
+        } else {
+            .None
+        }
+        let res = try {
+            lookup_latest_for_add(parsed.cfg, name, req_opt)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${format_registry_error(e)}")
+                return 1
+            },
+        }
+        let feats = std.text.join(res.features, ", ")
+        let out = "name: ${res.name}\nversion: ${res.version}\nchecksum: ${res.cksum}\nfeatures: [$feats]\nyanked_skipped: ${res.yanked_skipped}"
+        return write_stdout_line(out)
+    }
+
+    if cmd == "search" {
+        if parsed.positionals.is_empty() {
+            std.sys.Stdio.eprintln("usage: search <query> [--limit N]")
+            return 2
+        }
+        let query = parsed.positionals[0]
+        let res = try {
+            search_crates(parsed.cfg, query, parsed.limit)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${format_registry_error(e)}")
+                return 1
+            },
+        }
+        return write_stdout_line(format_search_results(res))
+    }
+
+    if cmd == "update" {
+        let root_name = if parsed.positionals.len() >= 1 { parsed.positionals[0] } else { "root" }
+        let root_version = if parsed.positionals.len() >= 2 { parsed.positionals[1] } else { "0.1.0" }
+        let deps: Vec<quarz_pkg_solve.DepSpec> = []
+        let di: u64 = 2
+        while di < parsed.positionals.len() {
+            let dep = try {
+                parse_dep_arg(parsed.positionals[di])?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${format_registry_error(e)}")
+                    return 2
+                },
+            }
+            deps.push(dep)
+            di += 1
+        }
+        let lf = try {
+            update_lockfile_from_deps(parsed.cfg, root_name, root_version, deps)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${format_registry_error(e)}")
+                return 1
+            },
+        }
+        return write_stdout_line(render_cargo_lock(lf))
+    }
+
+    std.sys.Stdio.eprintln("unknown command: $cmd\n${usage_text()}")
+    2
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Threads } {
+    let args = std.os.args()
+    run_cli(args.view_of())
+}

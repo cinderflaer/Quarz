@@ -1,0 +1,777 @@
+// RFC 2789 Crates.io Sparse Index client, JSON-lines parser, ETag disk cache,
+// and strict-TLS `curl` HTTPS transport for `quarz_registry`.
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let end: u64 = s.len()
+    while (end > 0 && s.byte(end - 1) == '/') {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if (b >= 'A' && b <= 'Z') {
+        b + 32
+    } else {
+        b
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn hex_upper_nibble(n: u8) -> u8 {
+    if (n < 10) {
+        '0' + n
+    } else {
+        'A' + (n - 10)
+    }
+}
+
+priv fn is_unreserved_url_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == '.'
+        || b == '~'
+}
+
+@overflow(wrap)
+priv fn fnv1a_64_str(seed: u64, s: str) -> u64 {
+    let h: u64 = seed
+    for i in 0..s.len() {
+        h = (h ^ s.byte(i).to_u64()) * 1099511628211
+    }
+    h
+}
+
+priv fn bad_to_parse_err(b: std.json.Bad) -> RegistryError {
+    .ParseError { detail: b.format() }
+}
+
+// RFC 2789 crate name validation & ASCII lowercasing.
+// Rejects empty, >64 chars, leading/trailing '-', '..', '/', '\', non-[a-z0-9_-].
+pub fn validate_crate_name(name: str) -> str fails { RegistryError } {
+    let n = name.len()
+    if (n == 0 || n > 64) {
+        fail .InvalidCrateName { name: name.clone() }
+    }
+    if (name.byte(0) == '-' || name.byte(n - 1) == '-') {
+        fail .InvalidCrateName { name: name.clone() }
+    }
+    if (name.contains("..")) {
+        fail .InvalidCrateName { name: name.clone() }
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = ascii_lower_byte(name.byte(i))
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if (!ok) {
+            fail .InvalidCrateName { name: name.clone() }
+        }
+        out.push_byte(b)
+    }
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) catch {
+        _ => fail .InvalidCrateName { name: name.clone() }
+    }
+}
+
+priv fn validate_version_segment(version: str) -> str fails { RegistryError } {
+    let trimmed = version.trim()
+    if (trimmed.is_empty()
+        || trimmed.contains("/")
+        || trimmed.contains("\\")
+        || trimmed.contains("..")) {
+        fail .ParseError { detail: "invalid version segment: ${version}" }
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if (b < 33 || b > 126) {
+            fail .ParseError { detail: "invalid character in version segment: ${version}" }
+        }
+    }
+    trimmed
+}
+
+// RFC 2789 sparse index prefix:
+// len==1 -> "1/{name}", len==2 -> "2/{name}", len==3 -> "3/{c0}/{name}", len>=4 -> "{c0}{c1}/{c2}{c3}/{name}"
+pub fn sparse_prefix(crate_name: str) -> str fails { RegistryError } {
+    let norm = validate_crate_name(crate_name)?
+    let n = norm.len()
+    if (n == 1) {
+        "1/${norm}"
+    } else if (n == 2) {
+        "2/${norm}"
+    } else if (n == 3) {
+        "3/${norm[0..1]}/${norm}"
+    } else {
+        "${norm[0..2]}/${norm[2..4]}/${norm}"
+    }
+}
+
+pub fn sparse_index_url(cfg: RegistryConfig, crate_name: str) -> str fails { RegistryError } {
+    let base = trim_trailing_slash(cfg.index_url)
+    let prefix = sparse_prefix(crate_name)?
+    "${base}/${prefix}"
+}
+
+pub fn crate_download_url(cfg: RegistryConfig, crate_name: str, version: str) -> str fails { RegistryError } {
+    let base = trim_trailing_slash(cfg.dl_url)
+    let norm = validate_crate_name(crate_name)?
+    let ver = validate_version_segment(version)?
+    "${base}/${norm}/${ver}/download"
+}
+
+priv fn cursor_opt_str(c: std.json.Cursor) -> Option<str> fails { RegistryError } {
+    let k = c.kind() catch { b => fail bad_to_parse_err(b) }
+    match (k) {
+        .Null => .None,
+        .Str => .Some(c.as_str() catch { b => fail bad_to_parse_err(b) }),
+        _ => fail .ParseError { detail: "expected string or null" },
+    }
+}
+
+priv fn cursor_str_vec(c: std.json.Cursor) -> Vec<str> fails { RegistryError } {
+    let k = c.kind() catch { b => fail bad_to_parse_err(b) }
+    if (k != .Array) {
+        fail .ParseError { detail: "expected JSON array of strings" }
+    }
+    let out: Vec<str> = []
+    let it = c
+    while (true) {
+        let next = it.next_elem() catch { b => fail bad_to_parse_err(b) }
+        let .Some(elem) = next else { break }
+        let s = elem.as_str() catch { b => fail bad_to_parse_err(b) }
+        out.push(move s)
+    }
+    out
+}
+
+priv fn parse_index_dep(c: std.json.Cursor) -> IndexDep fails { RegistryError } {
+    let k = c.kind() catch { b => fail bad_to_parse_err(b) }
+    if (k != .Object) {
+        fail .ParseError { detail: "expected JSON object for dependency" }
+    }
+    let name: str = ""
+    let has_name = false
+    let req: str = "*"
+    let features: Vec<str> = []
+    let optional = false
+    let default_features = true
+    let target: Option<str> = .None
+    let kind: str = "normal"
+    let package: Option<str> = .None
+
+    let it = c
+    while (true) {
+        let next = it.next_field() catch { b => fail bad_to_parse_err(b) }
+        let .Some(field) = next else { break }
+        let key = std.text.from_utf8_slice(field.key_raw) catch {
+            _ => fail .ParseError { detail: "invalid UTF-8 in dependency key" }
+        }
+        match (key) {
+            "name" => {
+                name = field.value.as_str() catch { b => fail bad_to_parse_err(b) }
+                has_name = true
+            }
+            "req" => {
+                req = field.value.as_str() catch { b => fail bad_to_parse_err(b) }
+            }
+            "features" => {
+                features = cursor_str_vec(field.value)?
+            }
+            "optional" => {
+                optional = field.value.as_bool() catch { b => fail bad_to_parse_err(b) }
+            }
+            "default_features" => {
+                default_features = field.value.as_bool() catch { b => fail bad_to_parse_err(b) }
+            }
+            "target" => {
+                target = cursor_opt_str(field.value)?
+            }
+            "kind" => {
+                let kind_opt = cursor_opt_str(field.value)?
+                if (kind_opt is .Some(ks)) {
+                    kind = ks
+                }
+            }
+            "package" => {
+                package = cursor_opt_str(field.value)?
+            }
+            _ => {
+                // Ignore unknown future RFC fields.
+            }
+        }
+    }
+    if (!has_name || name.is_empty()) {
+        fail .ParseError { detail: "dependency missing required 'name' field" }
+    }
+    IndexDep {
+        name: name,
+        req: req,
+        features: features,
+        optional: optional,
+        default_features: default_features,
+        target: target,
+        kind: kind,
+        package: package,
+    }
+}
+
+priv fn merge_features_object(
+    c: std.json.Cursor,
+    mut features: Vec<FeatureEntry>,
+    mut index_by_name: Map<str, u64>,
+) fails { RegistryError } {
+    let k = c.kind() catch { b => fail bad_to_parse_err(b) }
+    if (k == .Null) {
+        return
+    }
+    if (k != .Object) {
+        fail .ParseError { detail: "expected JSON object for features map" }
+    }
+    let it = c
+    while (true) {
+        let next = it.next_field() catch { b => fail bad_to_parse_err(b) }
+        let .Some(field) = next else { break }
+        let feat_name = std.text.from_utf8_slice(field.key_raw) catch {
+            _ => fail .ParseError { detail: "invalid UTF-8 in feature key" }
+        }
+        let enables = cursor_str_vec(field.value)?
+        match (index_by_name.lookup(feat_name)) {
+            .Some(idx) => {
+                for i in 0..enables.len() {
+                    let item = enables[i]
+                    if (!features[idx].enables.contains(item)) {
+                        features[idx].enables.push(item.clone())
+                    }
+                }
+            }
+            .None => {
+                let idx = features.len()
+                index_by_name.insert(feat_name.clone(), idx)
+                features.push(FeatureEntry {
+                    name: feat_name,
+                    enables: enables,
+                })
+            }
+        }
+    }
+}
+
+// JSON-lines parser for RFC 2789 sparse index files.
+// Merges `features` and `features2` cleanly without duplicating keys.
+pub fn parse_index_line(line: str) -> IndexEntry fails { RegistryError } {
+    let trimmed = line.trim()
+    if (trimmed.is_empty()) {
+        fail .ParseError { detail: "empty index line" }
+    }
+    let raw_bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(raw_bytes.view_of())
+    let k = cur.kind() catch { b => fail bad_to_parse_err(b) }
+    if (k != .Object) {
+        fail .ParseError { detail: "expected JSON object for index entry" }
+    }
+
+    let name: str = ""
+    let has_name = false
+    let vers: str = ""
+    let has_vers = false
+    let deps: Vec<IndexDep> = []
+    let cksum: str = ""
+    let features: Vec<FeatureEntry> = []
+    let feat_idx: Map<str, u64> = Map.new()
+    let yanked = false
+    let links: Option<str> = .None
+    let rust_version: Option<str> = .None
+    let v: u64 = 1
+
+    let it = cur
+    while (true) {
+        let next = it.next_field() catch { b => fail bad_to_parse_err(b) }
+        let .Some(field) = next else { break }
+        let key = std.text.from_utf8_slice(field.key_raw) catch {
+            _ => fail .ParseError { detail: "invalid UTF-8 in index entry key" }
+        }
+        match (key) {
+            "name" => {
+                name = field.value.as_str() catch { b => fail bad_to_parse_err(b) }
+                has_name = true
+            }
+            "vers" => {
+                vers = field.value.as_str() catch { b => fail bad_to_parse_err(b) }
+                has_vers = true
+            }
+            "deps" => {
+                let dk = field.value.kind() catch { b => fail bad_to_parse_err(b) }
+                if (dk != .Array) {
+                    fail .ParseError { detail: "expected JSON array for 'deps'" }
+                }
+                let dit = field.value
+                while (true) {
+                    let dnext = dit.next_elem() catch { b => fail bad_to_parse_err(b) }
+                    let .Some(delem) = dnext else { break }
+                    deps.push(parse_index_dep(delem)?)
+                }
+            }
+            "cksum" => {
+                cksum = field.value.as_str() catch { b => fail bad_to_parse_err(b) }
+            }
+            "features" => {
+                merge_features_object(field.value, mut features, mut feat_idx)?
+            }
+            "features2" => {
+                merge_features_object(field.value, mut features, mut feat_idx)?
+            }
+            "yanked" => {
+                yanked = field.value.as_bool() catch { b => fail bad_to_parse_err(b) }
+            }
+            "links" => {
+                links = cursor_opt_str(field.value)?
+            }
+            "rust_version" => {
+                rust_version = cursor_opt_str(field.value)?
+            }
+            "v" => {
+                let vk = field.value.kind() catch { b => fail bad_to_parse_err(b) }
+                if (vk == .Number) {
+                    v = field.value.as_u64() catch { b => fail bad_to_parse_err(b) }
+                }
+            }
+            _ => {
+                // Ignore unknown future RFC fields.
+            }
+        }
+    }
+
+    if (!has_name || name.is_empty()) {
+        fail .ParseError { detail: "index entry missing required 'name' field" }
+    }
+    if (!has_vers || vers.is_empty()) {
+        fail .ParseError { detail: "index entry missing required 'vers' field" }
+    }
+
+    IndexEntry {
+        name: name,
+        vers: vers,
+        deps: deps,
+        cksum: cksum,
+        features: features,
+        yanked: yanked,
+        links: links,
+        rust_version: rust_version,
+        v: v,
+    }
+}
+
+pub fn parse_index_jsonl(content: str) -> Vec<IndexEntry> fails { RegistryError } {
+    let entries: Vec<IndexEntry> = []
+    let lines = content.lines()
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if (!trimmed.is_empty()) {
+            entries.push(parse_index_line(trimmed)?)
+        }
+    }
+    entries
+}
+
+// Disk ETag cache under `{root}/index/{prefix}` + `{root}/index/{prefix}.etag`.
+pub fn resolve_registry_root(cfg: RegistryConfig) -> str needs { std.sys.Env } {
+    if (!cfg.root_dir.is_empty()) {
+        return trim_trailing_slash(cfg.root_dir)
+    }
+    match (std.sys.Env.var("QUARZ_REGISTRY_DIR")) {
+        .Some(v) if !v.trim().is_empty() => return trim_trailing_slash(v.trim()),
+        _ => {}
+    }
+    match (std.sys.Env.var("HOME")) {
+        .Some(h) if !h.trim().is_empty() => return "${trim_trailing_slash(h.trim())}/.quarz/registry",
+        _ => {}
+    }
+    ".quarz/registry"
+}
+
+pub fn index_cache_path(root: str, crate_name: str) -> str fails { RegistryError } {
+    let base = trim_trailing_slash(root)
+    let prefix = sparse_prefix(crate_name)?
+    "${base}/index/${prefix}"
+}
+
+pub fn index_etag_path(root: str, crate_name: str) -> str fails { RegistryError } {
+    "${index_cache_path(root, crate_name)?}.etag"
+}
+
+pub fn read_cached_etag(root: str, crate_name: str) -> Option<str> needs { std.sys.Fs } {
+    let path_opt: Option<str> = try index_etag_path(root, crate_name)
+    let .Some(path) = path_opt else { return .None }
+    let exists_opt: Option<bool> = try std.sys.Fs.exists(path)
+    if (!(exists_opt.unwrap_or(false))) {
+        return .None
+    }
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = text_opt else { return .None }
+    let trimmed = text.trim()
+    if (trimmed.is_empty()) {
+        .None
+    } else {
+        .Some(trimmed)
+    }
+}
+
+pub fn read_cached_index(root: str, crate_name: str) -> Option<str> needs { std.sys.Fs } {
+    let path_opt: Option<str> = try index_cache_path(root, crate_name)
+    let .Some(path) = path_opt else { return .None }
+    let exists_opt: Option<bool> = try std.sys.Fs.exists(path)
+    if (!(exists_opt.unwrap_or(false))) {
+        return .None
+    }
+    try std.sys.Fs.read_text(path)
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { RegistryError } {
+    let parent_opt: Option<str> = try std.path.parent(path)
+    let .Some(parent) = parent_opt else { return }
+    if (!parent.is_empty()) {
+        std.sys.Fs.make_dir_all(parent) catch {
+            e => fail .IoError { detail: "failed to create dir '${parent}': ${std.text.show(e)}" }
+        }
+    }
+}
+
+pub fn write_cached_index(
+    root: str,
+    crate_name: str,
+    content: str,
+    etag: Option<str>,
+) needs { std.sys.Fs } fails { RegistryError } {
+    let path = index_cache_path(root, crate_name)?
+    ensure_parent_dir(path)?
+    let content_bytes = std.bytes.of_str(content)
+    std.sys.Fs.write_atomic(path, content_bytes.view_of()) catch {
+        e => fail .IoError { detail: "failed to write index cache '${path}': ${std.text.show(e)}" }
+    }
+    if (etag is .Some(e)) {
+        let trimmed = e.trim()
+        if (!trimmed.is_empty()) {
+            let etag_path = "${path}.etag"
+            let etag_bytes = std.bytes.of_str(trimmed)
+            std.sys.Fs.write_atomic(etag_path, etag_bytes.view_of()) catch {
+                err => fail .IoError { detail: "failed to write etag '${etag_path}': ${std.text.show(err)}" }
+            }
+        }
+    }
+}
+
+// HTTPS transport via `curl` subprocess (strict TLS: --proto =https --tlsv1.2, NO -k/--insecure).
+pub fn build_curl_get_args(
+    url: str,
+    cfg: RegistryConfig,
+    if_none_match: Option<str>,
+    header_dump_path: str,
+) -> Vec<str> {
+    let timeout = if (cfg.timeout_secs == 0) { 30 } else { cfg.timeout_secs }
+    let ua = if (cfg.user_agent.is_empty()) { DEFAULT_USER_AGENT } else { cfg.user_agent }
+    let args: Vec<str> = [
+        "-sS",
+        "-L",
+        "--proto",
+        "=https",
+        "--tlsv1.2",
+        "--max-time",
+        std.text.show(timeout),
+    ]
+    if (cfg.max_retries > 0) {
+        args.push("--retry")
+        args.push(std.text.show(cfg.max_retries))
+    }
+    args.push("-A")
+    args.push(ua.clone())
+    args.push("-D")
+    args.push(header_dump_path.clone())
+    if (if_none_match is .Some(etag)) {
+        let trimmed = etag.trim()
+        if (!trimmed.is_empty()) {
+            args.push("-H")
+            args.push("If-None-Match: ${trimmed}")
+        }
+    }
+    args.push("--")
+    args.push(url.clone())
+    args
+}
+
+pub fn build_curl_download_args(url: str, cfg: RegistryConfig, out_path: str) -> Vec<str> {
+    let timeout = if (cfg.timeout_secs == 0) { 30 } else { cfg.timeout_secs }
+    let ua = if (cfg.user_agent.is_empty()) { DEFAULT_USER_AGENT } else { cfg.user_agent }
+    let args: Vec<str> = [
+        "-sS",
+        "-f",
+        "-L",
+        "--proto",
+        "=https",
+        "--tlsv1.2",
+        "--max-time",
+        std.text.show(timeout),
+    ]
+    if (cfg.max_retries > 0) {
+        args.push("--retry")
+        args.push(std.text.show(cfg.max_retries))
+    }
+    args.push("-A")
+    args.push(ua.clone())
+    args.push("-o")
+    args.push(out_path.clone())
+    args.push("--")
+    args.push(url.clone())
+    args
+}
+
+priv fn parse_status_line(line: str) -> u64 {
+    let parts = line.split(" ")
+    if (parts.len() < 2) {
+        return 0
+    }
+    for i in 1..parts.len() {
+        let tok = parts[i].trim()
+        if (!tok.is_empty()) {
+            let parsed: Option<u64> = try std.num.parse_u64(tok)
+            return parsed.unwrap_or(0)
+        }
+    }
+    0
+}
+
+// Parses raw HTTP response headers (including redirect chains) and returns
+// `(final_status_code, final_etag)`.
+pub fn parse_http_headers(raw_headers: str) -> (u64, Option<str>) {
+    let status: u64 = 0
+    let etag: Option<str> = .None
+    let lines = raw_headers.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if (line.is_empty()) {
+            continue
+        }
+        if (line.starts_with("HTTP/")) {
+            status = parse_status_line(line)
+            etag = .None
+            continue
+        }
+        let colon_opt: Option<u64> = try line.find(":")
+        let .Some(colon) = colon_opt else { continue }
+        let header_name = ascii_lower(line[0..colon].trim())
+        if (header_name == "etag") {
+            let val = line[colon + 1..line.len()].trim()
+            if (!val.is_empty()) {
+                etag = .Some(val)
+            }
+        }
+    }
+    (status, etag)
+}
+
+priv fn require_https_url(url: str) fails { RegistryError } {
+    if (!url.starts_with("https://")) {
+        fail .NetworkError { detail: "refusing non-HTTPS URL: ${url}" }
+    }
+}
+
+priv fn cleanup_temp_file(path: str) needs { std.sys.Fs } {
+    let exists_opt: Option<bool> = try std.sys.Fs.exists(path)
+    if (exists_opt.unwrap_or(false)) {
+        let _removed: Option<()> = try std.sys.Fs.remove(path)
+    }
+}
+
+pub fn http_get_text(
+    url: str,
+    cfg: RegistryConfig,
+    if_none_match: Option<str>,
+) -> HttpResponse needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { RegistryError } {
+    require_https_url(url)?
+    let tmp_dir = match (std.sys.Env.var("TMPDIR")) {
+        .Some(v) if !v.trim().is_empty() => trim_trailing_slash(v.trim()),
+        _ => "/tmp",
+    }
+    let h = fnv1a_64_str(14695981039346656037, url)
+    let h2 = match (if_none_match) {
+        .Some(e) => fnv1a_64_str(h, e),
+        .None => h,
+    }
+    let hdr_path = "${tmp_dir}/quarz-reg-hdr-${std.text.show(h2)}.tmp"
+    let cmd = std.sys.command("curl")
+    cmd.args = build_curl_get_args(url, cfg, if_none_match, hdr_path)
+
+    let run_res = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, path } => {
+            cleanup_temp_file(hdr_path)
+            fail .NetworkError { detail: "curl failed for '${url}' (${path}): ${std.text.show(kind)}" }
+        }
+        std.sys.Nonzero { output } => {
+            cleanup_temp_file(hdr_path)
+            fail .NetworkError { detail: "curl exited nonzero for '${url}': ${output.stderr.trim()}" }
+        }
+    }
+    let raw_hdr_opt: Option<str> = try std.sys.Fs.read_text(hdr_path)
+    let raw_hdr = raw_hdr_opt.unwrap_or("")
+    cleanup_temp_file(hdr_path)
+    let (status, etag) = parse_http_headers(raw_hdr)
+    if (status == 304) {
+        return HttpResponse {
+            status: 304,
+            etag: etag,
+            body: "",
+            not_modified: true,
+        }
+    }
+    if (status >= 200 && status < 300) {
+        return HttpResponse {
+            status: status,
+            etag: etag,
+            body: run_res.stdout,
+            not_modified: false,
+        }
+    }
+    fail .HttpFailed {
+        status: status,
+        url: url.clone(),
+        detail: run_res.stderr.trim(),
+    }
+}
+
+pub fn http_download_file(
+    url: str,
+    cfg: RegistryConfig,
+    dest_path: str,
+) needs { std.sys.Fs, std.sys.Process } fails { RegistryError } {
+    require_https_url(url)?
+    ensure_parent_dir(dest_path)?
+    let cmd = std.sys.command("curl")
+    cmd.args = build_curl_download_args(url, cfg, dest_path)
+    let _out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, path } => {
+            fail .NetworkError { detail: "curl download failed for '${url}' (${path}): ${std.text.show(kind)}" }
+        }
+        std.sys.Nonzero { output } => {
+            fail .NetworkError { detail: "curl download exited nonzero for '${url}': ${output.stderr.trim()}" }
+        }
+    }
+}
+
+// High-level sparse index fetch with ETag / If-None-Match 304 cache hit + offline fallback.
+pub fn fetch_index(
+    cfg: RegistryConfig,
+    crate_name: str,
+) -> IndexFetchResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { RegistryError } {
+    let root = resolve_registry_root(cfg)
+    let norm = validate_crate_name(crate_name)?
+    let cached_content = read_cached_index(root, norm)
+    let cached_etag = read_cached_etag(root, norm)
+
+    if (cfg.offline) {
+        match (cached_content) {
+            .Some(c) => {
+                let entries = parse_index_jsonl(c)?
+                return IndexFetchResult {
+                    entries: entries,
+                    etag: cached_etag,
+                    from_cache: true,
+                    not_modified: false,
+                }
+            }
+            .None => fail .NotFound { detail: "crate index '${norm}' not found in cache (offline mode)" },
+        }
+    }
+
+    let url = sparse_index_url(cfg, norm)?
+    let resp = http_get_text(url, cfg, cached_etag) catch {
+        err => {
+            if (cached_content is .Some(c)) {
+                let entries = parse_index_jsonl(c)?
+                return IndexFetchResult {
+                    entries: entries,
+                    etag: cached_etag,
+                    from_cache: true,
+                    not_modified: false,
+                }
+            }
+            fail err
+        }
+    }
+
+    if (resp.not_modified) {
+        match (cached_content) {
+            .Some(c) => {
+                let entries = parse_index_jsonl(c)?
+                let final_etag = if (resp.etag.is_some()) { resp.etag } else { cached_etag }
+                return IndexFetchResult {
+                    entries: entries,
+                    etag: final_etag,
+                    from_cache: true,
+                    not_modified: true,
+                }
+            }
+            .None => fail .HttpFailed {
+                status: 304,
+                url: url,
+                detail: "received 304 Not Modified without cached index",
+            },
+        }
+    }
+
+    let entries = parse_index_jsonl(resp.body)?
+    write_cached_index(root, norm, resp.body, resp.etag)?
+    IndexFetchResult {
+        entries: entries,
+        etag: resp.etag,
+        from_cache: false,
+        not_modified: false,
+    }
+}
+
+// Percent-encode a query string component per RFC 3986 unreserved characters.
+pub fn url_encode_query(q: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(q.len())
+    for i in 0..q.len() {
+        let b = q.byte(i)
+        if (is_unreserved_url_byte(b)) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper_nibble(b >> 4))
+            out.push_byte(hex_upper_nibble(b & 15))
+        }
+    }
+    std.text.from_utf8(std.bytes.Bytes.into_vec(move out)) catch { std.Malformed { .. } => q.clone() }
+}
+
+// Crates.io search API GET (`{api_url}/crates?q=<encoded>&per_page=<limit>`).
+pub fn http_search_crates(
+    cfg: RegistryConfig,
+    query: str,
+    per_page: u64,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { RegistryError } {
+    let base = trim_trailing_slash(cfg.api_url)
+    let encoded = url_encode_query(query)
+    let limit = if (per_page == 0) {
+        10
+    } else if (per_page > 100) {
+        100
+    } else {
+        per_page
+    }
+    let url = "${base}/crates?q=${encoded}&per_page=${std.text.show(limit)}"
+    let resp = http_get_text(url, cfg, .None)?
+    resp.body
+}

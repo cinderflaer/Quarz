@@ -1,0 +1,593 @@
+// Semver version selection, solver -> Cargo.lock emission, crates.io search JSON parsing,
+// and parallel crate verification/unpacking using `quarz_par` + `std.sys.Threads`.
+
+// Semver latest non-yanked version selection using `quarz_semver`.
+// If `req_opt` is `.None`, selects highest non-yanked stable version (falls back to highest
+// non-yanked prerelease if only prereleases exist).
+// If `req_opt` is `.Some(req_str)`, selects highest non-yanked version matching
+// `quarz_semver.parse_req(req_str)`.
+pub fn select_version(entries: Vec<IndexEntry>, req_opt: Option<str>) -> AddLookupResult fails { RegistryError } {
+    let parsed_req: Option<quarz_semver.VersionReq> = match req_opt {
+        .None => .None,
+        .Some(rstr) => {
+            let r = quarz_semver.parse_req(rstr) catch {
+                e => fail .ParseError { detail: std.text.show(e) }
+            }
+            .Some(r)
+        },
+    }
+
+    let has_stable: bool = false
+    let best_stable_idx: u64 = 0
+    let best_stable_ver: quarz_semver.Version = quarz_semver.Version {
+        major: 0, minor: 0, patch: 0, pre: [], build: [],
+    }
+    let has_pre: bool = false
+    let best_pre_idx: u64 = 0
+    let best_pre_ver: quarz_semver.Version = quarz_semver.Version {
+        major: 0, minor: 0, patch: 0, pre: [], build: [],
+    }
+    let yanked_skipped: u64 = 0
+
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if entry.yanked {
+            yanked_skipped += 1
+            continue
+        }
+        let ver = quarz_semver.parse_version(entry.vers) catch {
+            e => fail .ParseError { detail: std.text.show(e) }
+        }
+        if parsed_req is .Some(req) {
+            if !quarz_semver.matches(req, ver) {
+                continue
+            }
+        }
+        if ver.pre.is_empty() {
+            if !has_stable || quarz_semver.cmp_version(ver, best_stable_ver) == .Greater {
+                has_stable = true
+                best_stable_idx = i
+                best_stable_ver = ver
+            }
+        } else {
+            if !has_pre || quarz_semver.cmp_version(ver, best_pre_ver) == .Greater {
+                has_pre = true
+                best_pre_idx = i
+                best_pre_ver = ver
+            }
+        }
+    }
+
+    let chosen_idx: u64 = if has_stable {
+        best_stable_idx
+    } else if has_pre {
+        best_pre_idx
+    } else {
+        fail .NotFound { detail: "no matching non-yanked version found" }
+    }
+
+    let chosen = entries[chosen_idx]
+    let features: Vec<str> = Vec.with_capacity(chosen.features.len())
+    for i in 0..chosen.features.len() {
+        features.push(chosen.features[i].name.clone())
+    }
+    AddLookupResult {
+        name: chosen.name.clone(),
+        version: chosen.vers.clone(),
+        cksum: chosen.cksum.clone(),
+        features,
+        yanked_skipped,
+    }
+}
+
+priv fn map_dep_kind(kind: str) -> quarz_pkg_solve.DepKind {
+    if kind == "dev" {
+        return .Dev
+    }
+    if kind == "build" {
+        return .Build
+    }
+    .Normal
+}
+
+priv fn index_entry_to_release(entry: IndexEntry) -> quarz_pkg_solve.PkgRelease fails { RegistryError } {
+    let parsed_ver = quarz_pkg_solve.parse_version(entry.vers) catch {
+        e => fail .SolveError { detail: std.text.show(e) }
+    }
+    let deps: Vec<quarz_pkg_solve.DepSpec> = Vec.with_capacity(entry.deps.len())
+    for i in 0..entry.deps.len() {
+        let d = entry.deps[i]
+        let pkg_name = match d.package {
+            .Some(p) => p.clone(),
+            .None => d.name.clone(),
+        }
+        let dfeats: Vec<str> = Vec.with_capacity(d.features.len())
+        for j in 0..d.features.len() {
+            dfeats.push(d.features[j].clone())
+        }
+        deps.push(quarz_pkg_solve.DepSpec {
+            package: pkg_name,
+            req: d.req.clone(),
+            kind: map_dep_kind(d.kind),
+            optional: d.optional,
+            default_features: d.default_features,
+            features: dfeats,
+        })
+    }
+
+    let default_features: Vec<str> = []
+    let rules: Vec<quarz_pkg_solve.FeatureRule> = Vec.with_capacity(entry.features.len())
+    for i in 0..entry.features.len() {
+        let f = entry.features[i]
+        let enables: Vec<str> = Vec.with_capacity(f.enables.len())
+        for j in 0..f.enables.len() {
+            enables.push(f.enables[j].clone())
+        }
+        if f.name == "default" {
+            for j in 0..enables.len() {
+                default_features.push(enables[j].clone())
+            }
+        }
+        rules.push(quarz_pkg_solve.FeatureRule {
+            name: f.name.clone(),
+            enables,
+        })
+    }
+
+    let links_str = match entry.links {
+        .Some(l) => l.clone(),
+        .None => "",
+    }
+    quarz_pkg_solve.PkgRelease {
+        name: entry.name.clone(),
+        version: entry.vers.clone(),
+        parsed_ver,
+        yanked: entry.yanked,
+        links: links_str,
+        deps,
+        default_features,
+        features: rules,
+    }
+}
+
+// Bridge `IndexEntry` map -> `quarz_pkg_solve.Registry` (skipping yanked, mapping features & deps).
+pub fn build_solver_registry(
+    index_map: Map<str, Vec<IndexEntry>>
+) -> quarz_pkg_solve.Registry fails { RegistryError } {
+    let reg = quarz_pkg_solve.Registry.new()
+    index_map.for_each { _pkg_name, entries =>
+        let rels: Vec<quarz_pkg_solve.PkgRelease> = []
+        for i in 0..entries.len() {
+            let e = entries[i]
+            if e.yanked {
+                continue
+            }
+            let rel = index_entry_to_release(e)?
+            rels.push(move rel)
+        }
+        // Sort newest-first so solver picks highest compatible version first.
+        rels.sort_by { a, b =>
+            match quarz_pkg_solve.version_cmp(a.parsed_ver, b.parsed_ver) {
+                .Greater => .Less,
+                .Less => .Greater,
+                .Equal => .Equal,
+            }
+        }
+        for i in 0..rels.len() {
+            let r = rels[i]
+            // Reconstruct to satisfy move into add_release while iterating.
+            let moved_deps: Vec<quarz_pkg_solve.DepSpec> = Vec.with_capacity(r.deps.len())
+            for j in 0..r.deps.len() {
+                let d = r.deps[j]
+                let df: Vec<str> = Vec.with_capacity(d.features.len())
+                for k in 0..d.features.len() {
+                    df.push(d.features[k].clone())
+                }
+                moved_deps.push(quarz_pkg_solve.DepSpec {
+                    package: d.package.clone(),
+                    req: d.req.clone(),
+                    kind: d.kind,
+                    optional: d.optional,
+                    default_features: d.default_features,
+                    features: df,
+                })
+            }
+            let moved_df: Vec<str> = Vec.with_capacity(r.default_features.len())
+            for j in 0..r.default_features.len() {
+                moved_df.push(r.default_features[j].clone())
+            }
+            let moved_feats: Vec<quarz_pkg_solve.FeatureRule> = Vec.with_capacity(r.features.len())
+            for j in 0..r.features.len() {
+                let f = r.features[j]
+                let en: Vec<str> = Vec.with_capacity(f.enables.len())
+                for k in 0..f.enables.len() {
+                    en.push(f.enables[k].clone())
+                }
+                moved_feats.push(quarz_pkg_solve.FeatureRule {
+                    name: f.name.clone(),
+                    enables: en,
+                })
+            }
+            reg.add_release(quarz_pkg_solve.PkgRelease {
+                name: r.name.clone(),
+                version: r.version.clone(),
+                parsed_ver: quarz_pkg_solve.Version {
+                    major: r.parsed_ver.major,
+                    minor: r.parsed_ver.minor,
+                    patch: r.parsed_ver.patch,
+                    pre: r.parsed_ver.pre.clone(),
+                },
+                yanked: r.yanked,
+                links: r.links.clone(),
+                deps: moved_deps,
+                default_features: moved_df,
+                features: moved_feats,
+            })
+        }
+    }
+    reg
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let min_len = std.num.min(a.len(), b.len())
+    for i in 0..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb {
+            return .Less
+        }
+        if ba > bb {
+            return .Greater
+        }
+    }
+    if a.len() < b.len() {
+        return .Less
+    }
+    if a.len() > b.len() {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn lookup_checksum(checksums: Map<str, str>, name: str, version: str) -> Option<str> {
+    let k1 = name.clone()
+    k1.push("@")
+    k1.push(version)
+    if checksums.lookup(k1) is .Some(cs) {
+        return .Some(cs.clone())
+    }
+    let k2 = name.clone()
+    k2.push("-")
+    k2.push(version)
+    if checksums.lookup(k2) is .Some(cs) {
+        return .Some(cs.clone())
+    }
+    checksums.lookup(name)
+}
+
+// Solve dependency graph with `quarz_pkg_solve.resolve_dependencies` and emit deterministic
+// `quarz_lock.Lockfile`.
+pub fn solve_to_lockfile(
+    root_name: str,
+    root_version: str,
+    root_deps: Vec<quarz_pkg_solve.DepSpec>,
+    index_map: Map<str, Vec<IndexEntry>>,
+    checksums: Map<str, str>
+) -> quarz_lock.Lockfile fails { RegistryError } {
+    let reg = build_solver_registry(index_map)?
+    let root_ver = quarz_pkg_solve.parse_version(root_version) catch {
+        e => fail .SolveError { detail: std.text.show(e) }
+    }
+    let moved_root_deps: Vec<quarz_pkg_solve.DepSpec> = Vec.with_capacity(root_deps.len())
+    for i in 0..root_deps.len() {
+        let d = root_deps[i]
+        let df: Vec<str> = Vec.with_capacity(d.features.len())
+        for j in 0..d.features.len() {
+            df.push(d.features[j].clone())
+        }
+        moved_root_deps.push(quarz_pkg_solve.DepSpec {
+            package: d.package.clone(),
+            req: d.req.clone(),
+            kind: d.kind,
+            optional: d.optional,
+            default_features: d.default_features,
+            features: df,
+        })
+    }
+    let root_rel = quarz_pkg_solve.PkgRelease {
+        name: root_name.clone(),
+        version: root_version.clone(),
+        parsed_ver: root_ver,
+        deps: moved_root_deps,
+    }
+    let input = quarz_pkg_solve.SolveInput {
+        roots: [root_rel],
+    }
+    let outcome = quarz_pkg_solve.resolve_dependencies(input, reg)
+    if !outcome.ok {
+        let detail = if outcome.clash.is_empty() {
+            std.text.show(outcome.err)
+        } else {
+            outcome.clash.clone()
+        }
+        fail .SolveError { detail }
+    }
+
+    let pkgs: Vec<quarz_lock.LockPackage> = Vec.with_capacity(outcome.result.nodes.len())
+    for i in 0..outcome.result.nodes.len() {
+        let node = outcome.result.nodes[i]
+        let deps: Vec<str> = Vec.with_capacity(node.deps.len())
+        for j in 0..node.deps.len() {
+            deps.push(node.deps[j].clone())
+        }
+        deps.sort_by { a, b => cmp_str(a, b) }
+        let src: Option<str> = if node.root {
+            .None
+        } else {
+            .Some(CRATES_IO_SOURCE)
+        }
+        let cksum: Option<str> = if node.root {
+            .None
+        } else {
+            lookup_checksum(checksums, node.name, node.version)
+        }
+        pkgs.push(quarz_lock.LockPackage {
+            name: node.name.clone(),
+            version: node.version.clone(),
+            source: src,
+            checksum: cksum,
+            dependencies: deps,
+        })
+    }
+
+    pkgs.sort_by { a, b =>
+        let c = cmp_str(a.name, b.name)
+        if c != .Equal {
+            c
+        } else {
+            cmp_str(a.version, b.version)
+        }
+    }
+
+    quarz_lock.Lockfile {
+        version: 3,
+        packages: pkgs,
+    }
+}
+
+pub fn render_cargo_lock(lf: quarz_lock.Lockfile) -> str {
+    quarz_lock.format_lock(lf)
+}
+
+// Parse crates.io `/api/v1/crates` JSON search response into `SearchResult`.
+pub fn parse_search_response(json_body: str) -> SearchResult fails { RegistryError } {
+    let raw = std.bytes.of_str(json_body)
+    let cur = std.json.Cursor.new(raw)
+
+    let crates_cur = cur.opt_field("crates") catch {
+        e => fail .ParseError { detail: std.text.show(e) }
+    }
+    let crates: Vec<SearchCrate> = []
+    if crates_cur is .Some(arr) {
+        let iter = arr
+        loop {
+            let elem_opt = iter.next_elem() catch {
+                e => fail .ParseError { detail: std.text.show(e) }
+            }
+            let .Some(elem) = elem_opt else {
+                break
+            }
+            let name = elem.str_or("name", "") catch {
+                e => fail .ParseError { detail: std.text.show(e) }
+            }
+            if name.is_empty() {
+                fail .ParseError { detail: "search result crate missing name" }
+            }
+            let max_version = elem.str_or("max_version", "") catch {
+                e => fail .ParseError { detail: std.text.show(e) }
+            }
+            let description = match elem.opt_field("description") catch {
+                e => fail .ParseError { detail: std.text.show(e) }
+            } {
+                .None => "",
+                .Some(dc) => match dc.kind() catch {
+                    e => fail .ParseError { detail: std.text.show(e) }
+                } {
+                    .Null => "",
+                    _ => dc.as_str() catch {
+                        e => fail .ParseError { detail: std.text.show(e) }
+                    },
+                },
+            }
+            let downloads = elem.u64_or("downloads", 0) catch {
+                e => fail .ParseError { detail: std.text.show(e) }
+            }
+            crates.push(SearchCrate {
+                name,
+                max_version,
+                description,
+                downloads,
+            })
+        }
+    } else {
+        fail .ParseError { detail: "search JSON missing 'crates' array" }
+    }
+
+    let total: u64 = crates.len()
+    let meta_cur = cur.opt_field("meta") catch {
+        e => fail .ParseError { detail: std.text.show(e) }
+    }
+    if meta_cur is .Some(mc) {
+        total = mc.u64_or("total", total) catch {
+            e => fail .ParseError { detail: std.text.show(e) }
+        }
+    }
+
+    SearchResult { crates, total }
+}
+
+pub fn format_search_results(res: SearchResult) -> str {
+    if res.crates.is_empty() {
+        return "No crates found.\n"
+    }
+    let out = ""
+    for i in 0..res.crates.len() {
+        let c = res.crates[i]
+        out.push(c.name)
+        out.push(" = \"")
+        out.push(c.max_version)
+        out.push("\"")
+        if !c.description.is_empty() {
+            out.push("    # ")
+            out.push(c.description)
+        }
+        out.push(" (")
+        std.text.push_u64(mut out, c.downloads)
+        out.push(" downloads)\n")
+    }
+    out
+}
+
+// Parallel batch unpack/verify using `std.sys.Threads` + `quarz_par.clamp_workers` +
+// `quarz_par.split_ranges`.
+priv struct UnpackTask {
+    root: str
+    items: Vec<CrateRef>
+    start: u64
+}
+
+priv struct UnpackTaskResult {
+    start: u64
+    stats: Vec<UnpackStats>
+    err: Option<RegistryError>
+}
+
+priv fn unpack_one_cached(root: str, item: CrateRef) -> UnpackStats needs { std.sys.Fs } fails { RegistryError } {
+    let ok_marker = crate_ok_marker(root, item.name, item.version)
+    let cache_path = crate_cache_path(root, item.name, item.version)
+    let bytes = std.sys.Fs.read(cache_path) catch { e => fail io_err(e) }
+    if std.sys.Fs.exists(ok_marker) catch { std.sys.IoError { .. } => false } {
+        verify_sha256(item.name, item.version, bytes, item.cksum)?
+        return UnpackStats {
+            crate_name: item.name.clone(),
+            version: item.version.clone(),
+            dest_dir: crate_src_dir(root, item.name, item.version),
+            from_cache: true,
+        }
+    }
+    verify_and_unpack_crate_bytes(root, item, bytes)?
+}
+
+priv fn run_unpack_task(move task: UnpackTask) -> UnpackTaskResult needs { std.sys.Fs } {
+    let stats: Vec<UnpackStats> = Vec.with_capacity(task.items.len())
+    for i in 0..task.items.len() {
+        let item = task.items[i]
+        match (try { unpack_one_cached(task.root, item)? }) {
+            .Ok(st) => stats.push(st),
+            .Err(e) => return UnpackTaskResult {
+                start: task.start,
+                stats: [],
+                err: .Some(e),
+            },
+        }
+    }
+    UnpackTaskResult {
+        start: task.start,
+        stats,
+        err: .None,
+    }
+}
+
+priv fn slice_crate_refs(items: Vec<CrateRef>, start: u64, end: u64) -> Vec<CrateRef> {
+    let out: Vec<CrateRef> = Vec.with_capacity(end - start)
+    for i in start..end {
+        let it = items[i]
+        out.push(CrateRef {
+            name: it.name.clone(),
+            version: it.version.clone(),
+            cksum: it.cksum.clone(),
+        })
+    }
+    out
+}
+
+pub fn unpack_crates_parallel(
+    root: str,
+    items: Vec<CrateRef>,
+    workers: u64
+) -> Vec<UnpackStats> needs { std.sys.Fs, std.sys.Threads } fails { RegistryError } {
+    let n = items.len()
+    if n == 0 {
+        return []
+    }
+    let w = quarz_par.clamp_workers(workers, n)
+    if w <= 1 {
+        let out: Vec<UnpackStats> = Vec.with_capacity(n)
+        for i in 0..n {
+            out.push(unpack_one_cached(root, items[i])?)
+        }
+        return out
+    }
+
+    let ranges = quarz_par.split_ranges(n, w)
+    let handles: Vec<std.sys.Thread<UnpackTaskResult>> = std.Vec.new_linear()
+    let results: Vec<UnpackTaskResult> = Vec.with_capacity(ranges.len())
+
+    for r_idx in 1..ranges.len() {
+        let r = ranges[r_idx]
+        let task = UnpackTask {
+            root: root.clone(),
+            items: slice_crate_refs(items, r.start, r.end),
+            start: r.start,
+        }
+        match std.sys.Thread.spawn(move task, std.sys.Thread.Options {}, run_unpack_task) {
+            .Ok(t) => handles.push_linear(move t),
+            .Err(err) => results.push(run_unpack_task(move err.arg)),
+        }
+    }
+
+    // Run range 0 on the caller thread.
+    let first = ranges[0]
+    let local_task = UnpackTask {
+        root: root.clone(),
+        items: slice_crate_refs(items, first.start, first.end),
+        start: first.start,
+    }
+    results.push(run_unpack_task(move local_task))
+
+    std.Vec.drain_with(move handles) { move h =>
+        results.push(std.sys.Thread.join(move h))
+    }
+
+    // Sort chunk results by starting index for deterministic output ordering.
+    results.sort_by { a, b =>
+        if a.start < b.start {
+            .Less
+        } else if a.start > b.start {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let out: Vec<UnpackStats> = Vec.with_capacity(n)
+    for i in 0..results.len() {
+        let res = results[i]
+        if res.err is .Some(e) {
+            fail e.clone()
+        }
+        for j in 0..res.stats.len() {
+            let st = res.stats[j]
+            out.push(UnpackStats {
+                crate_name: st.crate_name.clone(),
+                version: st.version.clone(),
+                dest_dir: st.dest_dir.clone(),
+                files_extracted: st.files_extracted,
+                dirs_created: st.dirs_created,
+                bytes_written: st.bytes_written,
+                from_cache: st.from_cache,
+            })
+        }
+    }
+    out
+}
