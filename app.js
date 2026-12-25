@@ -7,48 +7,48 @@
 
   var BENCH_DATA = {
     crates: {
-      summary: "Unmodified crates.io compilation time: Quarz vs rustc 1.95.0 (7 full-green builds, mean 14.53x faster / 107 vs 1,255 ms; canonical 12-crate 6 green, mean 16.21x faster / 74 vs 1,058 ms).",
+      summary: "Unmodified crates.io compilation time: Quarz vs rustc 1.95.0 (7 full-green builds, mean 14.32x faster / 118 vs 1,311 ms; canonical 12-crate 6 green, mean 16.28x faster / 74 vs 1,064 ms).",
       legend: "Crimson bar = Quarz build time (% of rustc). Muted track = rustc 1.95.0 baseline (100%). Min bar width 2%.",
       rows: [
         {
-          name: "once_cell 1.21.3",
-          sub: "Tier 2 | RUN_PARITY: PASS",
-          quarz: "9 ms",
-          ref: "202 ms",
-          gain: "22.4x faster",
-          pct: (9 / 202) * 100
-        },
-        {
           name: "cfg-if 1.0.0",
           sub: "Tier 1 | RUN_PARITY: PASS",
-          quarz: "7 ms",
-          ref: "136 ms",
-          gain: "19.4x faster",
-          pct: (7 / 136) * 100
+          quarz: "6 ms",
+          ref: "134 ms",
+          gain: "22.3x faster",
+          pct: (6 / 134) * 100
+        },
+        {
+          name: "once_cell 1.21.3",
+          sub: "Tier 2 | RUN_PARITY: PASS",
+          quarz: "11 ms",
+          ref: "210 ms",
+          gain: "19.1x faster",
+          pct: (11 / 210) * 100
         },
         {
           name: "fnv 1.0.7",
           sub: "Tier 1 | RUN_PARITY: PASS",
           quarz: "8 ms",
-          ref: "143 ms",
-          gain: "17.9x faster",
-          pct: (8 / 143) * 100
+          ref: "145 ms",
+          gain: "18.1x faster",
+          pct: (8 / 145) * 100
         },
         {
           name: "adler2 2.0.0",
           sub: "Tier 1 | RUN_PARITY: PASS",
           quarz: "10 ms",
-          ref: "168 ms",
-          gain: "16.8x faster",
-          pct: (10 / 168) * 100
+          ref: "167 ms",
+          gain: "16.7x faster",
+          pct: (10 / 167) * 100
         },
         {
           name: "bitflags 2.9.0",
           sub: "Tier 2 | RUN_PARITY: PASS",
-          quarz: "19 ms",
-          ref: "251 ms",
-          gain: "13.2x faster",
-          pct: (19 / 251) * 100
+          quarz: "18 ms",
+          ref: "250 ms",
+          gain: "13.9x faster",
+          pct: (18 / 250) * 100
         },
         {
           name: "unicode-ident 1.0.18",
@@ -61,15 +61,15 @@
         {
           name: "byteorder 1.5.0",
           sub: "Tier 4 | RUN_PARITY: PASS",
-          quarz: "35 ms",
-          ref: "209 ms",
-          gain: "6.0x faster",
-          pct: (35 / 209) * 100
+          quarz: "39 ms",
+          ref: "218 ms",
+          gain: "5.6x faster",
+          pct: (39 / 218) * 100
         }
       ]
     },
     size: {
-      summary: "Standalone ELF64 binary size: Quarz (0 LLVM, 0 external linker) vs rustc 1.95.0 (mean 71.50x smaller across 7 extended crates; 81.49x across canonical 6).",
+      summary: "Standalone ELF64 binary size: Quarz (0 LLVM, 0 external linker) vs rustc 1.95.0 (mean 70.22x smaller across 7 extended crates; 80.00x across canonical 6).",
       legend: "Crimson bar = Quarz ELF64 bytes (% of rustc). Muted track = rustc 1.95.0 baseline (100%). Min bar width 2%.",
       rows: [
         {
@@ -81,20 +81,20 @@
           pct: (4616 / 545200) * 100
         },
         {
-          name: "once_cell 1.21.3",
-          sub: "5,136 B vs 552,336 B",
-          quarz: "5.1 KB",
-          ref: "552 KB",
-          gain: "107.5x smaller",
-          pct: (5136 / 552336) * 100
-        },
-        {
           name: "fnv 1.0.7",
           sub: "5,160 B vs 545,880 B",
           quarz: "5.2 KB",
           ref: "546 KB",
           gain: "105.8x smaller",
           pct: (5160 / 545880) * 100
+        },
+        {
+          name: "once_cell 1.21.3",
+          sub: "5,600 B vs 552,336 B",
+          quarz: "5.6 KB",
+          ref: "552 KB",
+          gain: "98.6x smaller",
+          pct: (5600 / 552336) * 100
         },
         {
           name: "bitflags 2.9.0",
@@ -130,11 +130,11 @@
         },
         {
           name: "byteorder 1.5.0",
-          sub: "47,704 B vs 551,904 B",
+          sub: "47,688 B vs 551,904 B",
           quarz: "47.7 KB",
           ref: "552 KB",
           gain: "11.6x smaller",
-          pct: (47704 / 551904) * 100
+          pct: (47688 / 551904) * 100
         }
       ]
     },
@@ -207,10 +207,10 @@
         {
           name: "fmt throughput (bench 1024)",
           sub: "27 ms for 10.49 MB | 0/488 RO diffs",
-          quarz: "359.59 MB/s",
+          quarz: "358.98 MB/s",
           ref: "~4.1 MB/s",
           gain: "~88x faster",
-          pct: (4.1 / 359.59) * 100
+          pct: (4.1 / 358.98) * 100
         },
         {
           name: "fmt serde",
@@ -230,7 +230,7 @@
         },
         {
           name: "lint (300 rules, standalone)",
-          sub: "129.0 MB/s peak vs cargo clippy cold",
+          sub: "118.9 MB/s (129.0 MB/s peak) vs cargo clippy cold",
           quarz: "1.05 ms",
           ref: "269.86 ms",
           gain: "257x faster",
@@ -279,24 +279,24 @@
   };
 
   var SCOREBOARD_ROWS = [
-    { crate: "cfg-if", version: "1.0.0", tier: "Tier 1", tierKey: "tier1", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "PASS", parity: "PASS", build: "7 / 136 ms (19.4x)", bin: "4.6 / 545 KB" },
-    { crate: "fnv", version: "1.0.7", tier: "Tier 1", tierKey: "tier1", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "UPSTREAM_UNFMT", native: "PASS", parity: "PASS", build: "8 / 143 ms (17.9x)", bin: "5.2 / 546 KB" },
-    { crate: "itoa", version: "1.0.15", tier: "Tier 1", tierKey: "tier1", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 178 ms", bin: "- / 556 KB" },
-    { crate: "fastrand", version: "2.3.0", tier: "Tier 1", tierKey: "tier1", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 209 ms", bin: "- / 558 KB" },
-    { crate: "adler2", version: "2.0.0", tier: "Tier 1", tierKey: "tier1", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "PASS", parity: "PASS", build: "10 / 168 ms (16.8x)", bin: "9.2 / 557 KB" },
-    { crate: "hex", version: "0.4.3", tier: "Tier 1", tierKey: "tier1", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 291 ms", bin: "- / 580 KB" },
-    { crate: "bitflags", version: "2.9.0", tier: "Tier 2", tierKey: "tier2", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "PASS", parity: "PASS", build: "19 / 251 ms (13.2x)", bin: "7.2 / 546 KB" },
-    { crate: "ryu", version: "1.0.20", tier: "Tier 2", tierKey: "tier2", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 215 ms", bin: "- / 593 KB" },
+    { crate: "cfg-if", version: "1.0.0", tier: "Tier 1", tierKey: "tier1", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "PASS", parity: "PASS", build: "6 / 134 ms (22.3x)", bin: "4.6 / 545 KB" },
+    { crate: "fnv", version: "1.0.7", tier: "Tier 1", tierKey: "tier1", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "UPSTREAM_UNFMT", native: "PASS", parity: "PASS", build: "8 / 145 ms (18.1x)", bin: "5.2 / 546 KB" },
+    { crate: "itoa", version: "1.0.15", tier: "Tier 1", tierKey: "tier1", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 176 ms", bin: "- / 556 KB" },
+    { crate: "fastrand", version: "2.3.0", tier: "Tier 1", tierKey: "tier1", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 203 ms", bin: "- / 558 KB" },
+    { crate: "adler2", version: "2.0.0", tier: "Tier 1", tierKey: "tier1", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "PASS", parity: "PASS", build: "10 / 167 ms (16.7x)", bin: "9.2 / 557 KB" },
+    { crate: "hex", version: "0.4.3", tier: "Tier 1", tierKey: "tier1", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 283 ms", bin: "- / 580 KB" },
+    { crate: "bitflags", version: "2.9.0", tier: "Tier 2", tierKey: "tier2", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "PASS", parity: "PASS", build: "18 / 250 ms (13.9x)", bin: "7.2 / 546 KB" },
+    { crate: "ryu", version: "1.0.20", tier: "Tier 2", tierKey: "tier2", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 211 ms", bin: "- / 593 KB" },
     { crate: "unicode-ident", version: "1.0.18", tier: "Tier 2", tierKey: "tier2", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "UPSTREAM_UNFMT", native: "PASS", parity: "PASS", build: "21 / 158 ms (7.5x)", bin: "27.0 / 559 KB" },
-    { crate: "once_cell", version: "1.21.3", tier: "Tier 2", tierKey: "tier2", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "PASS", parity: "PASS", build: "9 / 202 ms (22.4x)", bin: "5.1 / 552 KB" },
-    { crate: "memchr", version: "2.7.4", tier: "Tier 3", tierKey: "tier3", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 458 ms", bin: "- / 650 KB" },
-    { crate: "serde", version: "1.0.219", tier: "Tier 3", tierKey: "tier3", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 1,858 ms", bin: "- / 561 KB" },
-    { crate: "byteorder", version: "1.5.0", tier: "Tier 4", tierKey: "tier4", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "PASS", parity: "PASS", build: "35 / 209 ms (6.0x)", bin: "47.7 / 552 KB" },
-    { crate: "smallvec", version: "1.13.2", tier: "Tier 4", tierKey: "tier4", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 257 ms", bin: "- / 572 KB" },
-    { crate: "log", version: "0.4.22", tier: "Tier 4", tierKey: "tier4", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 248 ms", bin: "- / 551 KB" },
-    { crate: "semver", version: "1.0.23", tier: "Tier 4", tierKey: "tier4", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 284 ms", bin: "- / 631 KB" },
-    { crate: "base64", version: "0.22.1", tier: "Tier 4", tierKey: "tier4", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 309 ms", bin: "- / 617 KB" },
-    { crate: "subtle", version: "2.6.1", tier: "Tier 4", tierKey: "tier4", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 181 ms", bin: "- / 551 KB" }
+    { crate: "once_cell", version: "1.21.3", tier: "Tier 2", tierKey: "tier2", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "PASS", parity: "PASS", build: "11 / 210 ms (19.1x)", bin: "5.6 / 552 KB" },
+    { crate: "memchr", version: "2.7.4", tier: "Tier 3", tierKey: "tier3", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 471 ms", bin: "- / 650 KB" },
+    { crate: "serde", version: "1.0.219", tier: "Tier 3", tierKey: "tier3", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 1,803 ms", bin: "- / 561 KB" },
+    { crate: "byteorder", version: "1.5.0", tier: "Tier 4", tierKey: "tier4", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "PASS", parity: "PASS", build: "39 / 218 ms (5.6x)", bin: "47.7 / 552 KB" },
+    { crate: "smallvec", version: "1.13.2", tier: "Tier 4", tierKey: "tier4", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 286 ms", bin: "- / 572 KB" },
+    { crate: "log", version: "0.4.22", tier: "Tier 4", tierKey: "tier4", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 237 ms", bin: "- / 551 KB" },
+    { crate: "semver", version: "1.0.23", tier: "Tier 4", tierKey: "tier4", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 316 ms", bin: "- / 631 KB" },
+    { crate: "base64", version: "0.22.1", tier: "Tier 4", tierKey: "tier4", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 338 ms", bin: "- / 617 KB" },
+    { crate: "subtle", version: "2.6.1", tier: "Tier 4", tierKey: "tier4", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 187 ms", bin: "- / 551 KB" }
   ];
 
   var reducedMotionQuery = window.matchMedia
