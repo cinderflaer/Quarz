@@ -1,0 +1,1223 @@
+namespace quarz_complexity
+
+// Pure-Blood single-pass Rust complexity analyzer.
+// Computes per-function Cyclomatic, Cognitive (SonarSource nesting-weighted),
+// Max Nesting Depth, LOC, and normalized Maintainability Index (0..=100).
+// Supports single `.rs` files, crates, virtual `[workspace]` projects, and
+// arbitrary directories with a single reused `std.bytes.Bytes` read buffer.
+
+/// Sort metric for complexity rankings and `--threshold` checks.
+@derive(Copy, Eq)
+pub enum SortBy {
+    Cognitive
+    Cyclomatic
+    Depth
+    Loc
+}
+
+/// Configuration options for `analyze_path`, formatting, and `run_complexity_cli`.
+@derive(Copy, Eq)
+pub struct ComplexityOptions {
+    pub top: u64 = 0
+    pub threshold: u64 = 0
+    pub sort_by: SortBy = .Cognitive
+    pub json: bool = false
+}
+
+/// Complexity metrics computed for a single Rust function.
+pub struct FnMetrics {
+    pub name: str
+    pub file: str
+    pub line: u64
+    pub end_line: u64
+    pub loc: u64
+    pub cyclomatic: u64
+    pub cognitive: u64
+    pub max_depth: u64
+    pub maintainability: u64
+}
+
+/// Aggregated report returned by `analyze_path`.
+pub struct ComplexityReport {
+    pub root_path: str
+    pub files_scanned: u64
+    pub bytes_scanned: u64
+    pub total_functions: u64
+    pub max_cyclomatic: u64
+    pub max_cognitive: u64
+    pub max_depth: u64
+    pub exceeded_count: u64
+    pub functions: Vec<FnMetrics>
+}
+
+// ---------- Internal scanner state ----------
+
+priv const ST_NORMAL: u64 = 0
+priv const ST_BLOCK_COMMENT: u64 = 1
+priv const ST_DQUOTE_STR: u64 = 2
+priv const ST_RAW_STR: u64 = 3
+
+priv const CF_STRUCT: u8 = 1
+priv const CF_ELSE: u8 = 2
+priv const CF_MATCH: u8 = 3
+
+priv const LOGIC_NONE: u8 = 0
+priv const LOGIC_AND: u8 = 1
+priv const LOGIC_OR: u8 = 2
+
+priv struct FnFrame {
+    name_start: u64
+    name_end: u64
+    name_hash: u64
+    start_line: u64
+    body_brace_depth: u64
+    cyclomatic: u64
+    cognitive: u64
+    nesting: u64
+    max_depth: u64
+    tokens: u64
+    vocab_lo: u64
+    vocab_hi: u64
+    prev_logic_op: u8
+    cf_base: u64
+}
+
+@derive(Copy)
+priv struct CfFrame {
+    brace_depth: u64
+    kind: u8
+    arms: u64
+}
+
+priv struct ScanWorkspace {
+    fn_stack: Vec<FnFrame>
+    cf_stack: Vec<CfFrame>
+}
+
+priv fn new_scan_workspace() -> ScanWorkspace {
+    ScanWorkspace {
+        fn_stack: Vec.with_capacity<FnFrame>(16)
+        cf_stack: Vec.with_capacity<CfFrame>(32)
+    }
+}
+
+// ---------- Byte & hashing helpers ----------
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == 11 || b == 12
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn slice_eq(data: [u8], start: u64, end: u64, lit: str) -> bool {
+    let len = end - start
+    if len != lit.len() { return false }
+    for i in 0..len {
+        if data[start + i] != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn slices_eq(data: [u8], a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    let len = a_end - a_start
+    if len != b_end - b_start { return false }
+    for i in 0..len {
+        if data[a_start + i] != data[b_start + i] {
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn fnv1a_slice(data: [u8], start: u64, end: u64) -> u64 {
+    let h: u64 = 14695981039346656037
+    let i = start
+    loop {
+        if i >= end { break }
+        h = h ^ data[i].to_u64()
+        h = h * 1099511628211
+        i += 1
+    }
+    h
+}
+
+priv fn str_from_slice(data: [u8], start: u64, end: u64) -> str {
+    if end <= start { return "" }
+    let b = std.bytes.Bytes.with_capacity(end - start)
+    b.push_bytes(data[start..end])
+    b.to_str() catch { std.Malformed { .. } => "<non-utf8>" }
+}
+
+priv fn popcount_u64(x: u64) -> u64 {
+    let v = x
+    let c: u64 = 0
+    loop {
+        if v == 0 { break }
+        v = v & (v - 1)
+        c += 1
+    }
+    c
+}
+
+priv fn record_vocab(mut frame: FnFrame, h: u64) {
+    let bit = h & 127
+    if bit < 64 {
+        frame.vocab_lo = frame.vocab_lo | (1 << bit)
+    } else {
+        frame.vocab_hi = frame.vocab_hi | (1 << (bit - 64))
+    }
+}
+
+priv fn peek_next_non_ws_is_lparen(data: [u8], from: u64, n: u64) -> bool {
+    let j = from
+    loop {
+        if j >= n { return false }
+        let b = data[j]
+        if is_ws(b) || b == '\n' {
+            j += 1
+            continue
+        }
+        return b == '('
+    }
+}
+
+// ---------- Maintainability Index (pure Blood, no libm) ----------
+
+priv fn approx_ln(x: f64) -> f64 {
+    if x <= 1.0 { return 0.0 }
+    let v = x
+    let k: i64 = 0
+    loop {
+        if v < 1.4142135623730951 { break }
+        v *= 0.5
+        k += 1
+    }
+    loop {
+        if v >= 0.7071067811865476 { break }
+        v *= 2.0
+        k -= 1
+    }
+    let u = (v - 1.0) / (v + 1.0)
+    let u2 = u * u
+    let term = u
+    let sum = u
+    term *= u2
+    sum += term / 3.0
+    term *= u2
+    sum += term / 5.0
+    term *= u2
+    sum += term / 7.0
+    (k.to_f64() * 0.6931471805599453) + (2.0 * sum)
+}
+
+priv fn compute_maintainability(tokens: u64, vocab: u64, cyclomatic: u64, loc: u64) -> u64 {
+    let n_tok = if tokens == 0 { 1.0 } else { tokens.to_f64() }
+    let n_voc = if vocab < 2 { 2.0 } else { vocab.to_f64() }
+    let eff_loc = if loc == 0 { 1.0 } else { loc.to_f64() }
+    let hv = n_tok * (approx_ln(n_voc) / 0.6931471805599453)
+    let raw = 171.0 - 5.2 * approx_ln(hv) - 0.23 * cyclomatic.to_f64() - 16.2 * approx_ln(eff_loc)
+    let norm = (raw * 100.0) / 171.0
+    if norm <= 0.0 { return 0 }
+    if norm >= 100.0 { return 100 }
+    (norm + 0.5).to_u64()
+}
+
+// ---------- Single-pass Rust function complexity scanner ----------
+
+priv fn finish_fn(frame: FnFrame, file: str, data: [u8], end_line: u64) -> FnMetrics {
+    let loc = if end_line >= frame.start_line { end_line - frame.start_line + 1 } else { 1 }
+    let vocab = popcount_u64(frame.vocab_lo) + popcount_u64(frame.vocab_hi)
+    let mi = compute_maintainability(frame.tokens, vocab, frame.cyclomatic, loc)
+    FnMetrics {
+        name: str_from_slice(data, frame.name_start, frame.name_end)
+        file: file.clone()
+        line: frame.start_line
+        end_line: if end_line >= frame.start_line { end_line } else { frame.start_line }
+        loc: loc
+        cyclomatic: frame.cyclomatic
+        cognitive: frame.cognitive
+        max_depth: frame.max_depth
+        maintainability: mi
+    }
+}
+
+priv fn scan_rust_bytes_into(mut ws: ScanWorkspace, file: str, data: [u8], mut out: Vec<FnMetrics>) {
+    let n = data.len()
+    if n == 0 { return }
+    ws.fn_stack.clear()
+    ws.cf_stack.clear()
+
+    let state = ST_NORMAL
+    let block_depth: u64 = 0
+    let raw_hashes: u64 = 0
+    let brace_depth: u64 = 0
+    let line: u64 = 1
+    let prev_b: u8 = '\n'
+
+    // Pending `fn <name>(...) {` header state
+    let pending_fn = false
+    let pending_fn_need_name = false
+    let pending_fn_name_start: u64 = 0
+    let pending_fn_name_end: u64 = 0
+    let pending_fn_line: u64 = 1
+    let pending_fn_brace_depth: u64 = 0
+    let pending_fn_paren_depth: u64 = 0
+
+    // Pending control-flow construct awaiting `{`
+    let pending_cf: u8 = 0
+    let pending_else = false
+
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let b = data[i]
+
+        if b == '\n' {
+            line += 1
+            prev_b = b
+            i += 1
+            continue
+        }
+
+        if state == ST_BLOCK_COMMENT {
+            if b == '/' && i + 1 < n && data[i + 1] == '*' {
+                block_depth += 1
+                prev_b = '*'
+                i += 2
+                continue
+            }
+            if b == '*' && i + 1 < n && data[i + 1] == '/' {
+                block_depth -= 1
+                if block_depth == 0 {
+                    state = ST_NORMAL
+                }
+                prev_b = '/'
+                i += 2
+                continue
+            }
+            prev_b = b
+            i += 1
+            continue
+        }
+
+        if state == ST_DQUOTE_STR {
+            if b == '\\' && i + 1 < n && data[i + 1] != '\n' {
+                prev_b = data[i + 1]
+                i += 2
+                continue
+            }
+            if b == '"' {
+                state = ST_NORMAL
+            }
+            prev_b = b
+            i += 1
+            continue
+        }
+
+        if state == ST_RAW_STR {
+            if b == '"' {
+                let matched = true
+                if i + raw_hashes < n {
+                    for h in 0..raw_hashes {
+                        if data[i + 1 + h] != '#' {
+                            matched = false
+                            break
+                        }
+                    }
+                } else {
+                    matched = false
+                }
+                if matched {
+                    state = ST_NORMAL
+                    prev_b = if raw_hashes > 0 { '#' } else { '"' }
+                    i = i + 1 + raw_hashes
+                    continue
+                }
+            }
+            prev_b = b
+            i += 1
+            continue
+        }
+
+        // ST_NORMAL
+        if is_ws(b) {
+            prev_b = b
+            i += 1
+            continue
+        }
+
+        // Line comments: // ...
+        if b == '/' && i + 1 < n && data[i + 1] == '/' {
+            i += 2
+            loop {
+                if i >= n || data[i] == '\n' { break }
+                i += 1
+            }
+            prev_b = '/'
+            continue
+        }
+
+        // Nested block comments: /* /* */ */
+        if b == '/' && i + 1 < n && data[i + 1] == '*' {
+            state = ST_BLOCK_COMMENT
+            block_depth = 1
+            prev_b = '*'
+            i += 2
+            continue
+        }
+
+        // Double-quoted strings
+        if b == '"' {
+            state = ST_DQUOTE_STR
+            if ws.fn_stack.len() > 0 {
+                let fi = ws.fn_stack.len() - 1
+                ws.fn_stack[fi].tokens += 1
+            }
+            prev_b = b
+            i += 1
+            continue
+        }
+
+        // Char literals (avoid confusing Rust lifetimes like 'a)
+        if b == '\'' {
+            if i + 2 < n && data[i + 1] != '\\' && data[i + 1] != '\n' && data[i + 2] == '\'' {
+                if ws.fn_stack.len() > 0 {
+                    let fi = ws.fn_stack.len() - 1
+                    ws.fn_stack[fi].tokens += 1
+                }
+                prev_b = '\''
+                i += 3
+                continue
+            }
+            if i + 3 < n && data[i + 1] == '\\' && data[i + 2] != '\n' && data[i + 3] == '\'' {
+                if ws.fn_stack.len() > 0 {
+                    let fi = ws.fn_stack.len() - 1
+                    ws.fn_stack[fi].tokens += 1
+                }
+                prev_b = '\''
+                i += 4
+                continue
+            }
+            // Escaped hex/unicode char literal: '\xNN' or '\u{...}'
+            if i + 2 < n && data[i + 1] == '\\' && (data[i + 2] == 'x' || data[i + 2] == 'u') {
+                let j = i + 3
+                loop {
+                    if j >= n || data[j] == '\n' { break }
+                    if data[j] == '\'' {
+                        i = j + 1
+                        break
+                    }
+                    j += 1
+                }
+                if j >= n || data[j] == '\n' {
+                    i += 1
+                }
+                prev_b = '\''
+                continue
+            }
+            prev_b = b
+            i += 1
+            continue
+        }
+
+        // Raw strings r"...", r#"..."#, byte strings b"...", byte raw strings br#"..."#
+        if b == 'r' || b == 'b' {
+            let r_pos = i
+            let check_raw = false
+            if b == 'r' {
+                check_raw = true
+            } else if i + 1 < n && data[i + 1] == 'r' {
+                r_pos = i + 1
+                check_raw = true
+            } else if i + 1 < n && data[i + 1] == '"' {
+                state = ST_DQUOTE_STR
+                if ws.fn_stack.len() > 0 {
+                    let fi = ws.fn_stack.len() - 1
+                    ws.fn_stack[fi].tokens += 1
+                }
+                prev_b = '"'
+                i += 2
+                continue
+            }
+            if check_raw {
+                let hashes: u64 = 0
+                let j = r_pos + 1
+                loop {
+                    if j >= n || data[j] != '#' { break }
+                    hashes += 1
+                    j += 1
+                }
+                if j < n && data[j] == '"' {
+                    state = ST_RAW_STR
+                    raw_hashes = hashes
+                    if ws.fn_stack.len() > 0 {
+                        let fi = ws.fn_stack.len() - 1
+                        ws.fn_stack[fi].tokens += 1
+                    }
+                    prev_b = '"'
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+
+        // Pending `fn` name cancellation if non-ident encountered immediately
+        if pending_fn_need_name && !is_ident_start(b) {
+            pending_fn_need_name = false
+            pending_fn = false
+        }
+
+        // Braces
+        if b == '{' {
+            if pending_fn && !pending_fn_need_name && pending_fn_paren_depth == 0 && brace_depth == pending_fn_brace_depth {
+                brace_depth += 1
+                let h = fnv1a_slice(data, pending_fn_name_start, pending_fn_name_end)
+                ws.fn_stack.push(FnFrame {
+                    name_start: pending_fn_name_start
+                    name_end: pending_fn_name_end
+                    name_hash: h
+                    start_line: pending_fn_line
+                    body_brace_depth: brace_depth
+                    cyclomatic: 1
+                    cognitive: 0
+                    nesting: 0
+                    max_depth: 0
+                    tokens: 0
+                    vocab_lo: 0
+                    vocab_hi: 0
+                    prev_logic_op: LOGIC_NONE
+                    cf_base: ws.cf_stack.len()
+                })
+                pending_fn = false
+                pending_cf = 0
+                pending_else = false
+                prev_b = b
+                i += 1
+                continue
+            }
+            brace_depth += 1
+            if ws.fn_stack.len() > 0 {
+                let fi = ws.fn_stack.len() - 1
+                ws.fn_stack[fi].prev_logic_op = LOGIC_NONE
+                if pending_else {
+                    ws.fn_stack[fi].cognitive += 1
+                    pending_else = false
+                    pending_cf = CF_ELSE
+                }
+                if pending_cf != 0 {
+                    ws.cf_stack.push(CfFrame {
+                        brace_depth: brace_depth
+                        kind: pending_cf
+                        arms: 0
+                    })
+                    ws.fn_stack[fi].nesting += 1
+                    if ws.fn_stack[fi].nesting > ws.fn_stack[fi].max_depth {
+                        ws.fn_stack[fi].max_depth = ws.fn_stack[fi].nesting
+                    }
+                    pending_cf = 0
+                }
+            } else {
+                pending_cf = 0
+                pending_else = false
+            }
+            prev_b = b
+            i += 1
+            continue
+        }
+
+        if b == '}' {
+            if ws.fn_stack.len() > 0 {
+                let fi = ws.fn_stack.len() - 1
+                ws.fn_stack[fi].prev_logic_op = LOGIC_NONE
+                let cf_base = ws.fn_stack[fi].cf_base
+                if ws.cf_stack.len() > cf_base {
+                    let top_ci = ws.cf_stack.len() - 1
+                    if ws.cf_stack[top_ci].brace_depth == brace_depth {
+                        let _ = ws.cf_stack.pop() catch { NotFound {} => break }
+                        if ws.fn_stack[fi].nesting > 0 {
+                            ws.fn_stack[fi].nesting -= 1
+                        }
+                    }
+                }
+            }
+            if brace_depth > 0 {
+                brace_depth -= 1
+            }
+            if ws.fn_stack.len() > 0 {
+                let fi = ws.fn_stack.len() - 1
+                if brace_depth < ws.fn_stack[fi].body_brace_depth {
+                    let frame = ws.fn_stack.pop() catch { NotFound {} => break }
+                    // Trim any unclosed control-flow frames belonging to this fn
+                    loop {
+                        if ws.cf_stack.len() <= frame.cf_base { break }
+                        let _ = ws.cf_stack.pop() catch { NotFound {} => break }
+                    }
+                    out.push(finish_fn(frame, file, data, line))
+                }
+            }
+            pending_cf = 0
+            pending_else = false
+            prev_b = b
+            i += 1
+            continue
+        }
+
+        // Track parentheses for `fn foo(...)` signatures
+        if pending_fn {
+            if b == '(' {
+                pending_fn_paren_depth += 1
+            } else if b == ')' && pending_fn_paren_depth > 0 {
+                pending_fn_paren_depth -= 1
+            } else if b == ';' && pending_fn_paren_depth == 0 && brace_depth == pending_fn_brace_depth {
+                pending_fn = false
+                pending_fn_need_name = false
+            }
+        }
+
+        // Semicolon and comma reset boolean operator sequences
+        if b == ';' || b == ',' {
+            if ws.fn_stack.len() > 0 {
+                let fi = ws.fn_stack.len() - 1
+                ws.fn_stack[fi].prev_logic_op = LOGIC_NONE
+                ws.fn_stack[fi].tokens += 1
+            }
+            pending_else = false
+            if b == ';' {
+                pending_cf = 0
+            }
+            prev_b = b
+            i += 1
+            continue
+        }
+
+        // Logical operators: && and ||
+        if (b == '&' || b == '|') && i + 1 < n && data[i + 1] == b {
+            if ws.fn_stack.len() > 0 {
+                let fi = ws.fn_stack.len() - 1
+                let op = if b == '&' { LOGIC_AND } else { LOGIC_OR }
+                ws.fn_stack[fi].cyclomatic += 1
+                ws.fn_stack[fi].tokens += 1
+                if ws.fn_stack[fi].prev_logic_op != op {
+                    ws.fn_stack[fi].cognitive += 1
+                    ws.fn_stack[fi].prev_logic_op = op
+                }
+                record_vocab(mut ws.fn_stack[fi], if b == '&' { 17 } else { 19 })
+            }
+            prev_b = b
+            i += 2
+            continue
+        }
+
+        // Match arm arrow `=>`
+        if b == '=' && i + 1 < n && data[i + 1] == '>' {
+            if ws.fn_stack.len() > 0 {
+                let fi = ws.fn_stack.len() - 1
+                let cf_base = ws.fn_stack[fi].cf_base
+                ws.fn_stack[fi].tokens += 1
+                if ws.cf_stack.len() > cf_base {
+                    let top_ci = ws.cf_stack.len() - 1
+                    if ws.cf_stack[top_ci].kind == CF_MATCH && ws.cf_stack[top_ci].brace_depth == brace_depth {
+                        if ws.cf_stack[top_ci].arms > 0 {
+                            ws.fn_stack[fi].cyclomatic += 1
+                        }
+                        ws.cf_stack[top_ci].arms += 1
+                    }
+                }
+            }
+            prev_b = '>'
+            i += 2
+            continue
+        }
+
+        // Identifiers & keywords
+        if is_ident_start(b) {
+            let start = i
+            let saved_prev = prev_b
+            i += 1
+            loop {
+                if i >= n || !is_ident_cont(data[i]) { break }
+                i += 1
+            }
+            let len = i - start
+
+            // Capture pending function name
+            if pending_fn_need_name {
+                pending_fn_name_start = start
+                pending_fn_name_end = i
+                pending_fn_need_name = false
+                pending_fn_paren_depth = 0
+                prev_b = data[i - 1]
+                continue
+            }
+
+            // Detect `fn` definition (ignore method calls like `x.fn` and nested `fn(...)` types in signatures)
+            if !pending_fn && len == 2 && b == 'f' && data[start + 1] == 'n' && saved_prev != '.' {
+                pending_fn = true
+                pending_fn_need_name = true
+                pending_fn_line = line
+                pending_fn_brace_depth = brace_depth
+                pending_fn_paren_depth = 0
+                prev_b = 'n'
+                continue
+            }
+
+            if ws.fn_stack.len() > 0 {
+                let fi = ws.fn_stack.len() - 1
+                ws.fn_stack[fi].tokens += 1
+                let h = fnv1a_slice(data, start, i)
+                record_vocab(mut ws.fn_stack[fi], h)
+
+                let is_cf_kw = false
+                if len == 2 && b == 'i' && data[start + 1] == 'f' && saved_prev != '.' {
+                    is_cf_kw = true
+                    ws.fn_stack[fi].cyclomatic += 1
+                    if pending_else {
+                        // `else if`: hybrid +1 flat, no nesting penalty
+                        ws.fn_stack[fi].cognitive += 1
+                        pending_else = false
+                    } else {
+                        ws.fn_stack[fi].cognitive += 1 + ws.fn_stack[fi].nesting
+                    }
+                    pending_cf = CF_STRUCT
+                    ws.fn_stack[fi].prev_logic_op = LOGIC_NONE
+                } else if len == 3 && b == 'f' && slice_eq(data, start, i, "for") && saved_prev != '.' {
+                    is_cf_kw = true
+                    ws.fn_stack[fi].cyclomatic += 1
+                    ws.fn_stack[fi].cognitive += 1 + ws.fn_stack[fi].nesting
+                    pending_cf = CF_STRUCT
+                    pending_else = false
+                    ws.fn_stack[fi].prev_logic_op = LOGIC_NONE
+                } else if len == 4 && b == 'e' && slice_eq(data, start, i, "else") && saved_prev != '.' {
+                    is_cf_kw = true
+                    pending_else = true
+                    ws.fn_stack[fi].prev_logic_op = LOGIC_NONE
+                } else if len == 4 && b == 'l' && slice_eq(data, start, i, "loop") && saved_prev != '.' {
+                    is_cf_kw = true
+                    ws.fn_stack[fi].cyclomatic += 1
+                    ws.fn_stack[fi].cognitive += 1 + ws.fn_stack[fi].nesting
+                    pending_cf = CF_STRUCT
+                    pending_else = false
+                    ws.fn_stack[fi].prev_logic_op = LOGIC_NONE
+                } else if len == 5 && b == 'w' && slice_eq(data, start, i, "while") && saved_prev != '.' {
+                    is_cf_kw = true
+                    ws.fn_stack[fi].cyclomatic += 1
+                    ws.fn_stack[fi].cognitive += 1 + ws.fn_stack[fi].nesting
+                    pending_cf = CF_STRUCT
+                    pending_else = false
+                    ws.fn_stack[fi].prev_logic_op = LOGIC_NONE
+                } else if len == 5 && b == 'm' && slice_eq(data, start, i, "match") && saved_prev != '.' {
+                    is_cf_kw = true
+                    ws.fn_stack[fi].cognitive += 1 + ws.fn_stack[fi].nesting
+                    pending_cf = CF_MATCH
+                    pending_else = false
+                    ws.fn_stack[fi].prev_logic_op = LOGIC_NONE
+                } else if len == 3 && b == 'l' && slice_eq(data, start, i, "let") {
+                    ws.fn_stack[fi].prev_logic_op = LOGIC_NONE
+                } else if len == 6 && b == 'r' && slice_eq(data, start, i, "return") {
+                    ws.fn_stack[fi].prev_logic_op = LOGIC_NONE
+                }
+
+                if !is_cf_kw {
+                    pending_else = false
+                    // Direct recursion check: calling enclosing fn name directly
+                    if saved_prev != '.' && h == ws.fn_stack[fi].name_hash {
+                        let ns = ws.fn_stack[fi].name_start
+                        let ne = ws.fn_stack[fi].name_end
+                        if slices_eq(data, start, i, ns, ne) && peek_next_non_ws_is_lparen(data, i, n) {
+                            ws.fn_stack[fi].cognitive += 1
+                        }
+                    }
+                }
+            }
+
+            prev_b = data[i - 1]
+            continue
+        }
+
+        // Numbers
+        if b >= '0' && b <= '9' {
+            i += 1
+            loop {
+                if i >= n || (!is_ident_cont(data[i]) && data[i] != '.') { break }
+                i += 1
+            }
+            if ws.fn_stack.len() > 0 {
+                let fi = ws.fn_stack.len() - 1
+                ws.fn_stack[fi].tokens += 1
+            }
+            prev_b = data[i - 1]
+            continue
+        }
+
+        if ws.fn_stack.len() > 0 {
+            if b == '+' || b == '-' || b == '*' || b == '/' || b == '%' || b == '=' || b == '!' || b == '<' || b == '>' || b == '?' {
+                let fi = ws.fn_stack.len() - 1
+                ws.fn_stack[fi].tokens += 1
+            }
+        }
+
+        prev_b = b
+        i += 1
+    }
+}
+
+/// Scans raw Rust source bytes and returns per-function complexity metrics.
+priv fn scan_rust_bytes(file: str, data: [u8]) -> Vec<FnMetrics> {
+    let ws = new_scan_workspace()
+    let out = Vec.new<FnMetrics>()
+    scan_rust_bytes_into(mut ws, file, data, mut out)
+    out
+}
+
+/// Scans a Rust source string and returns per-function complexity metrics.
+priv fn scan_rust_str(file: str, src: str) -> Vec<FnMetrics> {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    b.push_str(src)
+    scan_rust_bytes(file, b.view_of())
+}
+
+// ---------- Sorting & metric extraction ----------
+
+pub fn metric_value(m: FnMetrics, sort_by: SortBy) -> u64 {
+    match sort_by {
+        .Cognitive => m.cognitive,
+        .Cyclomatic => m.cyclomatic,
+        .Depth => m.max_depth,
+        .Loc => m.loc,
+    }
+}
+
+priv fn sort_functions(mut fns: Vec<FnMetrics>, sort_by: SortBy) {
+    fns.sort_by { a, b =>
+        let ka = metric_value(a, sort_by)
+        let kb = metric_value(b, sort_by)
+        if ka > kb { return .Less }
+        if ka < kb { return .Greater }
+        if a.cyclomatic > b.cyclomatic { return .Less }
+        if a.cyclomatic < b.cyclomatic { return .Greater }
+        if a.file < b.file { return .Less }
+        if a.file > b.file { return .Greater }
+        if a.line < b.line { return .Less }
+        if a.line > b.line { return .Greater }
+        .Equal
+    }
+}
+
+// ---------- Directory & workspace traversal ----------
+
+priv fn is_rs_file(name: str) -> bool {
+    name.len() > 3 && name.ends_with(".rs")
+}
+
+priv fn should_skip_dir(name: str) -> bool {
+    name == ".git" || name == "target" || name == "node_modules" || name == ".cache"
+}
+
+priv fn join_path(a: str, b: str) -> str {
+    if a.is_empty() || a == "." { return b.clone() }
+    let out = a.clone()
+    if out.byte(out.len() - 1) != '/' {
+        out.push("/")
+    }
+    out.push(b)
+    out
+}
+
+priv fn join_rel(prefix: str, name: str) -> str {
+    if prefix.is_empty() { return name.clone() }
+    let out = prefix.clone()
+    out.push("/")
+    out.push(name)
+    out
+}
+
+priv struct WalkEntry {
+    abs_path: str
+    rel_path: str
+}
+
+/// Analyzes a single `.rs` file, crate, virtual `[workspace]`, or directory tree.
+/// Uses a single reused `std.bytes.Bytes` buffer across all reads.
+pub fn analyze_path(root: str, opts: ComplexityOptions) -> ComplexityReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(root)?
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let ws = new_scan_workspace()
+    let fns = Vec.new<FnMetrics>()
+    let files_scanned: u64 = 0
+    let bytes_scanned: u64 = 0
+
+    if st.kind is .File {
+        std.sys.Fs.read_into(root, mut buf)?
+        bytes_scanned += buf.len()
+        files_scanned = 1
+        scan_rust_bytes_into(mut ws, root, buf.view_of(), mut fns)
+    } else if st.kind is .Dir {
+        let stack = Vec.new<WalkEntry>()
+        stack.push(WalkEntry { abs_path: root.clone(), rel_path: "" })
+
+        loop {
+            if stack.is_empty() { break }
+            let cur = stack.pop() catch { NotFound {} => break }
+            let entries = try {
+                std.sys.Fs.list(cur.abs_path)?
+            } catch {
+                std.sys.IoError { .. } => continue,
+            }
+
+            let subdirs = Vec.new<WalkEntry>()
+            for ei in 0..entries.len() {
+                let e = entries[ei]
+                if e.kind is .Symlink { continue }
+                if e.kind is .Dir {
+                    if should_skip_dir(e.name) { continue }
+                    subdirs.push(WalkEntry {
+                        abs_path: join_path(cur.abs_path, e.name)
+                        rel_path: join_rel(cur.rel_path, e.name)
+                    })
+                } else if e.kind is .File && is_rs_file(e.name) {
+                    let fpath = join_path(cur.abs_path, e.name)
+                    let rel = join_rel(cur.rel_path, e.name)
+                    buf.clear()
+                    let ok = try {
+                        std.sys.Fs.read_into(fpath, mut buf)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if !ok { continue }
+                    files_scanned += 1
+                    bytes_scanned += buf.len()
+                    scan_rust_bytes_into(mut ws, rel, buf.view_of(), mut fns)
+                }
+            }
+
+            let si = subdirs.len()
+            loop {
+                if si == 0 { break }
+                si -= 1
+                stack.push(WalkEntry {
+                    abs_path: subdirs[si].abs_path.clone()
+                    rel_path: subdirs[si].rel_path.clone()
+                })
+            }
+        }
+    }
+
+    let max_cyc: u64 = 0
+    let max_cog: u64 = 0
+    let max_dep: u64 = 0
+    let exceeded: u64 = 0
+    for i in 0..fns.len() {
+        let m = fns[i]
+        if m.cyclomatic > max_cyc { max_cyc = m.cyclomatic }
+        if m.cognitive > max_cog { max_cog = m.cognitive }
+        if m.max_depth > max_dep { max_dep = m.max_depth }
+        if opts.threshold > 0 && metric_value(m, opts.sort_by) > opts.threshold {
+            exceeded += 1
+        }
+    }
+
+    let total_fns = fns.len()
+    sort_functions(mut fns, opts.sort_by)
+
+    ComplexityReport {
+        root_path: root.clone()
+        files_scanned: files_scanned
+        bytes_scanned: bytes_scanned
+        total_functions: total_fns
+        max_cyclomatic: max_cyc
+        max_cognitive: max_cog
+        max_depth: max_dep
+        exceeded_count: exceeded
+        functions: fns
+    }
+}
+
+// ---------- Formatting: aligned table & RFC 8259 JSON ----------
+
+priv fn push_repeat(mut out: std.bytes.Bytes, ch: u8, count: u64) {
+    for _ in 0..count {
+        out.push_byte(ch)
+    }
+}
+
+priv fn u64_digits(v: u64) -> u64 {
+    if v < 10 { return 1 }
+    let d: u64 = 0
+    let x = v
+    loop {
+        if x == 0 { break }
+        x /= 10
+        d += 1
+    }
+    d
+}
+
+priv fn push_right_u64(mut out: std.bytes.Bytes, v: u64, width: u64) {
+    let d = u64_digits(v)
+    if d < width {
+        push_repeat(mut out, ' ', width - d)
+    }
+    out.push_u64(v)
+}
+
+priv fn sort_name(sb: SortBy) -> str {
+    match sb {
+        .Cognitive => "cognitive",
+        .Cyclomatic => "cyclomatic",
+        .Depth => "depth",
+        .Loc => "loc",
+    }
+}
+
+/// Formats `report` as an aligned terminal table.
+pub fn format_table(report: ComplexityReport, opts: ComplexityOptions) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    let limit = if opts.top > 0 && opts.top < report.functions.len() {
+        opts.top
+    } else {
+        report.functions.len()
+    }
+    out.push_str("quarz_complexity: ")
+    out.push_u64(report.files_scanned)
+    out.push_str(" files, ")
+    out.push_u64(report.total_functions)
+    out.push_str(" functions (max cog=")
+    out.push_u64(report.max_cognitive)
+    out.push_str(", cyc=")
+    out.push_u64(report.max_cyclomatic)
+    out.push_str(", depth=")
+    out.push_u64(report.max_depth)
+    out.push_str(")\n")
+    if limit == 0 {
+        return out.to_str() catch { std.Malformed { .. } => "error: non-utf8 output\n" }
+    }
+    out.push_str("   COG   CYC   DEP   LOC    MI  FUNCTION\n")
+    push_repeat(mut out, '-', 72)
+    out.push_byte('\n')
+    for i in 0..limit {
+        let m = report.functions[i]
+        push_right_u64(mut out, m.cognitive, 6)
+        push_right_u64(mut out, m.cyclomatic, 6)
+        push_right_u64(mut out, m.max_depth, 6)
+        push_right_u64(mut out, m.loc, 6)
+        push_right_u64(mut out, m.maintainability, 6)
+        out.push_str("  ")
+        out.push_str(m.name)
+        out.push_str("  ")
+        out.push_str(m.file)
+        out.push_byte(':')
+        out.push_u64(m.line)
+        out.push_byte('\n')
+    }
+    if opts.threshold > 0 && report.exceeded_count > 0 {
+        out.push_str("threshold exceeded: ")
+        out.push_u64(report.exceeded_count)
+        out.push_str(" function(s) > ")
+        out.push_u64(opts.threshold)
+        out.push_str(" (")
+        out.push_str(sort_name(opts.sort_by))
+        out.push_str(")\n")
+    }
+    out.to_str() catch { std.Malformed { .. } => "error: non-utf8 output\n" }
+}
+
+/// Formats `report` as valid RFC 8259 JSON.
+pub fn format_json(report: ComplexityReport, opts: ComplexityOptions) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    let str_opts = std.json.PutStrOptions {}
+    let limit = if opts.top > 0 && opts.top < report.functions.len() {
+        opts.top
+    } else {
+        report.functions.len()
+    }
+    out.push_str("{\"root\":")
+    std.json.push_str_with(mut out, report.root_path, str_opts)
+    out.push_str(",\"sort\":")
+    std.json.push_str_with(mut out, sort_name(opts.sort_by), str_opts)
+    out.push_str(",\"files_scanned\":")
+    out.push_u64(report.files_scanned)
+    out.push_str(",\"bytes_scanned\":")
+    out.push_u64(report.bytes_scanned)
+    out.push_str(",\"total_functions\":")
+    out.push_u64(report.total_functions)
+    out.push_str(",\"max_cyclomatic\":")
+    out.push_u64(report.max_cyclomatic)
+    out.push_str(",\"max_cognitive\":")
+    out.push_u64(report.max_cognitive)
+    out.push_str(",\"max_depth\":")
+    out.push_u64(report.max_depth)
+    out.push_str(",\"threshold\":")
+    out.push_u64(opts.threshold)
+    out.push_str(",\"exceeded_count\":")
+    out.push_u64(report.exceeded_count)
+    out.push_str(",\"functions\":[")
+    for i in 0..limit {
+        if i > 0 { out.push_byte(',') }
+        let m = report.functions[i]
+        out.push_str("{\"name\":")
+        std.json.push_str_with(mut out, m.name, str_opts)
+        out.push_str(",\"file\":")
+        std.json.push_str_with(mut out, m.file, str_opts)
+        out.push_str(",\"line\":")
+        out.push_u64(m.line)
+        out.push_str(",\"end_line\":")
+        out.push_u64(m.end_line)
+        out.push_str(",\"loc\":")
+        out.push_u64(m.loc)
+        out.push_str(",\"cyclomatic\":")
+        out.push_u64(m.cyclomatic)
+        out.push_str(",\"cognitive\":")
+        out.push_u64(m.cognitive)
+        out.push_str(",\"max_depth\":")
+        out.push_u64(m.max_depth)
+        out.push_str(",\"maintainability\":")
+        out.push_u64(m.maintainability)
+        out.push_byte('}')
+    }
+    out.push_str("]}\n")
+    out.to_str() catch { std.Malformed { .. } => "{\"error\":\"non-utf8\"}\n" }
+}
+
+// ---------- CLI ----------
+
+priv fn parse_sort(v: str) -> Option<SortBy> {
+    if v == "cognitive" { return .Some(.Cognitive) }
+    if v == "cyclomatic" { return .Some(.Cyclomatic) }
+    if v == "depth" { return .Some(.Depth) }
+    if v == "loc" { return .Some(.Loc) }
+    .None
+}
+
+priv fn parse_u64_flag(v: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(v)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn usage_text() -> str {
+    "Usage: quarz_complexity [OPTIONS] [PATH]\n\nOptions:\n  --top N                                 Show top N functions\n  --threshold C                           Exit 1 if any function exceeds C\n  --sort cognitive|cyclomatic|depth|loc   Sort metric (default: cognitive)\n  --json                                  Emit RFC 8259 JSON\n  -h, --help                              Show this help\n"
+}
+
+/// Runs the `quarz_complexity` CLI with argument list `args` (without program name).
+pub fn run_complexity_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let opts = ComplexityOptions {}
+    let path = "."
+    let has_path = false
+    let i: u64 = 0
+    loop {
+        if i >= args.len() { break }
+        let a = args[i].clone()
+        if a == "-h" || a == "--help" {
+            try {
+                std.sys.Stdio.write_out(usage_text())?
+            } catch {
+                std.sys.IoError { .. } => return 1,
+            }
+            return 0
+        } else if a == "--json" {
+            opts.json = true
+            i += 1
+        } else if a == "--top" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: --top requires a non-negative integer")
+                return 2
+            }
+            let .Some(v) = parse_u64_flag(args[i + 1]) else {
+                std.sys.Stdio.eprintln("error: invalid --top value")
+                return 2
+            }
+            opts.top = v
+            i += 2
+        } else if a.starts_with("--top=") {
+            let .Some(v) = parse_u64_flag(a[6..a.len()]) else {
+                std.sys.Stdio.eprintln("error: invalid --top value")
+                return 2
+            }
+            opts.top = v
+            i += 1
+        } else if a == "--threshold" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: --threshold requires a non-negative integer")
+                return 2
+            }
+            let .Some(v) = parse_u64_flag(args[i + 1]) else {
+                std.sys.Stdio.eprintln("error: invalid --threshold value")
+                return 2
+            }
+            opts.threshold = v
+            i += 2
+        } else if a.starts_with("--threshold=") {
+            let .Some(v) = parse_u64_flag(a[12..a.len()]) else {
+                std.sys.Stdio.eprintln("error: invalid --threshold value")
+                return 2
+            }
+            opts.threshold = v
+            i += 1
+        } else if a == "--sort" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: --sort requires cognitive|cyclomatic|depth|loc")
+                return 2
+            }
+            let .Some(sb) = parse_sort(args[i + 1]) else {
+                std.sys.Stdio.eprintln("error: invalid --sort value (expected cognitive|cyclomatic|depth|loc)")
+                return 2
+            }
+            opts.sort_by = sb
+            i += 2
+        } else if a.starts_with("--sort=") {
+            let .Some(sb) = parse_sort(a[7..a.len()]) else {
+                std.sys.Stdio.eprintln("error: invalid --sort value (expected cognitive|cyclomatic|depth|loc)")
+                return 2
+            }
+            opts.sort_by = sb
+            i += 1
+        } else if a.starts_with("-") && a != "-" {
+            std.sys.Stdio.eprintln("error: unknown flag: $a")
+            return 2
+        } else if !has_path {
+            path = a
+            has_path = true
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("error: unexpected extra path argument: $a")
+            return 2
+        }
+    }
+
+    let report = try {
+        analyze_path(path, opts)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: cannot read path: $path")
+            return 1
+        }
+    }
+
+    let output = if opts.json {
+        format_json(report, opts)
+    } else {
+        format_table(report, opts)
+    }
+    try {
+        std.sys.Stdio.write_out(output)?
+    } catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    if opts.threshold > 0 && report.exceeded_count > 0 {
+        return 1
+    }
+    0
+}
