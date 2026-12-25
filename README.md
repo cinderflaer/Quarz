@@ -13,25 +13,25 @@ Quarz is an experimental, ultra-fast Rust compiler, formatter, linter, LSP serve
 
 > **Status note:** Quarz is an active engineering project, not yet a drop-in replacement for `rustc`/`cargo` on arbitrary Rust workspaces. Standalone tooling (`fmt`, `lint`, `check`, `lsp`, `loc`, `doc`, `audit`, `sbom`, `daemon`) works on real corpora today, while full multi-crate dependency graphs, proc-macros, and complex generics remain in progress.
 
-## Verified Benchmarks (Wave 31)
+## Verified Benchmarks (Wave 32)
 
 Interactive charts and scoreboard: **[quarz.xenoo.dev](https://quarz.xenoo.dev)** · Full breakdown: [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md) · Raw tables: [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) and [`/blood/BENCHMARKS.md`](/blood/BENCHMARKS.md).
 
-Host: Linux 7.3.10 x86-64 (AMD Ryzen 5 7600, 12 logical CPUs) · `quarz 0.1.0 (pure blood v0.0.23)` (`14 MB`, `--release --opt 3`, **2,387/2,387** native tests, **918/918** live E2E, **0** lint findings) vs `rustc 1.95.0` / `rustfmt 1.9.0`.
+Host: Linux 7.3.10 x86-64 (AMD Ryzen 5 7600, 12 logical CPUs) · `quarz 0.1.0 (pure blood v0.0.23)` (`14 MB`, `--release --opt 3`, **2,417/2,417** native tests, **918/918** live E2E, **0** lint findings) vs `rustc 1.95.0` / `rustfmt 1.9.0`.
 
 | Task | Quarz | Upstream Tool | Result |
 | :--- | :--- | :--- | :--- |
-| **Build unmodified crates.io crate** (`once_cell 1.21.3`) | **`9 ms`** | `rustc 1.95.0`: `202 ms` | **`22.4x faster`** |
+| **Build unmodified crates.io crate** (`cfg-if 1.0.0`) | **`6 ms`** | `rustc 1.95.0`: `134 ms` | **`22.3x faster`** |
 | **Binary size** (`cfg-if 1.0.0` ELF64) | **`4.6 KB`** (`4,616 B`) | `rustc 1.95.0`: `545 KB` (`545,200 B`) | **`118.1x smaller`** |
 | **Code formatting** (`ripgrep` / `serde` / `Alagaësia`) | **`5.71-12.19 ms`** (`0/488` diffs) | `rustfmt`: `441.75-1,180.39 ms` | **`67-97x faster`** |
-| **Standalone linting** (`300` rules) | **`1.05 ms`** (`129.0 MB/s`) | `cargo clippy` cold: `269.86 ms` | **`257x faster`** |
+| **Standalone linting** (`300` rules) | **`1.05 ms`** (`118.9-129.0 MB/s`) | `cargo clippy` cold: `269.86 ms` | **`257x faster`** |
 | **LSP server memory** (`ripgrep` / `Alagaësia`, 62 methods) | **`10.09-10.80 MB` RSS** | `rust-analyzer`: `~1,200 MB` | **`~100x less RAM`** |
 | **Native execution** (`3D physics 10k ticks`, `-O3`) | **`0.243 ms`** | `rustc -O`: `0.598 ms` | **`2.46x faster`** |
 
 ```text
 Quarz vs Upstream Baseline  (█ = Quarz, ░ = baseline 100%, min 1 block)
 
-crates.io build (once_cell)  █░░░░░░░░░░░░░░░░░░░░░░░   22.4x faster   (9 ms vs 202 ms)
+crates.io build (cfg-if)     █░░░░░░░░░░░░░░░░░░░░░░░   22.3x faster   (6 ms vs 134 ms)
 ELF64 binary size (cfg-if)   █░░░░░░░░░░░░░░░░░░░░░░░  118.1x smaller  (4.6 KB vs 545 KB)
 fmt check (Alagaësia 175f)   █░░░░░░░░░░░░░░░░░░░░░░░   96.8x faster   (12.19 ms vs 1,180 ms)
 lint cold (standalone)       █░░░░░░░░░░░░░░░░░░░░░░░  257.0x faster   (1.05 ms vs 269.86 ms)
@@ -39,19 +39,19 @@ LSP RAM (ripgrep 105f)       █░░░░░░░░░░░░░░░░
 runtime -O3 (3D physics)     ██████████░░░░░░░░░░░░░░    2.46x faster  (0.243 ms vs 0.598 ms)
 ```
 
-Canonical 12-crate scoreboard: `FETCH 12/12`, `CHECK 12/12`, `LINT 12/12`, `FMT 10/12` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 6/12`**, **`RUN_PARITY 6/12`**, `RUSTC_ORACLE 12/12` (**`16.21x`** mean speedup, **`81.49x`** smaller). Extended 18-crate: `CHECK 18/18`, `LINT 18/18`, `FMT 16/18` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 7/18`**, **`RUN_PARITY 7/18`**, `RUSTC_ORACLE 18/18` (**`14.53x`** mean speedup, **`71.50x`** smaller).
+Canonical 12-crate scoreboard: `FETCH 12/12`, `CHECK 12/12`, `LINT 12/12`, `FMT 10/12` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 6/12`**, **`RUN_PARITY 6/12`**, `RUSTC_ORACLE 12/12` (**`16.28x`** mean speedup, **`80.00x`** smaller). Extended 18-crate: `CHECK 18/18`, `LINT 18/18`, `FMT 16/18` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 7/18`**, **`RUN_PARITY 7/18`**, `RUSTC_ORACLE 18/18` (**`14.32x`** mean speedup, **`70.22x`** smaller). Bevy 0.19 Wave 0-3 foundation probe: **`11/11` `quarz check` PASS**, **`10/11` `quarz build` `.rlib` PASS** (`294,123` LOC across Waves 0-2), and `quarz check --workspace` resolves all **570 workspace units / 30 waves** cleanly.
 
 ### Live Crates.io Head-to-Head (`6/12` Canonical / `7/18` Extended Full `RUN_PARITY`)
 
 | Crate | Version | Tier | Build (Quarz / `rustc` ms) | Speedup | Binary (Quarz / `rustc` B) | Parity |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `once_cell` | `1.21.3` | 2 | `9 / 202` | `22.4x` | `5,136 / 552,336` | PASS |
-| `cfg-if` | `1.0.0` | 1 | `7 / 136` | `19.4x` | `4,616 / 545,200` | PASS |
-| `fnv` | `1.0.7` | 1 | `8 / 143` | `17.9x` | `5,160 / 545,880` | PASS |
-| `adler2` | `2.0.0` | 1 | `10 / 168` | `16.8x` | `9,152 / 557,008` | PASS |
-| `bitflags` | `2.9.0` | 2 | `19 / 251` | `13.2x` | `7,200 / 546,264` | PASS |
+| `cfg-if` | `1.0.0` | 1 | `6 / 134` | `22.3x` | `4,616 / 545,200` | PASS |
+| `once_cell` | `1.21.3` | 2 | `11 / 210` | `19.1x` | `5,600 / 552,336` | PASS |
+| `fnv` | `1.0.7` | 1 | `8 / 145` | `18.1x` | `5,160 / 545,880` | PASS |
+| `adler2` | `2.0.0` | 1 | `10 / 167` | `16.7x` | `9,152 / 557,008` | PASS |
+| `bitflags` | `2.9.0` | 2 | `18 / 250` | `13.9x` | `7,200 / 546,264` | PASS |
 | `unicode-ident` | `1.0.18` | 2 | `21 / 158` | `7.5x` | `26,960 / 559,080` | PASS |
-| `byteorder` | `1.5.0` | 4 | `35 / 209` | `6.0x` | `47,704 / 551,904` | PASS |
+| `byteorder` | `1.5.0` | 4 | `39 / 218` | `5.6x` | `47,688 / 551,904` | PASS |
 
 ## Current Status & What Works Today
 
@@ -66,7 +66,7 @@ Canonical 12-crate scoreboard: `FETCH 12/12`, `CHECK 12/12`, `LINT 12/12`, `FMT 
 ### Still in Progress (Not Yet Full `rustc`/`cargo` Replacement)
 
 - **Remaining `6/12` canonical crates.io `NATIVE_BUILD` failures:** `itoa`, `fastrand`, `hex`, `ryu`, `memchr`, and `serde` hit remaining method/trait/receiver lowering and parser gaps (tracked in [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md)).
-- **Full Cargo workspaces & proc-macros:** The core real-compiler engine packages (`quarz_cargo_graph`, `quarz_rust_typeck`, `quarz_proc_macro_host`, `quarz_std_catalog`, `quarz_crate_cache`, `quarz_hir_mir`, `quarz_workspace_builder`, `quarz_mir_codegen`), distro-agnostic dynamic `DT_NEEDED`/PLT/GOT linking (`quarz_elf_link`), and the Bevy 0.19 foundation probe (`quarz_bevy_probe`, `10/11` `quarz check` pass) are implemented and tested in-workspace; full end-to-end compilation of `ripgrep` and `Alagaësia: World` (Bevy 0.19) is active work.
+- **Full Cargo workspaces & proc-macros:** `--lib`/`.rlib` emission, automatic `build.rs` `OUT_DIR` propagation, `quarz check --workspace` (`570` units / `30` waves), `quarz_mir_codegen` (`14/14` live zero-string-rewrite ELF64 tests incl. FNV-1a, Adler32, Bitflags, Byteorder+`?`, `Vec`/`String`, and dynamic `libm.so.6` FFI), and `quarz_bevy_probe` (**`11/11` `check` PASS**, **`10/11` `.rlib` `build` PASS** across Bevy 0.19 Waves 0-2) are live; `bevy_ecs` (`parse_errors=43`) and full end-to-end `ripgrep` / `Alagaësia: World` binary linking are active work.
 - **Deep semantic analysis:** Type-directed Clippy rules across external crates, cross-crate trait inference in LSP, and full UB/Stacked-Borrows interpretation in `quarz miri`.
 
 See [`/docs/ROADMAP_TO_100_PERCENT.md`](/docs/ROADMAP_TO_100_PERCENT.md) for the exact gap breakdown and 6-milestone plan.
