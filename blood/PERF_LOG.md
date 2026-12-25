@@ -5,6 +5,25 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ---
 
+## Wave 23 — 3-File Multi-Module Crate, 300 Clippy Rules, 359 MB/s `fmt`, 62-Method LSP + SSR, `complexity`/`hack`/`info`/`fuzz_pro`/`db log` (`feat/w23-unified`, Blood `v0.0.23`)
+
+- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **1,870/1,870 passed (0 failed)** · `quarz e2e-test run` **606/606 passed (0 failed)**.
+- **Binary:** `/home/cinder/.local/bin/{quarz,quarz-blood}` (`11 MB`, `--release --opt 3`).
+- **New Pure-Blood features & submodules wired:** Multi-file `mod` (`load_and_inline_crate_mods`), `async fn`/`.await`/`block_on`, multi-arg `format!`, `std::env::var`, `std::io::stdin`, `&mut String`, `f64 as i64`, `PartialEq` field RHS, `quarz_complexity`, `quarz_hack`, `quarz_info`, `quarz db log`, `fuzzer_pro` (`quarz fuzz --target all --runs 5000`), `quarz_aarch64` IEEE-754 `f64` FP + simulator, and `persisted_reloads` daemon telemetry.
+
+| Metric | Wave 22 (`f52d0ad18d`) | Wave 23 (`feat/w23-unified`) | Delta / vs Rust `1.95.0` |
+|---|---:|---:|---|
+| **3-File Rust INI Crate** (`--release`, 1k entries) | — | **`9.70 ms` compile** (`8.20 MB`, `8.1 KB`), **`0.360 ms` run** | **1.65× faster run**, **38.7× cold / 2.18× warm `cargo`**, **67.4× smaller** |
+| **`quarz fmt bench 1024`** / 488 RO `--check` | `319.49 MB/s` | **`359.37 MB/s`** (`27 ms`) · **`0/488` RO diffs** | **+12.5% throughput (359.4 MB/s peak!)** |
+| **`quarz lint` built-in Clippy rules** | `280` (`121.6 MB/s`) | **`300`** (**`124.3 MB/s`** bench 500) | **300-rule milestone & +2.2% faster!** |
+| `quarz fuzz --target all --runs 5000` | — | **`63.50 ms`**, **`202` coverage features**, **`0` crashes** | Coverage-guided pure-Blood fuzzer |
+| LSP (**62 methods** + SSR, 12T) | `58` methods | **`62` methods** (`ripgrep` `comp 21.18 µs`, `didChange 116.6 µs`, `10.09 MB` RSS; `Alagaësia` `def 820 ns`) | **+4 LSP methods (`58 -> 62`)** |
+| Parity checks (`ELF64 == WASM VM`) | `270` | **`312`** | **300+ parity milestone (+42)** |
+| Master E2E suite (`quarz e2e-test run`) | `501/501` | **`606/606`** | **600+ E2E milestone (+105)** |
+| Native workspace test suite (`--all-reaching --engine native`) | `1,759/1,759` | **`1,870/1,870`** | **+111 tests** (0 failed, 0 lint) |
+
+---
+
 ## Wave 22 — Standalone CLI Apps (`mini_wc`/`mini_grep`), 280 Clippy Rules, 58-Method LSP, ARM64 ELF64 & `deadcode`/`sbom`/`ws`/`db grep` (`feat/w22-unified`, Blood `v0.0.23`)
 
 - **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **1,759/1,759 passed (0 failed)** · `quarz e2e-test run` **501/501 passed (0 failed)**.

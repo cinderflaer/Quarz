@@ -280,6 +280,19 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 | `lsp bench` (**58 methods**, 12T) | `ripgrep` **cold `12.5 ms`**, `comp` **`21.39 µs`**, `didChange` **`110.70 µs`**, **`9.91 MB` RSS**; `Alagaësia` **cold `19.0 ms`**, `comp` **`23.86 µs`**, `def` **`500 ns`** | — | **Sub-10MB RSS** on `ripgrep`, `comp <25 µs` |
 | `daemon bench-pipe 2000 16` (`--persist-dir` LZ4+BLAKE3) | **pipe p50 `1.6 µs`**, **p99 `1.9 µs`**, `cold 1.279 ms` | — | Persistent warm workspace cache |
 
+## Wave 23: 3-File Multi-Module Crate, 300 Clippy Rules, 359 MB/s `fmt`, 62-Method LSP + SSR, `complexity`/`hack`/`info`/`fuzz_pro`/`db log` (`606/606` E2E)
+
+Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 logical CPUs), **Blood `0.0.23`**, quiet host, unified `--release --opt 3` binary (`11 MB`, **1,870/1,870 native tests passing, 0 lint findings, 606/606 master E2E suite passing**), vs `rustc 1.95.0` / `cargo 1.95.0`.
+
+| Benchmark | `quarz` (Wave 23) | Rust Toolchain (`1.95.0`) | Delta / Speedup |
+|---|---|---|---|
+| **3-File Rust INI Crate** (`main.rs`+`lexer.rs`+`parser.rs`, 1k entries) | **`9.70 ms` compile**, **`8.20 MB` RSS**, **`8,312 B` bin**, **`0.360 ms` run** | `cargo -r`: **`375.75 ms` cold** / **`21.13 ms` warm** (`183.2 MB`, `560.2 KB`); `rustc -O`: `410.81 ms`, `0.594 ms` run | **1.65× faster run**, **38.7× cold `cargo`**, **2.18× warm `cargo`**, **67.4× smaller bin** |
+| **`fmt bench 1024`** & 488 RO `--check` | **`359.37 MB/s`** (`27 ms`) · `8.40–16.22 ms` (**0/488 RO diffs**) | — | **New all-time peak (`359.4 MB/s`!)** |
+| **`lint` (300 Clippy Rules!)** | `bench 500`: **`124.3 MB/s`** (`94 ms`); RO: `11.23–24.38 ms` | — | **300-rule milestone**, faster than W22! |
+| `complexity` / `hack` / `fuzz 5000` / `db log` | `complexity` **`10.2–12.7 ms`**; `hack` **`6.7–10.3 ms`**; `fuzz --target all --runs 5000` **`63.5 ms`** (`202` features, **`0` crashes**); `db log` **`19.6 ms`** | — | Full coverage-guided pure-Blood fuzzer |
+| `lsp bench` (**62 methods** + SSR, 12T) | `ripgrep` **cold `13.6 ms`**, `comp` **`21.18 µs`**, `didChange` **`116.62 µs`**, **`10.09 MB` RSS**; `Alagaësia` **cold `22.4 ms`**, `def` **`820 ns`**, **`10.80 MB` RSS** | — | +4 LSP methods (`58 -> 62`) + `rust-analyzer/ssr` |
+| `daemon bench-pipe 2000 16` + `stats --json` | **pipe p50 `1.6 µs`**, **p99 `3.4 µs`**, `persisted_reloads` metric live | — | Persistent warm reload telemetry |
+
 ## Reproducing a Benchmark
 
 In `/nix/blood.nix`, `build-quarz-blood [OUT] [BLOOD_DIR]` builds `quarz_blood_driver` cleanly inside `nix develop` using an isolated temp `--db` and `--release --opt 3` (pure Nix build sandboxes without `nix-ld` cannot invoke `blood` through `ld-linux-x86-64.so.2`, because `/proc/self/exe` points to the loader and fails Blood's `std-store` K2 sysroot check).
