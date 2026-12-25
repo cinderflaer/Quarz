@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/assets/quarz-header.png" alt="Quarz: a stupidly fast Rust toolchain written in Blood" width="100%"></p>
+<p align="center"><img src="docs/assets/quarz-header.svg" alt="Quarz" width="100%"></p>
 
 <p align="center"><strong>Live benchmarks &amp; scoreboard:</strong> <a href="https://quarz.xenoo.dev">https://quarz.xenoo.dev</a></p>
 
