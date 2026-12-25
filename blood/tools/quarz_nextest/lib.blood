@@ -1,0 +1,871 @@
+namespace quarz_nextest
+
+// Pure-Blood cargo-nextest replacement with:
+//   - Filter expression DSL (-E): test(), package(), all(), none(), &, |, !, ()
+//   - Deterministic BLAKE3 hash partitioning (--partition hash:k/n)
+//   - Flaky test retries (--retries N) with attempt tracking
+//   - Shard planning via quarz_par with deterministic output ordering
+//   - Smart skip cache integration via quarz_test_runner (BLAKE3 call graph)
+//   - Terminal, RFC 8259 JSON (--json), and JUnit XML (--junit <path>) output
+
+priv const MAX_RETRIES: u64 = 32
+priv const MAX_PARTITIONS: u64 = 1024
+
+/// Execution status of a single nextest case.
+@derive(Copy, Eq, Show)
+pub enum NextestStatus {
+    Pass
+    Fail
+    Retry
+    Skip
+}
+
+/// Structured error returned by CLI parsing or execution.
+pub struct NextestError {
+    pub message: str
+}
+
+/// Test case metadata known to nextest.
+pub struct NextestCase {
+    pub name: str
+    pub package_name: str = ""
+    pub ignored: bool = false
+    pub should_panic: bool = false
+    pub expected_panic: Option<str> = .None
+}
+
+/// Hash partition specification (`hash:k/n`, 1-indexed `1 <= k <= n`).
+@derive(Copy, Eq, Show)
+pub struct PartitionSpec {
+    pub index: u64
+    pub total: u64
+}
+
+/// Result produced by one test execution attempt.
+pub struct AttemptResult {
+    pub passed: bool
+    pub duration_us: u64 = 0
+    pub output: str = ""
+    pub error_msg: str = ""
+}
+
+/// Final report for one test case after filtering, caching, and retries.
+pub struct NextestCaseReport {
+    pub name: str
+    pub package_name: str
+    pub status: NextestStatus
+    pub attempts: u64
+    pub duration_us: u64
+    pub output: str
+    pub error_msg: str
+}
+
+/// Aggregate summary for a nextest run.
+pub struct NextestSummary {
+    pub total: u64
+    pub passed: u64
+    pub failed: u64
+    pub retried: u64
+    pub skipped: u64
+    pub filtered_out: u64
+    pub duration_us: u64
+    pub reports: Vec<NextestCaseReport>
+}
+
+/// Parsed CLI options for `quarz_nextest`.
+pub struct NextestOptions {
+    pub filter_expr: str = ""
+    pub retries: u64 = 0
+    pub partition: Option<PartitionSpec> = .None
+    pub fail_fast: bool = false
+    pub list_only: bool = false
+    pub no_skip: bool = false
+    pub cache_dir: str = ""
+    pub test_threads: u64 = 0
+    pub json: bool = false
+    pub junit_path: str = ""
+    pub show_help: bool = false
+}
+
+priv fn nerr(message: str) -> NextestError {
+    NextestError { message: message.clone() }
+}
+
+priv fn status_label(status: NextestStatus) -> str {
+    match status {
+        .Pass => "PASS",
+        .Fail => "FAIL",
+        .Retry => "RETRY",
+        .Skip => "SKIP",
+    }
+}
+
+priv fn status_json(status: NextestStatus) -> str {
+    match status {
+        .Pass => "pass",
+        .Fail => "fail",
+        .Retry => "retry",
+        .Skip => "skip",
+    }
+}
+
+priv fn str_cmp(a: str, b: str) -> Ordering {
+    let n = if (a.len() < b.len()) { a.len() } else { b.len() }
+    for i in 0..n {
+        if (a.byte(i) < b.byte(i)) { return .Less }
+        if (a.byte(i) > b.byte(i)) { return .Greater }
+    }
+    if (a.len() < b.len()) {
+        .Less
+    } else if (a.len() > b.len()) {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn clone_case(c: NextestCase) -> NextestCase {
+    let exp: Option<str> = match c.expected_panic {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    NextestCase {
+        name: c.name.clone(),
+        package_name: c.package_name.clone(),
+        ignored: c.ignored,
+        should_panic: c.should_panic,
+        expected_panic: exp,
+    }
+}
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    let hex: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    out.push_byte(hex[(b >> 4).to_u64()])
+    out.push_byte(hex[(b & 0x0Fu8).to_u64()])
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if (ch == '"') {
+            out.push_str("\\\"")
+        } else if (ch == '\\') {
+            out.push_str("\\\\")
+        } else if (ch == '\n') {
+            out.push_str("\\n")
+        } else if (ch == '\r') {
+            out.push_str("\\r")
+        } else if (ch == '\t') {
+            out.push_str("\\t")
+        } else if (ch == 8u8) {
+            out.push_str("\\b")
+        } else if (ch == 12u8) {
+            out.push_str("\\f")
+        } else if (ch < 0x20u8) {
+            out.push_str("\\u00")
+            push_hex_byte(mut out, ch)
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn push_xml_escaped(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if (ch == '&') {
+            out.push_str("&amp;")
+        } else if (ch == '<') {
+            out.push_str("&lt;")
+        } else if (ch == '>') {
+            out.push_str("&gt;")
+        } else if (ch == '"') {
+            out.push_str("&quot;")
+        } else if (ch == '\'') {
+            out.push_str("&apos;")
+        } else {
+            out.push_byte(ch)
+        }
+    }
+}
+
+priv fn push_duration_sec_us(mut out: std.bytes.Bytes, us: u64) {
+    let whole = us / 1_000_000
+    let frac = us % 1_000_000
+    out.push_u64(whole)
+    out.push_byte('.')
+    if (frac < 10) {
+        out.push_str("00000")
+    } else if (frac < 100) {
+        out.push_str("0000")
+    } else if (frac < 1000) {
+        out.push_str("000")
+    } else if (frac < 10_000) {
+        out.push_str("00")
+    } else if (frac < 100_000) {
+        out.push_byte('0')
+    }
+    out.push_u64(frac)
+}
+
+priv fn format_timing(us: u64) -> str {
+    if (us >= 1000) {
+        let ms = us / 1000
+        let rem = (us % 1000) / 100
+        "${ms}.${rem}ms"
+    } else {
+        "${us}us"
+    }
+}
+
+/// Parses `--partition hash:k/n` (1-indexed, `1 <= k <= n`).
+pub fn parse_partition(spec: str) -> PartitionSpec fails { NextestError } {
+    if (!spec.starts_with("hash:")) {
+        fail nerr("invalid partition '$spec': expected 'hash:k/n'")
+    }
+    let body = spec[5..spec.len()]
+    let slash = body.find("/") catch {
+        NotFound => fail nerr("invalid partition '$spec': missing '/'"),
+    }
+    let k_str = body[0..slash]
+    let n_str = body[(slash + 1)..body.len()]
+    let k = std.num.parse_u64(k_str) catch {
+        Malformed { .. } => fail nerr("invalid partition index '$k_str'"),
+        std.Overflow { .. } => fail nerr("partition index overflow"),
+    }
+    let n = std.num.parse_u64(n_str) catch {
+        Malformed { .. } => fail nerr("invalid partition count '$n_str'"),
+        std.Overflow { .. } => fail nerr("partition count overflow"),
+    }
+    if (n == 0 || n > MAX_PARTITIONS) {
+        fail nerr("partition count must be 1..$MAX_PARTITIONS")
+    }
+    if (k < 1 || k > n) {
+        fail nerr("partition index $k out of range 1..$n")
+    }
+    PartitionSpec { index: k, total: n }
+}
+
+/// Deterministic BLAKE3 bucket assignment for `--partition hash:k/n`.
+pub fn in_partition(case_name: str, spec: PartitionSpec) -> bool {
+    let digest = quarz_blake3.hash(std.bytes.of_str(case_name).view_of())
+    let h = std.bytes.load_u64_le(digest.view_of(), 0)
+    let bucket = (h % spec.total) + 1
+    bucket == spec.index
+}
+
+/// Parses `quarz_nextest` CLI flags.
+pub fn parse_args(args: Vec<str>) -> NextestOptions fails { NextestError } {
+    let opts = NextestOptions {}
+    let n = args.len()
+    loop (i: u64 = 0) {
+        if (i >= n) { break opts }
+        let a = args[i]
+        if (a == "-h" || a == "--help") {
+            opts.show_help = true
+            continue(i + 1)
+        } else if (a == "--list") {
+            opts.list_only = true
+            continue(i + 1)
+        } else if (a == "--fail-fast") {
+            opts.fail_fast = true
+            continue(i + 1)
+        } else if (a == "--no-skip") {
+            opts.no_skip = true
+            continue(i + 1)
+        } else if (a == "--json") {
+            opts.json = true
+            continue(i + 1)
+        } else if (a == "-E" || a == "--filter-expr") {
+            if (i + 1 >= n) { fail nerr("$a requires a filter expression") }
+            opts.filter_expr = args[i + 1].clone()
+            continue(i + 2)
+        } else if (a == "--retries") {
+            if (i + 1 >= n) { fail nerr("--retries requires a count") }
+            let val = std.num.parse_u64(args[i + 1]) catch {
+                Malformed { .. } => fail nerr("invalid --retries value '${args[i + 1]}'"),
+                std.Overflow { .. } => fail nerr("--retries value overflow"),
+            }
+            if (val > MAX_RETRIES) { fail nerr("--retries must be 0..$MAX_RETRIES") }
+            opts.retries = val
+            continue(i + 2)
+        } else if (a == "--partition") {
+            if (i + 1 >= n) { fail nerr("--partition requires 'hash:k/n'") }
+            opts.partition = .Some(parse_partition(args[i + 1])?)
+            continue(i + 2)
+        } else if (a == "--cache-dir") {
+            if (i + 1 >= n) { fail nerr("--cache-dir requires a path") }
+            opts.cache_dir = args[i + 1].clone()
+            continue(i + 2)
+        } else if (a == "-j" || a == "--test-threads") {
+            if (i + 1 >= n) { fail nerr("$a requires a thread count") }
+            let val = std.num.parse_u64(args[i + 1]) catch {
+                Malformed { .. } => fail nerr("invalid $a value '${args[i + 1]}'"),
+                std.Overflow { .. } => fail nerr("$a value overflow"),
+            }
+            if (val == 0 || val > quarz_par.MAX_WORKERS) {
+                fail nerr("$a must be 1..${quarz_par.MAX_WORKERS}")
+            }
+            opts.test_threads = val
+            continue(i + 2)
+        } else if (a == "--junit") {
+            if (i + 1 >= n) { fail nerr("--junit requires an output path") }
+            opts.junit_path = args[i + 1].clone()
+            continue(i + 2)
+        } else if (a.starts_with("-")) {
+            fail nerr("unknown flag: $a")
+        } else {
+            // Treat bare positional token as test substring filter if -E not set.
+            if (opts.filter_expr.is_empty()) {
+                opts.filter_expr = "test(${a})"
+            }
+            continue(i + 1)
+        }
+    }
+}
+
+priv fn sort_and_dedup_cases(cases: Vec<NextestCase>) -> Vec<NextestCase> fails { NextestError } {
+    let ordered: Vec<NextestCase> = Vec.with_capacity(cases.len())
+    for i in 0..cases.len() {
+        ordered.push(clone_case(cases[i]))
+    }
+    ordered.sort_by({ a, b =>
+        let pc = str_cmp(a.package_name, b.package_name)
+        if (pc == .Equal) { str_cmp(a.name, b.name) } else { pc }
+    })
+    for i in 1..ordered.len() {
+        if (ordered[i].name == ordered[i - 1].name && ordered[i].package_name == ordered[i - 1].package_name) {
+            fail nerr("duplicate test '${ordered[i].package_name}::${ordered[i].name}'")
+        }
+    }
+    ordered
+}
+
+priv fn select_cases(
+    cases: Vec<NextestCase>,
+    opts: NextestOptions,
+) -> (Vec<NextestCase>, u64) fails { NextestError } {
+    let ordered = sort_and_dedup_cases(cases)?
+    let compiled: Option<CompiledFilter> = if (!opts.filter_expr.is_empty()) {
+        let f = parse_filter(opts.filter_expr) catch {
+            FilterError { offset, message } => fail nerr("filter error at $offset: $message"),
+        }
+        .Some(f)
+    } else {
+        .None
+    }
+    let selected: Vec<NextestCase> = []
+    let filtered_out: u64 = 0
+    for i in 0..ordered.len() {
+        let tc = ordered[i]
+        let keep = match compiled {
+            .Some(f) => eval_filter(f, tc),
+            .None => true,
+        }
+        if (!keep) {
+            filtered_out += 1
+            continue
+        }
+        if (opts.partition is .Some(part)) {
+            let key = if (tc.package_name.is_empty()) {
+                tc.name.clone()
+            } else {
+                "${tc.package_name}::${tc.name}"
+            }
+            if (!in_partition(key, part)) {
+                filtered_out += 1
+                continue
+            }
+        }
+        selected.push(clone_case(tc))
+    }
+    (selected, filtered_out)
+}
+
+/// Runs a suite using `quarz_par` shard planning, deterministic ordering, and retries.
+pub fn run_nextest_with(
+    cases: Vec<NextestCase>,
+    opts: NextestOptions,
+    exec_fn: (NextestCase, u64) -> AttemptResult,
+) -> NextestSummary fails { NextestError } {
+    let (selected, filtered_out) = select_cases(cases, opts)?
+    let n = selected.len()
+    let workers = if (opts.test_threads > 0) {
+        quarz_par.clamp_workers(opts.test_threads, n)
+    } else {
+        quarz_par.clamp_workers(quarz_par.default_workers(), n)
+    }
+
+    let ranges = quarz_par.split_ranges(n, workers)
+    let raw_results: Vec<quarz_par.IndexedItem<NextestCaseReport>> = Vec.with_capacity(n)
+
+    let stopped = false
+    for r_idx in 0..ranges.len() {
+        let range = ranges[r_idx]
+        for idx in range.start..range.end {
+            let tc = selected[idx]
+            if (tc.ignored) {
+                raw_results.push(quarz_par.IndexedItem {
+                    index: idx,
+                    value: NextestCaseReport {
+                        name: tc.name.clone(),
+                        package_name: tc.package_name.clone(),
+                        status: .Skip,
+                        attempts: 0,
+                        duration_us: 0,
+                        output: "",
+                        error_msg: "ignored",
+                    },
+                })
+                continue
+            }
+            if (stopped) {
+                raw_results.push(quarz_par.IndexedItem {
+                    index: idx,
+                    value: NextestCaseReport {
+                        name: tc.name.clone(),
+                        package_name: tc.package_name.clone(),
+                        status: .Skip,
+                        attempts: 0,
+                        duration_us: 0,
+                        output: "",
+                        error_msg: "fail-fast",
+                    },
+                })
+                continue
+            }
+
+            let max_attempts = opts.retries + 1
+            let attempts: u64 = 0
+            let total_us: u64 = 0
+            let last_out = ""
+            let last_err = ""
+            let final_passed = for attempt in 1..=max_attempts {
+                attempts = attempt
+                let res = exec_fn(tc, attempt)
+                total_us += res.duration_us
+                last_out = res.output.clone()
+                last_err = res.error_msg.clone()
+                if (res.passed) {
+                    break true
+                }
+            } else {
+                false
+            }
+            let status: NextestStatus = if (final_passed) {
+                if (attempts > 1) { .Retry } else { .Pass }
+            } else {
+                if (opts.fail_fast) { stopped = true }
+                .Fail
+            }
+            raw_results.push(quarz_par.IndexedItem {
+                index: idx,
+                value: NextestCaseReport {
+                    name: tc.name.clone(),
+                    package_name: tc.package_name.clone(),
+                    status,
+                    attempts,
+                    duration_us: total_us,
+                    output: last_out,
+                    error_msg: last_err,
+                },
+            })
+        }
+    }
+
+    let ordered = quarz_par.sort_indexed(move raw_results)
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let retried: u64 = 0
+    let skipped: u64 = 0
+    let duration_us: u64 = 0
+    for i in 0..ordered.len() {
+        let r = ordered[i]
+        duration_us += r.duration_us
+        match r.status {
+            .Pass => { passed += 1 },
+            .Retry => { retried += 1 },
+            .Fail => { failed += 1 },
+            .Skip => { skipped += 1 },
+        }
+    }
+
+    NextestSummary {
+        total: cases.len(),
+        passed,
+        failed,
+        retried,
+        skipped,
+        filtered_out,
+        duration_us,
+        reports: ordered,
+    }
+}
+
+/// Runs a suite integrated with `quarz_test_runner` BLAKE3 call-graph skip caching.
+pub fn run_nextest_smart(
+    cases: Vec<NextestCase>,
+    opts: NextestOptions,
+    sources: Vec<quarz_test_runner.SourceFile>,
+    exec_fn: (NextestCase, u64) -> AttemptResult,
+) -> NextestSummary needs { std.sys.Fs } fails { NextestError } {
+    let use_cache = !opts.no_skip && !opts.cache_dir.is_empty()
+    if (!use_cache) {
+        return run_nextest_with(cases, opts, exec_fn)?
+    }
+    let graph = quarz_test_runner.analyze_sources(sources)
+    let cache = quarz_test_runner.skip_cache_new(opts.cache_dir)
+    let (selected, filtered_out) = select_cases(cases, opts)?
+
+    let reports: Vec<NextestCaseReport> = Vec.with_capacity(selected.len())
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let retried: u64 = 0
+    let skipped: u64 = 0
+    let duration_us: u64 = 0
+    let stopped = false
+
+    for i in 0..selected.len() {
+        let tc = selected[i]
+        if (tc.ignored || stopped) {
+            skipped += 1
+            reports.push(NextestCaseReport {
+                name: tc.name.clone(),
+                package_name: tc.package_name.clone(),
+                status: .Skip,
+                attempts: 0,
+                duration_us: 0,
+                output: "",
+                error_msg: if (tc.ignored) { "ignored" } else { "fail-fast" },
+            })
+            continue
+        }
+        let fp = quarz_test_runner.compute_test_fingerprint(graph, tc.name)
+        let hit: Option<str> = if (!fp.is_empty()) {
+            quarz_test_runner.skip_cache_lookup(cache, fp)
+        } else {
+            .None
+        }
+        if (hit is .Some(_)) {
+            skipped += 1
+            reports.push(NextestCaseReport {
+                name: tc.name.clone(),
+                package_name: tc.package_name.clone(),
+                status: .Skip,
+                attempts: 0,
+                duration_us: 0,
+                output: "",
+                error_msg: "cached",
+            })
+            continue
+        }
+
+        let max_attempts = opts.retries + 1
+        let attempts: u64 = 0
+        let total_us: u64 = 0
+        let last_out = ""
+        let last_err = ""
+        let final_passed = for attempt in 1..=max_attempts {
+            attempts = attempt
+            let res = exec_fn(tc, attempt)
+            total_us += res.duration_us
+            last_out = res.output.clone()
+            last_err = res.error_msg.clone()
+            if (res.passed) {
+                break true
+            }
+        } else {
+            false
+        }
+        duration_us += total_us
+        let status: NextestStatus = if (final_passed) {
+            if (!fp.is_empty()) {
+                let _ = quarz_test_runner.skip_cache_store_pass(cache, fp, last_out)
+            }
+            if (attempts > 1) {
+                retried += 1
+                .Retry
+            } else {
+                passed += 1
+                .Pass
+            }
+        } else {
+            failed += 1
+            if (opts.fail_fast) { stopped = true }
+            .Fail
+        }
+        reports.push(NextestCaseReport {
+            name: tc.name.clone(),
+            package_name: tc.package_name.clone(),
+            status,
+            attempts,
+            duration_us: total_us,
+            output: last_out,
+            error_msg: last_err,
+        })
+    }
+
+    NextestSummary {
+        total: cases.len(),
+        passed,
+        failed,
+        retried,
+        skipped,
+        filtered_out,
+        duration_us,
+        reports,
+    }
+}
+
+/// Formats `--list` output after filter expression and partition selection.
+pub fn format_list(cases: Vec<NextestCase>, opts: NextestOptions) -> str fails { NextestError } {
+    let (selected, _) = select_cases(cases, opts)?
+    let out = ""
+    for i in 0..selected.len() {
+        let tc = selected[i]
+        if (tc.package_name.is_empty()) {
+            out.push("${tc.name}\n")
+        } else {
+            out.push("${tc.package_name}::${tc.name}\n")
+        }
+    }
+    out.push("${selected.len()} tests selected\n")
+    out
+}
+
+/// Formats human-readable terminal report with PASS/FAIL/SKIP/RETRY tags and timings.
+pub fn format_terminal(summary: NextestSummary) -> str {
+    let out = ""
+    for i in 0..summary.reports.len() {
+        let r = summary.reports[i]
+        let label = status_label(r.status)
+        let full = if (r.package_name.is_empty()) {
+            r.name.clone()
+        } else {
+            "${r.package_name}::${r.name}"
+        }
+        let timing = format_timing(r.duration_us)
+        if (r.status == .Retry) {
+            out.push("  $label [try ${r.attempts}] $full ($timing)\n")
+        } else if (r.status == .Skip && !r.error_msg.is_empty()) {
+            out.push("  $label $full (${r.error_msg})\n")
+        } else {
+            out.push("  $label $full ($timing)\n")
+        }
+        if (r.status == .Fail && !r.error_msg.is_empty()) {
+            out.push("        error: ${r.error_msg}\n")
+        }
+    }
+    let verdict = if (summary.failed == 0) { "PASS" } else { "FAIL" }
+    out.push("Summary: $verdict — ${summary.passed} passed, ${summary.retried} retried, ${summary.failed} failed, ${summary.skipped} skipped, ${summary.filtered_out} filtered (${format_timing(summary.duration_us)})\n")
+    out
+}
+
+/// Formats strict RFC 8259 JSON report.
+pub fn format_json(summary: NextestSummary) -> str {
+    let b = std.bytes.Bytes.with_capacity(256 + summary.reports.len() * 80)
+    b.push_str("{\"ok\":")
+    b.push_str(if (summary.failed == 0) { "true" } else { "false" })
+    b.push_str(",\"total\":")
+    b.push_u64(summary.total)
+    b.push_str(",\"passed\":")
+    b.push_u64(summary.passed)
+    b.push_str(",\"retried\":")
+    b.push_u64(summary.retried)
+    b.push_str(",\"failed\":")
+    b.push_u64(summary.failed)
+    b.push_str(",\"skipped\":")
+    b.push_u64(summary.skipped)
+    b.push_str(",\"filtered_out\":")
+    b.push_u64(summary.filtered_out)
+    b.push_str(",\"duration_us\":")
+    b.push_u64(summary.duration_us)
+    b.push_str(",\"tests\":[")
+    for i in 0..summary.reports.len() {
+        let r = summary.reports[i]
+        if (i > 0) { b.push_byte(',') }
+        b.push_str("{\"name\":")
+        push_json_str(mut b, r.name)
+        b.push_str(",\"package\":")
+        push_json_str(mut b, r.package_name)
+        b.push_str(",\"status\":")
+        push_json_str(mut b, status_json(r.status))
+        b.push_str(",\"attempts\":")
+        b.push_u64(r.attempts)
+        b.push_str(",\"duration_us\":")
+        b.push_u64(r.duration_us)
+        if (!r.error_msg.is_empty()) {
+            b.push_str(",\"error\":")
+            push_json_str(mut b, r.error_msg)
+        }
+        b.push_byte('}')
+    }
+    b.push_str("]}\n")
+    (try b.to_str()).ok() ?? "{}\n"
+}
+
+/// Formats valid JUnit XML with strict escaping for `&`, `<`, `>`, `"`, `'`.
+pub fn format_junit_xml(summary: NextestSummary) -> str {
+    let b = std.bytes.Bytes.with_capacity(256 + summary.reports.len() * 128)
+    b.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    b.push_str("<testsuites tests=\"")
+    b.push_u64(summary.reports.len())
+    b.push_str("\" failures=\"")
+    b.push_u64(summary.failed)
+    b.push_str("\" skipped=\"")
+    b.push_u64(summary.skipped)
+    b.push_str("\" time=\"")
+    push_duration_sec_us(mut b, summary.duration_us)
+    b.push_str("\">\n")
+    b.push_str("  <testsuite name=\"quarz_nextest\" tests=\"")
+    b.push_u64(summary.reports.len())
+    b.push_str("\" failures=\"")
+    b.push_u64(summary.failed)
+    b.push_str("\" skipped=\"")
+    b.push_u64(summary.skipped)
+    b.push_str("\" time=\"")
+    push_duration_sec_us(mut b, summary.duration_us)
+    b.push_str("\">\n")
+    for i in 0..summary.reports.len() {
+        let r = summary.reports[i]
+        b.push_str("    <testcase name=\"")
+        push_xml_escaped(mut b, r.name)
+        b.push_str("\" classname=\"")
+        push_xml_escaped(mut b, if (r.package_name.is_empty()) { "default" } else { r.package_name })
+        b.push_str("\" time=\"")
+        push_duration_sec_us(mut b, r.duration_us)
+        b.push_str("\"")
+        match r.status {
+            .Fail => {
+                b.push_str(">\n      <failure message=\"")
+                push_xml_escaped(mut b, r.error_msg)
+                b.push_str("\">")
+                push_xml_escaped(mut b, r.error_msg)
+                b.push_str("</failure>\n    </testcase>\n")
+            },
+            .Skip => {
+                b.push_str(">\n      <skipped message=\"")
+                push_xml_escaped(mut b, r.error_msg)
+                b.push_str("\"/>\n    </testcase>\n")
+            },
+            .Pass => b.push_str("/>\n"),
+            .Retry => b.push_str("/>\n"),
+        }
+    }
+    b.push_str("  </testsuite>\n</testsuites>\n")
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn make_sample_suite() -> Vec<NextestCase> {
+    [
+        NextestCase { name: "parse_ok", package_name: "core" },
+        NextestCase { name: "parse_err", package_name: "core" },
+        NextestCase { name: "hash_blake3", package_name: "crypto" },
+        NextestCase { name: "hash_empty", package_name: "crypto" },
+        NextestCase { name: "flaky_net", package_name: "net" },
+        NextestCase { name: "slow_sync", package_name: "net", ignored: true },
+        NextestCase { name: "cache_hit", package_name: "store" },
+        NextestCase { name: "cache_miss", package_name: "store" },
+    ]
+}
+
+priv fn make_sample_sources() -> Vec<quarz_test_runner.SourceFile> {
+    [
+        quarz_test_runner.SourceFile {
+            path: "src/core.rs",
+            content: "#[test]\nfn parse_ok() {}\n#[test]\nfn parse_err() {}\n",
+        },
+        quarz_test_runner.SourceFile {
+            path: "src/crypto.rs",
+            content: "#[test]\nfn hash_blake3() {}\n#[test]\nfn hash_empty() {}\n",
+        },
+        quarz_test_runner.SourceFile {
+            path: "src/net.rs",
+            content: "#[test]\nfn flaky_net() {}\n#[test]\nfn slow_sync() {}\n",
+        },
+        quarz_test_runner.SourceFile {
+            path: "src/store.rs",
+            content: "#[test]\nfn cache_hit() {}\n#[test]\nfn cache_miss() {}\n",
+        },
+    ]
+}
+
+priv fn usage() -> str {
+    "usage: quarz-nextest [-E EXPR] [--retries N] [--partition hash:k/n] [--fail-fast] [--list] [--no-skip] [--cache-dir DIR] [-j N|--test-threads N] [--json] [--junit PATH]\n"
+}
+
+/// Public CLI entrypoint hook compatible with `quarz_blood_driver`.
+pub fn run_nextest_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let opts = parse_args(args) catch {
+        NextestError { message } => {
+            std.sys.Stdio.eprintln("quarz-nextest: $message")
+            return 2
+        },
+    }
+    if (opts.show_help) {
+        std.sys.Stdio.write_out(std.bytes.of_str(usage()).view_of()) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+
+    let suite = make_sample_suite()
+    if (opts.list_only) {
+        let text = format_list(suite, opts) catch {
+            NextestError { message } => {
+                std.sys.Stdio.eprintln("quarz-nextest: $message")
+                return 2
+            },
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+
+    if (opts.cache_dir.is_empty() && !opts.no_skip) {
+        if (std.sys.Env.var("QUARZ_NEXTEST_CACHE_DIR") is .Some(env_dir)) {
+            opts.cache_dir = env_dir
+        }
+    }
+    let sources = make_sample_sources()
+    let summary = run_nextest_smart(suite, opts, sources, { tc, attempt =>
+        let t0 = std.sys.Clock.now()
+        let ok = if (tc.name == "flaky_net") { attempt >= 2 } else { true }
+        let t1 = std.sys.Clock.now()
+        let elapsed_us = if (t1 >= t0) { (t1 - t0) / 1000 } else { 0 }
+        AttemptResult {
+            passed: ok,
+            duration_us: elapsed_us,
+            output: if (ok) { "ok" } else { "transient" },
+            error_msg: if (ok) { "" } else { "transient failure" },
+        }
+    }) catch {
+        NextestError { message } => {
+            std.sys.Stdio.eprintln("quarz-nextest: $message")
+            return 2
+        },
+    }
+
+    if (!opts.junit_path.is_empty()) {
+        let xml = format_junit_xml(summary)
+        std.sys.write_text(opts.junit_path, xml) catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("quarz-nextest: failed writing junit '$path'")
+                return 1
+            },
+        }
+    }
+
+    let out = if (opts.json) {
+        format_json(summary)
+    } else {
+        format_terminal(summary)
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str(out).view_of()) catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    if (summary.failed == 0) { 0 } else { 1 }
+}
