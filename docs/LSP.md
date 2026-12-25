@@ -15,12 +15,12 @@ quarz-blood lsp self-test                   # built-in initialize -> didOpen -> 
 - **Core state & index (`quarz_lsp_core`):** Tracks server lifecycle (`Uninitialized`, `Initialized`, `ShuttingDown`, `Exited`), open UTF-16 documents, diagnostics, and `WorkspaceIndex`.
 - **Workspace scanning:** `initialize` reads `rootUri`, `rootPath`, or `workspaceFolders[0].uri` and runs `WorkspaceIndex.scan_workspace(root_dir, 12)` (`DEFAULT_SCAN_THREADS = 12`).
 - **Incremental sync:** Advertises `textDocumentSync: { openClose: true, change: 2, save: { includeText: true } }`. Every `didOpen`, `didChange`, and `didSave` re-indexes the document and pushes `textDocument/publishDiagnostics`.
-- **Formatting & lint integration:** Uses `quarz_fmt` (**0 diffs** across 105 `ripgrep`, 208 `serde`, and 175 `Alagaësia: World` files) for document/range formatting and `quarz_lint_core` (**130** rules) for diagnostics.
+- **Formatting & lint integration:** Uses `quarz_fmt` (**0 diffs** across 105 `ripgrep`, 208 `serde`, and 175 `Alagaësia: World` files) for document/range formatting and `quarz_lint_core` (**155** rules) for diagnostics.
 - **Cancellation:** Honors `$/cancelRequest` and returns JSON-RPC error `-32800` for cancelled requests.
 
-## Supported LSP Methods (37 Routed)
+## Supported LSP Methods (41 Routed)
 
-Verified directly against `route_message` in `/blood/tools/quarz_lsp_server/main.blood` on base commit `ec7c79add8`:
+Verified directly against `route_message` in `/blood/tools/quarz_lsp_server/main.blood` on base commit `16e961dc02`:
 
 | Category | Method | Server Capability / Notes |
 |---|---|---|
@@ -47,6 +47,10 @@ Verified directly against `route_message` in `/blood/tools/quarz_lsp_server/main
 | Hints | `textDocument/signatureHelp` | Trigger characters: `(`, `,` |
 | Hints | `textDocument/inlayHint` | `inlayHintProvider: true` |
 | Tokens | `textDocument/semanticTokens/full` | 19 token types, 6 token modifiers |
+| Tokens | `textDocument/semanticTokens/range` | Range-scoped semantic tokens (W19) |
+| Diagnostics | `textDocument/diagnostic` | Pull diagnostics for single document (W19) |
+| Diagnostics | `workspace/diagnostic` | Pull diagnostics across workspace (W19) |
+| Macros | `rust-analyzer/expandMacro` | Built-in macro expansion at cursor (W19) |
 | Fixes | `textDocument/codeAction` | `codeActionProvider: true` |
 | Formatting | `textDocument/formatting` | `documentFormattingProvider: true` |
 | Formatting | `textDocument/rangeFormatting` | `documentRangeFormattingProvider: true` |
@@ -69,7 +73,14 @@ Semantic token modifiers: `declaration`, `definition`, `readonly`, `static`, `de
 
 Measured on Linux 7.3.10 x86_64 (AMD Ryzen 5 7600, 12T) via `quarz lsp bench`:
 
-### Wave 18 Quiet-Host `lsp bench` (12T)
+### Wave 19 Quiet-Host `lsp bench` (12T, 41 Routed Methods)
+
+| Corpus | Cold Index | `VmRSS` | `RSS Δ` | `definition` |
+|---|---:|---:|---:|---:|
+| `ripgrep` (105f, 5,201 sym) | **`13 ms`** | **`9.74 MB`** | **`6.35 MB`** | — |
+| `Alagaësia: World` (175f RO, 4,335 sym) | **`19 ms`** | **`10.69 MB`** | **`7.24 MB`** | **`510 ns`** |
+
+### Wave 18 Quiet-Host `lsp bench` (12T, 37 Routed Methods)
 
 | Corpus | Cold Index | `VmRSS / VmHWM` | `RSS Δ` | `definition` | `hover` | `docSym` | `didChange` |
 |---|---:|---:|---:|---:|---:|---:|---:|

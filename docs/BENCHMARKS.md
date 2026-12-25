@@ -4,6 +4,20 @@ This guide summarizes verified `--release --opt 3` measurements recorded in [`/b
 
 **Host:** Linux 7.3.10 x86_64 · AMD Ryzen 5 7600 6-Core Processor (12 logical CPUs) · Blood `v0.0.23` (`#304e45c1`, store vintage `#ce5d0f30`).
 
+## Wave 19: Fast `-O3`, 10 Ecosystem Submodules, 5 Real-World Codebases & 217/217 E2E
+
+Binary: `quarz 0.1.0 (pure blood v0.0.23)` (`7.9 MB`, `--release --opt 3`), **122** workspace packages, **542** `.blood` files, **1,379/1,379** native tests passing, **0** lint findings, **217/217** master E2E suite passing (`155` Clippy rules, `41` routed LSP methods). Host load: `loadavg 3.11`. Base commit: `16e961dc02`.
+
+| Benchmark | `quarz` (Wave 19) | Rust Toolchain (`1.95.0`) | Delta / Speedup |
+|---|---|---|---|
+| `fib(35)` (`--release` `-O3`) | **`6.66 ms` compile**, **`1.0 KB`** bin, **`31.19 ms` run** (1.59× faster than W18) | `rustc -O`: `124.86 ms`, `531.9 KB`, `19.89 ms` | **18.7× faster compile**, **532× smaller bin** |
+| `sieve(100_000)` (`--release` `-O3`) | **`6.16 ms` compile**, **`1.4 KB`** bin, **`1.90 ms` run** | `rustc -O`: `147.53 ms`, `532.2 KB`, `1.71 ms` | **23.9× faster compile**, within 11% of LLVM |
+| 5 Real-World Rust Codebases (`itoa`, `fastrand`, `fnv+crc32`, `hex+rle`, `mini_ecs`) | **`6.40–7.49 ms`** (`6.45–6.91 MB` MaxRSS, **`1.1–3.1 KB`** bins, **5/5 bit-exact stdout**) | `cargo --release`: `199.8–236.8 ms` cold / `19.1–20.3 ms` warm (`144–156 MB`, `532 KB`) | **27–33× faster cold `cargo`**, **2.6–3.1× faster warm `cargo`** |
+| `quarz udeps --json` (`ripgrep` / `Alagaësia`) | **`5.75 ms` (`5.02 MB`)** / **`8.19 ms` (`4.81 MB`)** | — | `0` unused across both workspaces |
+| `quarz loc --json` (`ripgrep` / `Alagaësia`) | **`8.03 ms` (`4.74 MB`)** / **`13.82 ms` (`4.73 MB`)** | — | Full language/comment/blank breakdown |
+| `quarz bloat` / `expand` / `deny check` | **`5.08 ms`** (`7.9 MB` ELF64) / **`2.15 ms`** / **`1.50 ms`** | — | `4.5–11.7 MB` MaxRSS |
+| `quarz lsp bench` (12T, 41 routed methods) | `ripgrep` **`13 ms` / `9.74 MB` RSS** (`6.35 MB` Δ); `Alagaësia` **`19 ms` / `10.69 MB` RSS** (`7.24 MB` Δ, **`510 ns` def**) | — | Sub-10 MB total RSS on `ripgrep` |
+
 ## Wave 18: Quiet-Host Head-to-Head (`quarz` vs `cargo` / `rustc` / `rustfmt` / `clippy`)
 
 Binary: `quarz 0.1.0 (pure blood v0.0.23)` (`6.7 MB`, `--release --opt 3`), **112** workspace packages, **486** `.blood` files, **1,219/1,219** native tests passing, **0** lint findings, **124/124** master E2E suite passing. Host load: `loadavg 3.50`. Compared against `rustc 1.95.0`, `cargo 1.95.0`, `rustfmt 1.9.0`, and `cargo-clippy 0.1.95`. See [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md) for the tool-by-tool view.
@@ -72,10 +86,10 @@ Binary: `quarz 0.1.0 (pure blood v0.0.23)`, `5.8 MB`, **1,118/1,118** native tes
 | `quarz_codedb` (`Alagaësia: World`, 175f RO) | Peak RSS | `15,216 kB` (`14.86 MB`) | **`8,044 kB` (`7.86 MB`, -47.1%)** + `git-import`/`git-diff` |
 | `quarz e2e-test run` (`quarz_e2e_suite`) | live compiled `/home/cinder/.local/bin/quarz` | — | **`50/50 passed`** (`0 failed`, `0 skipped`) |
 
-### Wave 19 Targets (In Progress — Not Yet Measured on `ec7c79add8`)
+### Wave 20 Targets (In Progress — Not Yet Measured on `16e961dc02`)
 
-- `quarz_loc` (`tokei`/`scc` replacement): `< 5 ms` and `< 4 MB` Peak RSS target on read-only `Alagaësia: World` and `ripgrep`.
-- `quarz_e2e_suite`: expansion from `124` to **`180+`** live compiled-binary E2E tests.
+- `quarz_e2e_suite`: expansion from `217` to **`265+`** live compiled-binary E2E tests.
+- New Wave 20 subcommands: `asm`, `fix`, `semver`, `profile`, `msrv`, `license`, `release`, plus upgraded `utils/quarz_scaffold` (6 templates).
 
 ## Wave 16: RAM-Efficient LSP/Daemon + Workspaces + Crates.io Registry + CodeDB + PE64 (`v0.0.23`)
 

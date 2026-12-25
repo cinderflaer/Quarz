@@ -1,7 +1,7 @@
 # Architecture
 
 Quarz is a single-workspace, 100% Pure Blood `v0.0.23` repository rooted at [`/blood/workspace.blood`](/blood/workspace.blood).
-On base commit `ec7c79add8` (Wave 18 landed), the workspace contains **112 packages** (`486` `.blood` source files, **1,219/1,219** native tests passing, **0** lint findings, **124/124** master E2E checks) and zero `.zig`, `.py`, `.js`, `.c`, `.rs`, or `.sh` files.
+On base commit `16e961dc02` (Wave 19 landed), the workspace contains **122 packages** (`542` `.blood` source files, **1,379/1,379** native tests passing, **0** lint findings, **217/217** master E2E checks) and zero `.zig`, `.py`, `.js`, `.c`, `.rs`, or `.sh` files.
 
 ## Workspace Layout
 
@@ -12,10 +12,10 @@ On base commit `ec7c79add8` (Wave 18 landed), the workspace contains **112 packa
 | Utilities | [`/blood/utils/`](/blood/utils/README.md) | 11 | `quarz_fmt`, `quarz_lsp_core`, `quarz_daemon_client`, `quarz_store_gc`, `quarz_scaffold`, `quarz_bench`, `quarz_find`, `quarz_diff`, `quarz_diag_parse`, `quarz_perf_suite`, `quarz_union_find` |
 | Extra tools | `/blood/tools_extra/` | 2 | `quarz_mcp`, `quarz_store_audit` |
 | Compiler | [`/blood/compiler/`](/blood/compiler/README.md) | 21 | Rust frontend/semantic (10), MIR/SSA/opt/mono (4), runtime/archive/ThinLTO (`quarz_rust_rt`), object formats & codegen (6) |
-| Core tools | [`/blood/tools/`](/blood/tools/README.md) | 24 | LSP server (**37** routed methods), daemon server & session, Cargo ops, build host, fuzz/bench, **130**-rule linter, store codecs, `nm`, `ar`, test runner (smart skip cache + `--doc`), doc gen (multi-file HTML + search index + doctests), staticlib bundle, `quarz_proc_macro_host`, `quarz_registry`, `quarz_e2e_suite` |
+| Core tools | [`/blood/tools/`](/blood/tools/README.md) | 34 | LSP server (**41** routed methods), daemon server & session, Cargo ops, build host, fuzz/bench, **155**-rule linter, store codecs, `nm`, `ar`, test runner, doc gen, staticlib bundle, `quarz_proc_macro_host`, `quarz_registry`, `quarz_e2e_suite`, plus 10 W19 submodules (`miri`, `expand`, `udeps`, `nextest`, `cov`, `bench_cmp`, `deny`, `outdated`, `toolchain`, `loc`) |
 | Libraries | [`/blood/libs/`](/blood/libs/README.md) | 31 | `quarz_par`, `quarz_blake3`, `quarz_zstd`, `quarz_aead`, `quarz_ed25519`, `quarz_http`, `quarz_sql`, `quarz_elf_link`, `quarz_wasm_vm`, `quarz_codedb`, and core data-structure/codec libs |
 
-`quarz_blood_driver` declares explicit capability-scoped `deps:` on **41** workspace packages in [`/blood/quarz_blood_driver/package.blood`](/blood/quarz_blood_driver/package.blood), producing a single `6.7 MB` `--release --opt 3` binary.
+`quarz_blood_driver` declares explicit capability-scoped `deps:` on **51** workspace packages in [`/blood/quarz_blood_driver/package.blood`](/blood/quarz_blood_driver/package.blood), producing a single `7.9 MB` `--release --opt 3` binary.
 
 ## Compiler Dataflow
 
@@ -67,7 +67,7 @@ Message kinds include `RUN` (`2`), `PING` (`3`), `PONG` (`4`), `STDOUT` (`8`), `
 
 ### LSP Server (`quarz_lsp_server` & `quarz_lsp_core`)
 
-`quarz_lsp_server` runs a stdio JSON-RPC 2.0 `Content-Length`-framed event loop backed by `quarz_lsp_core`. On `initialize`, it indexes the workspace with `12` scan threads (`DEFAULT_SCAN_THREADS`) and maintains incremental UTF-16 document state across edits. Formatting delegates directly to `quarz_fmt` (**0 diffs** across 105 `ripgrep`, 208 `serde`, and 175 `Alagaësia: World` files), and diagnostics integrate `quarz_lint_core` (**130** rules). See [`/docs/LSP.md`](/docs/LSP.md) for all **37** routed methods.
+`quarz_lsp_server` runs a stdio JSON-RPC 2.0 `Content-Length`-framed event loop backed by `quarz_lsp_core`. On `initialize`, it indexes the workspace with `12` scan threads (`DEFAULT_SCAN_THREADS`) and maintains incremental UTF-16 document state across edits. Formatting delegates directly to `quarz_fmt` (**0 diffs** across 105 `ripgrep`, 208 `serde`, and 175 `Alagaësia: World` files), and diagnostics integrate `quarz_lint_core` (**155** rules). See [`/docs/LSP.md`](/docs/LSP.md) for all **41** routed methods.
 
 ### CodeDB (`quarz_codedb`)
 
@@ -79,20 +79,21 @@ Message kinds include `RUN` (`2`), `PING` (`3`), `PONG` (`4`), `STDOUT` (`8`), `
 - **`quarz_proc_macro_host` (`/blood/tools/quarz_proc_macro_host/`):** Built-in procedural macro expansion supporting **22** Bevy/Serde/Encase/Clap/Thiserror/std derives.
 - **`quarz_rust_rt` (`/blood/compiler/quarz_rust_rt/`):** Runtime object emitter, static archive builder, and ThinLTO linker bridge (`emit_stdlib_object`, `build_static_archive`, `link_with_external_deps`).
 - **`quarz_test_runner` smart skip cache:** Transitive BLAKE3 skip cache for `#[test] fn` runs (bypass with `--no-skip` or `--all`).
-- **`quarz_e2e_suite` (`/blood/tools/quarz_e2e_suite/`):** Pure-Blood master E2E verification harness driving `quarz-blood` inside isolated `TempDir` directories (**124/124** passing in Wave 18; expanding to **180+** in Wave 19).
-- **Compact memory & LZ4 daemon snapshots:** Cut `Alagaësia: World` LSP `VmRSS` by **82.8%** vs Wave 15 (`67,676 kB` → `19,504 kB` W16 → `12,696 kB` W17 → **`11,664 kB` / `11.4 MB`** W18, `7.89 MB` Δ).
+- **`quarz_e2e_suite` (`/blood/tools/quarz_e2e_suite/`):** Pure-Blood master E2E verification harness driving `quarz-blood` inside isolated `TempDir` directories (**217/217** passing in Wave 19; expanding to **265+** in Wave 20).
+- **Compact memory & LZ4 daemon snapshots:** Cut `Alagaësia: World` LSP `VmRSS` to **`10.69 MB`** (`7.24 MB` Δ) and `ripgrep` to **`9.74 MB`** (`6.35 MB` Δ) in Wave 19.
 
-### Wave 18 Landed & Wave 19 Extensions
+### Wave 19 Landed & Wave 20 Extensions
 
-Landed on `ec7c79add8` (Wave 18):
-- **`quarz_doc_gen` (`rustdoc` upgrade):** Multi-file crate/workspace `//!`/`///` extraction, self-contained HTML site (`index.html`, per-module HTML, inline CSS, client-side `search-index.json`), strict HTML escaping, and fenced doctest execution via `quarz test --doc` (`ignore`, `no_run`, `compile_fail`, hidden `# ` lines).
-- **`quarz_codedb` (`symbols` & `blame`):** `db symbols <db> [query]` direct snapshot lookup and `db blame <db> <path>` line-origin commit attribution across git history.
-- **`quarz_e2e_suite` (`124/124`):** Live compiled-binary E2E suite wired across all Wave 18 CLI commands.
-- **Optimizing codegen (`-O0..-O3` / `--release`):** Added to `quarz build` and `quarz run`, producing `1.1–1.3 KB` ELF64 binaries.
+Landed on `16e961dc02` (Wave 19):
+- **10 ecosystem submodules (`blood/quarz_blood_driver/w19_cmds.blood`):** `quarz_miri`, `quarz_expand`, `quarz_udeps`, `quarz_nextest`, `quarz_cov`, `quarz_bench_cmp`, `quarz_deny`, `quarz_outdated`, `quarz_toolchain`, and `quarz_loc`.
+- **`quarz_lint_core` (`RULE_COUNT = 155`):** Expanded Clippy-class engine to 155 built-in rules with 0 lint findings across the workspace.
+- **`quarz_lsp_server` (`41` routed methods):** Added `textDocument/semanticTokens/range`, `textDocument/diagnostic`, `workspace/diagnostic`, and `rust-analyzer/expandMacro`, cutting `ripgrep` RSS to `9.74 MB`.
+- **`quarz_e2e_suite` (`217/217`):** Added `cases_w19.blood` verifying Wave 19 commands against the live compiled binary.
 
-In progress on Wave 19 (not yet merged on `ec7c79add8`):
-- **`quarz_loc` (`/blood/tools/quarz_loc/`):** Pure-Blood streaming `.gitignore`-aware `tokei`/`scc` replacement (targeting `< 5 ms` & `< 4 MB` Peak RSS).
-- **`quarz_e2e_suite` (`180+`):** Expanded live compiled-binary coverage.
+In progress on Wave 20 (not yet merged on `16e961dc02`):
+- **New subcommands:** `asm`, `fix`, `semver`, `profile`, `msrv`, `license`, and `release`.
+- **`utils/quarz_scaffold` upgrade:** 6 rich Rust Edition 2024 templates (`--bin`, `--lib`, `--workspace`, `--cli`, `--ecs`, `--wasm`, `--with-deny`, strict project-name validation).
+- **`quarz_e2e_suite` (`265+`):** Expanded live compiled-binary coverage (`cases_w19_deep.blood`).
 - See [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md) for the full ecosystem roadmap.
 
 ## Toolchain & Distribution

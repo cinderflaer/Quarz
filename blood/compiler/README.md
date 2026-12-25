@@ -65,7 +65,7 @@ Every `.blood` file declares `namespace <pkg_name>` on line 1, and every binary 
 
 ## Related Documentation
 
-- [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md) — Rust ecosystem replacement matrix and Wave 18 `rustc` H2H numbers (`-O0..-O3` / `--release`)
+- [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md) — Rust ecosystem replacement matrix and Wave 19 `rustc` / 5-codebase H2H numbers (`-O0..-O3` / `--release`)
 - [`/blood/README.md`](/blood/README.md) — Workspace inventory and NixOS quickstart
 - [`/docs/ARCHITECTURE.md`](/docs/ARCHITECTURE.md) — End-to-end Quarz architecture and dataflow
 - [`/blood/libs/README.md`](/blood/libs/README.md) — Companion libraries (`quarz_elf_link`, `quarz_wasm_vm`)

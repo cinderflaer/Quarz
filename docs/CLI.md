@@ -1,6 +1,6 @@
 # CLI Reference (`quarz-blood`)
 
-`quarz-blood` (also reported as `quarz 0.1.0 (pure blood v0.0.23)`) is built from [`/blood/quarz_blood_driver/`](/blood/quarz_blood_driver/). Every command, flag, and default below is verified against `blood/quarz_blood_driver/lib.blood`, `cli_cmds.blood`, `w16_cmds.blood`, `daemon_check.blood`, and the delegated tool entrypoints on base commit `ec7c79add8`.
+`quarz-blood` (also reported as `quarz 0.1.0 (pure blood v0.0.23)`) is built from [`/blood/quarz_blood_driver/`](/blood/quarz_blood_driver/). Every command, flag, and default below is verified against `blood/quarz_blood_driver/lib.blood`, `w19_cmds.blood`, `cli_cmds.blood`, `w16_cmds.blood`, `daemon_check.blood`, and the delegated tool entrypoints on base commit `16e961dc02`.
 
 ```sh
 quarz-blood <command> [args...]
@@ -20,7 +20,7 @@ quarz-blood <command> [args...]
 
 | Command | Usage & Flags |
 |---|---|
-| `lsp` | `quarz-blood lsp [serve\|bench <DIR> [--threads N]\|self-test]` — defaults to `serve` when called with no arguments (**37** routed LSP 3.17 methods). See [`/docs/LSP.md`](/docs/LSP.md). |
+| `lsp` | `quarz-blood lsp [serve\|bench <DIR> [--threads N]\|self-test]` — defaults to `serve` when called with no arguments (**41** routed LSP 3.17 methods). See [`/docs/LSP.md`](/docs/LSP.md). |
 | `daemon` | `quarz-blood daemon <start\|stop\|status\|__serve\|ping\|bench> [--socket PATH] [--idle-secs N] [--json]` — `ping` delegates to `quarz_daemon_client`; all other verbs delegate to `quarz_daemon_server`. |
 | `watch` | `quarz-blood watch <DIR> [--cmd check\|lint\|fmt\|test] [--debounce-ms N] [--once] [--json]` — Linux `inotify` watcher (`quarz_watch`, daemon-connected via `run_watch_cmd_cli_with_daemon`). Default debounce is `50` ms. |
 
@@ -29,9 +29,9 @@ quarz-blood <command> [args...]
 | Command | Usage & Flags |
 |---|---|
 | `fmt` | `quarz-blood fmt [--check] [--diff] [--stdin] [--emit stdout\|files] [--json] [--jobs N\|-j N] [--config FILE] [--edition 2021\|2024] [--tab-spaces N] [--max-width N] [bench [KB] \| FILE\|DIR...]` — `--diff` forwards to `quarz_cargo_ops fmt-diff`. Passing a single `.rs` file formats directly to stdout. |
-| `lint`, `clippy` | `quarz-blood lint [--list\|--rules] [--bench [ITERS]] [--fix] [--dry-run] [--deny-warnings] [--allow\|--warn\|--deny\|--forbid NAME] [--json] <file.rs\|dir...>` — runs all **130** rules in `quarz_lint_core` (`RULE_COUNT = 130`). Defaults target to `.` and `--bench` iterations to `12`. Exits `1` if any `Deny` or `Forbid` finding occurs. |
+| `lint`, `clippy` | `quarz-blood lint [--list\|--rules] [--bench [ITERS]] [--fix] [--dry-run] [--deny-warnings] [--allow\|--warn\|--deny\|--forbid NAME] [--json] <file.rs\|dir...>` — runs all **155** rules in `quarz_lint_core` (`RULE_COUNT = 155`). Defaults target to `.` and `--bench` iterations to `12`. Exits `1` if any `Deny` or `Forbid` finding occurs. |
 | `doc` | `quarz-blood doc <file.rs\|dir> [--format html\|md] [--out DIR] [--name NAME]` — extracts `//!`/`///` doc comments via `quarz_doc_gen`. Passing a directory or `--out DIR` generates a multi-file HTML site (`index.html`, inline CSS, `search-index.json`, default `target/doc`). |
-| `e2e-test` | `quarz-blood e2e-test run <quarz-bin> [--json] [--filter <subcmd>]` — executes `quarz_e2e_suite` against a compiled `quarz` binary inside isolated `TempDir` directories (**124/124** passing in W18; expanding to **180+** in W19). |
+| `e2e-test` | `quarz-blood e2e-test run <quarz-bin> [--json] [--filter <subcmd>]` — executes `quarz_e2e_suite` against a compiled `quarz` binary inside isolated `TempDir` directories (**217/217** passing in W19; expanding to **265+** in W20). |
 | `rules` | `quarz-blood rules [repo_dir]` — runs `git ls-files` in `repo_dir` (default `.`) and reports tracked file count. |
 
 ## Registry, Cargo & Build Host Operations
@@ -40,7 +40,17 @@ quarz-blood <command> [args...]
 |---|---|---|
 | `fetch`, `update`, `vendor`, `search`, `remove`, `tree`, `extern-crates` | `quarz_registry` | RFC 2789 crates.io sparse registry client, SHA-256 + gzip/tar safe unpacker, `--manifest-path P` on `fetch`/`update`, `--backtrack` on `update`, offline `vendor [DIR]`, `remove`, `tree`, and `extern-crates`. |
 | `add` | `quarz_registry` / `quarz_cargo_ops` | Auto-resolves latest version via `quarz_registry` by default; forwards to `quarz_cargo_ops` when `--path`, `--git`, `--version`, or `@` is present. |
-| `expand`, `audit`, `bloat` | `quarz_cargo_ops` | Forwarded directly with remaining arguments. |
+| `expand` | `quarz_expand` | Wave 19 `run_expand_cli` (18 built-in macros + 22 derives). |
+| `audit`, `bloat` | `quarz_cargo_ops` | Forwarded directly with remaining arguments. |
+| `miri` | `quarz_miri` | Wave 19 UB / interpreter checks (`run_miri_cli`). |
+| `udeps`, `machete` | `quarz_udeps` | Wave 19 unused-dependency analyzer (`run_udeps_cli`). |
+| `nextest` | `quarz_nextest` | Wave 19 nextest-style test runner (`run_nextest_cli`). |
+| `cov`, `coverage` | `quarz_cov` | Wave 19 coverage reporting (`run_cov_cli`). |
+| `bench-cmp` | `quarz_bench_cmp` | Wave 19 benchmark comparison (`run_bench_cmp_cli`). |
+| `deny` | `quarz_deny` | Wave 19 license/advisory/ban policy checks (`run_deny_cli`). |
+| `outdated` | `quarz_outdated` | Wave 19 dependency freshness checks (`run_outdated_cli`). |
+| `toolchain`, `rustup` | `quarz_toolchain` | Wave 19 toolchain management (`run_toolchain_cli`). |
+| `loc`, `stats`, `tokei` | `quarz_loc` | Wave 19 streaming `.gitignore`-aware line/code/comment counter (`run_loc_cli`). |
 | `metadata` | `quarz_build_host` | Forwarded as `quarz-build-host metadata [args...]`. |
 | `plan` | `quarz_build_host` | Virtual workspace topological build DAG (`--root DIR`, `--target-dir DIR`, `-p PKG`, `--workspace`, `--lib\|--bins\|--bin NAME`, `--features F\|--all-features\|--no-default-features`, `--release`, `--json`). |
 | `db` | `quarz_codedb` | Content-addressed AST/call-graph code database (`db import\|query\|symbols\|blame\|diff\|export\|git-import\|git-diff`). |
@@ -67,12 +77,13 @@ quarz-blood <command> [args...]
 | `version`, `--version` | Prints `quarz 0.1.0 (pure blood v0.0.23)`. |
 | `help`, `-h`, `--help` | Prints concise usage text and exits `0`. |
 
-## Wave 19 Additions (In Progress)
+## Wave 20 Additions (In Progress)
 
-Planned on Wave 19 feature branches (not yet merged on `ec7c79add8`):
+Planned on Wave 20 feature branches (not yet merged on `16e961dc02`):
 
-- `quarz_loc` (`/blood/tools/quarz_loc/`) — streaming `.gitignore`-aware code/comment/blank/cyclomatic counter (`tokei`/`scc` replacement) with `--json`, `--files`, and `--sort code|lines|files|bytes`.
-- `quarz_e2e_suite` — expansion from **124** to **180+** live compiled-binary E2E tests.
+- New commands: `asm`, `fix`, `semver`, `profile`, `msrv`, `license`, and `release`.
+- Upgraded `blood/utils/quarz_scaffold` with 6 Rust Edition 2024 templates (`--bin`, `--lib`, `--workspace`, `--cli`, `--ecs`, `--wasm`, `--with-deny`, `--force`, strict project-name validation).
+- `quarz_e2e_suite` expansion from **217** to **265+** live compiled-binary E2E tests.
 - See [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md) for the full ecosystem replacement status.
 
 ## Environment Variables
