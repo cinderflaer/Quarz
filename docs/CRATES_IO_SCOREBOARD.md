@@ -2,7 +2,7 @@
 
 Live timed scoreboard of `/home/cinder/.local/bin/quarz` (`quarz 0.1.0 (pure blood v0.0.23)`, Wave 26 unified build) against 12 real, unmodified crates.io crates using the pure-Blood runner at [blood/tools/quarz_crates_scoreboard/](/blood/tools/quarz_crates_scoreboard/).
 
-- **Wave 26 Unified Build:** `feat/w26-unified` (**2,147/2,147** native tests, **734/734** live E2E, **0** lint findings, `13 MB` binary)
+- **Wave 26 Unified Build:** `feat/w26-unified` (**2,148/2,148** native tests, **734/734** live E2E, **0** lint findings, `13 MB` binary)
 - **Binary:** `/home/cinder/.local/bin/quarz` (`quarz 0.1.0 (pure blood v0.0.23)`)
 - **Flags:** `--check-rustfmt --verify-rustc` (Scoreboard v2 timed: `RUSTC_ORACLE 12/12`, `FMT_MISMATCH 0`, live `Quarz` vs `rustc 1.95.0` compile ms / speedup / binary bytes / run ms)
 - **Cache dir:** `/tmp/quarz-w26-scoreboard` (never `/home`; cleaned after capture)

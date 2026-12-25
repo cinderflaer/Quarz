@@ -5,9 +5,9 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ---
 
-## Wave 26 — First Live Unmodified Crates.io `NATIVE_BUILD` + `RUN_PARITY` (`cfg-if 1.0.0`, `23.2×` Faster / `118.1×` Smaller), `0 FMT_MISMATCH`, `12/12 RUSTC_ORACLE`, 2,147 Tests & 734/734 E2E (`feat/w26-unified`, Blood `v0.0.23`)
+## Wave 26 — First Live Unmodified Crates.io `NATIVE_BUILD` + `RUN_PARITY` (`cfg-if 1.0.0`, `23.2×` Faster / `118.1×` Smaller), `0 FMT_MISMATCH`, `12/12 RUSTC_ORACLE`, 2,148 Tests & 734/734 E2E (`feat/w26-unified`, Blood `v0.0.23`)
 
-- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,147/2,147 passed (0 failed)** · `quarz e2e-test run` **734/734 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs**.
+- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,148/2,148 passed (0 failed)** · `quarz e2e-test run` **734/734 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs**.
 - **Binary:** `/home/cinder/.local/bin/{quarz,quarz-blood}` (`13 MB`, `--release --opt 3`).
 - **Key Wave 26 breakthroughs:** First live unmodified crates.io `NATIVE_BUILD` + `RUN_PARITY` (`cfg-if 1.0.0`: `6 ms` vs `139 ms` `rustc` = **`23.2×` faster**, `4,616 B` vs `545,200 B` = **`118.1×` smaller**), **`0 FMT_MISMATCH`** across all 12 crates, **`12/12 RUSTC_ORACLE`** timed head-to-head scoreboard, `crate_codegen_prep.blood` + `rodata_const_arrays.blood` + `tier2_*.blood`, UTF-8 char-boundary safety across `stdlib_lower`/`core_int_lower`/`std_sync_path_lower`/`async_format_lower`, and `fnv`/`adler2` tuple-struct/cast/from unlocks.
 
@@ -19,7 +19,7 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 | **`quarz fmt bench 1024`** / 488 RO `--check` | `379.15 MB/s` | **`362.91 MB/s`** (`27 ms`) · **`0/488` RO diffs** | Zero diffs on 488 RO files |
 | **`quarz lint --bench 500`** (300 Clippy rules) | `121.5 MB/s` | **`124.6 MB/s`** (`94 ms`, `12/12` crates.io `PASS`) | **+2.5% faster** |
 | Master E2E suite (`quarz e2e-test run`) | `678/678` | **`734/734`** | **+56 live E2E cases** |
-| Native workspace test suite (`--all-reaching --engine native`) | `2,074/2,074` | **`2,147/2,147`** | **+73 native tests (0 failed, 0 lint)** |
+| Native workspace test suite (`--all-reaching --engine native`) | `2,074/2,074` | **`2,148/2,148`** | **+74 native tests (0 failed, 0 lint)** |
 
 ---
 
