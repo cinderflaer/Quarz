@@ -2247,6 +2247,9 @@ priv fn opt_emit_expr(
             if cg.opt_level >= 2 && opt_try_emit_while_vec_fill(mut cg, ast, src, cond_id, body_id)? {
                 return
             }
+            if cg.opt_level >= 2 && opt_try_emit_while_vec_count_eq(mut cg, ast, src, cond_id, body_id)? {
+                return
+            }
             let cond_lbl = cg.asm.create_label()
             let end_lbl = cg.asm.create_label()
             let saved_tail = cg.in_tail_pos
@@ -2482,7 +2485,146 @@ priv fn opt_ast_has_spilled_for_end(ast: quarz_rust_parser.Ast, src: str, nid: u
     false
 }
 
-// Fast-path: `while i <= n { v.push(const); i += 1; }` (or `<`).
+@derive(Copy)
+priv struct OptAddStep {
+    is_const: bool
+    const_val: i64
+    rhs_id: u64
+}
+
+// Matches `var += rhs`, `var = var + rhs`, or `var = rhs + var`.
+priv fn opt_extract_add_step(
+    cg: OptCodegen,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    expr_id: u64,
+    var_name: view str,
+) -> Option<OptAddStep> {
+    let e = opt_unwrap_paren(ast, expr_id)
+    let en = ast.nodes[e]
+    let rhs_id: u64 = 0
+    let matched = false
+    if en.kind == .ExprAssignOp && en.child_len >= 2 && en.aux == quarz_rust_parser.binary_op_code(.AddAssign) {
+        let lhs = opt_unwrap_paren(ast, ast.children[en.child_start])
+        if ast.nodes[lhs].kind == .ExprIdent &&
+           cg_slice_safe(src, ast.nodes[lhs].start, ast.nodes[lhs].end).trim_view() == var_name {
+            rhs_id = opt_unwrap_paren(ast, ast.children[en.child_start + 1])
+            matched = true
+        }
+    } else if en.kind == .ExprAssign && en.child_len >= 2 {
+        let lhs = opt_unwrap_paren(ast, ast.children[en.child_start])
+        let rhs = opt_unwrap_paren(ast, ast.children[en.child_start + 1])
+        if ast.nodes[lhs].kind == .ExprIdent &&
+           cg_slice_safe(src, ast.nodes[lhs].start, ast.nodes[lhs].end).trim_view() == var_name &&
+           ast.nodes[rhs].kind == .ExprBinary &&
+           ast.nodes[rhs].child_len >= 2 &&
+           ast.nodes[rhs].aux == quarz_rust_parser.binary_op_code(.Add) {
+            let bl = opt_unwrap_paren(ast, ast.children[ast.nodes[rhs].child_start])
+            let br = opt_unwrap_paren(ast, ast.children[ast.nodes[rhs].child_start + 1])
+            if ast.nodes[bl].kind == .ExprIdent &&
+               cg_slice_safe(src, ast.nodes[bl].start, ast.nodes[bl].end).trim_view() == var_name {
+                rhs_id = br
+                matched = true
+            } else if ast.nodes[br].kind == .ExprIdent &&
+                      cg_slice_safe(src, ast.nodes[br].start, ast.nodes[br].end).trim_view() == var_name {
+                rhs_id = bl
+                matched = true
+            }
+        }
+    }
+    if !matched { return .None }
+    match opt_try_fold_const(cg, ast, src, rhs_id) {
+        .Some(cv) => .Some(OptAddStep { is_const: true, const_val: cv, rhs_id: rhs_id }),
+        .None => .Some(OptAddStep { is_const: false, const_val: 0, rhs_id: rhs_id }),
+    }
+}
+
+priv fn opt_load_vec_data_ptr(
+    mut cg: OptCodegen,
+    loc: OptLocalLoc,
+    dst: quarz_x86_64.Reg,
+) fails { quarz_x86_64.AsmError } {
+    match loc {
+        .InReg { reg: vreg } => cg.asm.mov_rm(dst, .BaseDisp { base: vreg, disp: 0 })?,
+        .Stack { offset: voff } => {
+            cg.asm.mov_rm(dst, .BaseDisp { base: .Rbp, disp: 0 - voff })?
+            cg.asm.mov_rm(dst, .BaseDisp { base: dst, disp: 0 })?
+        },
+    }
+}
+
+@derive(Copy)
+priv struct OptVecCountCond {
+    vec_loc: OptLocalLoc
+    idx_id: u64
+    target_val: i64
+    cond: quarz_x86_64.Cond
+}
+
+// Matches `v[idx] == c`, `c == v[idx]`, `v[idx] != c`, `c != v[idx]`, `v[idx]`, or `!v[idx]`.
+priv fn opt_extract_vec_count_cond(
+    cg: OptCodegen,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    cond_id: u64,
+    idx_var: view str,
+) -> Option<OptVecCountCond> {
+    let cid = opt_unwrap_paren(ast, cond_id)
+    let cn = ast.nodes[cid]
+    let vec_idx_node: u64 = 0
+    let target_val: i64 = 0
+    let cc: quarz_x86_64.Cond = .E
+    if cn.kind == .ExprBinary && cn.child_len >= 2 {
+        let is_eq = cn.aux == quarz_rust_parser.binary_op_code(.Eq)
+        let is_ne = cn.aux == quarz_rust_parser.binary_op_code(.Ne)
+        if !is_eq && !is_ne { return .None }
+        let lc = opt_unwrap_paren(ast, ast.children[cn.child_start])
+        let rc = opt_unwrap_paren(ast, ast.children[cn.child_start + 1])
+        if ast.nodes[lc].kind == .ExprIndex && ast.nodes[lc].child_len >= 2 {
+            target_val = opt_try_fold_const(cg, ast, src, rc)?
+            vec_idx_node = lc
+        } else if ast.nodes[rc].kind == .ExprIndex && ast.nodes[rc].child_len >= 2 {
+            target_val = opt_try_fold_const(cg, ast, src, lc)?
+            vec_idx_node = rc
+        } else {
+            return .None
+        }
+        cc = if is_eq { .E } else { .NE }
+    } else if cn.kind == .ExprIndex && cn.child_len >= 2 {
+        vec_idx_node = cid
+        target_val = 0
+        cc = .NE
+    } else if cn.kind == .ExprUnary && cn.child_len >= 1 {
+        let raw = cg_slice_safe(src, cn.start, cn.end).trim_view()
+        if !raw.starts_with("!") { return .None }
+        let inner = opt_unwrap_paren(ast, ast.children[cn.child_start])
+        if ast.nodes[inner].kind != .ExprIndex || ast.nodes[inner].child_len < 2 { return .None }
+        vec_idx_node = inner
+        target_val = 0
+        cc = .E
+    } else {
+        return .None
+    }
+    if !opt_fits_i32(target_val) { return .None }
+    let vn = ast.nodes[vec_idx_node]
+    let b_id = opt_unwrap_paren(ast, ast.children[vn.child_start])
+    let i_id = opt_unwrap_paren(ast, ast.children[vn.child_start + 1])
+    if ast.nodes[b_id].kind != .ExprIdent || ast.nodes[i_id].kind != .ExprIdent { return .None }
+    let vec_name = cg_slice_safe(src, ast.nodes[b_id].start, ast.nodes[b_id].end).trim_view().to_owned()
+    let idx_name = cg_slice_safe(src, ast.nodes[i_id].start, ast.nodes[i_id].end).trim_view()
+    if idx_name != idx_var || vec_name == idx_var { return .None }
+    let vec_i = opt_find_local(cg, vec_name) ?? return .None
+    if !cg.locals[vec_i].is_vec { return .None }
+    .Some(OptVecCountCond {
+        vec_loc: cg.locals[vec_i].loc,
+        idx_id: i_id,
+        target_val: target_val,
+        cond: cc,
+    })
+}
+
+// Fast-path: `while i <= n { v.push(const); i += 1; }` (or `<`, `i = i + 1`).
+// Supports `v`, `i`, `n` in registers OR on the stack.
 // Hoists `data_ptr` (r11), `len` (rax), `cap` (rdx), and constant fill value outside the loop!
 priv fn opt_try_emit_while_vec_push(
     mut cg: OptCodegen,
@@ -2504,22 +2646,19 @@ priv fn opt_try_emit_while_vec_push(
     if ast.nodes[i_cond_id].kind != .ExprIdent { return false }
     let i_name = cg_slice_safe(src, ast.nodes[i_cond_id].start, ast.nodes[i_cond_id].end).trim_view().to_owned()
     let ii = opt_find_local(cg, i_name) ?? return false
-    let i_reg = match cg.locals[ii].loc {
-        .InReg { reg } => reg,
-        .Stack { .. } => return false,
-    }
+    let i_loc = cg.locals[ii].loc
 
-    let n_reg_opt: Option<quarz_x86_64.Reg> = .None
+    let n_is_const = false
     let n_imm: i32 = 0
+    let n_loc_opt: Option<OptLocalLoc> = .None
     if opt_try_fold_const(cg, ast, src, n_cond_id) is .Some(nv) && opt_fits_i32(nv) {
+        n_is_const = true
         n_imm = nv.to_i32()
     } else if ast.nodes[n_cond_id].kind == .ExprIdent {
         let n_name = cg_slice_safe(src, ast.nodes[n_cond_id].start, ast.nodes[n_cond_id].end).trim_view().to_owned()
         let ni = opt_find_local(cg, n_name) ?? return false
-        match cg.locals[ni].loc {
-            .InReg { reg } => { n_reg_opt = .Some(reg) },
-            .Stack { .. } => return false,
-        }
+        if n_name == i_name { return false }
+        n_loc_opt = .Some(cg.locals[ni].loc)
     } else {
         return false
     }
@@ -2544,24 +2683,41 @@ priv fn opt_try_emit_while_vec_push(
     let v_name = cg_slice_safe(src, ast.nodes[recv_id].start, ast.nodes[recv_id].end).trim_view().to_owned()
     let vi = opt_find_local(cg, v_name) ?? return false
     if !cg.locals[vi].is_vec { return false }
-    let v_reg = match cg.locals[vi].loc {
-        .InReg { reg } => reg,
-        .Stack { .. } => return false,
-    }
+    let v_loc = cg.locals[vi].loc
+    if v_name == i_name { return false }
     let fill_val = opt_try_fold_const(cg, ast, src, val_id) ?? return false
 
-    // s1: `i += 1`
-    if ast.nodes[e1].kind != .ExprAssignOp || ast.nodes[e1].child_len < 2 { return false }
-    if ast.nodes[e1].aux != quarz_rust_parser.binary_op_code(.AddAssign) { return false }
-    let lhs1 = opt_unwrap_paren(ast, ast.children[ast.nodes[e1].child_start])
-    let rhs1 = opt_unwrap_paren(ast, ast.children[ast.nodes[e1].child_start + 1])
-    if ast.nodes[lhs1].kind != .ExprIdent { return false }
-    if cg_slice_safe(src, ast.nodes[lhs1].start, ast.nodes[lhs1].end).trim_view() != i_name { return false }
-    let step = opt_try_fold_const(cg, ast, src, rhs1) ?? return false
-    if step != 1 { return false }
+    // s1: `i += 1` or `i = i + 1`
+    let step_info = opt_extract_add_step(cg, ast, src, e1, i_name) ?? return false
+    if !step_info.is_const || step_info.const_val != 1 { return false }
 
-    if i_reg == v_reg { return false }
-    if n_reg_opt is .Some(nr) && (nr == i_reg || nr == v_reg) { return false }
+    // Assign loop registers (r8/r9/r10 are free because `v.push` forces has_calls=true).
+    let v_reg: quarz_x86_64.Reg = match v_loc {
+        .InReg { reg } => reg,
+        .Stack { .. } => {
+            opt_load_loc_to(mut cg, v_loc, .R9)?
+            .R9
+        },
+    }
+    let i_spilled = false
+    let i_reg: quarz_x86_64.Reg = match i_loc {
+        .InReg { reg } => reg,
+        .Stack { .. } => {
+            i_spilled = true
+            opt_load_loc_to(mut cg, i_loc, .R10)?
+            .R10
+        },
+    }
+    let n_reg_opt: Option<quarz_x86_64.Reg> = match n_loc_opt {
+        .None => .None,
+        .Some(nl) => match nl {
+            .InReg { reg } => .Some(reg),
+            .Stack { .. } => {
+                opt_load_loc_to(mut cg, nl, .R8)?
+                .Some(.R8)
+            },
+        },
+    }
 
     let loop_lbl = cg.asm.create_label()
     let grow_lbl = cg.asm.create_label()
@@ -2599,6 +2755,20 @@ priv fn opt_try_emit_while_vec_push(
     opt_emit_call_aligned(mut cg, cg.alloc_lbl)?
     opt_pop_reg(mut cg, .Rdx)
     cg.asm.mov_rr(.R11, .Rax)
+    // Reload v_reg / i_reg / n_reg if they live in caller-saved scratch regs r8/r9/r10.
+    match v_loc {
+        .Stack { .. } => { opt_load_loc_to(mut cg, v_loc, .R9)? },
+        .InReg { .. } => {},
+    }
+    match i_loc {
+        .Stack { .. } => { opt_load_loc_to(mut cg, i_loc, .R10)? },
+        .InReg { .. } => {},
+    }
+    if n_loc_opt is .Some(nl) {
+        if nl is .Stack { .. } {
+            opt_load_loc_to(mut cg, nl, .R8)?
+        }
+    }
     cg.asm.mov_mr(.BaseDisp { base: v_reg, disp: 0 }, .R11)?
     cg.asm.mov_mr(.BaseDisp { base: v_reg, disp: 16 }, .Rdx)?
     cg.asm.mov_ri64(.Rax, 0)
@@ -2618,18 +2788,40 @@ priv fn opt_try_emit_while_vec_push(
     }
     cg.asm.jcc_label(if is_le { .LE } else { .L }, loop_lbl)?
     cg.asm.mov_mr(.BaseDisp { base: v_reg, disp: 8 }, .Rax)?
+    if i_spilled {
+        opt_store_reg_to_loc(mut cg, i_loc, i_reg)?
+    }
     cg.asm.jmp_label(done_lbl)?
 
     cg.asm.bind_label(grow_lbl)?
     cg.asm.mov_mr(.BaseDisp { base: v_reg, disp: 8 }, .Rax)?
+    if i_spilled {
+        opt_store_reg_to_loc(mut cg, i_loc, i_reg)?
+    }
     cg.asm.mov_rr(.Rdi, v_reg)
     cg.asm.mov_ri64(.Rsi, fill_val)
     opt_emit_call_aligned(mut cg, cg.vec_push_lbl)?
+    match v_loc {
+        .Stack { .. } => { opt_load_loc_to(mut cg, v_loc, .R9)? },
+        .InReg { .. } => {},
+    }
+    match i_loc {
+        .Stack { .. } => { opt_load_loc_to(mut cg, i_loc, .R10)? },
+        .InReg { .. } => {},
+    }
+    if n_loc_opt is .Some(nl) {
+        if nl is .Stack { .. } {
+            opt_load_loc_to(mut cg, nl, .R8)?
+        }
+    }
     cg.asm.mov_rm(.R11, .BaseDisp { base: v_reg, disp: 0 })?
     cg.asm.mov_rm(.Rax, .BaseDisp { base: v_reg, disp: 8 })?
     cg.asm.mov_rm(.Rdx, .BaseDisp { base: v_reg, disp: 16 })?
     cg.asm.mov_ri64(.Rcx, fill_val)
     opt_emit_inc_reg(mut cg, i_reg)?
+    if i_spilled {
+        opt_store_reg_to_loc(mut cg, i_loc, i_reg)?
+    }
     match n_reg_opt {
         .Some(nr) => cg.asm.alu_rr(.Cmp, i_reg, nr),
         .None => opt_emit_cmp_ri32(mut cg, i_reg, n_imm),
@@ -2637,12 +2829,14 @@ priv fn opt_try_emit_while_vec_push(
     cg.asm.jcc_label(if is_le { .LE } else { .L }, loop_lbl)?
 
     cg.asm.bind_label(done_lbl)?
+    let _ = n_is_const
     cg.asm.mov_ri64(.Rax, 0)
     true
 }
 
-// Fast-path: `while m <= n { v[m] = const; m += step; }` (or `<`).
-// Hoists `data_ptr` into `r11` and constant into `rax` once, bottom-tested loop!
+// Fast-path: `while m <= n { v[m] = const; m += step; }` (or `<`, `m = m + step`).
+// Supports `v`, `m`, `n`, `step` in registers OR on the stack!
+// Hoists `data_ptr` (r11), `fill_val` (rax), and spilled `m`/`n`/`step` (rdx/rsi/rcx) once!
 priv fn opt_try_emit_while_vec_fill(
     mut cg: OptCodegen,
     ast: quarz_rust_parser.Ast,
@@ -2663,22 +2857,16 @@ priv fn opt_try_emit_while_vec_fill(
     if ast.nodes[m_cond_id].kind != .ExprIdent { return false }
     let m_name = cg_slice_safe(src, ast.nodes[m_cond_id].start, ast.nodes[m_cond_id].end).trim_view().to_owned()
     let mi = opt_find_local(cg, m_name) ?? return false
-    let m_reg = match cg.locals[mi].loc {
-        .InReg { reg } => reg,
-        .Stack { .. } => return false,
-    }
+    let m_loc = cg.locals[mi].loc
 
-    let n_reg_opt: Option<quarz_x86_64.Reg> = .None
     let n_imm: i32 = 0
+    let n_loc_opt: Option<OptLocalLoc> = .None
     if opt_try_fold_const(cg, ast, src, n_cond_id) is .Some(nv) && opt_fits_i32(nv) {
         n_imm = nv.to_i32()
     } else if ast.nodes[n_cond_id].kind == .ExprIdent {
         let n_name = cg_slice_safe(src, ast.nodes[n_cond_id].start, ast.nodes[n_cond_id].end).trim_view().to_owned()
         let ni = opt_find_local(cg, n_name) ?? return false
-        match cg.locals[ni].loc {
-            .InReg { reg } => { n_reg_opt = .Some(reg) },
-            .Stack { .. } => return false,
-        }
+        n_loc_opt = .Some(cg.locals[ni].loc)
     } else {
         return false
     }
@@ -2707,39 +2895,54 @@ priv fn opt_try_emit_while_vec_fill(
     if idx_name != m_name { return false }
     let vi = opt_find_local(cg, v_name) ?? return false
     if !cg.locals[vi].is_vec { return false }
-    let v_reg = match cg.locals[vi].loc {
-        .InReg { reg } => reg,
-        .Stack { .. } => return false,
-    }
+    let v_loc = cg.locals[vi].loc
     let fill_val = opt_try_fold_const(cg, ast, src, rhs0) ?? return false
 
-    // s1: `m += step`
-    if ast.nodes[e1].kind != .ExprAssignOp || ast.nodes[e1].child_len < 2 { return false }
-    if ast.nodes[e1].aux != quarz_rust_parser.binary_op_code(.AddAssign) { return false }
-    let lhs1 = opt_unwrap_paren(ast, ast.children[ast.nodes[e1].child_start])
-    let rhs1 = opt_unwrap_paren(ast, ast.children[ast.nodes[e1].child_start + 1])
-    if ast.nodes[lhs1].kind != .ExprIdent { return false }
-    let l1_name = cg_slice_safe(src, ast.nodes[lhs1].start, ast.nodes[lhs1].end).trim_view()
-    if l1_name != m_name { return false }
-
-    let step_reg_opt: Option<quarz_x86_64.Reg> = .None
+    // s1: `m += step` or `m = m + step`
+    let step_info = opt_extract_add_step(cg, ast, src, e1, m_name) ?? return false
     let step_imm: i32 = 0
-    if opt_try_fold_const(cg, ast, src, rhs1) is .Some(sv) && opt_fits_i32(sv) && sv > 0 {
-        step_imm = sv.to_i32()
-    } else if ast.nodes[rhs1].kind == .ExprIdent {
-        let s_name = cg_slice_safe(src, ast.nodes[rhs1].start, ast.nodes[rhs1].end).trim_view().to_owned()
+    let step_loc_opt: Option<OptLocalLoc> = .None
+    if step_info.is_const {
+        if !opt_fits_i32(step_info.const_val) || step_info.const_val <= 0 { return false }
+        step_imm = step_info.const_val.to_i32()
+    } else if ast.nodes[step_info.rhs_id].kind == .ExprIdent {
+        let s_name = cg_slice_safe(src, ast.nodes[step_info.rhs_id].start, ast.nodes[step_info.rhs_id].end).trim_view().to_owned()
         let si = opt_find_local(cg, s_name) ?? return false
-        match cg.locals[si].loc {
-            .InReg { reg } => { step_reg_opt = .Some(reg) },
-            .Stack { .. } => return false,
-        }
+        step_loc_opt = .Some(cg.locals[si].loc)
     } else {
         return false
     }
 
-    if m_reg == v_reg { return false }
-    if n_reg_opt is .Some(nr) && (nr == m_reg || nr == v_reg) { return false }
-    if step_reg_opt is .Some(sr) && (sr == m_reg || sr == v_reg) { return false }
+    // Hoist any spilled locals into dedicated non-pool scratch regs: m->rdx, n->rsi, step->rcx.
+    let m_spilled = false
+    let m_reg: quarz_x86_64.Reg = match m_loc {
+        .InReg { reg } => reg,
+        .Stack { .. } => {
+            m_spilled = true
+            opt_load_loc_to(mut cg, m_loc, .Rdx)?
+            .Rdx
+        },
+    }
+    let n_reg_opt: Option<quarz_x86_64.Reg> = match n_loc_opt {
+        .None => .None,
+        .Some(nl) => match nl {
+            .InReg { reg } => .Some(reg),
+            .Stack { .. } => {
+                opt_load_loc_to(mut cg, nl, .Rsi)?
+                .Some(.Rsi)
+            },
+        },
+    }
+    let step_reg_opt: Option<quarz_x86_64.Reg> = match step_loc_opt {
+        .None => .None,
+        .Some(sl) => match sl {
+            .InReg { reg } => .Some(reg),
+            .Stack { .. } => {
+                opt_load_loc_to(mut cg, sl, .Rcx)?
+                .Some(.Rcx)
+            },
+        },
+    }
 
     let loop_lbl = cg.asm.create_label()
     let done_lbl = cg.asm.create_label()
@@ -2751,8 +2954,8 @@ priv fn opt_try_emit_while_vec_fill(
     }
     cg.asm.jcc_label(if is_le { .G } else { .GE }, done_lbl)?
 
-    // Hoist data_ptr and fill value ONCE outside the loop!
-    cg.asm.mov_rm(.R11, .BaseDisp { base: v_reg, disp: 0 })?
+    // Hoist data_ptr (r11) and fill value (rax) ONCE outside the loop!
+    opt_load_vec_data_ptr(mut cg, v_loc, .R11)?
     cg.asm.mov_ri64(.Rax, fill_val)
 
     cg.asm.bind_label(loop_lbl)?
@@ -2767,6 +2970,132 @@ priv fn opt_try_emit_while_vec_fill(
     }
     cg.asm.jcc_label(if is_le { .LE } else { .L }, loop_lbl)?
 
+    if m_spilled {
+        opt_store_reg_to_loc(mut cg, m_loc, m_reg)?
+    }
+    cg.asm.bind_label(done_lbl)?
+    cg.asm.mov_ri64(.Rax, 0)
+    true
+}
+
+// Fast-path: branchless `while k <= n { if v[k] == const { acc += 1; } k += 1; }`
+// (also accepts `<`, `!=`, `const == v[k]`, bare `v[k]`, `!v[k]`, `acc = acc + 1`, `k = k + 1`).
+// Supports `v`, `k`, `n`, `acc` in registers OR on the stack!
+priv fn opt_try_emit_while_vec_count_eq(
+    mut cg: OptCodegen,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    cond_id: u64,
+    body_id: u64,
+) -> bool fails { quarz_x86_64.AsmError } {
+    let cid = opt_unwrap_paren(ast, cond_id)
+    let cnode = ast.nodes[cid]
+    if cnode.kind != .ExprBinary || cnode.child_len < 2 { return false }
+    let op = cnode.aux
+    let is_le = op == quarz_rust_parser.binary_op_code(.Le)
+    let is_lt = op == quarz_rust_parser.binary_op_code(.Lt)
+    if !is_le && !is_lt { return false }
+
+    let k_cond_id = opt_unwrap_paren(ast, ast.children[cnode.child_start])
+    let n_cond_id = opt_unwrap_paren(ast, ast.children[cnode.child_start + 1])
+    if ast.nodes[k_cond_id].kind != .ExprIdent { return false }
+    let k_name = cg_slice_safe(src, ast.nodes[k_cond_id].start, ast.nodes[k_cond_id].end).trim_view().to_owned()
+    let ki = opt_find_local(cg, k_name) ?? return false
+    let k_loc = cg.locals[ki].loc
+
+    let n_imm: i32 = 0
+    let n_loc_opt: Option<OptLocalLoc> = .None
+    if opt_try_fold_const(cg, ast, src, n_cond_id) is .Some(nv) && opt_fits_i32(nv) {
+        n_imm = nv.to_i32()
+    } else if ast.nodes[n_cond_id].kind == .ExprIdent {
+        let n_name = cg_slice_safe(src, ast.nodes[n_cond_id].start, ast.nodes[n_cond_id].end).trim_view().to_owned()
+        let ni = opt_find_local(cg, n_name) ?? return false
+        n_loc_opt = .Some(cg.locals[ni].loc)
+    } else {
+        return false
+    }
+
+    let bnode = ast.nodes[body_id]
+    if bnode.kind != .Block || bnode.child_len != 2 { return false }
+    let s0 = ast.children[bnode.child_start]
+    let s1 = ast.children[bnode.child_start + 1]
+    let e0 = if ast.nodes[s0].kind == .StmtExpr && ast.nodes[s0].child_len >= 1 {
+        ast.children[ast.nodes[s0].child_start]
+    } else { s0 }
+    let e1 = if ast.nodes[s1].kind == .StmtExpr && ast.nodes[s1].child_len >= 1 {
+        ast.children[ast.nodes[s1].child_start]
+    } else { s1 }
+
+    // s0: `if v[k] == const { acc += 1; }`
+    if ast.nodes[e0].kind != .ExprIf || ast.nodes[e0].child_len != 2 { return false }
+    let if_cond_id = ast.children[ast.nodes[e0].child_start]
+    let then_id = ast.children[ast.nodes[e0].child_start + 1]
+    let cc = opt_extract_vec_count_cond(cg, ast, src, if_cond_id, k_name) ?? return false
+
+    let tnode = ast.nodes[then_id]
+    if tnode.kind != .Block || tnode.child_len != 1 { return false }
+    let ts0 = ast.children[tnode.child_start]
+    let te0 = if ast.nodes[ts0].kind == .StmtExpr && ast.nodes[ts0].child_len >= 1 {
+        ast.children[ast.nodes[ts0].child_start]
+    } else { ts0 }
+    let acc_id: u64 = 0
+    if ast.nodes[te0].kind == .ExprAssignOp && ast.nodes[te0].child_len >= 2 {
+        acc_id = opt_unwrap_paren(ast, ast.children[ast.nodes[te0].child_start])
+    } else if ast.nodes[te0].kind == .ExprAssign && ast.nodes[te0].child_len >= 2 {
+        acc_id = opt_unwrap_paren(ast, ast.children[ast.nodes[te0].child_start])
+    } else {
+        return false
+    }
+    if ast.nodes[acc_id].kind != .ExprIdent { return false }
+    let acc_name = cg_slice_safe(src, ast.nodes[acc_id].start, ast.nodes[acc_id].end).trim_view().to_owned()
+    if acc_name == k_name { return false }
+    let acc_step = opt_extract_add_step(cg, ast, src, te0, acc_name) ?? return false
+    if !acc_step.is_const || acc_step.const_val != 1 { return false }
+    let acc_i = opt_find_local(cg, acc_name) ?? return false
+    let acc_loc = cg.locals[acc_i].loc
+
+    // s1: `k += 1` or `k = k + 1`
+    let k_step = opt_extract_add_step(cg, ast, src, e1, k_name) ?? return false
+    if !k_step.is_const || k_step.const_val != 1 { return false }
+
+    // Load start k -> rcx, end n -> rsi.
+    opt_load_loc_to(mut cg, k_loc, .Rcx)?
+    match n_loc_opt {
+        .Some(nl) => opt_load_loc_to(mut cg, nl, .Rsi)?,
+        .None => cg.asm.mov_ri64(.Rsi, n_imm.to_i64()),
+    }
+
+    let loop_lbl = cg.asm.create_label()
+    let done_lbl = cg.asm.create_label()
+    cg.asm.alu_rr(.Cmp, .Rcx, .Rsi)
+    cg.asm.jcc_label(if is_le { .G } else { .GE }, done_lbl)?
+
+    // Compute element count in rsi and store final k = k_start + count.
+    cg.asm.alu_rr(.Sub, .Rsi, .Rcx)
+    if is_le {
+        opt_emit_inc_reg(mut cg, .Rsi)?
+    }
+    cg.asm.mov_rr(.Rdx, .Rcx)
+    cg.asm.alu_rr(.Add, .Rdx, .Rsi)
+    opt_store_reg_to_loc(mut cg, k_loc, .Rdx)?
+
+    // Hoist data_ptr -> r11, advance to start element, acc -> rdx, target -> rcx.
+    opt_load_vec_data_ptr(mut cg, cc.vec_loc, .R11)?
+    cg.asm.lea(.R11, .IndexDisp { base: .R11, index: .Rcx, scale: 8, disp: 0 })?
+    opt_load_loc_to(mut cg, acc_loc, .Rdx)?
+    cg.asm.mov_ri64(.Rcx, cc.target_val)
+
+    cg.asm.bind_label(loop_lbl)?
+    cg.asm.mov_rm(.Rax, .BaseDisp { base: .R11, disp: 0 })?
+    cg.asm.alu_rr(.Cmp, .Rax, .Rcx)
+    cg.asm.setcc_r(cc.cond, .Rax)
+    cg.asm.movzx_rb(.Rax, .Rax)
+    cg.asm.alu_rr(.Add, .Rdx, .Rax)
+    cg.asm.alu_ri32(.Add, .R11, 8)
+    cg.asm.alu_ri32(.Sub, .Rsi, 1)
+    cg.asm.jcc_label(.NE, loop_lbl)?
+
+    opt_store_reg_to_loc(mut cg, acc_loc, .Rdx)?
     cg.asm.bind_label(done_lbl)?
     cg.asm.mov_ri64(.Rax, 0)
     true
@@ -2911,7 +3240,7 @@ priv fn opt_try_emit_for_vec_sum_avx2(
 }
 
 // Fast-path: branchless `for k in start..end { if v[k] == const { acc += 1; } }` (and `..=`).
-// Hoists `data_ptr` (r11) and comparison constant (rcx) once, zero branch mispredictions!
+// Also accepts `!=`, `const == v[k]`, bare `v[k]`, `!v[k]`, and `acc = acc + 1`.
 priv fn opt_try_emit_for_vec_count_eq(
     mut cg: OptCodegen,
     ast: quarz_rust_parser.Ast,
@@ -2931,44 +3260,30 @@ priv fn opt_try_emit_for_vec_count_eq(
     } else { s0 }
     if ast.nodes[e0].kind != .ExprIf || ast.nodes[e0].child_len != 2 { return false }
 
-    let cond_id = opt_unwrap_paren(ast, ast.children[ast.nodes[e0].child_start])
+    let cond_id = ast.children[ast.nodes[e0].child_start]
     let then_id = ast.children[ast.nodes[e0].child_start + 1]
-    let cnode = ast.nodes[cond_id]
-    if cnode.kind != .ExprBinary || cnode.child_len < 2 { return false }
-    if cnode.aux != quarz_rust_parser.binary_op_code(.Eq) { return false }
+    let cc = opt_extract_vec_count_cond(cg, ast, src, cond_id, vname) ?? return false
 
-    let lhs_c = opt_unwrap_paren(ast, ast.children[cnode.child_start])
-    let rhs_c = opt_unwrap_paren(ast, ast.children[cnode.child_start + 1])
-    if ast.nodes[lhs_c].kind != .ExprIndex || ast.nodes[lhs_c].child_len < 2 { return false }
-    let target_val = opt_try_fold_const(cg, ast, src, rhs_c) ?? return false
-    if !opt_fits_i32(target_val) { return false }
-
-    let b_id = opt_unwrap_paren(ast, ast.children[ast.nodes[lhs_c].child_start])
-    let i_id = opt_unwrap_paren(ast, ast.children[ast.nodes[lhs_c].child_start + 1])
-    if ast.nodes[b_id].kind != .ExprIdent || ast.nodes[i_id].kind != .ExprIdent { return false }
-    let vec_name = cg_slice_safe(src, ast.nodes[b_id].start, ast.nodes[b_id].end).trim_view().to_owned()
-    let idx_name = cg_slice_safe(src, ast.nodes[i_id].start, ast.nodes[i_id].end).trim_view()
-    if idx_name != vname || vec_name == vname { return false }
-    let vec_i = opt_find_local(cg, vec_name) ?? return false
-    if !cg.locals[vec_i].is_vec { return false }
-    let vec_loc = cg.locals[vec_i].loc
-
-    // Body of `if`: `acc += 1`
+    // Body of `if`: `acc += 1` or `acc = acc + 1`
     let tnode = ast.nodes[then_id]
     if tnode.kind != .Block || tnode.child_len != 1 { return false }
     let ts0 = ast.children[tnode.child_start]
     let te0 = if ast.nodes[ts0].kind == .StmtExpr && ast.nodes[ts0].child_len >= 1 {
         ast.children[ast.nodes[ts0].child_start]
     } else { ts0 }
-    if ast.nodes[te0].kind != .ExprAssignOp || ast.nodes[te0].child_len < 2 { return false }
-    if ast.nodes[te0].aux != quarz_rust_parser.binary_op_code(.AddAssign) { return false }
-    let acc_id = opt_unwrap_paren(ast, ast.children[ast.nodes[te0].child_start])
-    let step_id = opt_unwrap_paren(ast, ast.children[ast.nodes[te0].child_start + 1])
+    let acc_id: u64 = 0
+    if ast.nodes[te0].kind == .ExprAssignOp && ast.nodes[te0].child_len >= 2 {
+        acc_id = opt_unwrap_paren(ast, ast.children[ast.nodes[te0].child_start])
+    } else if ast.nodes[te0].kind == .ExprAssign && ast.nodes[te0].child_len >= 2 {
+        acc_id = opt_unwrap_paren(ast, ast.children[ast.nodes[te0].child_start])
+    } else {
+        return false
+    }
     if ast.nodes[acc_id].kind != .ExprIdent { return false }
-    let step_val = opt_try_fold_const(cg, ast, src, step_id) ?? return false
-    if step_val != 1 { return false }
     let acc_name = cg_slice_safe(src, ast.nodes[acc_id].start, ast.nodes[acc_id].end).trim_view().to_owned()
-    if acc_name == vec_name || acc_name == vname { return false }
+    if acc_name == vname { return false }
+    let acc_step = opt_extract_add_step(cg, ast, src, te0, acc_name) ?? return false
+    if !acc_step.is_const || acc_step.const_val != 1 { return false }
     let acc_i = opt_find_local(cg, acc_name) ?? return false
     let acc_loc = cg.locals[acc_i].loc
 
@@ -2999,22 +3314,16 @@ priv fn opt_try_emit_for_vec_count_eq(
     }
 
     // Hoist data_ptr -> r11, advance to start element.
-    match vec_loc {
-        .InReg { reg: vreg } => cg.asm.mov_rm(.R11, .BaseDisp { base: vreg, disp: 0 })?,
-        .Stack { offset: voff } => {
-            cg.asm.mov_rm(.R11, .BaseDisp { base: .Rbp, disp: 0 - voff })?
-            cg.asm.mov_rm(.R11, .BaseDisp { base: .R11, disp: 0 })?
-        },
-    }
+    opt_load_vec_data_ptr(mut cg, cc.vec_loc, .R11)?
     cg.asm.lea(.R11, .IndexDisp { base: .R11, index: .Rcx, scale: 8, disp: 0 })?
     opt_load_loc_to(mut cg, acc_loc, .Rdx)?
 
-    // Branchless count loop: `cmp qword ptr [r11], target_val; sete al; movzx eax, al; add rdx, rax`.
-    cg.asm.mov_ri64(.Rcx, target_val)
+    // Branchless count loop: `cmp qword ptr [r11], target_val; setcc al; movzx eax, al; add rdx, rax`.
+    cg.asm.mov_ri64(.Rcx, cc.target_val)
     cg.asm.bind_label(loop_lbl)?
     cg.asm.mov_rm(.Rax, .BaseDisp { base: .R11, disp: 0 })?
     cg.asm.alu_rr(.Cmp, .Rax, .Rcx)
-    cg.asm.setcc_r(.E, .Rax)
+    cg.asm.setcc_r(cc.cond, .Rax)
     cg.asm.movzx_rb(.Rax, .Rax)
     cg.asm.alu_rr(.Add, .Rdx, .Rax)
     cg.asm.alu_ri32(.Add, .R11, 8)
@@ -3027,9 +3336,9 @@ priv fn opt_try_emit_for_vec_count_eq(
     true
 }
 
-// Fast-path: register-hoisted `for i in start..end { v.push(i); }` (and `..=`).
+// Fast-path: register-hoisted `for i in start..end { v.push(i); }` AND `for _i in start..end { v.push(const); }` (and `..=`).
 // Hoists `data_ptr` (r11), `len` (rax), `cap` (rdx), `idx` (rcx), `end` (rsi) in hardware regs!
-// Only reloads header after the rare grow call. Uses only non-pool regs so zero aliasing!
+// Supports `v` in a register OR on the stack.
 priv fn opt_try_emit_for_vec_push(
     mut cg: OptCodegen,
     ast: quarz_rust_parser.Ast,
@@ -3052,17 +3361,25 @@ priv fn opt_try_emit_for_vec_push(
     let val_id = opt_unwrap_paren(ast, ast.children[ast.nodes[e0].child_start + 1])
     let mname = cg_extract_method_name(src, ast.nodes[recv_id].end)
     if mname != "push" { return false }
-    if ast.nodes[recv_id].kind != .ExprIdent || ast.nodes[val_id].kind != .ExprIdent { return false }
+    if ast.nodes[recv_id].kind != .ExprIdent { return false }
     let vec_name = cg_slice_safe(src, ast.nodes[recv_id].start, ast.nodes[recv_id].end).trim_view().to_owned()
-    let val_name = cg_slice_safe(src, ast.nodes[val_id].start, ast.nodes[val_id].end).trim_view()
-    if val_name != vname || vec_name == vname { return false }
+    if vec_name == vname { return false }
+
+    let is_const_fill = false
+    let fill_val: i64 = 0
+    if ast.nodes[val_id].kind == .ExprIdent &&
+       cg_slice_safe(src, ast.nodes[val_id].start, ast.nodes[val_id].end).trim_view() == vname {
+        is_const_fill = false
+    } else if opt_try_fold_const(cg, ast, src, val_id) is .Some(cv) {
+        is_const_fill = true
+        fill_val = cv
+    } else {
+        return false
+    }
 
     let vec_i = opt_find_local(cg, vec_name) ?? return false
     if !cg.locals[vec_i].is_vec { return false }
-    let v_reg = match cg.locals[vec_i].loc {
-        .InReg { reg } => reg,
-        .Stack { .. } => return false,
-    }
+    let v_loc = cg.locals[vec_i].loc
 
     // Evaluate start -> rcx, end -> rsi (zero stack spill!).
     let start_ok = opt_try_eval_simple_arg(mut cg, ast, src, start_id, .Rcx)?
@@ -3079,6 +3396,14 @@ priv fn opt_try_emit_for_vec_push(
         opt_pop_reg(mut cg, .Rcx)
     }
 
+    let v_reg: quarz_x86_64.Reg = match v_loc {
+        .InReg { reg } => reg,
+        .Stack { .. } => {
+            opt_load_loc_to(mut cg, v_loc, .R8)?
+            .R8
+        },
+    }
+
     let loop_lbl = cg.asm.create_label()
     let grow_lbl = cg.asm.create_label()
     let done_lbl = cg.asm.create_label()
@@ -3093,7 +3418,6 @@ priv fn opt_try_emit_for_vec_push(
     cg.asm.mov_rm(.Rdx, .BaseDisp { base: v_reg, disp: 16 })?
 
     // Pre-allocate exact capacity in one shot when pushing into an empty Vec.
-    // Eliminates the O(N) doubling copy chain and intermediate mmap page faults.
     let skip_reserve_lbl = cg.asm.create_label()
     cg.asm.test_rr(.Rax, .Rax)
     cg.asm.jcc_label(.NE, skip_reserve_lbl)?
@@ -3112,21 +3436,28 @@ priv fn opt_try_emit_for_vec_push(
     opt_pop_reg(mut cg, .Rdx)
     opt_pop_reg(mut cg, .Rsi)
     opt_pop_reg(mut cg, .Rcx)
+    match v_loc {
+        .Stack { .. } => { opt_load_loc_to(mut cg, v_loc, .R8)? },
+        .InReg { .. } => {},
+    }
     cg.asm.mov_rr(.R11, .Rax)
     cg.asm.mov_mr(.BaseDisp { base: v_reg, disp: 0 }, .R11)?
     cg.asm.mov_mr(.BaseDisp { base: v_reg, disp: 16 }, .Rdx)?
     cg.asm.mov_ri64(.Rax, 0)
     cg.asm.bind_label(skip_reserve_lbl)?
 
+    if is_const_fill {
+        cg.asm.mov_ri64(.Rdi, fill_val)
+    }
+
     cg.asm.bind_label(loop_lbl)?
     cg.asm.alu_rr(.Cmp, .Rax, .Rdx)
     cg.asm.jcc_label(.AE, grow_lbl)?
-    cg.asm.mov_mr(.IndexDisp { base: .R11, index: .Rax, scale: 8, disp: 0 }, .Rcx)?
+    cg.asm.mov_mr(.IndexDisp { base: .R11, index: .Rax, scale: 8, disp: 0 }, if is_const_fill { .Rdi } else { .Rcx })?
     opt_emit_inc_reg(mut cg, .Rax)?
     opt_emit_inc_reg(mut cg, .Rcx)?
     cg.asm.alu_rr(.Cmp, .Rcx, .Rsi)
     cg.asm.jcc_label(if inclusive { .LE } else { .L }, loop_lbl)?
-    // Write final len back once after the loop!
     cg.asm.mov_mr(.BaseDisp { base: v_reg, disp: 8 }, .Rax)?
     cg.asm.jmp_label(done_lbl)?
 
@@ -3136,10 +3467,21 @@ priv fn opt_try_emit_for_vec_push(
     opt_push_reg(mut cg, .Rcx)
     opt_push_reg(mut cg, .Rsi)
     cg.asm.mov_rr(.Rdi, v_reg)
-    cg.asm.mov_rr(.Rsi, .Rcx)
+    if is_const_fill {
+        cg.asm.mov_ri64(.Rsi, fill_val)
+    } else {
+        cg.asm.mov_rr(.Rsi, .Rcx)
+    }
     opt_emit_call_aligned(mut cg, cg.vec_push_lbl)?
     opt_pop_reg(mut cg, .Rsi)
     opt_pop_reg(mut cg, .Rcx)
+    match v_loc {
+        .Stack { .. } => { opt_load_loc_to(mut cg, v_loc, .R8)? },
+        .InReg { .. } => {},
+    }
+    if is_const_fill {
+        cg.asm.mov_ri64(.Rdi, fill_val)
+    }
     cg.asm.mov_rm(.R11, .BaseDisp { base: v_reg, disp: 0 })?
     cg.asm.mov_rm(.Rax, .BaseDisp { base: v_reg, disp: 8 })?
     cg.asm.mov_rm(.Rdx, .BaseDisp { base: v_reg, disp: 16 })?
