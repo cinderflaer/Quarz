@@ -1,0 +1,1656 @@
+namespace quarz_udeps
+
+// Pure-Blood unused-dependency analyzer (`cargo-machete` / `cargo-udeps` replacement).
+//
+// Supports single crates and virtual/root-package Cargo `[workspace]` projects:
+// - `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`, `[workspace.dependencies]`
+// - `[target.'...'.dependencies]` and subtable `[dependencies.<name>]` / dotted keys
+// - Renamed deps (`foo = { package = "bar" }`), hyphen-to-underscore crate names
+// - `use`, `path::`, `extern crate`, `#[attr(...)]`, `#[derive(...)]` proc-macro mappings
+// - `build.rs`, `src/`, `tests/`, `benches/`, `examples/`, and custom `[[bin]]`/`[[test]]` paths
+// - CLI flags: `--json`, `--workspace`, `--ignore <crate>`
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DepSection {
+    Normal
+    Dev
+    Build
+    Workspace
+}
+
+pub struct DeclaredDep {
+    pub alias: str
+    pub ident: str
+    pub package_name: str
+    pub section: DepSection
+    pub from_workspace: bool
+    pub optional: bool
+}
+
+pub struct UnusedDep {
+    pub crate_name: str
+    pub dep_name: str
+    pub package_name: str
+    pub section: DepSection
+    pub manifest_path: str
+}
+
+pub struct MemberReport {
+    pub name: str
+    pub manifest_path: str
+    pub declared_count: u64
+    pub used_count: u64
+    pub unused: Vec<UnusedDep>
+}
+
+pub struct UdepsReport {
+    pub root_path: str
+    pub is_workspace: bool
+    pub members: Vec<MemberReport>
+    pub unused_workspace_deps: Vec<UnusedDep>
+    pub total_declared: u64
+    pub total_unused: u64
+    pub files_scanned: u64
+    pub bytes_scanned: u64
+}
+
+pub struct CliOptions {
+    pub path: str
+    pub json: bool
+    pub workspace: bool
+    pub ignore: Vec<str>
+    pub show_help: bool
+}
+
+pub struct ParsedManifest {
+    pub has_package: bool
+    pub has_workspace: bool
+    pub name: str
+    pub build_script: str
+    pub ws_members: Vec<str>
+    pub ws_exclude: Vec<str>
+    pub deps: Vec<DeclaredDep>
+    pub ws_deps: Vec<DeclaredDep>
+    pub extra_normal_paths: Vec<str>
+    pub extra_dev_paths: Vec<str>
+    pub feature_deps: Vec<str>
+}
+
+// ---------------------------------------------------------------------------
+// String / identifier helpers
+// ---------------------------------------------------------------------------
+
+pub fn normalize_ident(name: str) -> str {
+    name.replace("-", "_")
+}
+
+priv fn section_label(s: DepSection) -> str {
+    match s {
+        .Normal => "dependencies",
+        .Dev => "dev-dependencies",
+        .Build => "build-dependencies",
+        .Workspace => "workspace.dependencies",
+    }
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_path_root_keyword(s: view str) -> bool {
+    s == "self" || s == "super" || s == "crate" || s == "std" || s == "core" || s == "alloc"
+}
+
+priv fn unquote_toml(raw: view str) -> str {
+    let s = raw.trim()
+    if s.len() >= 6 && (s.starts_with("\"\"\"") && s.ends_with("\"\"\"")) {
+        let inner: view str = s[3..(s.len() - 3)]
+        return "$inner"
+    }
+    if s.len() >= 6 && (s.starts_with("'''") && s.ends_with("'''")) {
+        let inner: view str = s[3..(s.len() - 3)]
+        return "$inner"
+    }
+    if s.len() >= 2 && s.byte(0) == '"' && s.byte(s.len() - 1) == '"' {
+        let inner: view str = s[1..(s.len() - 1)]
+        return "$inner"
+    }
+    if s.len() >= 2 && s.byte(0) == '\'' && s.byte(s.len() - 1) == '\'' {
+        let inner: view str = s[1..(s.len() - 1)]
+        return "$inner"
+    }
+    "$s"
+}
+
+priv fn strip_toml_comment(line: view str) -> view str {
+    let in_dq = false
+    let in_sq = false
+    let esc = false
+    let n = line.len()
+    for i in 0..n {
+        let b = line.byte(i)
+        if in_dq {
+            if esc {
+                esc = false
+            } else if b == '\\' {
+                esc = true
+            } else if b == '"' {
+                in_dq = false
+            }
+        } else if in_sq {
+            if b == '\'' {
+                in_sq = false
+            }
+        } else if b == '"' {
+            in_dq = true
+        } else if b == '\'' {
+            in_sq = true
+        } else if b == '#' {
+            let cut: view str = line[0..i]
+            return cut
+        }
+    }
+    line
+}
+
+priv fn parse_string_array(raw: view str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b == '"' || b == '\'' {
+            let q = b
+            let start = i
+            i += 1
+            let esc = false
+            while i < n {
+                let cb = raw.byte(i)
+                if q == '"' && esc {
+                    esc = false
+                    i += 1
+                } else if q == '"' && cb == '\\' {
+                    esc = true
+                    i += 1
+                } else if cb == q {
+                    i += 1
+                    break
+                } else {
+                    i += 1
+                }
+            }
+            let item: view str = raw[start..i]
+            out.push(unquote_toml(item))
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn find_substr(s: view str, pat: str) -> Option<u64> {
+    try s.find(pat)
+}
+
+priv fn split_kv(line: view str) -> Option<(str, str)> {
+    let in_dq = false
+    let in_sq = false
+    let esc = false
+    let n = line.len()
+    for i in 0..n {
+        let b = line.byte(i)
+        if in_dq {
+            if esc {
+                esc = false
+            } else if b == '\\' {
+                esc = true
+            } else if b == '"' {
+                in_dq = false
+            }
+        } else if in_sq {
+            if b == '\'' {
+                in_sq = false
+            }
+        } else if b == '"' {
+            in_dq = true
+        } else if b == '\'' {
+            in_sq = true
+        } else if b == '=' {
+            let k: view str = line[0..i]
+            let v: view str = line[(i + 1)..n]
+            return .Some((k.trim(), v.trim()))
+        }
+    }
+    .None
+}
+
+priv fn parse_inline_table(raw: view str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let s = raw.trim()
+    if s.len() < 2 || s.byte(0) != '{' {
+        return out
+    }
+    let end = s.len()
+    if s.byte(end - 1) == '}' {
+        end -= 1
+    }
+    let i: u64 = 1
+    while i < end {
+        while i < end && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == ',') {
+            i += 1
+        }
+        if i >= end {
+            break
+        }
+        let k_start = i
+        while i < end && s.byte(i) != '=' && s.byte(i) != ',' {
+            i += 1
+        }
+        if i >= end || s.byte(i) != '=' {
+            break
+        }
+        let kv: view str = s[k_start..i]
+        let key = kv.trim()
+        i += 1
+        while i < end && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+            i += 1
+        }
+        let v_start = i
+        let depth: u64 = 0
+        let in_dq = false
+        let in_sq = false
+        let esc = false
+        while i < end {
+            let b = s.byte(i)
+            if in_dq {
+                if esc { esc = false } else if b == '\\' { esc = true } else if b == '"' { in_dq = false }
+            } else if in_sq {
+                if b == '\'' { in_sq = false }
+            } else if b == '"' {
+                in_dq = true
+            } else if b == '\'' {
+                in_sq = true
+            } else if b == '[' || b == '{' {
+                depth += 1
+            } else if b == ']' || b == '}' {
+                if depth > 0 { depth -= 1 }
+            } else if b == ',' && depth == 0 {
+                break
+            }
+            i += 1
+        }
+        let vv: view str = s[v_start..i]
+        out.push((key, vv.trim()))
+    }
+    out
+}
+
+priv fn find_dep_index(deps: Vec<DeclaredDep>, alias: str, section: DepSection) -> Option<u64> {
+    for i in 0..deps.len() {
+        if deps[i].alias == alias && deps[i].section == section {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn upsert_dep(
+    mut deps: Vec<DeclaredDep>,
+    alias: str,
+    section: DepSection,
+    package_name: str,
+    from_workspace: bool,
+    optional: bool,
+) {
+    if find_dep_index(deps, alias, section) is .Some(idx) {
+        if !package_name.is_empty() {
+            deps[idx].package_name = package_name.clone()
+        }
+        if from_workspace {
+            deps[idx].from_workspace = true
+        }
+        if optional {
+            deps[idx].optional = true
+        }
+        return
+    }
+    let pkg = if package_name.is_empty() { alias.clone() } else { package_name.clone() }
+    deps.push(DeclaredDep {
+        alias: alias.clone(),
+        ident: normalize_ident(alias),
+        package_name: pkg,
+        section: section,
+        from_workspace: from_workspace,
+        optional: optional,
+    })
+}
+
+priv fn parse_dep_section_header(sec: view str) -> Option<(DepSection, str)> {
+    // Returns (section, optional_subtable_dep_name).
+    if sec == "dependencies" {
+        return .Some((.Normal, ""))
+    }
+    if sec == "dev-dependencies" {
+        return .Some((.Dev, ""))
+    }
+    if sec == "build-dependencies" {
+        return .Some((.Build, ""))
+    }
+    if sec == "workspace.dependencies" {
+        return .Some((.Workspace, ""))
+    }
+    if sec.starts_with("dependencies.") {
+        let rest: view str = sec[13..sec.len()]
+        return .Some((.Normal, unquote_toml(rest)))
+    }
+    if sec.starts_with("dev-dependencies.") {
+        let rest: view str = sec[17..sec.len()]
+        return .Some((.Dev, unquote_toml(rest)))
+    }
+    if sec.starts_with("build-dependencies.") {
+        let rest: view str = sec[19..sec.len()]
+        return .Some((.Build, unquote_toml(rest)))
+    }
+    if sec.starts_with("workspace.dependencies.") {
+        let rest: view str = sec[23..sec.len()]
+        return .Some((.Workspace, unquote_toml(rest)))
+    }
+    if sec.starts_with("target.") {
+        // Handle [target.'cfg(...)'.dependencies] and [target.'cfg(...)'.dependencies.foo]
+        let marker_dev = ".dev-dependencies"
+        let marker_build = ".build-dependencies"
+        let marker_norm = ".dependencies"
+        if find_substr(sec, marker_dev) is .Some(pos) {
+            let after_idx = pos + marker_dev.len()
+            if after_idx == sec.len() {
+                return .Some((.Dev, ""))
+            }
+            if sec.byte(after_idx) == '.' {
+                let rest: view str = sec[(after_idx + 1)..sec.len()]
+                return .Some((.Dev, unquote_toml(rest)))
+            }
+        }
+        if find_substr(sec, marker_build) is .Some(pos) {
+            let after_idx = pos + marker_build.len()
+            if after_idx == sec.len() {
+                return .Some((.Build, ""))
+            }
+            if sec.byte(after_idx) == '.' {
+                let rest: view str = sec[(after_idx + 1)..sec.len()]
+                return .Some((.Build, unquote_toml(rest)))
+            }
+        }
+        if find_substr(sec, marker_norm) is .Some(pos) {
+            let after_idx = pos + marker_norm.len()
+            if after_idx == sec.len() {
+                return .Some((.Normal, ""))
+            }
+            if sec.byte(after_idx) == '.' {
+                let rest: view str = sec[(after_idx + 1)..sec.len()]
+                return .Some((.Normal, unquote_toml(rest)))
+            }
+        }
+    }
+    .None
+}
+
+priv fn collect_feature_dep_refs(val: view str, mut out: Vec<str>) {
+    let items = parse_string_array(val)
+    for item in items {
+        if item.starts_with("dep:") {
+            let rest: view str = item[4..item.len()]
+            if !rest.is_empty() {
+                out.push(normalize_ident("$rest"))
+            }
+        } else if find_substr(item, "/") is .Some(slash) {
+            let prefix: view str = item[0..slash]
+            let clean: view str = if prefix.ends_with("?") {
+                prefix[0..(prefix.len() - 1)]
+            } else {
+                prefix
+            }
+            if !clean.is_empty() {
+                out.push(normalize_ident("$clean"))
+            }
+        }
+    }
+}
+
+priv fn apply_dep_kv(
+    mut target: Vec<DeclaredDep>,
+    section: DepSection,
+    key_raw: view str,
+    val_raw: view str,
+) {
+    let key = unquote_toml(key_raw)
+    if key.is_empty() {
+        return
+    }
+    // Check dotted key like `foo.workspace = true`, `foo.package = "bar"`.
+    if find_substr(key_raw, ".") is .Some(dot) {
+        if !(key_raw.starts_with("\"") || key_raw.starts_with("'")) {
+            let alias_v: view str = key_raw[0..dot]
+            let field_v: view str = key_raw[(dot + 1)..key_raw.len()]
+            let alias = unquote_toml(alias_v.trim())
+            let field = field_v.trim()
+            let pkg = ""
+            let from_ws = false
+            let opt = false
+            if field == "package" {
+                pkg = unquote_toml(val_raw)
+            } else if field == "workspace" && val_raw.trim() == "true" {
+                from_ws = true
+            } else if field == "optional" && val_raw.trim() == "true" {
+                opt = true
+            }
+            upsert_dep(mut target, alias, section, pkg, from_ws, opt)
+            return
+        }
+    }
+    let val = val_raw.trim()
+    if val.starts_with("{") {
+        let pairs = parse_inline_table(val)
+        let pkg = ""
+        let from_ws = false
+        let opt = false
+        for p in pairs {
+            if p.0 == "package" {
+                pkg = unquote_toml(p.1)
+            } else if p.0 == "workspace" && p.1 == "true" {
+                from_ws = true
+            } else if p.0 == "optional" && p.1 == "true" {
+                opt = true
+            }
+        }
+        upsert_dep(mut target, key, section, pkg, from_ws, opt)
+    } else {
+        upsert_dep(mut target, key, section, "", false, false)
+    }
+}
+
+/// Parses a single `Cargo.toml` string into package, workspace, dependency, and target-path metadata.
+pub fn parse_manifest_toml(toml: str) -> ParsedManifest {
+    let out = ParsedManifest {
+        has_package: false,
+        has_workspace: false,
+        name: "",
+        build_script: "",
+        ws_members: [],
+        ws_exclude: [],
+        deps: [],
+        ws_deps: [],
+        extra_normal_paths: [],
+        extra_dev_paths: [],
+        feature_deps: [],
+    }
+    let lines = toml.lines()
+    let section = ""
+    let buf = ""
+    let bracket_depth: i64 = 0
+    let brace_depth: i64 = 0
+    let in_ml_dq = false
+    let in_ml_sq = false
+
+    for li in 0..lines.len() {
+        let raw_line: view str = lines[li][0..]
+        if in_ml_dq || in_ml_sq {
+            let j: u64 = 0
+            let esc = false
+            while j < raw_line.len() {
+                let b = raw_line.byte(j)
+                if in_ml_dq {
+                    if esc { esc = false; j += 1 }
+                    else if b == '\\' { esc = true; j += 1 }
+                    else if j + 2 < raw_line.len() && b == '"' && raw_line.byte(j + 1) == '"' && raw_line.byte(j + 2) == '"' {
+                        in_ml_dq = false
+                        j += 3
+                    } else { j += 1 }
+                } else {
+                    if j + 2 < raw_line.len() && b == '\'' && raw_line.byte(j + 1) == '\'' && raw_line.byte(j + 2) == '\'' {
+                        in_ml_sq = false
+                        j += 3
+                    } else { j += 1 }
+                }
+            }
+            continue
+        }
+
+        let clean = strip_toml_comment(raw_line).trim()
+        if clean.is_empty() {
+            continue
+        }
+
+        // Section headers: [foo] or [[bin]]
+        if bracket_depth == 0 && brace_depth == 0 && clean.starts_with("[") && clean.ends_with("]") && clean.len() >= 2 {
+            let is_array = clean.starts_with("[[") && clean.ends_with("]]") && clean.len() >= 4
+            let inner: view str = if is_array {
+                clean[2..(clean.len() - 2)]
+            } else {
+                clean[1..(clean.len() - 1)]
+            }
+            section = if is_array { "[[${inner.trim()}]]" } else { "${inner.trim()}" }
+            if section == "package" {
+                out.has_package = true
+            } else if section == "workspace" || section.starts_with("workspace.") {
+                out.has_workspace = true
+            } else if parse_dep_section_header(section) is .Some((dep_sec, sub_name)) {
+                if !sub_name.is_empty() {
+                    if dep_sec is .Workspace {
+                        upsert_dep(mut out.ws_deps, sub_name, dep_sec, "", false, false)
+                    } else {
+                        upsert_dep(mut out.deps, sub_name, dep_sec, "", false, false)
+                    }
+                }
+            }
+            continue
+        }
+
+        if !buf.is_empty() {
+            buf.push(" ")
+        }
+        buf.push(clean)
+
+        let in_dq = false
+        let in_sq = false
+        let esc = false
+        let j: u64 = 0
+        while j < clean.len() {
+            let b = clean.byte(j)
+            if in_dq {
+                if esc { esc = false } else if b == '\\' { esc = true } else if b == '"' { in_dq = false }
+                j += 1
+            } else if in_sq {
+                if b == '\'' { in_sq = false }
+                j += 1
+            } else if j + 2 < clean.len() && b == '"' && clean.byte(j + 1) == '"' && clean.byte(j + 2) == '"' {
+                in_ml_dq = true
+                j += 3
+                while j < clean.len() {
+                    let mb = clean.byte(j)
+                    if esc { esc = false; j += 1 }
+                    else if mb == '\\' { esc = true; j += 1 }
+                    else if j + 2 < clean.len() && mb == '"' && clean.byte(j + 1) == '"' && clean.byte(j + 2) == '"' {
+                        in_ml_dq = false
+                        j += 3
+                        break
+                    } else { j += 1 }
+                }
+            } else if j + 2 < clean.len() && b == '\'' && clean.byte(j + 1) == '\'' && clean.byte(j + 2) == '\'' {
+                in_ml_sq = true
+                j += 3
+                while j < clean.len() {
+                    let mb = clean.byte(j)
+                    if j + 2 < clean.len() && mb == '\'' && clean.byte(j + 1) == '\'' && clean.byte(j + 2) == '\'' {
+                        in_ml_sq = false
+                        j += 3
+                        break
+                    } else { j += 1 }
+                }
+            } else {
+                if b == '"' { in_dq = true }
+                else if b == '\'' { in_sq = true }
+                else if b == '[' { bracket_depth += 1 }
+                else if b == ']' { bracket_depth -= 1 }
+                else if b == '{' { brace_depth += 1 }
+                else if b == '}' { brace_depth -= 1 }
+                j += 1
+            }
+        }
+
+        if !in_ml_dq && !in_ml_sq && bracket_depth <= 0 && brace_depth <= 0 {
+            bracket_depth = 0
+            brace_depth = 0
+            let stmt: view str = buf[0..]
+            if split_kv(stmt) is .Some((k, v)) {
+                if section == "package" {
+                    if k == "name" {
+                        out.name = unquote_toml(v)
+                    } else if k == "build" {
+                        out.build_script = unquote_toml(v)
+                    }
+                } else if section == "workspace" {
+                    if k == "members" {
+                        for m in parse_string_array(v) {
+                            out.ws_members.push(m.clone())
+                        }
+                    } else if k == "exclude" {
+                        for ex in parse_string_array(v) {
+                            out.ws_exclude.push(ex.clone())
+                        }
+                    }
+                } else if section == "features" {
+                    collect_feature_dep_refs(v, mut out.feature_deps)
+                } else if section == "[[bin]]" || section == "lib" {
+                    if k == "path" {
+                        out.extra_normal_paths.push(unquote_toml(v))
+                    }
+                } else if section == "[[test]]" || section == "[[bench]]" || section == "[[example]]" {
+                    if k == "path" {
+                        out.extra_dev_paths.push(unquote_toml(v))
+                    }
+                } else if parse_dep_section_header(section) is .Some((dep_sec, sub_name)) {
+                    if !sub_name.is_empty() {
+                        let pkg = ""
+                        let from_ws = false
+                        let opt = false
+                        if k == "package" { pkg = unquote_toml(v) }
+                        else if k == "workspace" && v == "true" { from_ws = true }
+                        else if k == "optional" && v == "true" { opt = true }
+                        if dep_sec is .Workspace {
+                            upsert_dep(mut out.ws_deps, sub_name, dep_sec, pkg, from_ws, opt)
+                        } else {
+                            upsert_dep(mut out.deps, sub_name, dep_sec, pkg, from_ws, opt)
+                        }
+                    } else if dep_sec is .Workspace {
+                        apply_dep_kv(mut out.ws_deps, dep_sec, k, v)
+                    } else {
+                        apply_dep_kv(mut out.deps, dep_sec, k, v)
+                    }
+                }
+            }
+            buf = ""
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Fast single-pass Rust source scanner
+// ---------------------------------------------------------------------------
+
+priv fn mark_if_needed(name: view str, needed: Set<str>, mut used: Set<str>) {
+    if name.is_empty() || is_path_root_keyword(name) {
+        return
+    }
+    let key = "$name"
+    if needed.contains(key) {
+        let _ = used.insert(key)
+    }
+}
+
+priv fn mark_derive_macros(derive_name: view str, needed: Set<str>, mut used: Set<str>) {
+    if derive_name == "Serialize" || derive_name == "Deserialize" {
+        if needed.contains("serde") { let _ = used.insert("serde") }
+        if needed.contains("serde_derive") { let _ = used.insert("serde_derive") }
+        return
+    }
+    if derive_name == "Error" {
+        if needed.contains("thiserror") { let _ = used.insert("thiserror") }
+        if needed.contains("thiserror_impl") { let _ = used.insert("thiserror_impl") }
+        if needed.contains("snafu") { let _ = used.insert("snafu") }
+        return
+    }
+    if derive_name == "Parser" || derive_name == "Subcommand" || derive_name == "Args" || derive_name == "ValueEnum" {
+        if needed.contains("clap") { let _ = used.insert("clap") }
+        if needed.contains("clap_derive") { let _ = used.insert("clap_derive") }
+        return
+    }
+    if derive_name == "Component" || derive_name == "Resource" || derive_name == "Event" || derive_name == "Message"
+        || derive_name == "States" || derive_name == "Reflect" || derive_name == "Bundle"
+        || derive_name == "SystemParam" || derive_name == "QueryData" || derive_name == "QueryFilter"
+        || derive_name == "EntityEvent" || derive_name == "FromWorld" || derive_name == "Asset"
+        || derive_name == "TypePath" || derive_name == "Deref" || derive_name == "DerefMut" {
+        if needed.contains("bevy") { let _ = used.insert("bevy") }
+        if needed.contains("bevy_ecs") { let _ = used.insert("bevy_ecs") }
+        if needed.contains("bevy_reflect") { let _ = used.insert("bevy_reflect") }
+        if needed.contains("bevy_asset") { let _ = used.insert("bevy_asset") }
+        if needed.contains("bevy_derive") { let _ = used.insert("bevy_derive") }
+        return
+    }
+    if derive_name == "Zeroable" || derive_name == "Pod" {
+        if needed.contains("bytemuck") { let _ = used.insert("bytemuck") }
+        return
+    }
+    if derive_name == "Arbitrary" {
+        if needed.contains("arbitrary") { let _ = used.insert("arbitrary") }
+        return
+    }
+    if derive_name == "FromPrimitive" || derive_name == "ToPrimitive" {
+        if needed.contains("num_derive") { let _ = used.insert("num_derive") }
+        return
+    }
+}
+
+priv fn skip_ws(src: str, start: u64) -> u64 {
+    let i = start
+    let n = src.len()
+    while i < n {
+        let b = src.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Scans a single Rust source file in one pass, inserting every referenced crate ident from `needed` into `used`.
+pub fn scan_rust_source(src: str, needed: Set<str>, mut used: Set<str>) {
+    if needed.len() == 0 {
+        return
+    }
+    let n = src.len()
+    let i: u64 = 0
+    let prev_is_coloncolon = false
+    let prev_is_leading_cc = false
+    let prev_was_ident = false
+    let prev_is_dot = false
+    let prev_is_extern = false
+    let prev_is_extern_crate = false
+    let prev_is_use = false
+    let in_attr_depth: u64 = 0
+    let attr_start_ident = false
+    let in_derive_paren = false
+    let derive_paren_depth: u64 = 0
+
+    while i < n {
+        let b = src.byte(i)
+
+        // Skip whitespace quickly
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            i += 1
+            continue
+        }
+
+        // Line comment `// ...` or block comment `/* ... */`
+        if b == '/' && i + 1 < n {
+            let nb = src.byte(i + 1)
+            if nb == '/' {
+                i += 2
+                while i < n && src.byte(i) != '\n' {
+                    i += 1
+                }
+                continue
+            }
+            if nb == '*' {
+                i += 2
+                let depth: u64 = 1
+                while i < n && depth > 0 {
+                    if i + 1 < n && src.byte(i) == '/' && src.byte(i + 1) == '*' {
+                        depth += 1
+                        i += 2
+                    } else if i + 1 < n && src.byte(i) == '*' && src.byte(i + 1) == '/' {
+                        depth -= 1
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+                continue
+            }
+        }
+
+        // String literals `"..."` and byte strings `b"..."`
+        if b == '"' {
+            i += 1
+            while i < n {
+                let sb = src.byte(i)
+                if sb == '\\' {
+                    i += 2
+                } else if sb == '"' {
+                    i += 1
+                    break
+                } else {
+                    i += 1
+                }
+            }
+            prev_is_coloncolon = false
+            prev_is_dot = false
+            prev_is_use = false
+            prev_is_extern_crate = false
+            prev_is_extern = false
+            continue
+        }
+
+        // Raw strings `r"..."` or `r#"..."#`
+        if b == 'r' && i + 1 < n && (src.byte(i + 1) == '"' || src.byte(i + 1) == '#') {
+            let j = i + 1
+            let hashes: u64 = 0
+            while j < n && src.byte(j) == '#' {
+                hashes += 1
+                j += 1
+            }
+            if j < n && src.byte(j) == '"' {
+                i = j + 1
+                while i < n {
+                    if src.byte(i) == '"' {
+                        let ok = for h in 0..hashes {
+                            if i + 1 + h >= n || src.byte(i + 1 + h) != '#' {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                        if ok {
+                            i = i + 1 + hashes
+                            break
+                        }
+                    }
+                    i += 1
+                }
+                prev_is_coloncolon = false
+                prev_is_dot = false
+                continue
+            }
+        }
+
+        // Char literals `'a'` or `'\n'` (avoid consuming lifetimes like `'a`)
+        if b == '\'' {
+            if i + 2 < n && src.byte(i + 2) == '\'' {
+                i += 3
+                continue
+            }
+            if i + 3 < n && src.byte(i + 1) == '\\' && src.byte(i + 3) == '\'' {
+                i += 4
+                continue
+            }
+            i += 1
+            continue
+        }
+
+        // Attribute start `#[` or `#![`
+        if b == '#' {
+            if i + 1 < n && src.byte(i + 1) == '[' {
+                in_attr_depth = 1
+                attr_start_ident = true
+                i += 2
+                continue
+            }
+            if i + 2 < n && src.byte(i + 1) == '!' && src.byte(i + 2) == '[' {
+                in_attr_depth = 1
+                attr_start_ident = true
+                i += 3
+                continue
+            }
+            i += 1
+            continue
+        }
+
+        if in_attr_depth > 0 {
+            if b == '[' {
+                in_attr_depth += 1
+                i += 1
+                continue
+            }
+            if b == ']' {
+                in_attr_depth -= 1
+                if in_attr_depth == 0 {
+                    in_derive_paren = false
+                    derive_paren_depth = 0
+                    attr_start_ident = false
+                }
+                i += 1
+                continue
+            }
+            if b == '(' {
+                if in_derive_paren {
+                    derive_paren_depth += 1
+                }
+                attr_start_ident = false
+                i += 1
+                continue
+            }
+            if b == ')' {
+                if in_derive_paren {
+                    if derive_paren_depth > 0 {
+                        derive_paren_depth -= 1
+                    }
+                    if derive_paren_depth == 0 {
+                        in_derive_paren = false
+                    }
+                }
+                i += 1
+                continue
+            }
+        }
+
+        // Double colon `::`
+        if b == ':' && i + 1 < n && src.byte(i + 1) == ':' {
+            prev_is_leading_cc = !prev_was_ident
+            prev_is_coloncolon = true
+            prev_was_ident = false
+            prev_is_dot = false
+            i += 2
+            continue
+        }
+
+        if b == '.' {
+            prev_is_dot = true
+            prev_is_coloncolon = false
+            prev_is_leading_cc = false
+            prev_was_ident = false
+            prev_is_use = false
+            prev_is_extern = false
+            prev_is_extern_crate = false
+            i += 1
+            continue
+        }
+
+        // Identifier token
+        if is_ident_start(b) {
+            let start = i
+            i += 1
+            while i < n && is_ident_cont(src.byte(i)) {
+                i += 1
+            }
+            let ident: view str = src[start..i]
+            let after = skip_ws(src, i)
+
+            if prev_is_extern_crate {
+                mark_if_needed(ident, needed, mut used)
+                prev_is_extern_crate = false
+                prev_is_extern = false
+                prev_is_coloncolon = false
+                prev_is_dot = false
+                continue
+            }
+            if prev_is_extern && ident == "crate" {
+                prev_is_extern_crate = true
+                prev_is_extern = false
+                continue
+            }
+            if ident == "extern" {
+                prev_is_extern = true
+                prev_is_extern_crate = false
+                prev_is_use = false
+                prev_is_coloncolon = false
+                prev_is_dot = false
+                continue
+            }
+            prev_is_extern = false
+
+            if prev_is_use {
+                if ident != "pub" && ident != "crate" && ident != "self" && ident != "super" {
+                    mark_if_needed(ident, needed, mut used)
+                }
+                prev_is_use = false
+                prev_is_coloncolon = false
+                prev_is_dot = false
+                continue
+            }
+            if ident == "use" && !prev_is_coloncolon && !prev_is_dot {
+                prev_is_use = true
+                prev_is_coloncolon = false
+                prev_is_dot = false
+                continue
+            }
+
+            // Inside #[derive(...)]
+            if in_attr_depth > 0 {
+                if attr_start_ident && ident == "derive" && after < n && src.byte(after) == '(' {
+                    in_derive_paren = true
+                    derive_paren_depth = 0
+                    attr_start_ident = false
+                    i = after
+                    continue
+                }
+                if in_derive_paren && derive_paren_depth >= 1 {
+                    if !prev_is_coloncolon {
+                        // Either `#[derive(Serialize)]` or `#[derive(serde::Serialize)]`
+                        if after + 1 < n && src.byte(after) == ':' && src.byte(after + 1) == ':' {
+                            mark_if_needed(ident, needed, mut used)
+                        } else {
+                            mark_derive_macros(ident, needed, mut used)
+                        }
+                    }
+                    prev_is_coloncolon = false
+                    prev_is_dot = false
+                    continue
+                }
+                if attr_start_ident && !prev_is_coloncolon {
+                    // Attribute macro/helper like #[serde(...)] or #[tokio::main]
+                    mark_if_needed(ident, needed, mut used)
+                    attr_start_ident = false
+                }
+            }
+
+            // Path root `foo::bar`, leading `::foo::bar`, or macro invocation `foo!(...)`
+            if (!prev_is_coloncolon || prev_is_leading_cc) && !prev_is_dot {
+                if after + 1 < n && src.byte(after) == ':' && src.byte(after + 1) == ':' {
+                    mark_if_needed(ident, needed, mut used)
+                } else if after < n && src.byte(after) == '!' {
+                    mark_if_needed(ident, needed, mut used)
+                }
+            }
+
+            prev_is_coloncolon = false
+            prev_is_leading_cc = false
+            prev_was_ident = true
+            prev_is_dot = false
+            continue
+        }
+
+        // Reset simple context flags on punctuation
+        if b == ';' || b == '{' || b == '}' || b == ',' || b == '(' || b == ')' {
+            prev_is_use = false
+            prev_is_extern = false
+            prev_is_extern_crate = false
+        }
+        prev_is_coloncolon = false
+        prev_is_leading_cc = false
+        prev_was_ident = false
+        prev_is_dot = false
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workspace member glob matching (minimal *, **, ?)
+// ---------------------------------------------------------------------------
+
+priv fn glob_seg_match(pat: view str, text: view str) -> bool {
+    let pn = pat.len()
+    let tn = text.len()
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0
+    while ti < tn {
+        if pi < pn && pat.byte(pi) == '*' {
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi += 1
+        } else if pi < pn && (pat.byte(pi) == '?' || pat.byte(pi) == text.byte(ti)) {
+            pi += 1
+            ti += 1
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pn && pat.byte(pi) == '*' {
+        pi += 1
+    }
+    pi == pn
+}
+
+priv fn match_glob_parts(ps: Vec<str>, ts: Vec<str>, pi: u64, ti: u64) -> bool {
+    if pi == ps.len() && ti == ts.len() { return true }
+    if pi == ps.len() { return false }
+    if ps[pi] == "**" {
+        if match_glob_parts(ps, ts, pi + 1, ti) { return true }
+        if ti < ts.len() { return match_glob_parts(ps, ts, pi, ti + 1) }
+        return false
+    }
+    if ti == ts.len() { return false }
+    if !glob_seg_match(ps[pi][0..], ts[ti][0..]) { return false }
+    match_glob_parts(ps, ts, pi + 1, ti + 1)
+}
+
+priv fn glob_matches(pattern: str, rel: str) -> bool {
+    let ps = pattern.split("/")
+    let ts = rel.split("/")
+    match_glob_parts(ps, ts, 0, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem scanning & analysis
+// ---------------------------------------------------------------------------
+
+priv fn is_ignored(ignore: Vec<str>, dep: DeclaredDep) -> bool {
+    for ig in ignore {
+        if ig == dep.alias || ig == dep.package_name || ig == dep.ident {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn collect_rs_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    if !fs_exists(dir) {
+        return
+    }
+    let stack: Vec<str> = [dir.clone()]
+    while (try stack.pop()).ok() is .Some(cur) {
+        let entries = std.sys.Fs.list(cur) catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for e in move entries {
+            let name = e.name
+            if e.kind is .Dir {
+                if name != "target" && name != ".git" && name != ".blood" && name != "node_modules" {
+                    stack.push(std.path.join(cur, name))
+                }
+            } else if e.kind is .File && name.ends_with(".rs") {
+                out.push(std.path.join(cur, name))
+            }
+        }
+    }
+}
+
+priv fn push_unique_path(mut paths: Vec<str>, p: str) {
+    if !paths.contains(p) {
+        paths.push(p.clone())
+    }
+}
+
+priv fn analyze_member_fs(
+    member_dir: str,
+    manifest_path: str,
+    m: ParsedManifest,
+    ignore: Vec<str>,
+    mut total_files: u64,
+    mut total_bytes: u64,
+) -> MemberReport needs { std.sys.Fs } {
+    let needed_normal: Set<str> = Set.new()
+    let needed_dev: Set<str> = Set.new()
+    let needed_build: Set<str> = Set.new()
+
+    for d in m.deps {
+        if is_ignored(ignore, d) {
+            continue
+        }
+        match d.section {
+            .Normal => { let _ = needed_normal.insert(d.ident.clone()) },
+            .Dev => { let _ = needed_dev.insert(d.ident.clone()) },
+            .Build => { let _ = needed_build.insert(d.ident.clone()) },
+            .Workspace => {},
+        }
+    }
+
+    let used_normal: Set<str> = Set.new()
+    let used_dev: Set<str> = Set.new()
+    let used_build: Set<str> = Set.new()
+
+    // Features referencing `dep:foo` or `foo/bar` count as using `foo`.
+    for fd in m.feature_deps {
+        if needed_normal.contains(fd) { let _ = used_normal.insert(fd.clone()) }
+        if needed_dev.contains(fd) { let _ = used_dev.insert(fd.clone()) }
+        if needed_build.contains(fd) { let _ = used_build.insert(fd.clone()) }
+    }
+
+    let normal_files: Vec<str> = []
+    if needed_normal.len() > 0 || needed_dev.len() > 0 {
+        collect_rs_files(std.path.join(member_dir, "src"), mut normal_files)
+        for ep in m.extra_normal_paths {
+            let full = std.path.join(member_dir, ep)
+            if fs_exists(full) {
+                push_unique_path(mut normal_files, full)
+                let parent: Option<str> = try std.path.parent(full)
+                if parent is .Some(pdir) {
+                    if pdir != member_dir && pdir != "." {
+                        collect_rs_files(pdir, mut normal_files)
+                    }
+                }
+            }
+        }
+    }
+
+    let dev_files: Vec<str> = []
+    if needed_dev.len() > 0 || needed_normal.len() > 0 {
+        collect_rs_files(std.path.join(member_dir, "tests"), mut dev_files)
+        collect_rs_files(std.path.join(member_dir, "benches"), mut dev_files)
+        collect_rs_files(std.path.join(member_dir, "examples"), mut dev_files)
+        for ep in m.extra_dev_paths {
+            let full = std.path.join(member_dir, ep)
+            if fs_exists(full) {
+                push_unique_path(mut dev_files, full)
+                let parent: Option<str> = try std.path.parent(full)
+                if parent is .Some(pdir) {
+                    if pdir != member_dir && pdir != "." {
+                        collect_rs_files(pdir, mut dev_files)
+                    }
+                }
+            }
+        }
+    }
+
+    // Combined needed set for normal/src files (normal + dev for #[cfg(test)]).
+    let needed_src_all: Set<str> = Set.new()
+    for k in needed_normal.items_view() { let _ = needed_src_all.insert(k.clone()) }
+    for k in needed_dev.items_view() { let _ = needed_src_all.insert(k.clone()) }
+
+    let seen_files: Set<str> = Set.new()
+    for fp in normal_files {
+        if seen_files.contains(fp) { continue }
+        let _ = seen_files.insert(fp.clone())
+        let txt = std.sys.Fs.read_text(fp) catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        total_files += 1
+        total_bytes += txt.len()
+        scan_rust_source(txt, needed_src_all, mut used_normal)
+    }
+    // Propagate hits on dev deps seen in src/ (#[cfg(test)] mod tests)
+    for k in needed_dev.items_view() {
+        if used_normal.contains(k) {
+            let _ = used_dev.insert(k.clone())
+        }
+    }
+
+    for fp in dev_files {
+        if seen_files.contains(fp) { continue }
+        let _ = seen_files.insert(fp.clone())
+        let txt = std.sys.Fs.read_text(fp) catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        total_files += 1
+        total_bytes += txt.len()
+        scan_rust_source(txt, needed_src_all, mut used_dev)
+    }
+    // Normal deps used inside tests/benches/examples also count as used.
+    for k in needed_normal.items_view() {
+        if used_dev.contains(k) {
+            let _ = used_normal.insert(k.clone())
+        }
+    }
+
+    if needed_build.len() > 0 {
+        let bs = if m.build_script.is_empty() { "build.rs" } else { m.build_script }
+        let bp = std.path.join(member_dir, bs)
+        if fs_exists(bp) && !seen_files.contains(bp) {
+            let opt_txt: Option<str> = try std.sys.Fs.read_text(bp)
+            if opt_txt is .Some(txt) {
+                if !txt.is_empty() {
+                    total_files += 1
+                    total_bytes += txt.len()
+                    scan_rust_source(txt, needed_build, mut used_build)
+                }
+            }
+        }
+    }
+
+    let unused: Vec<UnusedDep> = []
+    let declared_count: u64 = 0
+    let used_count: u64 = 0
+    for d in m.deps {
+        if is_ignored(ignore, d) {
+            continue
+        }
+        declared_count += 1
+        let is_used = match d.section {
+            .Normal => used_normal.contains(d.ident),
+            .Dev => used_dev.contains(d.ident),
+            .Build => used_build.contains(d.ident),
+            .Workspace => true,
+        }
+        if is_used {
+            used_count += 1
+        } else {
+            unused.push(UnusedDep {
+                crate_name: m.name.clone(),
+                dep_name: d.alias.clone(),
+                package_name: d.package_name.clone(),
+                section: d.section,
+                manifest_path: manifest_path.clone(),
+            })
+        }
+    }
+
+    MemberReport {
+        name: if m.name.is_empty() { member_dir.clone() } else { m.name },
+        manifest_path: manifest_path.clone(),
+        declared_count: declared_count,
+        used_count: used_count,
+        unused: unused,
+    }
+}
+
+priv fn collect_member_dirs(root_dir: str, m: ParsedManifest) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if !m.has_workspace {
+        return out
+    }
+    let has_glob = for pat in m.ws_members {
+        if pat.contains("*") || pat.contains("?") {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_glob {
+        for pat in m.ws_members {
+            let excluded = for ex in m.ws_exclude {
+                if pat == ex || glob_matches(ex, pat) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !excluded {
+                push_unique_path(mut out, pat)
+            }
+        }
+        return out
+    }
+    // Walk directories to expand member globs
+    let stack: Vec<str> = [""]
+    while (try stack.pop()).ok() is .Some(rel) {
+        let entries = if rel.is_empty() {
+            std.sys.Fs.list(root_dir) catch {
+                std.sys.IoError { .. } => continue,
+            }
+        } else {
+            let abs = std.path.join(root_dir, rel)
+            std.sys.Fs.list(abs) catch {
+                std.sys.IoError { .. } => continue,
+            }
+        }
+        let has_manifest = false
+        for e in move entries {
+            if e.kind is .File && e.name == "Cargo.toml" && !rel.is_empty() {
+                has_manifest = true
+            } else if e.kind is .Dir {
+                if e.name != "target" && e.name != ".git" && e.name != ".blood" && e.name != "node_modules" {
+                    let child = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+                    stack.push(child)
+                }
+            }
+        }
+        if has_manifest {
+            let matched = for pat in m.ws_members {
+                if glob_matches(pat, rel) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if matched {
+                let excluded = for ex in m.ws_exclude {
+                    if glob_matches(ex, rel) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !excluded {
+                    push_unique_path(mut out, rel)
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Scans a single crate or Cargo workspace directory on disk and reports unused dependencies.
+pub fn scan_path(root_input: str, force_workspace: bool, ignore: Vec<str>) -> Result<UdepsReport, str> needs { std.sys.Fs } {
+    let root_dir = if root_input.ends_with("/Cargo.toml") {
+        let cut: view str = root_input[0..(root_input.len() - 11)]
+        "$cut"
+    } else if root_input == "Cargo.toml" {
+        "."
+    } else {
+        root_input.clone()
+    }
+    let root_manifest_path = std.path.join(root_dir, "Cargo.toml")
+    let root_toml = std.sys.Fs.read_text(root_manifest_path) catch {
+        std.sys.IoError { .. } => return .Err("failed reading `$root_manifest_path`"),
+        std.Malformed { .. } => return .Err("invalid UTF-8 in `$root_manifest_path`"),
+    }
+    let root_m = parse_manifest_toml(root_toml)
+    let is_ws = root_m.has_workspace && (force_workspace || !root_m.has_package || root_m.ws_members.len() > 0)
+
+    let report = UdepsReport {
+        root_path: root_dir.clone(),
+        is_workspace: is_ws,
+        members: [],
+        unused_workspace_deps: [],
+        total_declared: 0,
+        total_unused: 0,
+        files_scanned: 0,
+        bytes_scanned: 0,
+    }
+
+    let ws_used_aliases: Set<str> = Set.new()
+
+    if root_m.has_package {
+        for d in root_m.deps {
+            if d.from_workspace {
+                let _ = ws_used_aliases.insert(d.alias.clone())
+            }
+            let _ = ws_used_aliases.insert(d.package_name.clone())
+        }
+        let mr = analyze_member_fs(
+            root_dir,
+            root_manifest_path,
+            root_m,
+            ignore,
+            mut report.files_scanned,
+            mut report.bytes_scanned,
+        )
+        report.total_declared += mr.declared_count
+        report.total_unused += mr.unused.len()
+        report.members.push(mr)
+    }
+
+    if is_ws {
+        let member_rels = collect_member_dirs(root_dir, root_m)
+        for rel in member_rels {
+            let mdir = std.path.join(root_dir, rel)
+            let mpath = std.path.join(mdir, "Cargo.toml")
+            let mtoml = std.sys.Fs.read_text(mpath) catch {
+                std.sys.IoError { .. } => continue,
+                std.Malformed { .. } => continue,
+            }
+            let mm = parse_manifest_toml(mtoml)
+            for d in mm.deps {
+                if d.from_workspace {
+                    let _ = ws_used_aliases.insert(d.alias.clone())
+                }
+                let _ = ws_used_aliases.insert(d.package_name.clone())
+            }
+            let mr = analyze_member_fs(
+                mdir,
+                mpath,
+                mm,
+                ignore,
+                mut report.files_scanned,
+                mut report.bytes_scanned,
+            )
+            report.total_declared += mr.declared_count
+            report.total_unused += mr.unused.len()
+            report.members.push(mr)
+        }
+
+        // Check [workspace.dependencies]
+        for wd in root_m.ws_deps {
+            if is_ignored(ignore, wd) {
+                continue
+            }
+            report.total_declared += 1
+            if !ws_used_aliases.contains(wd.alias) && !ws_used_aliases.contains(wd.package_name) {
+                report.total_unused += 1
+                report.unused_workspace_deps.push(UnusedDep {
+                    crate_name: "<workspace>",
+                    dep_name: wd.alias.clone(),
+                    package_name: wd.package_name.clone(),
+                    section: .Workspace,
+                    manifest_path: root_manifest_path.clone(),
+                })
+            }
+        }
+    }
+
+    .Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// Output rendering (text & JSON)
+// ---------------------------------------------------------------------------
+
+priv fn push_json_str(mut out: str, s: str) {
+    out.push("\"")
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' { out.push("\\\"") }
+        else if b == '\\' { out.push("\\\\") }
+        else if b == '\n' { out.push("\\n") }
+        else if b == '\r' { out.push("\\r") }
+        else if b == '\t' { out.push("\\t") }
+        else {
+            let ch: view str = s[i..(i + 1)]
+            out.push(ch)
+        }
+    }
+    out.push("\"")
+}
+
+pub fn render_report_json(r: UdepsReport) -> str {
+    let out = "{\"root\":"
+    push_json_str(mut out, r.root_path)
+    out.push(",\"workspace\":")
+    out.push(if r.is_workspace { "true" } else { "false" })
+    out.push(",\"total_declared\":${r.total_declared},\"total_unused\":${r.total_unused},\"files_scanned\":${r.files_scanned},\"bytes_scanned\":${r.bytes_scanned},\"members\":[")
+    for i in 0..r.members.len() {
+        if i > 0 { out.push(",") }
+        let m = r.members[i]
+        out.push("{\"name\":")
+        push_json_str(mut out, m.name)
+        out.push(",\"manifest\":")
+        push_json_str(mut out, m.manifest_path)
+        out.push(",\"declared\":${m.declared_count},\"used\":${m.used_count},\"unused\":[")
+        for j in 0..m.unused.len() {
+            if j > 0 { out.push(",") }
+            let u = m.unused[j]
+            out.push("{\"dep\":")
+            push_json_str(mut out, u.dep_name)
+            out.push(",\"package\":")
+            push_json_str(mut out, u.package_name)
+            out.push(",\"section\":")
+            push_json_str(mut out, section_label(u.section))
+            out.push("}")
+        }
+        out.push("]}")
+    }
+    out.push("],\"unused_workspace_deps\":[")
+    for k in 0..r.unused_workspace_deps.len() {
+        if k > 0 { out.push(",") }
+        let u = r.unused_workspace_deps[k]
+        out.push("{\"dep\":")
+        push_json_str(mut out, u.dep_name)
+        out.push(",\"package\":")
+        push_json_str(mut out, u.package_name)
+        out.push(",\"section\":\"workspace.dependencies\"}")
+    }
+    out.push("]}\n")
+    out
+}
+
+pub fn render_report_text(r: UdepsReport) -> str {
+    let out = ""
+    if r.total_unused == 0 {
+        out.push("quarz-udeps: no unused dependencies (${r.members.len()} crate(s), ${r.total_declared} deps, ${r.files_scanned} files scanned)\n")
+        return out
+    }
+    for m in r.members {
+        if m.unused.len() == 0 {
+            continue
+        }
+        out.push("${m.name} (${m.manifest_path}):\n")
+        for u in m.unused {
+            if u.package_name != u.dep_name {
+                out.push("  unused [${section_label(u.section)}]: ${u.dep_name} (package = \"${u.package_name}\")\n")
+            } else {
+                out.push("  unused [${section_label(u.section)}]: ${u.dep_name}\n")
+            }
+        }
+    }
+    if r.unused_workspace_deps.len() > 0 {
+        out.push("<workspace>:\n")
+        for u in r.unused_workspace_deps {
+            out.push("  unused [workspace.dependencies]: ${u.dep_name}\n")
+        }
+    }
+    out.push("quarz-udeps: ${r.total_unused} unused / ${r.total_declared} declared (${r.files_scanned} files scanned)\n")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// CLI parser & entrypoints
+// ---------------------------------------------------------------------------
+
+pub fn parse_cli(args: Vec<str>) -> Result<CliOptions, str> {
+    let opts = CliOptions {
+        path: ".",
+        json: false,
+        workspace: false,
+        ignore: [],
+        show_help: false,
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            opts.show_help = true
+            i += 1
+        } else if a == "--json" {
+            opts.json = true
+            i += 1
+        } else if a == "--workspace" {
+            opts.workspace = true
+            i += 1
+        } else if a == "--ignore" {
+            if i + 1 >= args.len() {
+                return .Err("missing crate name after --ignore")
+            }
+            opts.ignore.push(args[i + 1].clone())
+            i += 2
+        } else if a.starts_with("--ignore=") {
+            let val: view str = a[9..a.len()]
+            if val.is_empty() {
+                return .Err("empty crate name in --ignore=")
+            }
+            opts.ignore.push("$val")
+            i += 1
+        } else if a.starts_with("-") {
+            return .Err("unknown flag `$a`")
+        } else {
+            opts.path = a.clone()
+            i += 1
+        }
+    }
+    .Ok(opts)
+}
+
+priv fn usage() -> str {
+    "usage: quarz-udeps [--json] [--workspace] [--ignore <crate>]... [PATH]\n"
+}
+
+priv fn write_stdout(s: str) -> bool needs { std.sys.Stdio } {
+    let r: Option<()> = try std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())
+    r.is_some()
+}
+
+/// Runs the `quarz_udeps` CLI against `args`.
+/// Exit codes: `0` clean / help, `1` unused deps found, `2` CLI or IO error.
+pub fn run_udeps_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let opts = match parse_cli(args) {
+        .Ok(o) => o,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("quarz-udeps: $msg")
+            return 2
+        },
+    }
+    if opts.show_help {
+        if write_stdout(usage()) { return 0 } else { return 2 }
+    }
+    let report = match scan_path(opts.path, opts.workspace, opts.ignore) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("quarz-udeps: $msg")
+            return 2
+        },
+    }
+    let out = if opts.json { render_report_json(report) } else { render_report_text(report) }
+    if !write_stdout(out) {
+        return 2
+    }
+    if report.total_unused > 0 { 1 } else { 0 }
+}

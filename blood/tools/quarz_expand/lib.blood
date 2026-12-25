@@ -1,0 +1,968 @@
+namespace quarz_expand
+
+// Pure-Blood `cargo-expand` replacement.
+// Reuses:
+// - `quarz_rust_macros`: `macro_rules!` parsing/expansion (with recursion depth cap),
+//   18 built-in macros, and `PartialOrd`/`Ord` + std derives.
+// - `quarz_proc_macro_host`: fast-path derives for std, Serde, Bevy, Thiserror,
+//   Clap, and Encase/WGPU.
+// - `quarz_fmt`: lossless Rust formatting for expanded output.
+
+pub const MAX_EXPAND_DEPTH: u32 = 32u32
+priv const MAX_WORKSPACE_FILES: u64 = 256
+priv const MAX_WALK_DEPTH: u64 = 8
+
+@derive(std.Json)
+pub struct ExpandOptions {
+    pub item_filter: str = ""
+    pub max_depth: u32 = 32u32
+    pub format_output: bool = true
+    pub json: bool = false
+    pub crate_name: str = "crate"
+}
+
+@derive(std.Json)
+pub struct ExpandOutput {
+    pub path: str
+    pub expanded: str
+    pub macros_defined: u64
+    pub macros_expanded: u64
+    pub derives_expanded: Vec<str>
+    pub derives_unsupported: Vec<str>
+    pub warnings: Vec<str>
+    pub truncated: bool
+    pub error: str
+}
+
+@derive(std.Json)
+priv struct ExpandBatchJson {
+    pub files: Vec<ExpandOutput>
+    pub total_files: u64
+    pub total_macros_defined: u64
+    pub total_derives_expanded: u64
+}
+
+pub fn ExpandOptions.defaults() -> ExpandOptions {
+    ExpandOptions {}
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn slice_owned(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    let a = if start > n { n } else { s.floor_char_boundary(start) }
+    let b = if end > n { n } else { s.floor_char_boundary(end) }
+    if a >= b {
+        return ""
+    }
+    let v: view str = s[a..b]
+    v.to_owned()
+}
+
+priv fn starts_at(s: str, pos: u64, kw: str) -> bool {
+    let klen = kw.len()
+    if pos + klen > s.len() {
+        return false
+    }
+    for i in 0u64..klen {
+        if s.byte(pos + i) != kw.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn starts_kw(s: str, pos: u64, kw: str) -> bool {
+    if !starts_at(s, pos, kw) {
+        return false
+    }
+    if pos > 0 && is_ident_byte(s.byte(pos - 1)) {
+        return false
+    }
+    let after = pos + kw.len()
+    if after < s.len() && is_ident_byte(s.byte(after)) {
+        return false
+    }
+    true
+}
+
+priv fn skip_ws_and_comments(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start
+    while i < n {
+        let b = s.byte(i)
+        if is_ws(b) {
+            i += 1
+        } else if b == '/' && i + 1 < n && s.byte(i + 1) == '/' {
+            i += 2
+            while i < n && s.byte(i) != '\n' {
+                i += 1
+            }
+        } else if b == '/' && i + 1 < n && s.byte(i + 1) == '*' {
+            i += 2
+            let depth: u64 = 1
+            while i < n && depth > 0 {
+                if s.byte(i) == '/' && i + 1 < n && s.byte(i + 1) == '*' {
+                    depth += 1
+                    i += 2
+                } else if s.byte(i) == '*' && i + 1 < n && s.byte(i + 1) == '/' {
+                    depth -= 1
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+// Advances past a string, raw string, char literal, or comment starting at `i`.
+// Returns the new index if one was skipped, or `i` otherwise.
+priv fn skip_non_code(s: str, i: u64) -> u64 {
+    let n = s.len()
+    if i >= n { return i }
+    let b = s.byte(i)
+    // Line comment
+    if b == '/' && i + 1 < n && s.byte(i + 1) == '/' {
+        let j = i + 2
+        while j < n && s.byte(j) != '\n' { j += 1 }
+        return j
+    }
+    // Block comment (nested)
+    if b == '/' && i + 1 < n && s.byte(i + 1) == '*' {
+        let j = i + 2
+        let depth: u64 = 1
+        while j < n && depth > 0 {
+            if s.byte(j) == '/' && j + 1 < n && s.byte(j + 1) == '*' {
+                depth += 1
+                j += 2
+            } else if s.byte(j) == '*' && j + 1 < n && s.byte(j + 1) == '/' {
+                depth -= 1
+                j += 2
+            } else {
+                j += 1
+            }
+        }
+        return j
+    }
+    // Raw string: r"...", r#"..."#, br"...", br#"..."#
+    if (b == 'r' || (b == 'b' && i + 1 < n && s.byte(i + 1) == 'r')) {
+        let j = if b == 'b' { i + 2 } else { i + 1 }
+        let hashes: u64 = 0
+        while j < n && s.byte(j) == '#' {
+            hashes += 1
+            j += 1
+        }
+        if j < n && s.byte(j) == '"' {
+            j += 1
+            while j < n {
+                if s.byte(j) == '"' {
+                    let ok = true
+                    if j + 1 + hashes <= n {
+                        for h in 0u64..hashes {
+                            if s.byte(j + 1 + h) != '#' {
+                                ok = false
+                                break
+                            }
+                        }
+                        if ok {
+                            return j + 1 + hashes
+                        }
+                    }
+                }
+                j += 1
+            }
+            return n
+        }
+    }
+    // Normal string
+    if b == '"' || (b == 'b' && i + 1 < n && s.byte(i + 1) == '"') {
+        let j = if b == 'b' { i + 2 } else { i + 1 }
+        while j < n {
+            if s.byte(j) == '\\' && j + 1 < n {
+                j += 2
+            } else if s.byte(j) == '"' {
+                return j + 1
+            } else {
+                j += 1
+            }
+        }
+        return n
+    }
+    // Char literal (avoid lifetimes like `'a`)
+    if b == '\'' && i + 2 < n {
+        if s.byte(i + 1) == '\\' {
+            let j = i + 2
+            while j < n && j < i + 10 {
+                if s.byte(j) == '\'' { return j + 1 }
+                j += 1
+            }
+        } else if s.byte(i + 2) == '\'' {
+            return i + 3
+        }
+    }
+    i
+}
+
+// Given index `open_pos` pointing at '(', '[', or '{', returns index just past its matching close.
+priv fn find_matching_delim(s: str, open_pos: u64) -> Option<u64> {
+    let n = s.len()
+    if open_pos >= n { return .None }
+    let open_b = s.byte(open_pos)
+    let close_b: u8 = if open_b == '(' {
+        ')'
+    } else if open_b == '[' {
+        ']'
+    } else if open_b == '{' {
+        '}'
+    } else {
+        return .None
+    }
+    let depth: u64 = 1
+    let i = open_pos + 1
+    while i < n {
+        let next = skip_non_code(s, i)
+        if next > i {
+            i = next
+            continue
+        }
+        let b = s.byte(i)
+        if b == open_b {
+            depth += 1
+        } else if b == close_b {
+            depth -= 1
+            if depth == 0 {
+                return .Some(i + 1)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+// Scans all `macro_rules! name { ... }` definitions in `src` and registers them into `reg`.
+priv fn collect_macro_rules(
+    src: str,
+    crate_name: str,
+    mut reg: quarz_rust_macros.MacroRegistry,
+    mut warnings: Vec<str>,
+) -> u64 {
+    let count: u64 = 0
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let next = skip_non_code(src, i)
+        if next > i {
+            i = next
+            continue
+        }
+        if starts_kw(src, i, "macro_rules") {
+            let j = skip_ws_and_comments(src, i + 11)
+            if j < n && src.byte(j) == '!' {
+                let k = skip_ws_and_comments(src, j + 1)
+                let name_start = k
+                while k < n && is_ident_byte(src.byte(k)) {
+                    k += 1
+                }
+                if k > name_start {
+                    let body_start = skip_ws_and_comments(src, k)
+                    if body_start < n && (src.byte(body_start) == '{' || src.byte(body_start) == '(' || src.byte(body_start) == '[') {
+                        if find_matching_delim(src, body_start) is .Some(end_pos) {
+                            let def_src = slice_owned(src, i, end_pos)
+                            let def = quarz_rust_macros.parse_macro_rules(def_src, crate_name) catch {
+                                quarz_rust_macros.MacroError { msg, .. } => {
+                                    warnings.push("macro_rules parse skipped: $msg")
+                                    i = end_pos
+                                    continue
+                                }
+                            }
+                            quarz_rust_macros.register_macro(mut reg, move def)
+                            count += 1
+                            i = end_pos
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    count
+}
+
+// Expands built-in macros not covered by `quarz_rust_macros.is_builtin_macro`:
+// `eprintln!`, `dbg!`, and `todo!`.
+priv fn expand_extra_builtins(src: str, file_label: str) -> (str, u64) {
+    let n = src.len()
+    let out: str = ""
+    let count: u64 = 0
+    let last: u64 = 0
+    let i: u64 = 0
+    let line: u64 = 1
+
+    while i < n {
+        let b = src.byte(i)
+        if b == '\n' {
+            line += 1
+            i += 1
+            continue
+        }
+        let next = skip_non_code(src, i)
+        if next > i {
+            // Count newlines inside skipped comments/strings
+            for p in i..next {
+                if src.byte(p) == '\n' { line += 1 }
+            }
+            i = next
+            continue
+        }
+
+        let is_qual = i >= 2 && src.byte(i - 1) == ':' && src.byte(i - 2) == ':'
+        if !is_qual && is_ident_start(b) {
+            let id_end = i + 1
+            while id_end < n && is_ident_byte(src.byte(id_end)) {
+                id_end += 1
+            }
+            let name = slice_owned(src, i, id_end)
+            if name == "eprintln" || name == "dbg" || name == "todo" {
+                let bang = skip_ws_and_comments(src, id_end)
+                if bang < n && src.byte(bang) == '!' {
+                    let delim = skip_ws_and_comments(src, bang + 1)
+                    if delim < n && (src.byte(delim) == '(' || src.byte(delim) == '[' || src.byte(delim) == '{') {
+                        if find_matching_delim(src, delim) is .Some(end_pos) {
+                            let arg = slice_owned(src, delim + 1, end_pos - 1).trim()
+                            out.push(slice_owned(src, last, i))
+                            if name == "eprintln" {
+                                if arg.is_empty() {
+                                    out.push("{ ::std::io::_eprint(::core::format_args!(\"\\n\")); }")
+                                } else {
+                                    out.push("{ ::std::io::_eprint(::core::format_args!($arg)); ::std::io::_eprint(::core::format_args!(\"\\n\")); }")
+                                }
+                            } else if name == "dbg" {
+                                if arg.is_empty() {
+                                    out.push("{ ::std::io::_eprint(::core::format_args!(\"[$file_label:$line]\\n\")); }")
+                                } else {
+                                    let escaped = arg.replace("\\", "\\\\").replace("\"", "\\\"")
+                                    out.push("match $arg { tmp => { ::std::io::_eprint(::core::format_args!(\"[$file_label:$line] $escaped = {:#?}\\n\", &tmp)); tmp } }")
+                                }
+                            } else if name == "todo" {
+                                if arg.is_empty() {
+                                    out.push("::core::panicking::panic(\"not yet implemented\")")
+                                } else {
+                                    out.push("::core::panicking::panic_fmt(::core::format_args!($arg))")
+                                }
+                            }
+                            count += 1
+                            last = end_pos
+                            for p in i..end_pos {
+                                if src.byte(p) == '\n' { line += 1 }
+                            }
+                            i = end_pos
+                            continue
+                        }
+                    }
+                }
+            }
+            i = id_end
+            continue
+        }
+        i += 1
+    }
+    if count == 0 {
+        return (src.clone(), 0)
+    }
+    out.push(slice_owned(src, last, n))
+    (out, count)
+}
+
+priv fn short_name(path: str) -> str {
+    let trimmed = path.trim()
+    let last_colon = trimmed.len()
+    let found = false
+    for i in 0u64..trimmed.len() {
+        if trimmed.byte(i) == ':' && i + 1 < trimmed.len() && trimmed.byte(i + 1) == ':' {
+            last_colon = i + 2
+            found = true
+        }
+    }
+    if found && last_colon < trimmed.len() {
+        slice_owned(trimmed, last_colon, trimmed.len())
+    } else {
+        trimmed
+    }
+}
+
+priv fn find_item_end(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = start
+    while i < n {
+        let next = skip_non_code(src, i)
+        if next > i {
+            i = next
+            continue
+        }
+        let b = src.byte(i)
+        if b == '{' {
+            if find_matching_delim(src, i) is .Some(end_pos) {
+                return end_pos
+            }
+            return n
+        }
+        if b == ';' {
+            return i + 1
+        }
+        i += 1
+    }
+    n
+}
+
+// Expands `#[derive(...)]` items using `quarz_proc_macro_host` (std, Serde, Bevy,
+// Thiserror, Clap, Encase/WGPU) with fallback to `quarz_rust_macros` (`PartialOrd`, `Ord`, etc.).
+priv fn expand_all_derives(
+    src: str,
+    mut expanded_list: Vec<str>,
+    mut unsupported_list: Vec<str>,
+    mut warnings: Vec<str>,
+) -> str {
+    let n = src.len()
+    let out: str = ""
+    let last: u64 = 0
+    let i: u64 = 0
+
+    while i < n {
+        let next = skip_non_code(src, i)
+        if next > i {
+            i = next
+            continue
+        }
+        if src.byte(i) == '#' && i + 1 < n {
+            let j = skip_ws_and_comments(src, i + 1)
+            if j < n && src.byte(j) == '[' {
+                let inner_start = skip_ws_and_comments(src, j + 1)
+                if starts_kw(src, inner_start, "derive") {
+                    if find_matching_delim(src, j) is .Some(attr_end) {
+                        // Collect consecutive attributes starting at `i`
+                        let item_start = i
+                        let scan = attr_end
+                        loop {
+                            let ws = skip_ws_and_comments(src, scan)
+                            if ws < n && src.byte(ws) == '#' {
+                                let br = skip_ws_and_comments(src, ws + 1)
+                                if br < n && src.byte(br) == '[' {
+                                    if find_matching_delim(src, br) is .Some(next_attr_end) {
+                                        scan = next_attr_end
+                                        continue
+                                    }
+                                }
+                            }
+                            scan = ws
+                            break
+                        }
+                        // Ensure what follows is a struct/enum item (possibly with pub/vis modifier)
+                        let probe = scan
+                        if starts_kw(src, probe, "pub") {
+                            probe = skip_ws_and_comments(src, probe + 3)
+                            if probe < n && src.byte(probe) == '(' {
+                                if find_matching_delim(src, probe) is .Some(vis_end) {
+                                    probe = skip_ws_and_comments(src, vis_end)
+                                }
+                            }
+                        }
+                        if starts_kw(src, probe, "struct") || starts_kw(src, probe, "enum") {
+                            let item_end = find_item_end(src, probe)
+                            let item_src = slice_owned(src, item_start, item_end)
+                            let generated: str = ""
+                            let parsed_opt: Option<quarz_proc_macro_host.ParsedItem> = .None
+                            let parsed = quarz_proc_macro_host.parse_item(item_src) catch {
+                                quarz_proc_macro_host.DeriveError.LexFailed => {
+                                    warnings.push("derive parse skipped: lex failed")
+                                    out.push(slice_owned(src, last, item_end))
+                                    last = item_end
+                                    i = item_end
+                                    continue
+                                }
+                                quarz_proc_macro_host.DeriveError.ExpectedItem => {
+                                    warnings.push("derive parse skipped: expected item")
+                                    out.push(slice_owned(src, last, item_end))
+                                    last = item_end
+                                    i = item_end
+                                    continue
+                                }
+                                quarz_proc_macro_host.DeriveError.MissingName => {
+                                    warnings.push("derive parse skipped: missing name")
+                                    out.push(slice_owned(src, last, item_end))
+                                    last = item_end
+                                    i = item_end
+                                    continue
+                                }
+                                quarz_proc_macro_host.DeriveError.UnsupportedDerive => {
+                                    warnings.push("derive parse skipped: unsupported derive")
+                                    out.push(slice_owned(src, last, item_end))
+                                    last = item_end
+                                    i = item_end
+                                    continue
+                                }
+                                quarz_proc_macro_host.DeriveError.InvalidAttribute => {
+                                    warnings.push("derive parse skipped: invalid attribute")
+                                    out.push(slice_owned(src, last, item_end))
+                                    last = item_end
+                                    i = item_end
+                                    continue
+                                }
+                            }
+                            parsed_opt = .Some(parsed)
+                            if parsed_opt is .Some(item) {
+                                for d_idx in 0u64..item.derives.len() {
+                                    let d = item.derives[d_idx].clone()
+                                    let sname = short_name(d)
+                                    if quarz_proc_macro_host.is_builtin_derive(sname) {
+                                        let impl_code = quarz_proc_macro_host.expand_derive(sname, item) catch {
+                                            quarz_proc_macro_host.DeriveError.UnsupportedDerive => {
+                                                unsupported_list.push(d)
+                                                continue
+                                            }
+                                            quarz_proc_macro_host.DeriveError.LexFailed => {
+                                                unsupported_list.push(d)
+                                                continue
+                                            }
+                                            quarz_proc_macro_host.DeriveError.ExpectedItem => {
+                                                unsupported_list.push(d)
+                                                continue
+                                            }
+                                            quarz_proc_macro_host.DeriveError.MissingName => {
+                                                unsupported_list.push(d)
+                                                continue
+                                            }
+                                            quarz_proc_macro_host.DeriveError.InvalidAttribute => {
+                                                unsupported_list.push(d)
+                                                continue
+                                            }
+                                        }
+                                        generated.push("\n")
+                                        generated.push(impl_code)
+                                        expanded_list.push(sname)
+                                    } else if quarz_rust_macros.is_builtin_derive(sname) {
+                                        let impl_code = quarz_rust_macros.derive_impl(sname, item_src) catch {
+                                            quarz_rust_macros.MacroError { msg, .. } => {
+                                                warnings.push("derive fallback skipped for $sname: $msg")
+                                                unsupported_list.push(d)
+                                                continue
+                                            }
+                                        }
+                                        generated.push("\n")
+                                        generated.push(impl_code)
+                                        expanded_list.push(sname)
+                                    } else {
+                                        unsupported_list.push(d)
+                                    }
+                                }
+                            }
+                            out.push(slice_owned(src, last, item_end))
+                            out.push(generated)
+                            last = item_end
+                            i = item_end
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    if last == 0 {
+        return src.clone()
+    }
+    out.push(slice_owned(src, last, n))
+    out
+}
+
+priv fn count_macro_invocations(src: str) -> u64 {
+    let count: u64 = 0
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let next = skip_non_code(src, i)
+        if next > i {
+            i = next
+            continue
+        }
+        if is_ident_start(src.byte(i)) {
+            let id_end = i + 1
+            while id_end < n && is_ident_byte(src.byte(id_end)) {
+                id_end += 1
+            }
+            let name = slice_owned(src, i, id_end)
+            if name != "macro_rules" {
+                let bang = skip_ws_and_comments(src, id_end)
+                if bang < n && src.byte(bang) == '!' {
+                    let delim = skip_ws_and_comments(src, bang + 1)
+                    if delim < n && (src.byte(delim) == '(' || src.byte(delim) == '[' || src.byte(delim) == '{') {
+                        count += 1
+                    }
+                }
+            }
+            i = id_end
+            continue
+        }
+        i += 1
+    }
+    count
+}
+
+priv fn filter_item(src: str, target: str) -> str {
+    if target.is_empty() {
+        return src.clone()
+    }
+    let out: str = ""
+    let n = src.len()
+    let i: u64 = 0
+    let brace_depth: u64 = 0
+    while i < n {
+        let next = skip_non_code(src, i)
+        if next > i {
+            i = next
+            continue
+        }
+        let b = src.byte(i)
+        if b == '{' {
+            brace_depth += 1
+            i += 1
+            continue
+        }
+        if b == '}' {
+            if brace_depth > 0 { brace_depth -= 1 }
+            i += 1
+            continue
+        }
+        if brace_depth == 0 && (
+            starts_kw(src, i, "pub")
+            || starts_kw(src, i, "fn")
+            || starts_kw(src, i, "struct")
+            || starts_kw(src, i, "enum")
+            || starts_kw(src, i, "trait")
+            || starts_kw(src, i, "impl")
+            || starts_kw(src, i, "const")
+            || starts_kw(src, i, "static")
+            || starts_kw(src, i, "type")
+            || starts_kw(src, i, "mod")
+            || starts_kw(src, i, "macro_rules")
+        ) {
+            let item_end = find_item_end(src, i)
+            let header_end = if i + 160 < item_end { i + 160 } else { item_end }
+            let header = slice_owned(src, i, header_end)
+            let matched = false
+            // Match exact identifier boundary in header
+            let hpos: u64 = 0
+            while hpos + target.len() <= header.len() {
+                if starts_kw(header, hpos, target) {
+                    matched = true
+                    break
+                }
+                hpos += 1
+            }
+            if matched {
+                if !out.is_empty() { out.push("\n\n") }
+                out.push(slice_owned(src, i, item_end))
+            }
+            i = item_end
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+/// Expands Rust `macro_rules!`, built-in macros, and `#[derive(...)]` in a single source string.
+/// Enforces a strict recursion depth cap (`opts.max_depth`, bounded by `MAX_EXPAND_DEPTH`).
+pub fn expand_source(src: str, path: str, opts: ExpandOptions) -> ExpandOutput {
+    let warnings: Vec<str> = []
+    let derives_expanded: Vec<str> = []
+    let derives_unsupported: Vec<str> = []
+    let truncated = false
+
+    let cap = if opts.max_depth == 0u32 || opts.max_depth > MAX_EXPAND_DEPTH {
+        MAX_EXPAND_DEPTH
+    } else {
+        opts.max_depth
+    }
+
+    let reg = quarz_rust_macros.new_macro_registry()
+    reg.max_depth = cap
+    let macros_defined = collect_macro_rules(src, opts.crate_name, mut reg, mut warnings)
+
+    // Stage 1: Expand extra built-in macros (`eprintln!`, `dbg!`, `todo!`).
+    let (after_extra, extra_count) = expand_extra_builtins(src, path)
+    let macros_before = count_macro_invocations(after_extra)
+
+    // Stage 2: Expand `macro_rules!` and `quarz_rust_macros` built-in macros.
+    let mctx = quarz_rust_macros.new_macro_context()
+    mctx.file = path.clone()
+    mctx.module_path = opts.crate_name.clone()
+    mctx.source = after_extra.clone()
+
+    let after_macros = after_extra.clone()
+    let macro_toks_opt: Option<Vec<quarz_rust_macros.Token>> = .None
+    let toks = quarz_rust_macros.expand_all_with_ctx(mut reg, after_extra, mctx) catch {
+        quarz_rust_macros.MacroError { kind, msg, .. } => {
+            if kind is .RecursionLimit {
+                truncated = true
+                warnings.push("macro recursion limit exceeded (max_depth=$cap): $msg")
+            } else {
+                warnings.push("macro expansion preserved unexpanded: $msg")
+            }
+            []
+        }
+    }
+    if toks.len() > 0 {
+        macro_toks_opt = .Some(toks)
+    }
+    if macro_toks_opt is .Some(expanded_toks) {
+        let rendered = quarz_rust_macros.render_tokens(expanded_toks.view_of())
+        if !rendered.is_empty() {
+            after_macros = rendered
+        }
+    }
+    let macros_after = count_macro_invocations(after_macros)
+    let delta_macros = if macros_before > macros_after { macros_before - macros_after } else { 0 }
+    let macros_expanded = extra_count + delta_macros
+
+    // Stage 3: Expand `#[derive(...)]` attributes.
+    let after_derives = expand_all_derives(after_macros, mut derives_expanded, mut derives_unsupported, mut warnings)
+
+    // Stage 4: Optional `--item <name>` filter.
+    let filtered = if !opts.item_filter.is_empty() {
+        filter_item(after_derives, opts.item_filter)
+    } else {
+        after_derives
+    }
+
+    // Stage 5: Format via `quarz_fmt`.
+    let final_code = if opts.format_output && !filtered.is_empty() {
+        let fres = quarz_fmt.format_source(filtered, quarz_fmt.FormatConfig.defaults())
+        fres.output
+    } else {
+        filtered
+    }
+
+    ExpandOutput {
+        path: path.clone(),
+        expanded: final_code,
+        macros_defined: macros_defined,
+        macros_expanded: macros_expanded,
+        derives_expanded: derives_expanded,
+        derives_unsupported: derives_unsupported,
+        warnings: warnings,
+        truncated: truncated,
+        error: "",
+    }
+}
+
+priv fn should_skip_dir(name: str) -> bool {
+    name == "target" || name == ".git" || name == "node_modules" || name == ".cargo"
+}
+
+priv fn collect_rs_files(dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > MAX_WALK_DEPTH || out.len() >= MAX_WORKSPACE_FILES {
+        return
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return
+    }
+    for i in 0u64..entries.len() {
+        if out.len() >= MAX_WORKSPACE_FILES { return }
+        let e = entries[i]
+        let name = e.name
+        if should_skip_dir(name) { continue }
+        let full = std.path.join(dir, name)
+        if e.kind is .Dir {
+            collect_rs_files(full, depth + 1, mut out)
+        } else if name.ends_with(".rs") {
+            out.push(full)
+        }
+    }
+}
+
+/// Expands a single `.rs` file or recursively discovers `.rs` files in a crate/workspace directory.
+pub fn expand_path(path: str, opts: ExpandOptions) -> Vec<ExpandOutput> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    if path.ends_with(".rs") {
+        files.push(path.clone())
+    } else {
+        let src_dir = std.path.join(path, "src")
+        let src_exists = std.sys.Fs.exists(src_dir) catch { std.sys.IoError { .. } => false }
+        if src_exists {
+            collect_rs_files(src_dir, 0, mut files)
+        } else {
+            collect_rs_files(path, 0, mut files)
+        }
+    }
+    let results: Vec<ExpandOutput> = []
+    for i in 0u64..files.len() {
+        let fp = files[i].clone()
+        let text = std.sys.Fs.read_text(fp) catch {
+            std.sys.IoError { .. } => {
+                results.push(ExpandOutput {
+                    path: fp,
+                    expanded: "",
+                    macros_defined: 0,
+                    macros_expanded: 0,
+                    derives_expanded: [],
+                    derives_unsupported: [],
+                    warnings: [],
+                    truncated: false,
+                    error: "io error",
+                })
+                continue
+            }
+            std.Malformed => {
+                results.push(ExpandOutput {
+                    path: fp,
+                    expanded: "",
+                    macros_defined: 0,
+                    macros_expanded: 0,
+                    derives_expanded: [],
+                    derives_unsupported: [],
+                    warnings: [],
+                    truncated: false,
+                    error: "non-utf8 file",
+                })
+                continue
+            }
+        }
+        results.push(expand_source(text, fp, opts))
+    }
+    results
+}
+
+/// Encodes expansion results as JSON.
+pub fn render_expand_json(move outputs: Vec<ExpandOutput>) -> str {
+    let total_files = outputs.len()
+    let total_macros: u64 = 0
+    let total_derives: u64 = 0
+    for i in 0u64..total_files {
+        total_macros += outputs[i].macros_defined
+        total_derives += outputs[i].derives_expanded.len()
+    }
+    let batch = ExpandBatchJson {
+        files: outputs,
+        total_files: total_files,
+        total_macros_defined: total_macros,
+        total_derives_expanded: total_derives,
+    }
+    std.json.encode(batch)
+}
+
+priv fn write_out(s: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("quarz_expand: failed to write stdout")
+            return 1
+        }
+    }
+    0
+}
+
+priv fn print_usage() -> u8 needs { std.sys.Stdio } {
+    let help = "quarz_expand - Pure-Blood cargo-expand replacement\nUsage: quarz_expand [OPTIONS] [PATH]\n  --item <name>       Filter expanded output to matching item\n  --max-depth <n>     Recursion cap for macro_rules! (default/max 32)\n  --no-fmt            Skip quarz_fmt formatting pass\n  --json              Emit structured JSON output\n  -h, --help          Show this help\n"
+    write_out(help)
+}
+
+/// CLI entry point for `quarz_expand`.
+pub fn run_expand_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let opts = ExpandOptions.defaults()
+    let target: str = "."
+    let has_target = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            return print_usage()
+        } else if a == "--json" {
+            opts.json = true
+        } else if a == "--no-fmt" {
+            opts.format_output = false
+        } else if a == "--item" && i + 1 < args.len() {
+            opts.item_filter = args[i + 1].clone()
+            i += 1
+        } else if a.starts_with("--item=") {
+            opts.item_filter = slice_owned(a, 7, a.len())
+        } else if a == "--max-depth" && i + 1 < args.len() {
+            let parsed = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed => {
+                    std.sys.Stdio.eprintln("quarz_expand: invalid --max-depth: ${args[i + 1]}")
+                    return 1
+                }
+                std.Overflow => {
+                    std.sys.Stdio.eprintln("quarz_expand: --max-depth overflow: ${args[i + 1]}")
+                    return 1
+                }
+            }
+            opts.max_depth = parsed.to_u32()
+            i += 1
+        } else if a.starts_with("--max-depth=") {
+            let raw_depth = slice_owned(a, 12, a.len())
+            let parsed = std.num.parse_u64(raw_depth) catch {
+                std.Malformed => {
+                    std.sys.Stdio.eprintln("quarz_expand: invalid --max-depth: $raw_depth")
+                    return 1
+                }
+                std.Overflow => {
+                    std.sys.Stdio.eprintln("quarz_expand: --max-depth overflow: $raw_depth")
+                    return 1
+                }
+            }
+            opts.max_depth = parsed.to_u32()
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("quarz_expand: unknown flag: $a")
+            return 1
+        } else if !has_target {
+            target = a.clone()
+            has_target = true
+        }
+        i += 1
+    }
+
+    let exists = std.sys.Fs.exists(target) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        std.sys.Stdio.eprintln("quarz_expand: path not found: $target")
+        return 1
+    }
+
+    let results = expand_path(target, opts)
+    if opts.json {
+        let encoded = render_expand_json(move results)
+        return write_out("$encoded\n")
+    }
+
+    let rc: u8 = 0
+    for idx in 0u64..results.len() {
+        let r = results[idx]
+        if !r.error.is_empty() {
+            std.sys.Stdio.eprintln("quarz_expand: ${r.path}: ${r.error}")
+            rc = 1
+            continue
+        }
+        if results.len() > 1 {
+            let _ = write_out("// --- ${r.path} ---\n")
+        }
+        let _ = write_out(r.expanded)
+        if !r.expanded.is_empty() && !r.expanded.ends_with("\n") {
+            let _ = write_out("\n")
+        }
+    }
+    rc
+}
