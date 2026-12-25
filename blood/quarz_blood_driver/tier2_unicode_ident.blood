@@ -1,0 +1,901 @@
+namespace quarz_blood_driver
+
+// Source-to-source lowering for Tier-2 pure-Rust `unicode-ident 1.0.18` idioms:
+//   - `char` literals (`'a'`, `'_'`, `'\u{00B5}'`, `'\u{1F980}'`, `'α'`, `'漢'`, `'🦀'`)
+//   - `ch as u32` / `ch as usize` casts
+//   - `is_ascii()`, `is_ascii_alphabetic()`, `is_ascii_alphanumeric()`, `is_ascii_digit()`
+//   - `const` / `static` nibble and bitmap lookup tables (`TRIE_START`, `TRIE_CONTINUE`,
+//     `LEAF`, `Align8`/`Align64` wrappers, `.wrapping_shr(n)`, `.get(i).unwrap_or(...)`,
+//     `.get_unchecked(i)`)
+//   - `unicode_ident::is_xid_start` / `unicode_ident::is_xid_continue`
+//
+// All byte scanning is 100% UTF-8 safe via clamped `t2u_utf8_char_len` and ignores
+// `//`, nested `/* */`, `"..."`, and raw string literals `r#"..."#`.
+// Inputs that do not match any lowering rule are returned byte-for-byte identical.
+
+priv struct T2uConstEntry {
+    name: str
+    expr: str
+}
+
+priv fn t2u_utf8_char_len(b: u8) -> u64 {
+    if b < 0x80 {
+        1
+    } else if (b & 0xE0) == 0xC0 {
+        2
+    } else if (b & 0xF0) == 0xE0 {
+        3
+    } else if (b & 0xF8) == 0xF0 {
+        4
+    } else {
+        1
+    }
+}
+
+priv fn t2u_next_char_end(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    if pos >= n {
+        return n
+    }
+    let raw = t2u_utf8_char_len(s.byte(pos))
+    let rem = n - pos
+    let step = if raw > rem { rem } else if raw == 0 { 1 } else { raw }
+    pos + step
+}
+
+priv fn t2u_decode_utf8(s: str, pos: u64) -> (u32, u64) {
+    let n = s.len()
+    if pos >= n {
+        return (0, 0)
+    }
+    let b0 = s.byte(pos)
+    let raw = t2u_utf8_char_len(b0)
+    let rem = n - pos
+    let len = if raw > rem { rem } else { raw }
+    if len == 1 {
+        return (b0.to_u32(), 1)
+    }
+    if len == 2 {
+        let b1 = s.byte(pos + 1)
+        let cp = ((b0.to_u32() & 0x1F) << 6) | (b1.to_u32() & 0x3F)
+        return (cp, 2)
+    }
+    if len == 3 {
+        let b1 = s.byte(pos + 1)
+        let b2 = s.byte(pos + 2)
+        let cp = ((b0.to_u32() & 0x0F) << 12) | ((b1.to_u32() & 0x3F) << 6) | (b2.to_u32() & 0x3F)
+        return (cp, 3)
+    }
+    let b1 = s.byte(pos + 1)
+    let b2 = s.byte(pos + 2)
+    let b3 = s.byte(pos + 3)
+    let cp = ((b0.to_u32() & 0x07) << 18) | ((b1.to_u32() & 0x3F) << 12) | ((b2.to_u32() & 0x3F) << 6) | (b3.to_u32() & 0x3F)
+    (cp, 4)
+}
+
+priv fn t2u_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn t2u_is_ident_cont(b: u8) -> bool {
+    t2u_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn t2u_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn t2u_is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn t2u_hex_val(b: u8) -> u32 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_u32()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a' + 10).to_u32()
+    } else {
+        (b - 'A' + 10).to_u32()
+    }
+}
+
+priv fn t2u_slice(s: str, a: u64, b: u64) -> str {
+    let n = s.len()
+    if b <= a || a >= n {
+        return ""
+    }
+    let end = if b > n { n } else { b }
+    s[a..end].clone()
+}
+
+priv fn t2u_starts_at(s: str, pos: u64, pat: str) -> bool {
+    let pn = pat.len()
+    if pos + pn > s.len() {
+        return false
+    }
+    for i in 0..pn {
+        if s.byte(pos + i) != pat.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn t2u_trim(s: str) -> str {
+    let n = s.len()
+    let a: u64 = 0
+    while a < n && t2u_is_ws(s.byte(a)) {
+        a += 1
+    }
+    let b = n
+    while b > a && t2u_is_ws(s.byte(b - 1)) {
+        b -= 1
+    }
+    t2u_slice(s, a, b)
+}
+
+priv fn t2u_skip_ws(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos
+    while i < n && t2u_is_ws(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn t2u_scan_ident_end(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos
+    while i < n && t2u_is_ident_cont(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn t2u_skip_line_comment(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos + 2
+    while i < n {
+        if s.byte(i) == '\n' {
+            return i + 1
+        }
+        i = t2u_next_char_end(s, i)
+    }
+    n
+}
+
+priv fn t2u_skip_block_comment(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos + 2
+    let depth: u64 = 1
+    while i < n && depth > 0 {
+        if i + 1 < n && s.byte(i) == '/' && s.byte(i + 1) == '*' {
+            depth += 1
+            i += 2
+            continue
+        }
+        if i + 1 < n && s.byte(i) == '*' && s.byte(i + 1) == '/' {
+            depth -= 1
+            i += 2
+            continue
+        }
+        i = t2u_next_char_end(s, i)
+    }
+    i
+}
+
+priv fn t2u_skip_str_lit(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos + 1
+    while i < n {
+        let ch = s.byte(i)
+        if ch == '\\' && i + 1 < n {
+            i = t2u_next_char_end(s, i + 1)
+            continue
+        }
+        if ch == '"' {
+            return i + 1
+        }
+        i = t2u_next_char_end(s, i)
+    }
+    n
+}
+
+// Detects r"...", r#"..."#, r##"..."##, br"...", br#"..."#.
+// Returns Option<(quote_pos, num_hashes)>.
+priv fn t2u_raw_str_prefix(s: str, pos: u64) -> Option<(u64, u64)> {
+    let n = s.len()
+    if pos >= n {
+        return .None
+    }
+    let prev_ok = pos == 0 || !t2u_is_ident_cont(s.byte(pos - 1))
+    if !prev_ok {
+        return .None
+    }
+    let j = pos
+    if s.byte(j) == 'b' && j + 1 < n && s.byte(j + 1) == 'r' {
+        j += 2
+    } else if s.byte(j) == 'r' {
+        j += 1
+    } else {
+        return .None
+    }
+    let hashes: u64 = 0
+    while j < n && s.byte(j) == '#' {
+        hashes += 1
+        j += 1
+    }
+    if j < n && s.byte(j) == '"' {
+        return .Some((j, hashes))
+    }
+    .None
+}
+
+priv fn t2u_skip_raw_str(s: str, quote_pos: u64, hashes: u64) -> u64 {
+    let n = s.len()
+    let i = quote_pos + 1
+    while i < n {
+        if s.byte(i) == '"' {
+            let matched: u64 = 0
+            while matched < hashes && i + 1 + matched < n && s.byte(i + 1 + matched) == '#' {
+                matched += 1
+            }
+            if matched == hashes {
+                return i + 1 + hashes
+            }
+        }
+        i = t2u_next_char_end(s, i)
+    }
+    n
+}
+
+// Parses a Rust char literal starting at `pos` (pointing to `'`).
+// Returns .None for lifetimes like `'a` or `'static`.
+priv fn t2u_try_parse_char_lit(s: str, pos: u64) -> Option<(u32, u64)> {
+    let n = s.len()
+    if pos + 2 >= n || s.byte(pos) != '\'' {
+        return .None
+    }
+    if pos > 0 && s.byte(pos - 1) == 'b' && (pos == 1 || !t2u_is_ident_cont(s.byte(pos - 2))) {
+        return .None
+    }
+    let i = pos + 1
+    let b = s.byte(i)
+    if b == '\\' {
+        if i + 1 >= n {
+            return .None
+        }
+        let esc = s.byte(i + 1)
+        if esc == 'u' {
+            if i + 2 >= n || s.byte(i + 2) != '{' {
+                return .None
+            }
+            let j = i + 3
+            let val: u32 = 0
+            let digits: u64 = 0
+            while j < n && s.byte(j) != '}' {
+                let db = s.byte(j)
+                if db == '_' {
+                    j += 1
+                    continue
+                }
+                if !t2u_is_hex_digit(db) {
+                    return .None
+                }
+                val = (val << 4) | t2u_hex_val(db)
+                digits += 1
+                j += 1
+            }
+            if digits == 0 || j + 1 >= n || s.byte(j) != '}' || s.byte(j + 1) != '\'' {
+                return .None
+            }
+            return .Some((val, j + 2))
+        }
+        if esc == 'x' {
+            if i + 4 >= n || !t2u_is_hex_digit(s.byte(i + 2)) || !t2u_is_hex_digit(s.byte(i + 3)) || s.byte(i + 4) != '\'' {
+                return .None
+            }
+            let val = (t2u_hex_val(s.byte(i + 2)) << 4) | t2u_hex_val(s.byte(i + 3))
+            return .Some((val, i + 5))
+        }
+        if i + 2 >= n || s.byte(i + 2) != '\'' {
+            return .None
+        }
+        let cp: u32 = match esc {
+            'n' => 10,
+            'r' => 13,
+            't' => 9,
+            '\\' => 92,
+            '\'' => 39,
+            '"' => 34,
+            '0' => 0,
+            _ => return .None,
+        }
+        return .Some((cp, i + 3))
+    }
+    if b == '\'' || b == '\n' || b == '\r' {
+        return .None
+    }
+    let (cp, clen) = t2u_decode_utf8(s, i)
+    if clen == 0 || i + clen >= n || s.byte(i + clen) != '\'' {
+        return .None
+    }
+    .Some((cp, i + clen + 1))
+}
+
+priv fn t2u_scan_balanced(s: str, open_pos: u64, open_ch: u8, close_ch: u8) -> u64 {
+    let n = s.len()
+    if open_pos >= n || s.byte(open_pos) != open_ch {
+        return 0
+    }
+    let i = open_pos + 1
+    let depth: u64 = 1
+    while i < n && depth > 0 {
+        let ch = s.byte(i)
+        if ch == '/' && i + 1 < n && s.byte(i + 1) == '/' {
+            i = t2u_skip_line_comment(s, i)
+            continue
+        }
+        if ch == '/' && i + 1 < n && s.byte(i + 1) == '*' {
+            i = t2u_skip_block_comment(s, i)
+            continue
+        }
+        if t2u_raw_str_prefix(s, i) is .Some((qp, hs)) {
+            i = t2u_skip_raw_str(s, qp, hs)
+            continue
+        }
+        if ch == '"' {
+            i = t2u_skip_str_lit(s, i)
+            continue
+        }
+        if ch == '\'' {
+            if t2u_try_parse_char_lit(s, i) is .Some((_cp, end_p)) {
+                i = end_p
+                continue
+            }
+            i += 1
+            continue
+        }
+        if ch == open_ch {
+            depth += 1
+        } else if ch == close_ch {
+            depth -= 1
+            if depth == 0 {
+                return i + 1
+            }
+        }
+        i = t2u_next_char_end(s, i)
+    }
+    0
+}
+
+priv fn t2u_pop_receiver(out: str) -> (str, str) {
+    let n = out.len()
+    if n == 0 {
+        return ("", "")
+    }
+    let end = n
+    while end > 0 && t2u_is_ws(out.byte(end - 1)) {
+        end -= 1
+    }
+    if end == 0 {
+        return (out.clone(), "")
+    }
+    let last = out.byte(end - 1)
+    if last == ')' {
+        let depth: u64 = 1
+        let i = end - 1
+        while i > 0 && depth > 0 {
+            i -= 1
+            let ch = out.byte(i)
+            if ch == ')' {
+                depth += 1
+            } else if ch == '(' {
+                depth -= 1
+            }
+        }
+        if depth == 0 {
+            return (t2u_slice(out, 0, i), t2u_slice(out, i, end))
+        }
+        return (out.clone(), "")
+    }
+    let start = end
+    while start > 0 && (t2u_is_ident_cont(out.byte(start - 1)) || out.byte(start - 1) == '.') {
+        start -= 1
+    }
+    if start == end {
+        return (out.clone(), "")
+    }
+    (t2u_slice(out, 0, start), t2u_slice(out, start, end))
+}
+
+priv fn t2u_is_ascii_method_name(name: str) -> bool {
+    name == "is_ascii"
+        || name == "is_ascii_alphabetic"
+        || name == "is_ascii_alphanumeric"
+        || name == "is_ascii_digit"
+}
+
+priv fn t2u_ascii_method_expr(recv: str, method: str) -> str {
+    if method == "is_ascii" {
+        return "(($recv) < 128)"
+    }
+    if method == "is_ascii_alphabetic" {
+        return "(((($recv) >= 65) && (($recv) <= 90)) || ((($recv) >= 97) && (($recv) <= 122)))"
+    }
+    if method == "is_ascii_alphanumeric" {
+        return "(((($recv) >= 65) && (($recv) <= 90)) || ((($recv) >= 97) && (($recv) <= 122)) || ((($recv) >= 48) && (($recv) <= 57)))"
+    }
+    "((($recv) >= 48) && (($recv) <= 57))"
+}
+
+priv fn t2u_lookup_const(consts: [T2uConstEntry], name: str) -> Option<str> {
+    for entry in consts {
+        if entry.name == name {
+            return .Some(entry.expr.clone())
+        }
+    }
+    .None
+}
+
+priv fn t2u_is_simple_int_const(expr: str) -> bool {
+    let t = t2u_trim(expr)
+    if t.len() == 0 {
+        return false
+    }
+    if t.len() > 2 && t.byte(0) == '0' && (t.byte(1) == 'x' || t.byte(1) == 'X') {
+        for i in 2..t.len() {
+            let b = t.byte(i)
+            if !t2u_is_hex_digit(b) && b != '_' {
+                return false
+            }
+        }
+        return true
+    }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if !(b >= '0' && b <= '9') && b != '_' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn t2u_is_trie_table_name(name: str) -> bool {
+    name == "TRIE_START" || name == "TRIE_CONTINUE" || name == "LEAF"
+}
+
+// Pass 1: collect simple integer `const NAME: TYPE = EXPR;` items and strip
+// `Align8`/`Align64` wrappers around unicode-ident trie/leaf lookup tables.
+priv fn t2u_strip_align_and_collect_consts(src: str) -> (str, Vec<T2uConstEntry>, bool) {
+    let n = src.len()
+    let out = ""
+    let consts: Vec<T2uConstEntry> = []
+    let changed = false
+    let i: u64 = 0
+    while i < n {
+        let ch = src.byte(i)
+        if ch == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            let end_p = t2u_skip_line_comment(src, i)
+            out.push(t2u_slice(src, i, end_p))
+            i = end_p
+            continue
+        }
+        if ch == '/' && i + 1 < n && src.byte(i + 1) == '*' {
+            let end_p = t2u_skip_block_comment(src, i)
+            out.push(t2u_slice(src, i, end_p))
+            i = end_p
+            continue
+        }
+        if t2u_raw_str_prefix(src, i) is .Some((qp, hs)) {
+            let end_p = t2u_skip_raw_str(src, qp, hs)
+            out.push(t2u_slice(src, i, end_p))
+            i = end_p
+            continue
+        }
+        if ch == '"' {
+            let end_p = t2u_skip_str_lit(src, i)
+            out.push(t2u_slice(src, i, end_p))
+            i = end_p
+            continue
+        }
+        if ch == '\'' {
+            if t2u_try_parse_char_lit(src, i) is .Some((_cp, end_p)) {
+                out.push(t2u_slice(src, i, end_p))
+                i = end_p
+                continue
+            }
+            out.push("'")
+            i += 1
+            continue
+        }
+        let prev_ok = i == 0 || !t2u_is_ident_cont(src.byte(i - 1))
+        if prev_ok && t2u_starts_at(src, i, "const") && i + 5 < n && !t2u_is_ident_cont(src.byte(i + 5)) {
+            let name_start = t2u_skip_ws(src, i + 5)
+            let name_end = t2u_scan_ident_end(src, name_start)
+            let colon_pos = t2u_skip_ws(src, name_end)
+            if name_end > name_start && colon_pos < n && src.byte(colon_pos) == ':' {
+                let name = t2u_slice(src, name_start, name_end)
+                let eq_pos = colon_pos + 1
+                while eq_pos < n && src.byte(eq_pos) != '=' && src.byte(eq_pos) != ';' {
+                    eq_pos = t2u_next_char_end(src, eq_pos)
+                }
+                if eq_pos < n && src.byte(eq_pos) == '=' {
+                    let semi_pos = eq_pos + 1
+                    while semi_pos < n && src.byte(semi_pos) != ';' {
+                        semi_pos = t2u_next_char_end(src, semi_pos)
+                    }
+                    if semi_pos < n && src.byte(semi_pos) == ';' {
+                        let expr = t2u_trim(t2u_slice(src, eq_pos + 1, semi_pos))
+                        if t2u_is_simple_int_const(expr) {
+                            consts.push(T2uConstEntry { name: name, expr: expr })
+                        }
+                        out.push(t2u_slice(src, i, semi_pos + 1))
+                        i = semi_pos + 1
+                        continue
+                    }
+                }
+            }
+        }
+        if prev_ok && (t2u_starts_at(src, i, "Align8(") || t2u_starts_at(src, i, "Align64(")) {
+            let open_p = if t2u_starts_at(src, i, "Align8(") { i + 6 } else { i + 7 }
+            let close_p = t2u_scan_balanced(src, open_p, '(', ')')
+            if close_p > open_p + 1 {
+                out.push(t2u_slice(src, open_p + 1, close_p - 1))
+                changed = true
+                i = close_p
+                continue
+            }
+        }
+        if prev_ok && (t2u_starts_at(src, i, "Align8<") || t2u_starts_at(src, i, "Align64<")) {
+            let open_p = if t2u_starts_at(src, i, "Align8<") { i + 6 } else { i + 7 }
+            let close_p = t2u_scan_balanced(src, open_p, '<', '>')
+            if close_p > open_p + 1 {
+                out.push(t2u_slice(src, open_p + 1, close_p - 1))
+                changed = true
+                i = close_p
+                continue
+            }
+        }
+        if prev_ok {
+            let id_end = t2u_scan_ident_end(src, i)
+            if id_end > i {
+                let id = t2u_slice(src, i, id_end)
+                if t2u_is_trie_table_name(id) && t2u_starts_at(src, id_end, ".0") {
+                    let after = id_end + 2
+                    if after >= n || !t2u_is_ident_cont(src.byte(after)) {
+                        out.push(id)
+                        changed = true
+                        i = after
+                        continue
+                    }
+                }
+            }
+        }
+        let next_p = t2u_next_char_end(src, i)
+        out.push(t2u_slice(src, i, next_p))
+        i = next_p
+    }
+    (out, consts, changed)
+}
+
+priv fn t2u_xid_start_helper() -> str {
+    """
+
+fn __t2u_is_xid_start(ch: i64) -> bool {
+    if ch < 0 || ch > 1114111 {
+        return false;
+    }
+    if ch < 128 {
+        if ch < 64 {
+            return false;
+        }
+        let bit = ch - 64;
+        return ((0x07fffffe07fffffe >> bit) & 1) != 0;
+    }
+    if ch == 0x00B5 || ch == 0x00AA || ch == 0x00BA {
+        return true;
+    }
+    if (ch >= 0x00C0 && ch <= 0x00D6) || (ch >= 0x00D8 && ch <= 0x00F6) || (ch >= 0x00F8 && ch <= 0x02C1) {
+        return true;
+    }
+    if (ch >= 0x0370 && ch <= 0x0373) || (ch >= 0x0376 && ch <= 0x0377) || (ch >= 0x037B && ch <= 0x037D) || ch == 0x037F {
+        return true;
+    }
+    if ch == 0x0386 || (ch >= 0x0388 && ch <= 0x038A) || ch == 0x038C || (ch >= 0x038E && ch <= 0x03A1) || (ch >= 0x03A3 && ch <= 0x03F5) || (ch >= 0x03F7 && ch <= 0x0481) {
+        return true;
+    }
+    if (ch >= 0x048A && ch <= 0x052F) || (ch >= 0x0531 && ch <= 0x0556) || ch == 0x0559 || (ch >= 0x0560 && ch <= 0x0588) {
+        return true;
+    }
+    if (ch >= 0x3041 && ch <= 0x3096) || (ch >= 0x30A1 && ch <= 0x30FA) {
+        return true;
+    }
+    if (ch >= 0x3400 && ch <= 0x4DBF) || (ch >= 0x4E00 && ch <= 0x9FFF) || (ch >= 0xAC00 && ch <= 0xD7A3) {
+        return true;
+    }
+    false
+}
+"""
+}
+
+priv fn t2u_xid_continue_helper() -> str {
+    """
+
+fn __t2u_is_xid_continue(ch: i64) -> bool {
+    if ch < 0 || ch > 1114111 {
+        return false;
+    }
+    if ch < 128 {
+        if ch < 64 {
+            return ((0x03ff000000000000 >> ch) & 1) != 0;
+        }
+        let bit = ch - 64;
+        return ((0x07fffffe87fffffe >> bit) & 1) != 0;
+    }
+    if (ch >= 0x0300 && ch <= 0x036F) || ch == 0x200C || ch == 0x200D {
+        return true;
+    }
+    if ch == 0x00B5 || ch == 0x00AA || ch == 0x00BA {
+        return true;
+    }
+    if (ch >= 0x00C0 && ch <= 0x00D6) || (ch >= 0x00D8 && ch <= 0x00F6) || (ch >= 0x00F8 && ch <= 0x02C1) {
+        return true;
+    }
+    if (ch >= 0x0370 && ch <= 0x0373) || (ch >= 0x0376 && ch <= 0x0377) || (ch >= 0x037B && ch <= 0x037D) || ch == 0x037F {
+        return true;
+    }
+    if ch == 0x0386 || (ch >= 0x0388 && ch <= 0x038A) || ch == 0x038C || (ch >= 0x038E && ch <= 0x03A1) || (ch >= 0x03A3 && ch <= 0x03F5) || (ch >= 0x03F7 && ch <= 0x0481) {
+        return true;
+    }
+    if (ch >= 0x048A && ch <= 0x052F) || (ch >= 0x0531 && ch <= 0x0556) || ch == 0x0559 || (ch >= 0x0560 && ch <= 0x0588) {
+        return true;
+    }
+    if (ch >= 0x3041 && ch <= 0x3096) || (ch >= 0x30A1 && ch <= 0x30FA) {
+        return true;
+    }
+    if (ch >= 0x3400 && ch <= 0x4DBF) || (ch >= 0x4E00 && ch <= 0x9FFF) || (ch >= 0xAC00 && ch <= 0xD7A3) {
+        return true;
+    }
+    false
+}
+"""
+}
+
+priv fn lower_tier2_unicode_ident(src: str) -> str {
+    let (pass1, consts, changed1) = t2u_strip_align_and_collect_consts(src)
+    let n = pass1.len()
+    let out = ""
+    let changed = changed1
+    let need_xid_start = false
+    let need_xid_continue = false
+    let i: u64 = 0
+
+    while i < n {
+        let ch = pass1.byte(i)
+        if ch == '/' && i + 1 < n && pass1.byte(i + 1) == '/' {
+            let end_p = t2u_skip_line_comment(pass1, i)
+            out.push(t2u_slice(pass1, i, end_p))
+            i = end_p
+            continue
+        }
+        if ch == '/' && i + 1 < n && pass1.byte(i + 1) == '*' {
+            let end_p = t2u_skip_block_comment(pass1, i)
+            out.push(t2u_slice(pass1, i, end_p))
+            i = end_p
+            continue
+        }
+        if t2u_raw_str_prefix(pass1, i) is .Some((qp, hs)) {
+            let end_p = t2u_skip_raw_str(pass1, qp, hs)
+            out.push(t2u_slice(pass1, i, end_p))
+            i = end_p
+            continue
+        }
+        if ch == '"' {
+            let end_p = t2u_skip_str_lit(pass1, i)
+            out.push(t2u_slice(pass1, i, end_p))
+            i = end_p
+            continue
+        }
+        // 1. char literals -> decimal u32 codepoints (skipping lifetimes & byte chars)
+        if ch == '\'' {
+            if t2u_try_parse_char_lit(pass1, i) is .Some((cp, end_p)) {
+                out.push("$cp")
+                changed = true
+                i = end_p
+                continue
+            }
+            out.push("'")
+            i += 1
+            continue
+        }
+
+        let prev_ok = i == 0 || !t2u_is_ident_cont(pass1.byte(i - 1))
+
+        // 2. unicode_ident::{is_xid_start, is_xid_continue}
+        if prev_ok && t2u_starts_at(pass1, i, "unicode_ident::is_xid_start(") {
+            out.push("__t2u_is_xid_start(")
+            need_xid_start = true
+            changed = true
+            i += 28
+            continue
+        }
+        if prev_ok && t2u_starts_at(pass1, i, "unicode_ident::is_xid_continue(") {
+            out.push("__t2u_is_xid_continue(")
+            need_xid_continue = true
+            changed = true
+            i += 31
+            continue
+        }
+
+        // 3. Method calls: .is_ascii*(), .wrapping_shr(n), .get_unchecked(idx)
+        if ch == '.' && i + 1 < n && t2u_is_ident_start(pass1.byte(i + 1)) {
+            let m_start = i + 1
+            let m_end = t2u_scan_ident_end(pass1, m_start)
+            let method = t2u_slice(pass1, m_start, m_end)
+            let lparen = t2u_skip_ws(pass1, m_end)
+            if lparen < n && pass1.byte(lparen) == '(' {
+                let rparen = t2u_scan_balanced(pass1, lparen, '(', ')')
+                if rparen > lparen + 1 {
+                    let arg_raw = t2u_trim(t2u_slice(pass1, lparen + 1, rparen - 1))
+                    if t2u_is_ascii_method_name(method) && arg_raw == "" {
+                        let (prefix, recv) = t2u_pop_receiver(out)
+                        if recv.len() > 0 {
+                            out = prefix
+                            out.push(t2u_ascii_method_expr(recv, method))
+                            changed = true
+                            i = rparen
+                            continue
+                        }
+                    }
+                    if method == "wrapping_shr" && arg_raw.len() > 0 {
+                        let (prefix, recv) = t2u_pop_receiver(out)
+                        if recv.len() > 0 {
+                            let arg_l = lower_tier2_unicode_ident(arg_raw)
+                            out = prefix
+                            out.push("(($recv) >> (($arg_l) & 31))")
+                            changed = true
+                            i = rparen
+                            continue
+                        }
+                    }
+                    if method == "get_unchecked" && arg_raw.len() > 0 {
+                        let (prefix, recv) = t2u_pop_receiver(out)
+                        if recv.len() > 0 {
+                            let arg_l = lower_tier2_unicode_ident(arg_raw)
+                            out = prefix
+                            out.push("$recv[$arg_l]")
+                            changed = true
+                            i = rparen
+                            continue
+                        }
+                    }
+                    if method == "get" && arg_raw.len() > 0 {
+                        let after_get = t2u_skip_ws(pass1, rparen)
+                        if t2u_starts_at(pass1, after_get, ".unwrap_or(") {
+                            let u_open = after_get + 10
+                            let u_close = t2u_scan_balanced(pass1, u_open, '(', ')')
+                            if u_close > u_open + 1 {
+                                let (prefix, recv) = t2u_pop_receiver(out)
+                                if recv.len() > 0 {
+                                    let idx_l = lower_tier2_unicode_ident(arg_raw)
+                                    let def_raw = t2u_trim(t2u_slice(pass1, u_open + 1, u_close - 1))
+                                    let def_clean = if def_raw.len() > 1 && def_raw.byte(0) == '&' {
+                                        t2u_trim(t2u_slice(def_raw, 1, def_raw.len()))
+                                    } else {
+                                        def_raw
+                                    }
+                                    let def_l = lower_tier2_unicode_ident(def_clean)
+                                    let trimmed_prefix = if prefix.len() > 0 && prefix.byte(prefix.len() - 1) == '*' {
+                                        t2u_slice(prefix, 0, prefix.len() - 1)
+                                    } else {
+                                        prefix
+                                    }
+                                    out = trimmed_prefix
+                                    out.push("(if ($idx_l) < $recv.len() { $recv[$idx_l] } else { $def_l })")
+                                    changed = true
+                                    i = u_close
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. `as u32` / `as usize` casts
+        if prev_ok && t2u_starts_at(pass1, i, "as") && i + 2 < n && t2u_is_ws(pass1.byte(i + 2)) {
+            let ty_start = t2u_skip_ws(pass1, i + 2)
+            let ty_end = t2u_scan_ident_end(pass1, ty_start)
+            let ty = t2u_slice(pass1, ty_start, ty_end)
+            if ty == "u32" || ty == "usize" {
+                let (prefix, _prev_tok) = t2u_pop_receiver(out)
+                let _ = prefix
+                // Strip redundant `as u32` / `as usize` cast so integer codepoints
+                // stay compatible across x86-64 ELF64 and WASM backends.
+                while out.len() > 0 && out.byte(out.len() - 1) == ' ' {
+                    out = t2u_slice(out, 0, out.len() - 1)
+                }
+                changed = true
+                i = ty_end
+                continue
+            }
+        }
+
+        // 5. `unsafe { ... }` unwrap (only single balanced block)
+        if prev_ok && t2u_starts_at(pass1, i, "unsafe") && i + 6 < n && !t2u_is_ident_cont(pass1.byte(i + 6)) {
+            let brace_p = t2u_skip_ws(pass1, i + 6)
+            if brace_p < n && pass1.byte(brace_p) == '{' {
+                let close_p = t2u_scan_balanced(pass1, brace_p, '{', '}')
+                if close_p > brace_p + 1 {
+                    let inner = t2u_trim(t2u_slice(pass1, brace_p + 1, close_p - 1))
+                    let inner_l = lower_tier2_unicode_ident(inner)
+                    out.push("($inner_l)")
+                    changed = true
+                    i = close_p
+                    continue
+                }
+            }
+        }
+
+        // 6. `char` type annotation -> `u32` (word-bounded)
+        if prev_ok && t2u_starts_at(pass1, i, "char") && (i + 4 >= n || !t2u_is_ident_cont(pass1.byte(i + 4))) {
+            let after_ws = t2u_skip_ws(pass1, i + 4)
+            let is_ty_ctx = false
+            if i > 0 {
+                let p = i - 1
+                while p > 0 && t2u_is_ws(pass1.byte(p)) {
+                    p -= 1
+                }
+                if pass1.byte(p) == ':' || pass1.byte(p) == '>' {
+                    is_ty_ctx = true
+                }
+            }
+            if is_ty_ctx || (after_ws < n && (pass1.byte(after_ws) == ',' || pass1.byte(after_ws) == ')' || pass1.byte(after_ws) == '{')) {
+                if is_ty_ctx {
+                    out.push("i64")
+                    changed = true
+                    i += 4
+                    continue
+                }
+            }
+        }
+
+        // 7. Inline known scalar `const` references (skipping their own declaration name)
+        if prev_ok && consts.len() > 0 && t2u_is_ident_start(ch) {
+            let id_end = t2u_scan_ident_end(pass1, i)
+            let id = t2u_slice(pass1, i, id_end)
+            if t2u_lookup_const(consts, id) is .Some(val) {
+                let prev_nonws = i
+                while prev_nonws > 0 && t2u_is_ws(pass1.byte(prev_nonws - 1)) {
+                    prev_nonws -= 1
+                }
+                let is_decl = prev_nonws >= 5 && t2u_starts_at(pass1, prev_nonws - 5, "const")
+                if !is_decl {
+                    out.push(val)
+                    changed = true
+                    i = id_end
+                    continue
+                }
+            }
+        }
+
+        let next_p = t2u_next_char_end(pass1, i)
+        out.push(t2u_slice(pass1, i, next_p))
+        i = next_p
+    }
+
+    if need_xid_start && !out.contains("fn __t2u_is_xid_start(") {
+        out.push(t2u_xid_start_helper())
+        changed = true
+    }
+    if need_xid_continue && !out.contains("fn __t2u_is_xid_continue(") {
+        out.push(t2u_xid_continue_helper())
+        changed = true
+    }
+    if !changed {
+        return src.clone()
+    }
+    out
+}

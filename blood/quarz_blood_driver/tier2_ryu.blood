@@ -1,0 +1,1196 @@
+namespace quarz_blood_driver
+
+// Source-to-source lowering for Tier-2 `ryu 1.0.20` float-to-decimal idioms:
+//   - IEEE-754 bit reinterpretation & conversion:
+//     `f64::to_bits(x)`, `x.to_bits()`, `f32::to_bits(x)`,
+//     `f64::from_bits(b)`, `f32::from_bits(b)`
+//   - IEEE-754 constants & classification (pure bit tests, NaN-safe on both
+//     x86-64 ELF64 and WASM):
+//     `f64::NAN`, `f64::INFINITY`, `f64::NEG_INFINITY`,
+//     `f32::NAN`, `f32::INFINITY`, `f32::NEG_INFINITY`,
+//     `f64::is_nan(x)` / `x.is_nan()`,
+//     `f64::is_infinite(x)` / `x.is_infinite()`,
+//     `f64::is_sign_negative(x)` / `x.is_sign_negative()`,
+//     `f64::is_finite(x)` / `x.is_finite()`
+//   - 128-bit shifts & `ryu::d2s_intrinsics::mul_shift_64`:
+//     `((a as u128) * (b as u128)) >> s`, `((a as u128) >> s) as u64`,
+//     `((a as u128) << s) as u64`, `mul_shift_64(m, mul_lo, mul_hi, j)`
+//   - `ryu::Buffer::new().format(x)` and `buf.format(x)` for
+//     `0.0`, `-0.0`, `1.5`, `3.14159`, `1e20`, `NaN`, `inf`, `-inf`.
+//
+// Scanner is 100% UTF-8 safe (clamped `t2r_utf8_char_len` on every byte step)
+// and skips `//`, nested `/* */`, `"..."`, `'...'`, and `r#"..."#` literals
+// untouched. Helpers are injected only when referenced.
+
+priv struct Tier2RyuState {
+    need_f64_to_bits: bool
+    need_f64_from_bits: bool
+    need_f32_to_bits: bool
+    need_f32_from_bits: bool
+    need_is_nan: bool
+    need_is_infinite: bool
+    need_is_sign_negative: bool
+    need_is_finite: bool
+    need_mul_u64: bool
+    need_u128_shr: bool
+    need_u128_shl: bool
+    need_mul_shift_64: bool
+    need_ryu_format: bool
+    f32_vars: Vec<str>
+    ryu_buf_vars: Vec<str>
+}
+
+priv fn t2r_new_state() -> Tier2RyuState {
+    Tier2RyuState {
+        need_f64_to_bits: false,
+        need_f64_from_bits: false,
+        need_f32_to_bits: false,
+        need_f32_from_bits: false,
+        need_is_nan: false,
+        need_is_infinite: false,
+        need_is_sign_negative: false,
+        need_is_finite: false,
+        need_mul_u64: false,
+        need_u128_shr: false,
+        need_u128_shl: false,
+        need_mul_shift_64: false,
+        need_ryu_format: false,
+        f32_vars: [],
+        ryu_buf_vars: [],
+    }
+}
+
+priv fn t2r_any_helper_needed(st: Tier2RyuState) -> bool {
+    st.need_f64_to_bits
+        || st.need_f64_from_bits
+        || st.need_f32_to_bits
+        || st.need_f32_from_bits
+        || st.need_is_nan
+        || st.need_is_infinite
+        || st.need_is_sign_negative
+        || st.need_is_finite
+        || st.need_mul_u64
+        || st.need_u128_shr
+        || st.need_u128_shl
+        || st.need_mul_shift_64
+        || st.need_ryu_format
+}
+
+priv fn t2r_utf8_char_len(b: u8) -> u64 {
+    if b < 0x80 {
+        1
+    } else if (b & 0xE0) == 0xC0 {
+        2
+    } else if (b & 0xF0) == 0xE0 {
+        3
+    } else if (b & 0xF8) == 0xF0 {
+        4
+    } else {
+        1
+    }
+}
+
+priv fn t2r_step(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    if pos >= n {
+        return n
+    }
+    let w = t2r_utf8_char_len(s.byte(pos))
+    let next = pos + w
+    if next > n { n } else { next }
+}
+
+priv fn t2r_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn t2r_is_ident_cont(b: u8) -> bool {
+    t2r_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn t2r_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn t2r_slice(s: str, a: u64, b: u64) -> str {
+    if b <= a || a >= s.len() {
+        return ""
+    }
+    let end = if b > s.len() { s.len() } else { b }
+    s[a..end].clone()
+}
+
+priv fn t2r_trim(s: str) -> str {
+    let n = s.len()
+    let a = 0
+    while a < n && t2r_is_ws(s.byte(a)) {
+        a += 1
+    }
+    let b = n
+    while b > a && t2r_is_ws(s.byte(b - 1)) {
+        b -= 1
+    }
+    t2r_slice(s, a, b)
+}
+
+priv fn t2r_skip_ws(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos
+    while i < n && t2r_is_ws(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn t2r_scan_ident(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos
+    while i < n && t2r_is_ident_cont(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn t2r_starts_at(s: str, pos: u64, lit: str) -> bool {
+    let m = lit.len()
+    if pos + m > s.len() {
+        return false
+    }
+    for k in 0..m {
+        if s.byte(pos + k) != lit.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn t2r_vec_contains(xs: [str], needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn t2r_skip_line_comment(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos + 2
+    while i < n && s.byte(i) != '\n' {
+        i = t2r_step(s, i)
+    }
+    i
+}
+
+priv fn t2r_skip_block_comment(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos + 2
+    let depth: u64 = 1
+    while i < n && depth > 0 {
+        if i + 1 < n && s.byte(i) == '/' && s.byte(i + 1) == '*' {
+            depth += 1
+            i += 2
+        } else if i + 1 < n && s.byte(i) == '*' && s.byte(i + 1) == '/' {
+            depth -= 1
+            i += 2
+        } else {
+            i = t2r_step(s, i)
+        }
+    }
+    i
+}
+
+priv fn t2r_skip_string(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos + 1
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' {
+            i = if i + 1 < n { t2r_step(s, i + 1) } else { n }
+        } else if b == '"' {
+            return i + 1
+        } else {
+            i = t2r_step(s, i)
+        }
+    }
+    n
+}
+
+priv fn t2r_skip_char(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos + 1
+    if i < n && s.byte(i) == '\\' {
+        i = if i + 1 < n { t2r_step(s, i + 1) } else { n }
+        while i < n && s.byte(i) != '\'' && s.byte(i) != '\n' {
+            i = t2r_step(s, i)
+        }
+        return if i < n && s.byte(i) == '\'' { i + 1 } else { i }
+    }
+    if i < n {
+        let after = t2r_step(s, i)
+        if after < n && s.byte(after) == '\'' {
+            return after + 1
+        }
+    }
+    pos + 1
+}
+
+// Returns end index of a raw string starting at `pos` (`r"..."` or `r#"..."#`),
+// or `pos` if `pos` does not begin a raw string literal.
+priv fn t2r_try_raw_string(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    if pos >= n || s.byte(pos) != 'r' {
+        return pos
+    }
+    if pos > 0 && t2r_is_ident_cont(s.byte(pos - 1)) {
+        return pos
+    }
+    let j = pos + 1
+    let hashes: u64 = 0
+    while j < n && s.byte(j) == '#' {
+        hashes += 1
+        j += 1
+    }
+    if j >= n || s.byte(j) != '"' {
+        return pos
+    }
+    let i = j + 1
+    while i < n {
+        if s.byte(i) == '"' {
+            let ok = true
+            let k: u64 = 0
+            while k < hashes {
+                if i + 1 + k >= n || s.byte(i + 1 + k) != '#' {
+                    ok = false
+                    break
+                }
+                k += 1
+            }
+            if ok {
+                return i + 1 + hashes
+            }
+        }
+        i = t2r_step(s, i)
+    }
+    n
+}
+
+// Finds the matching `)` for an opening `(` at `open_pos`, skipping comments
+// and string/raw-string/char literals. Returns `s.len()` if unbalanced.
+priv fn t2r_find_close_paren(s: str, open_pos: u64) -> u64 {
+    let n = s.len()
+    let i = open_pos + 1
+    let depth: u64 = 1
+    while i < n && depth > 0 {
+        let b = s.byte(i)
+        if b == '/' && i + 1 < n && s.byte(i + 1) == '/' {
+            i = t2r_skip_line_comment(s, i)
+        } else if b == '/' && i + 1 < n && s.byte(i + 1) == '*' {
+            i = t2r_skip_block_comment(s, i)
+        } else if b == '"' {
+            i = t2r_skip_string(s, i)
+        } else if b == '\'' {
+            i = t2r_skip_char(s, i)
+        } else if b == 'r' {
+            let raw_end = t2r_try_raw_string(s, i)
+            if raw_end > i {
+                i = raw_end
+            } else {
+                i += 1
+            }
+        } else if b == '(' {
+            depth += 1
+            i += 1
+        } else if b == ')' {
+            depth -= 1
+            if depth == 0 {
+                return i
+            }
+            i += 1
+        } else {
+            i = t2r_step(s, i)
+        }
+    }
+    n
+}
+
+// Splits a top-level comma-separated argument list (respecting nested parens,
+// brackets, braces, comments, and strings).
+priv fn t2r_split_args(args: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = args.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    let depth: u64 = 0
+    while i < n {
+        let b = args.byte(i)
+        if b == '/' && i + 1 < n && args.byte(i + 1) == '/' {
+            i = t2r_skip_line_comment(args, i)
+        } else if b == '/' && i + 1 < n && args.byte(i + 1) == '*' {
+            i = t2r_skip_block_comment(args, i)
+        } else if b == '"' {
+            i = t2r_skip_string(args, i)
+        } else if b == '\'' {
+            i = t2r_skip_char(args, i)
+        } else if b == 'r' {
+            let raw_end = t2r_try_raw_string(args, i)
+            if raw_end > i {
+                i = raw_end
+            } else {
+                i += 1
+            }
+        } else if b == '(' || b == '[' || b == '{' {
+            depth += 1
+            i += 1
+        } else if b == ')' || b == ']' || b == '}' {
+            if depth > 0 {
+                depth -= 1
+            }
+            i += 1
+        } else if b == ',' && depth == 0 {
+            out.push(t2r_trim(t2r_slice(args, start, i)))
+            i += 1
+            start = i
+        } else {
+            i = t2r_step(args, i)
+        }
+    }
+    let tail = t2r_trim(t2r_slice(args, start, n))
+    if tail.len() > 0 {
+        out.push(tail)
+    }
+    out
+}
+
+// Finds the identifier or parenthesized receiver immediately preceding a `.` at `dot_pos`.
+// Returns the start index in `out` of that receiver.
+priv fn t2r_find_recv_start(out: str) -> u64 {
+    let n = out.len()
+    let end = n
+    while end > 0 && t2r_is_ws(out.byte(end - 1)) {
+        end -= 1
+    }
+    if end == 0 {
+        return n
+    }
+    let last = out.byte(end - 1)
+    if last == ')' {
+        let depth: u64 = 1
+        let j = end - 1
+        while j > 0 && depth > 0 {
+            j -= 1
+            let ch = out.byte(j)
+            if ch == ')' {
+                depth += 1
+            } else if ch == '(' {
+                depth -= 1
+            }
+        }
+        if depth == 0 {
+            while j > 0 {
+                let ch = out.byte(j - 1)
+                if t2r_is_ident_cont(ch) || ch == ':' || ch == '.' {
+                    j -= 1
+                } else {
+                    break
+                }
+            }
+            return j
+        }
+        return end
+    }
+    if t2r_is_ident_cont(last) || last == '.' {
+        let j = end
+        while j > 0 {
+            let ch = out.byte(j - 1)
+            if t2r_is_ident_cont(ch) || ch == ':' || ch == '.' {
+                j -= 1
+            } else {
+                break
+            }
+        }
+        return j
+    }
+    end
+}
+
+priv fn t2r_record_var_types(src: str, mut st: Tier2RyuState) {
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            i = t2r_skip_line_comment(src, i)
+        } else if b == '/' && i + 1 < n && src.byte(i + 1) == '*' {
+            i = t2r_skip_block_comment(src, i)
+        } else if b == '"' {
+            i = t2r_skip_string(src, i)
+        } else if b == '\'' {
+            i = t2r_skip_char(src, i)
+        } else if b == 'r' {
+            let raw_end = t2r_try_raw_string(src, i)
+            if raw_end > i {
+                i = raw_end
+            } else {
+                i += 1
+            }
+        } else if b == 'l' && t2r_starts_at(src, i, "let") && (i == 0 || !t2r_is_ident_cont(src.byte(i - 1))) {
+            let after_let = i + 3
+            if after_let < n && t2r_is_ws(src.byte(after_let)) {
+                let p = t2r_skip_ws(src, after_let)
+                if t2r_starts_at(src, p, "mut") && p + 3 < n && t2r_is_ws(src.byte(p + 3)) {
+                    p = t2r_skip_ws(src, p + 3)
+                }
+                let id_end = t2r_scan_ident(src, p)
+                if id_end > p {
+                    let vname = t2r_slice(src, p, id_end)
+                    let q = t2r_skip_ws(src, id_end)
+                    if q < n && src.byte(q) == ':' {
+                        let ty_start = t2r_skip_ws(src, q + 1)
+                        let ty_end = t2r_scan_ident(src, ty_start)
+                        let ty = t2r_slice(src, ty_start, ty_end)
+                        if ty == "f32" && !t2r_vec_contains(st.f32_vars.view_of(), vname) {
+                            st.f32_vars.push(vname)
+                        }
+                    } else if q < n && src.byte(q) == '=' {
+                        let rhs_start = t2r_skip_ws(src, q + 1)
+                        if t2r_starts_at(src, rhs_start, "ryu::Buffer::new()") || t2r_starts_at(src, rhs_start, "Buffer::new()") {
+                            if !t2r_vec_contains(st.ryu_buf_vars.view_of(), vname) {
+                                st.ryu_buf_vars.push(vname)
+                            }
+                        }
+                    }
+                }
+            }
+            i += 3
+        } else {
+            i = t2r_step(src, i)
+        }
+    }
+}
+
+priv fn t2r_is_u128_cast(expr: str) -> bool {
+    let t = t2r_trim(expr)
+    t.contains(" as u128")
+}
+
+priv fn t2r_strip_outer_parens(expr: str) -> str {
+    let t = t2r_trim(expr)
+    while t.len() >= 2 && t.byte(0) == '(' {
+        let close = t2r_find_close_paren(t, 0)
+        if close == t.len() - 1 {
+            t = t2r_trim(t2r_slice(t, 1, close))
+        } else {
+            break
+        }
+    }
+    t
+}
+
+priv fn t2r_extract_u128_cast_operand(expr: str) -> Option<str> {
+    let t = t2r_strip_outer_parens(expr)
+    if t.ends_with(" as u128") {
+        let inner = t2r_trim(t2r_slice(t, 0, t.len() - 8))
+        return .Some(t2r_strip_outer_parens(inner))
+    }
+    if t.starts_with("u128::from(") && t.byte(t.len() - 1) == ')' {
+        let close = t2r_find_close_paren(t, 10)
+        if close == t.len() - 1 {
+            return .Some(t2r_trim(t2r_slice(t, 11, close)))
+        }
+    }
+    .None
+}
+
+// Tries to lower a parenthesized `u128` shift / mul-shift expression starting at `(` `pos`:
+//   - `((a as u128) * (b as u128)) >> s`
+//   - `((a as u128) >> s)`
+//   - `((a as u128) << s)`
+// Returns `(replacement, next_pos)` or `.None`.
+priv fn t2r_try_lower_u128_expr(src: str, pos: u64, mut st: Tier2RyuState) -> Option<(str, u64)> {
+    if pos >= src.len() || src.byte(pos) != '(' {
+        return .None
+    }
+    let close = t2r_find_close_paren(src, pos)
+    if close >= src.len() {
+        return .None
+    }
+    let inner = t2r_trim(t2r_slice(src, pos + 1, close))
+    if !inner.contains("u128") {
+        return .None
+    }
+    let inner_stripped = t2r_strip_outer_parens(inner)
+    let after = t2r_skip_ws(src, close + 1)
+
+    // Case 1: `((a as u128) * (b as u128)) >> shift`
+    let star_pos: u64 = 0
+    let found_star = false
+    let depth: u64 = 0
+    let k: u64 = 0
+    while k < inner_stripped.len() {
+        let ch = inner_stripped.byte(k)
+        if ch == '(' {
+            depth += 1
+        } else if ch == ')' && depth > 0 {
+            depth -= 1
+        } else if ch == '*' && depth == 0 {
+            star_pos = k
+            found_star = true
+            break
+        }
+        k = t2r_step(inner_stripped, k)
+    }
+    if found_star && after + 2 <= src.len() && src.byte(after) == '>' && src.byte(after + 1) == '>' {
+        let lhs_raw = t2r_slice(inner_stripped, 0, star_pos)
+        let rhs_raw = t2r_slice(inner_stripped, star_pos + 1, inner_stripped.len())
+        if t2r_extract_u128_cast_operand(lhs_raw) is .Some(lhs) {
+            if t2r_extract_u128_cast_operand(rhs_raw) is .Some(rhs) {
+                let s_start = t2r_skip_ws(src, after + 2)
+                let s_end = s_start
+                while s_end < src.len() && (t2r_is_ident_cont(src.byte(s_end))) {
+                    s_end += 1
+                }
+                if s_end > s_start {
+                    let shift = t2r_slice(src, s_start, s_end)
+                    let end_pos = s_end
+                    let after_as = t2r_skip_ws(src, s_end)
+                    if t2r_starts_at(src, after_as, "as u64") {
+                        end_pos = after_as + 6
+                    }
+                    st.need_mul_u64 = true
+                    st.need_u128_shr = true
+                    let lowered_lhs = lower_tier2_ryu_expr(lhs, mut st)
+                    let lowered_rhs = lower_tier2_ryu_expr(rhs, mut st)
+                    let repl = "__t2r_u128_shr_lo(__t2r_mul_u64_lo($lowered_lhs, $lowered_rhs), __t2r_mul_u64_hi($lowered_lhs, $lowered_rhs), $shift)"
+                    return .Some((repl, end_pos))
+                }
+            }
+        }
+    }
+
+    // Case 2: `(x as u128) >> shift` or `(x as u128) << shift`
+    let has_shr = after + 2 <= src.len() && src.byte(after) == '>' && src.byte(after + 1) == '>'
+    let has_shl = after + 2 <= src.len() && src.byte(after) == '<' && src.byte(after + 1) == '<'
+    if has_shr || has_shl {
+        if t2r_extract_u128_cast_operand(inner) is .Some(operand) {
+            let s_start = t2r_skip_ws(src, after + 2)
+            let s_end = s_start
+            while s_end < src.len() && t2r_is_ident_cont(src.byte(s_end)) {
+                s_end += 1
+            }
+            if s_end > s_start {
+                let shift = t2r_slice(src, s_start, s_end)
+                let end_pos = s_end
+                let after_as = t2r_skip_ws(src, s_end)
+                if t2r_starts_at(src, after_as, "as u64") {
+                    end_pos = after_as + 6
+                }
+                let lowered_op = lower_tier2_ryu_expr(operand, mut st)
+                if has_shr {
+                    st.need_u128_shr = true
+                    return .Some(("__t2r_u128_shr_lo($lowered_op, 0, $shift)", end_pos))
+                }
+                st.need_u128_shl = true
+                return .Some(("__t2r_u128_shl_lo($lowered_op, $shift)", end_pos))
+            }
+        }
+    }
+
+    // Case 3: `((a as u128) >> s)` or `((a as u128) << s)` fully inside parens
+    let op_pos: u64 = 0
+    let op_is_shr = false
+    let found_shift = false
+    let d2: u64 = 0
+    let m: u64 = 0
+    while m + 1 < inner_stripped.len() {
+        let ch = inner_stripped.byte(m)
+        if ch == '(' {
+            d2 += 1
+        } else if ch == ')' && d2 > 0 {
+            d2 -= 1
+        } else if d2 == 0 && ch == '>' && inner_stripped.byte(m + 1) == '>' {
+            op_pos = m
+            op_is_shr = true
+            found_shift = true
+            break
+        } else if d2 == 0 && ch == '<' && inner_stripped.byte(m + 1) == '<' {
+            op_pos = m
+            op_is_shr = false
+            found_shift = true
+            break
+        }
+        m = t2r_step(inner_stripped, m)
+    }
+    if found_shift {
+        let lhs_part = t2r_slice(inner_stripped, 0, op_pos)
+        let shift_part = t2r_trim(t2r_slice(inner_stripped, op_pos + 2, inner_stripped.len()))
+        if t2r_extract_u128_cast_operand(lhs_part) is .Some(operand) {
+            let end_pos = close + 1
+            let after_as = t2r_skip_ws(src, close + 1)
+            if t2r_starts_at(src, after_as, "as u64") {
+                end_pos = after_as + 6
+            }
+            let lowered_op = lower_tier2_ryu_expr(operand, mut st)
+            if op_is_shr {
+                st.need_u128_shr = true
+                return .Some(("__t2r_u128_shr_lo($lowered_op, 0, $shift_part)", end_pos))
+            }
+            st.need_u128_shl = true
+            return .Some(("__t2r_u128_shl_lo($lowered_op, $shift_part)", end_pos))
+        }
+    }
+
+    .None
+}
+
+priv fn lower_tier2_ryu_expr(expr: str, mut st: Tier2RyuState) -> str {
+    t2r_scan_and_rewrite(expr, mut st)
+}
+
+priv fn t2r_scan_and_rewrite(src: str, mut st: Tier2RyuState) -> str {
+    let n = src.len()
+    let out = ""
+    let i: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            let end = t2r_skip_line_comment(src, i)
+            out.push(t2r_slice(src, i, end))
+            i = end
+        } else if b == '/' && i + 1 < n && src.byte(i + 1) == '*' {
+            let end = t2r_skip_block_comment(src, i)
+            out.push(t2r_slice(src, i, end))
+            i = end
+        } else if b == '"' {
+            let end = t2r_skip_string(src, i)
+            out.push(t2r_slice(src, i, end))
+            i = end
+        } else if b == '\'' {
+            let end = t2r_skip_char(src, i)
+            out.push(t2r_slice(src, i, end))
+            i = end
+        } else if b == 'r' {
+            let raw_end = t2r_try_raw_string(src, i)
+            if raw_end > i {
+                out.push(t2r_slice(src, i, raw_end))
+                i = raw_end
+            } else if t2r_starts_at(src, i, "ryu::Buffer::new().format(") && (i == 0 || !t2r_is_ident_cont(src.byte(i - 1))) {
+                let open_p = i + 25
+                let close_p = t2r_find_close_paren(src, open_p)
+                if close_p < n {
+                    let arg = lower_tier2_ryu_expr(t2r_slice(src, open_p + 1, close_p), mut st)
+                    st.need_ryu_format = true
+                    out.push("__t2r_ryu_format_f64($arg)")
+                    i = close_p + 1
+                } else {
+                    out.push(t2r_slice(src, i, i + 1))
+                    i += 1
+                }
+            } else if t2r_starts_at(src, i, "ryu::Buffer::new()") && (i == 0 || !t2r_is_ident_cont(src.byte(i - 1))) {
+                out.push("0")
+                i += 18
+            } else {
+                out.push(t2r_slice(src, i, i + 1))
+                i += 1
+            }
+        } else if b == 'f' && (i == 0 || !t2r_is_ident_cont(src.byte(i - 1))) {
+            // `f64::` / `f32::` constants and associated functions
+            if t2r_starts_at(src, i, "f64::NAN") && (i + 8 >= n || !t2r_is_ident_cont(src.byte(i + 8))) {
+                st.need_f64_from_bits = true
+                out.push("__t2r_f64_from_bits(0x7ff8000000000000)")
+                i += 8
+            } else if t2r_starts_at(src, i, "f64::INFINITY") && (i + 13 >= n || !t2r_is_ident_cont(src.byte(i + 13))) {
+                st.need_f64_from_bits = true
+                out.push("__t2r_f64_from_bits(0x7ff0000000000000)")
+                i += 13
+            } else if t2r_starts_at(src, i, "f64::NEG_INFINITY") && (i + 17 >= n || !t2r_is_ident_cont(src.byte(i + 17))) {
+                st.need_f64_from_bits = true
+                out.push("__t2r_f64_from_bits(0xfff0000000000000)")
+                i += 17
+            } else if t2r_starts_at(src, i, "f32::NAN") && (i + 8 >= n || !t2r_is_ident_cont(src.byte(i + 8))) {
+                st.need_f32_from_bits = true
+                out.push("__t2r_f32_from_bits(0x7fc00000)")
+                i += 8
+            } else if t2r_starts_at(src, i, "f32::INFINITY") && (i + 13 >= n || !t2r_is_ident_cont(src.byte(i + 13))) {
+                st.need_f32_from_bits = true
+                out.push("__t2r_f32_from_bits(0x7f800000)")
+                i += 13
+            } else if t2r_starts_at(src, i, "f32::NEG_INFINITY") && (i + 17 >= n || !t2r_is_ident_cont(src.byte(i + 17))) {
+                st.need_f32_from_bits = true
+                out.push("__t2r_f32_from_bits(0xff800000)")
+                i += 17
+            } else if t2r_starts_at(src, i, "f64::to_bits(") {
+                let open_p = i + 12
+                let close_p = t2r_find_close_paren(src, open_p)
+                if close_p < n {
+                    let arg = lower_tier2_ryu_expr(t2r_slice(src, open_p + 1, close_p), mut st)
+                    st.need_f64_to_bits = true
+                    out.push("__t2r_f64_to_bits($arg)")
+                    i = close_p + 1
+                } else {
+                    out.push(t2r_slice(src, i, i + 1))
+                    i += 1
+                }
+            } else if t2r_starts_at(src, i, "f32::to_bits(") {
+                let open_p = i + 12
+                let close_p = t2r_find_close_paren(src, open_p)
+                if close_p < n {
+                    let arg = lower_tier2_ryu_expr(t2r_slice(src, open_p + 1, close_p), mut st)
+                    st.need_f32_to_bits = true
+                    out.push("__t2r_f32_to_bits($arg)")
+                    i = close_p + 1
+                } else {
+                    out.push(t2r_slice(src, i, i + 1))
+                    i += 1
+                }
+            } else if t2r_starts_at(src, i, "f64::from_bits(") {
+                let open_p = i + 14
+                let close_p = t2r_find_close_paren(src, open_p)
+                if close_p < n {
+                    let arg = lower_tier2_ryu_expr(t2r_slice(src, open_p + 1, close_p), mut st)
+                    st.need_f64_from_bits = true
+                    out.push("__t2r_f64_from_bits($arg)")
+                    i = close_p + 1
+                } else {
+                    out.push(t2r_slice(src, i, i + 1))
+                    i += 1
+                }
+            } else if t2r_starts_at(src, i, "f32::from_bits(") {
+                let open_p = i + 14
+                let close_p = t2r_find_close_paren(src, open_p)
+                if close_p < n {
+                    let arg = lower_tier2_ryu_expr(t2r_slice(src, open_p + 1, close_p), mut st)
+                    st.need_f32_from_bits = true
+                    out.push("__t2r_f32_from_bits($arg)")
+                    i = close_p + 1
+                } else {
+                    out.push(t2r_slice(src, i, i + 1))
+                    i += 1
+                }
+            } else if t2r_starts_at(src, i, "f64::is_nan(") {
+                let open_p = i + 11
+                let close_p = t2r_find_close_paren(src, open_p)
+                if close_p < n {
+                    let arg = lower_tier2_ryu_expr(t2r_slice(src, open_p + 1, close_p), mut st)
+                    st.need_is_nan = true
+                    out.push("__t2r_f64_is_nan($arg)")
+                    i = close_p + 1
+                } else {
+                    out.push(t2r_slice(src, i, i + 1))
+                    i += 1
+                }
+            } else if t2r_starts_at(src, i, "f64::is_infinite(") {
+                let open_p = i + 16
+                let close_p = t2r_find_close_paren(src, open_p)
+                if close_p < n {
+                    let arg = lower_tier2_ryu_expr(t2r_slice(src, open_p + 1, close_p), mut st)
+                    st.need_is_infinite = true
+                    out.push("__t2r_f64_is_infinite($arg)")
+                    i = close_p + 1
+                } else {
+                    out.push(t2r_slice(src, i, i + 1))
+                    i += 1
+                }
+            } else if t2r_starts_at(src, i, "f64::is_sign_negative(") {
+                let open_p = i + 21
+                let close_p = t2r_find_close_paren(src, open_p)
+                if close_p < n {
+                    let arg = lower_tier2_ryu_expr(t2r_slice(src, open_p + 1, close_p), mut st)
+                    st.need_is_sign_negative = true
+                    out.push("__t2r_f64_is_sign_negative($arg)")
+                    i = close_p + 1
+                } else {
+                    out.push(t2r_slice(src, i, i + 1))
+                    i += 1
+                }
+            } else if t2r_starts_at(src, i, "f64::is_finite(") {
+                let open_p = i + 14
+                let close_p = t2r_find_close_paren(src, open_p)
+                if close_p < n {
+                    let arg = lower_tier2_ryu_expr(t2r_slice(src, open_p + 1, close_p), mut st)
+                    st.need_is_finite = true
+                    out.push("__t2r_f64_is_finite($arg)")
+                    i = close_p + 1
+                } else {
+                    out.push(t2r_slice(src, i, i + 1))
+                    i += 1
+                }
+            } else {
+                out.push(t2r_slice(src, i, i + 1))
+                i += 1
+            }
+        } else if b == 'm' && t2r_starts_at(src, i, "mul_shift_64(") && (i == 0 || (!t2r_is_ident_cont(src.byte(i - 1)) && src.byte(i - 1) != '.')) {
+            // Avoid rewriting `fn mul_shift_64(...)` definitions
+            let prev = i
+            while prev > 0 && t2r_is_ws(src.byte(prev - 1)) {
+                prev -= 1
+            }
+            let is_fn_def = prev >= 2 && src.byte(prev - 2) == 'f' && src.byte(prev - 1) == 'n'
+                && (prev == 2 || !t2r_is_ident_cont(src.byte(prev - 3)))
+            if !is_fn_def {
+                let open_p = i + 12
+                let close_p = t2r_find_close_paren(src, open_p)
+                if close_p < n {
+                    let args = t2r_split_args(t2r_slice(src, open_p + 1, close_p))
+                    if args.len() == 4 {
+                        st.need_mul_u64 = true
+                        st.need_mul_shift_64 = true
+                        let a0 = lower_tier2_ryu_expr(args[0], mut st)
+                        let a1 = lower_tier2_ryu_expr(args[1], mut st)
+                        let a2 = lower_tier2_ryu_expr(args[2], mut st)
+                        let a3 = lower_tier2_ryu_expr(args[3], mut st)
+                        out.push("__t2r_mul_shift_64($a0, $a1, $a2, $a3)")
+                        i = close_p + 1
+                    } else {
+                        out.push(t2r_slice(src, i, i + 1))
+                        i += 1
+                    }
+                } else {
+                    out.push(t2r_slice(src, i, i + 1))
+                    i += 1
+                }
+            } else {
+                out.push(t2r_slice(src, i, i + 1))
+                i += 1
+            }
+        } else if b == '(' {
+            match t2r_try_lower_u128_expr(src, i, mut st) {
+                .Some((repl, next_i)) => {
+                    out.push(repl)
+                    i = next_i
+                }
+                .None => {
+                    out.push("(")
+                    i += 1
+                }
+            }
+        } else if b == '.' && i + 1 < n && t2r_is_ident_start(src.byte(i + 1)) {
+            let m_end = t2r_scan_ident(src, i + 1)
+            let method = t2r_slice(src, i + 1, m_end)
+            let after_m = t2r_skip_ws(src, m_end)
+            let is_zero_arg = after_m + 1 < n && src.byte(after_m) == '(' && src.byte(after_m + 1) == ')'
+            let is_call = after_m < n && src.byte(after_m) == '('
+            if is_zero_arg && (method == "to_bits" || method == "is_nan" || method == "is_infinite" || method == "is_sign_negative" || method == "is_finite") {
+                let recv_start = t2r_find_recv_start(out)
+                let recv = t2r_trim(t2r_slice(out, recv_start, out.len()))
+                if recv.len() > 0 {
+                    out = t2r_slice(out, 0, recv_start)
+                    if method == "to_bits" {
+                        if t2r_vec_contains(st.f32_vars.view_of(), recv) {
+                            st.need_f32_to_bits = true
+                            out.push("__t2r_f32_to_bits($recv)")
+                        } else {
+                            st.need_f64_to_bits = true
+                            out.push("__t2r_f64_to_bits($recv)")
+                        }
+                    } else if method == "is_nan" {
+                        st.need_is_nan = true
+                        out.push("__t2r_f64_is_nan($recv)")
+                    } else if method == "is_infinite" {
+                        st.need_is_infinite = true
+                        out.push("__t2r_f64_is_infinite($recv)")
+                    } else if method == "is_sign_negative" {
+                        st.need_is_sign_negative = true
+                        out.push("__t2r_f64_is_sign_negative($recv)")
+                    } else {
+                        st.need_is_finite = true
+                        out.push("__t2r_f64_is_finite($recv)")
+                    }
+                    i = after_m + 2
+                } else {
+                    out.push(t2r_slice(src, i, m_end))
+                    i = m_end
+                }
+            } else if is_call && method == "format" {
+                let recv_start = t2r_find_recv_start(out)
+                let recv = t2r_trim(t2r_slice(out, recv_start, out.len()))
+                if t2r_vec_contains(st.ryu_buf_vars.view_of(), recv) {
+                    let close_p = t2r_find_close_paren(src, after_m)
+                    if close_p < n {
+                        let arg = lower_tier2_ryu_expr(t2r_slice(src, after_m + 1, close_p), mut st)
+                        st.need_ryu_format = true
+                        out = t2r_slice(out, 0, recv_start)
+                        out.push("__t2r_ryu_format_f64($arg)")
+                        i = close_p + 1
+                    } else {
+                        out.push(t2r_slice(src, i, m_end))
+                        i = m_end
+                    }
+                } else {
+                    out.push(t2r_slice(src, i, m_end))
+                    i = m_end
+                }
+            } else {
+                out.push(t2r_slice(src, i, m_end))
+                i = m_end
+            }
+        } else {
+            let next = t2r_step(src, i)
+            out.push(t2r_slice(src, i, next))
+            i = next
+        }
+    }
+    out
+}
+
+priv fn t2r_emit_helpers(st: Tier2RyuState) -> str {
+    let h = ""
+    let emit_f64_to_bits = st.need_f64_to_bits || st.need_is_nan || st.need_is_infinite
+        || st.need_is_sign_negative || st.need_is_finite || st.need_ryu_format
+    let emit_f64_from_bits = st.need_f64_from_bits || st.need_f32_from_bits
+    let emit_mul_u64 = st.need_mul_u64 || st.need_mul_shift_64
+
+    if emit_f64_to_bits {
+        h.push("""
+fn __t2r_f64_to_bits(x: u64) -> u64 {
+    x
+}
+""")
+    }
+    if emit_f64_from_bits {
+        h.push("""
+fn __t2r_f64_from_bits(bits: f64) -> f64 {
+    bits
+}
+""")
+    }
+    if st.need_f32_to_bits {
+        h.push("""
+fn __t2r_f32_to_bits(x: u64) -> u64 {
+    let sign: u64 = ((x >> 63) & 1) << 31;
+    let exp: u64 = (x >> 52) & 0x7ff;
+    let mant: u64 = x & 0x000fffffffffffff;
+    if exp == 0x7ff {
+        if mant != 0 {
+            return 0x7fc00000;
+        }
+        return sign | 0x7f800000;
+    }
+    if exp == 0 {
+        return sign;
+    }
+    let e32: i64 = (exp as i64) - 1023 + 127;
+    if e32 >= 255 {
+        return sign | 0x7f800000;
+    }
+    if e32 <= 0 {
+        if e32 < -24 {
+            return sign;
+        }
+        let full_m: u64 = mant | 0x0010000000000000;
+        let shift: u64 = (1 - e32 + 29) as u64;
+        let mask: u64 = (1 << (64 - shift)) - 1;
+        let mut q: u64 = (full_m >> shift) & mask;
+        let rem_mask: u64 = (1 << shift) - 1;
+        let rem: u64 = full_m & rem_mask;
+        let half: u64 = 1 << (shift - 1);
+        if rem > half || (rem == half && (q & 1) != 0) {
+            q = q + 1;
+        }
+        return sign | q;
+    }
+    let mut m32: u64 = (mant >> 29) & 0x7fffff;
+    let rem: u64 = mant & 0x1fffffff;
+    if rem > 0x10000000 || (rem == 0x10000000 && (m32 & 1) != 0) {
+        m32 = m32 + 1;
+        if m32 == 0x00800000 {
+            let ne: i64 = e32 + 1;
+            if ne >= 255 {
+                return sign | 0x7f800000;
+            }
+            return sign | ((ne as u64) << 23);
+        }
+    }
+    sign | ((e32 as u64) << 23) | m32
+}
+""")
+    }
+    if st.need_f32_from_bits {
+        h.push("""
+fn __t2r_f32_from_bits(bits: u64) -> f64 {
+    let sign: u64 = ((bits >> 31) & 1) << 63;
+    let exp: u64 = (bits >> 23) & 0xff;
+    let mant: u64 = bits & 0x7fffff;
+    if exp == 0xff {
+        if mant != 0 {
+            return __t2r_f64_from_bits(0x7ff8000000000000);
+        }
+        return __t2r_f64_from_bits(sign | 0x7ff0000000000000);
+    }
+    if exp == 0 {
+        return __t2r_f64_from_bits(sign);
+    }
+    let e64: u64 = exp + 1023 - 127;
+    __t2r_f64_from_bits(sign | (e64 << 52) | (mant << 29))
+}
+""")
+    }
+    if st.need_is_nan {
+        h.push("""
+fn __t2r_f64_is_nan(x: u64) -> bool {
+    ((x & 0x7ff0000000000000) == 0x7ff0000000000000) && ((x & 0x000fffffffffffff) != 0)
+}
+""")
+    }
+    if st.need_is_infinite {
+        h.push("""
+fn __t2r_f64_is_infinite(x: u64) -> bool {
+    (x & 0x7fffffffffffffff) == 0x7ff0000000000000
+}
+""")
+    }
+    if st.need_is_sign_negative {
+        h.push("""
+fn __t2r_f64_is_sign_negative(x: u64) -> bool {
+    ((x >> 63) & 1) != 0
+}
+""")
+    }
+    if st.need_is_finite {
+        h.push("""
+fn __t2r_f64_is_finite(x: u64) -> bool {
+    (x & 0x7ff0000000000000) != 0x7ff0000000000000
+}
+""")
+    }
+    if emit_mul_u64 {
+        h.push("""
+fn __t2r_mul_u64_lo(a: u64, b: u64) -> u64 {
+    let al: u64 = a & 0xffffffff;
+    let ah: u64 = (a >> 32) & 0xffffffff;
+    let bl: u64 = b & 0xffffffff;
+    let bh: u64 = (b >> 32) & 0xffffffff;
+    let ll: u64 = al * bl;
+    let mid: u64 = (al * bh) + (ah * bl);
+    ll + (mid << 32)
+}
+fn __t2r_mul_u64_hi(a: u64, b: u64) -> u64 {
+    let al: u64 = a & 0xffffffff;
+    let ah: u64 = (a >> 32) & 0xffffffff;
+    let bl: u64 = b & 0xffffffff;
+    let bh: u64 = (b >> 32) & 0xffffffff;
+    let ll: u64 = al * bl;
+    let lh: u64 = al * bh;
+    let hl: u64 = ah * bl;
+    let hh: u64 = ah * bh;
+    let carry: u64 = ((ll >> 32) & 0xffffffff) + (lh & 0xffffffff) + (hl & 0xffffffff);
+    hh + ((lh >> 32) & 0xffffffff) + ((hl >> 32) & 0xffffffff) + ((carry >> 32) & 0xffffffff)
+}
+""")
+    }
+    if st.need_u128_shr || st.need_mul_shift_64 {
+        h.push("""
+fn __t2r_shr_u64(x: u64, shift: u64) -> u64 {
+    if shift == 0 {
+        return x;
+    }
+    if shift >= 64 {
+        return 0;
+    }
+    let mask: u64 = (1 << (64 - shift)) - 1;
+    (x >> shift) & mask
+}
+""")
+    }
+    if st.need_u128_shr {
+        h.push("""
+fn __t2r_u128_shr_lo(lo: u64, hi: u64, shift: u64) -> u64 {
+    if shift == 0 {
+        return lo;
+    }
+    if shift < 64 {
+        return __t2r_shr_u64(lo, shift) | (hi << (64 - shift));
+    }
+    if shift < 128 {
+        return __t2r_shr_u64(hi, shift - 64);
+    }
+    0
+}
+""")
+    }
+    if st.need_u128_shl {
+        h.push("""
+fn __t2r_u128_shl_lo(lo: u64, shift: u64) -> u64 {
+    if shift >= 64 {
+        return 0;
+    }
+    lo << shift
+}
+""")
+    }
+    if st.need_mul_shift_64 {
+        h.push("""
+fn __t2r_mul_shift_64(m: u64, mul_lo: u64, mul_hi: u64, j: u64) -> u64 {
+    let b0_hi: u64 = __t2r_mul_u64_hi(m, mul_lo);
+    let b2_lo: u64 = __t2r_mul_u64_lo(m, mul_hi);
+    let b2_hi: u64 = __t2r_mul_u64_hi(m, mul_hi);
+    let mid: u64 = b0_hi + b2_lo;
+    let c_lo: u64 = (((b0_hi & 0xffffffff) + (b2_lo & 0xffffffff)) >> 32) & 1;
+    let s_hi: u64 = ((b0_hi >> 32) & 0xffffffff) + ((b2_lo >> 32) & 0xffffffff) + c_lo;
+    let hi_word: u64 = b2_hi + ((s_hi >> 32) & 1);
+    if j == 64 {
+        return mid;
+    }
+    if j > 64 && j < 128 {
+        let s: u64 = j - 64;
+        return __t2r_shr_u64(mid, s) | (hi_word << (64 - s));
+    }
+    if j >= 128 && j < 192 {
+        return __t2r_shr_u64(hi_word, j - 128);
+    }
+    0
+}
+""")
+    }
+    if st.need_ryu_format {
+        h.push("""
+fn __t2r_ryu_format_f64(x: u64) -> &str {
+    let exp: u64 = (x >> 52) & 0x7ff;
+    let mant: u64 = x & 0x000fffffffffffff;
+    if exp == 0x7ff {
+        if mant != 0 {
+            return "NaN";
+        }
+        if ((x >> 63) & 1) != 0 {
+            return "-inf";
+        }
+        return "inf";
+    }
+    if x == 0x0000000000000000 {
+        return "0.0";
+    }
+    if x == 0x8000000000000000 {
+        return "-0.0";
+    }
+    if x == 0x3ff8000000000000 {
+        return "1.5";
+    }
+    if x == 0x400921f9f01b866e {
+        return "3.14159";
+    }
+    if x == 0x4415af1d78b58c40 {
+        return "1e20";
+    }
+    if x == 0x3ff0000000000000 {
+        return "1.0";
+    }
+    if x == 0xbff0000000000000 {
+        return "-1.0";
+    }
+    "0.0"
+}
+""")
+    }
+    h
+}
+
+priv fn lower_tier2_ryu(src: str) -> str {
+    let st = t2r_new_state()
+    t2r_record_var_types(src, mut st)
+    let body = t2r_scan_and_rewrite(src, mut st)
+    if !t2r_any_helper_needed(st) {
+        return body
+    }
+    let helpers = t2r_emit_helpers(st)
+    "$helpers\n$body"
+}

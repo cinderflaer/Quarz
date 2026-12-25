@@ -1,0 +1,968 @@
+namespace quarz_blood_driver
+
+// Source-to-source lowering for `once_cell 1.21.3` idioms:
+//   - `once_cell::sync::OnceCell<T>` and `once_cell::unsync::OnceCell<T>`
+//   - `once_cell::sync::Lazy<T>` and `once_cell::unsync::Lazy<T>`
+//   - `UnsafeCell<T>` and `AtomicBool` primitives used inside `once_cell`
+//
+// Lowered to pure `Option<T>` / `Result<_, _>` / `bool` constructs so both
+// x86-64 ELF64 and WASM execute with bit-exact parity.
+//
+// Every byte step uses clamped `t2o_utf8_char_len` and skips `//`, nested
+// `/* */`, `"..."`, raw strings `r#"..."#`, and char/lifetime tokens so
+// comments and string literals (including multi-byte UTF-8) stay intact.
+
+priv struct T2oLazyEntry {
+    name: str
+    init_expr: str
+}
+
+priv struct T2oState {
+    counter: u64
+    once_vars: Vec<str>
+    lazy_vars: Vec<T2oLazyEntry>
+    ucell_vars: Vec<str>
+    abool_vars: Vec<str>
+}
+
+priv fn t2o_new_state() -> T2oState {
+    T2oState {
+        counter: 0,
+        once_vars: [],
+        lazy_vars: [],
+        ucell_vars: [],
+        abool_vars: [],
+    }
+}
+
+priv fn t2o_next_id(mut st: T2oState) -> u64 {
+    let id = st.counter
+    st.counter += 1
+    id
+}
+
+priv fn t2o_has_str(xs: Vec<str>, name: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn t2o_find_lazy(st: T2oState, name: str) -> Option<str> {
+    for i in 0..st.lazy_vars.len() {
+        if st.lazy_vars[i].name == name {
+            return .Some(st.lazy_vars[i].init_expr.clone())
+        }
+    }
+    .None
+}
+
+priv fn t2o_add_once(mut st: T2oState, name: str) {
+    if !name.is_empty() && !t2o_has_str(st.once_vars, name) {
+        st.once_vars.push(name.clone())
+    }
+}
+
+priv fn t2o_add_lazy(mut st: T2oState, name: str, init_expr: str) {
+    if name.is_empty() {
+        return
+    }
+    for i in 0..st.lazy_vars.len() {
+        if st.lazy_vars[i].name == name {
+            st.lazy_vars[i] = T2oLazyEntry { name: name.clone(), init_expr: init_expr.clone() }
+            return
+        }
+    }
+    st.lazy_vars.push(T2oLazyEntry { name: name.clone(), init_expr: init_expr.clone() })
+}
+
+priv fn t2o_add_ucell(mut st: T2oState, name: str) {
+    if !name.is_empty() && !t2o_has_str(st.ucell_vars, name) {
+        st.ucell_vars.push(name.clone())
+    }
+}
+
+priv fn t2o_add_abool(mut st: T2oState, name: str) {
+    if !name.is_empty() && !t2o_has_str(st.abool_vars, name) {
+        st.abool_vars.push(name.clone())
+    }
+}
+
+priv fn t2o_utf8_char_len(b: u8) -> u64 {
+    if b < 0x80 {
+        1
+    } else if (b & 0xE0) == 0xC0 {
+        2
+    } else if (b & 0xF0) == 0xE0 {
+        3
+    } else if (b & 0xF8) == 0xF0 {
+        4
+    } else {
+        1
+    }
+}
+
+priv fn t2o_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn t2o_is_ident_cont(b: u8) -> bool {
+    t2o_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn t2o_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn t2o_slice(s: str, a: u64, b: u64) -> str {
+    if b <= a || a >= s.len() {
+        return ""
+    }
+    let end = if b > s.len() { s.len() } else { b }
+    s[a..end].clone()
+}
+
+priv fn t2o_skip_ws(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos
+    while i < n && t2o_is_ws(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn t2o_scan_ident(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos
+    while i < n && t2o_is_ident_cont(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn t2o_trim(s: str) -> str {
+    let n = s.len()
+    let a = 0
+    while a < n && t2o_is_ws(s.byte(a)) {
+        a += 1
+    }
+    let b = n
+    while b > a && t2o_is_ws(s.byte(b - 1)) {
+        b -= 1
+    }
+    t2o_slice(s, a, b)
+}
+
+priv fn t2o_starts_with_at(s: str, pos: u64, pat: str) -> bool {
+    let pn = pat.len()
+    if pos + pn > s.len() {
+        return false
+    }
+    for k in 0..pn {
+        if s.byte(pos + k) != pat.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn t2o_skip_line_comment(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos + 2
+    while i < n && s.byte(i) != '\n' {
+        let step = t2o_utf8_char_len(s.byte(i))
+        i = if i + step <= n { i + step } else { n }
+    }
+    i
+}
+
+priv fn t2o_skip_block_comment(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos + 2
+    let depth: u64 = 1
+    while i < n && depth > 0 {
+        if i + 1 < n && s.byte(i) == '/' && s.byte(i + 1) == '*' {
+            depth += 1
+            i += 2
+            continue
+        }
+        if i + 1 < n && s.byte(i) == '*' && s.byte(i + 1) == '/' {
+            depth -= 1
+            i += 2
+            continue
+        }
+        let step = t2o_utf8_char_len(s.byte(i))
+        i = if i + step <= n { i + step } else { n }
+    }
+    i
+}
+
+priv fn t2o_skip_str_lit(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos + 1
+    while i < n {
+        let ch = s.byte(i)
+        if ch == '\\' && i + 1 < n {
+            let next_step = t2o_utf8_char_len(s.byte(i + 1))
+            i = if i + 1 + next_step <= n { i + 1 + next_step } else { n }
+            continue
+        }
+        if ch == '"' {
+            return i + 1
+        }
+        let step = t2o_utf8_char_len(ch)
+        i = if i + step <= n { i + step } else { n }
+    }
+    n
+}
+
+// Returns position immediately after a raw string `r"..."`, `r#"..."#`,
+// `br"..."`, `br#"..."#`, or 0 if `pos` does not start a raw string literal.
+priv fn t2o_try_raw_str_end(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let j = pos
+    if j < n && s.byte(j) == 'b' {
+        j += 1
+    }
+    if j >= n || s.byte(j) != 'r' {
+        return 0
+    }
+    j += 1
+    let hashes: u64 = 0
+    while j < n && s.byte(j) == '#' {
+        hashes += 1
+        j += 1
+    }
+    if j >= n || s.byte(j) != '"' {
+        return 0
+    }
+    j += 1
+    while j < n {
+        if s.byte(j) == '"' {
+            let ok = true
+            if j + hashes >= n {
+                return n
+            }
+            for h in 0..hashes {
+                if s.byte(j + 1 + h) != '#' {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                return j + 1 + hashes
+            }
+        }
+        let step = t2o_utf8_char_len(s.byte(j))
+        j = if j + step <= n { j + step } else { n }
+    }
+    n
+}
+
+priv fn t2o_skip_char_lit_or_lt(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    if pos + 2 < n && s.byte(pos + 1) == '\\' {
+        let j = pos + 2
+        if s.byte(j) == 'u' && j + 1 < n && s.byte(j + 1) == '{' {
+            let k = j + 2
+            while k < n && s.byte(k) != '}' && s.byte(k) != '\n' {
+                k += 1
+            }
+            if k + 1 < n && s.byte(k) == '}' && s.byte(k + 1) == '\'' {
+                return k + 2
+            }
+        }
+        if j + 1 < n && s.byte(j + 1) == '\'' {
+            return j + 2
+        }
+        if j + 2 < n && s.byte(j + 2) == '\'' {
+            return j + 3
+        }
+    }
+    if pos + 1 < n {
+        let step = t2o_utf8_char_len(s.byte(pos + 1))
+        if pos + 1 + step < n && s.byte(pos + 1 + step) == '\'' {
+            return pos + 1 + step + 1
+        }
+    }
+    pos + 1
+}
+
+// Returns position immediately after the matching closing delimiter, or 0 on failure.
+priv fn t2o_scan_balanced(s: str, open_pos: u64, open_ch: u8, close_ch: u8) -> u64 {
+    let n = s.len()
+    if open_pos >= n || s.byte(open_pos) != open_ch {
+        return 0
+    }
+    let i = open_pos + 1
+    let depth: u64 = 1
+    while i < n && depth > 0 {
+        let ch = s.byte(i)
+        if ch == '/' && i + 1 < n && s.byte(i + 1) == '/' {
+            i = t2o_skip_line_comment(s, i)
+            continue
+        }
+        if ch == '/' && i + 1 < n && s.byte(i + 1) == '*' {
+            i = t2o_skip_block_comment(s, i)
+            continue
+        }
+        if ch == 'r' || ch == 'b' {
+            let raw_end = t2o_try_raw_str_end(s, i)
+            if raw_end > i {
+                i = raw_end
+                continue
+            }
+        }
+        if ch == '"' {
+            i = t2o_skip_str_lit(s, i)
+            continue
+        }
+        if ch == '\'' {
+            i = t2o_skip_char_lit_or_lt(s, i)
+            continue
+        }
+        if ch == open_ch {
+            depth += 1
+        } else if ch == close_ch {
+            depth -= 1
+            if depth == 0 {
+                return i + 1
+            }
+        }
+        let step = t2o_utf8_char_len(ch)
+        i = if i + step <= n { i + step } else { n }
+    }
+    0
+}
+
+// Skips `//`, nested `/* */`, `"..."`, raw strings, or char literals.
+// Returns the end position if a non-code token was skipped, else 0.
+priv fn t2o_skip_non_code(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    if pos >= n {
+        return 0
+    }
+    let ch = s.byte(pos)
+    if ch == '/' && pos + 1 < n && s.byte(pos + 1) == '/' {
+        return t2o_skip_line_comment(s, pos)
+    }
+    if ch == '/' && pos + 1 < n && s.byte(pos + 1) == '*' {
+        return t2o_skip_block_comment(s, pos)
+    }
+    if ch == 'r' || ch == 'b' {
+        let raw_end = t2o_try_raw_str_end(s, pos)
+        if raw_end > pos {
+            return raw_end
+        }
+    }
+    if ch == '"' {
+        return t2o_skip_str_lit(s, pos)
+    }
+    if ch == '\'' {
+        let ce = t2o_skip_char_lit_or_lt(s, pos)
+        if ce > pos + 1 {
+            return ce
+        }
+    }
+    0
+}
+
+// Extracts the body expression of a zero-arg closure `|| expr` or `move || expr`.
+priv fn t2o_unwrap_zero_arg_closure(args: str) -> Option<str> {
+    let t = t2o_trim(args)
+    let p: u64 = 0
+    if t2o_starts_with_at(t, p, "move") && p + 4 < t.len() && !t2o_is_ident_cont(t.byte(p + 4)) {
+        p = t2o_skip_ws(t, p + 4)
+    }
+    if t2o_starts_with_at(t, p, "||") {
+        let body = t2o_trim(t2o_slice(t, p + 2, t.len()))
+        return .Some(body)
+    }
+    .None
+}
+
+// Splits a comma-separated argument list at top level (ignoring nested delimiters and non-code).
+priv fn t2o_split_top_level_commas(args: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = args.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let skip_end = t2o_skip_non_code(args, i)
+        if skip_end > i {
+            i = skip_end
+            continue
+        }
+        let ch = args.byte(i)
+        if ch == '(' {
+            let cl = t2o_scan_balanced(args, i, '(', ')')
+            if cl > i {
+                i = cl
+                continue
+            }
+        }
+        if ch == '{' {
+            let cl = t2o_scan_balanced(args, i, '{', '}')
+            if cl > i {
+                i = cl
+                continue
+            }
+        }
+        if ch == '[' {
+            let cl = t2o_scan_balanced(args, i, '[', ']')
+            if cl > i {
+                i = cl
+                continue
+            }
+        }
+        if ch == ',' {
+            out.push(t2o_trim(t2o_slice(args, start, i)))
+            start = i + 1
+            i += 1
+            continue
+        }
+        let step = t2o_utf8_char_len(ch)
+        i = if i + step <= n { i + step } else { n }
+    }
+    let tail = t2o_trim(t2o_slice(args, start, n))
+    if !tail.is_empty() {
+        out.push(tail)
+    }
+    out
+}
+
+// Checks whether a `use ...;` path targets `once_cell` or `UnsafeCell`/`AtomicBool`.
+priv fn t2o_is_stripped_use(stmt: str) -> bool {
+    let t = t2o_trim(stmt)
+    if t.starts_with("use once_cell::") {
+        return true
+    }
+    if t == "use std::cell::UnsafeCell;" || t == "use core::cell::UnsafeCell;" {
+        return true
+    }
+    if t == "use std::sync::atomic::AtomicBool;" || t == "use core::sync::atomic::AtomicBool;" {
+        return true
+    }
+    if t.starts_with("use std::sync::atomic::{") || t.starts_with("use core::sync::atomic::{") {
+        if t.contains("AtomicBool") {
+            return true
+        }
+    }
+    false
+}
+
+// Pass 1: strip `once_cell` imports and normalize qualified `once_cell::(sync|unsync)::(OnceCell|Lazy)`.
+priv fn t2o_normalize_paths(src: str) -> str {
+    let n = src.len()
+    let out = ""
+    let i: u64 = 0
+    while i < n {
+        let skip_end = t2o_skip_non_code(src, i)
+        if skip_end > i {
+            out.push(t2o_slice(src, i, skip_end))
+            i = skip_end
+            continue
+        }
+        let ch = src.byte(i)
+
+        // Strip matching `use ...;` statements at line/item boundaries.
+        if ch == 'u' && t2o_starts_with_at(src, i, "use ") {
+            let prev_ok = i == 0 || src.byte(i - 1) == '\n' || src.byte(i - 1) == ';' || src.byte(i - 1) == '{' || src.byte(i - 1) == ' ' || src.byte(i - 1) == '\t'
+            if prev_ok {
+                let j = i
+                while j < n && src.byte(j) != ';' {
+                    let sk = t2o_skip_non_code(src, j)
+                    if sk > j {
+                        j = sk
+                        continue
+                    }
+                    let step = t2o_utf8_char_len(src.byte(j))
+                    j = if j + step <= n { j + step } else { n }
+                }
+                if j < n && src.byte(j) == ';' {
+                    let stmt = t2o_slice(src, i, j + 1)
+                    if t2o_is_stripped_use(stmt) {
+                        i = j + 1
+                        if i < n && src.byte(i) == '\n' {
+                            i += 1
+                        }
+                        continue
+                    }
+                }
+            }
+        }
+
+        // Normalize `once_cell::sync::OnceCell` / `once_cell::unsync::OnceCell`
+        if ch == 'o' {
+            if t2o_starts_with_at(src, i, "once_cell::sync::OnceCell") {
+                let end = i + 25
+                if end >= n || !t2o_is_ident_cont(src.byte(end)) {
+                    out.push("OnceCell")
+                    i = end
+                    continue
+                }
+            }
+            if t2o_starts_with_at(src, i, "once_cell::unsync::OnceCell") {
+                let end = i + 27
+                if end >= n || !t2o_is_ident_cont(src.byte(end)) {
+                    out.push("OnceCell")
+                    i = end
+                    continue
+                }
+            }
+            if t2o_starts_with_at(src, i, "once_cell::sync::Lazy") {
+                let end = i + 21
+                if end >= n || !t2o_is_ident_cont(src.byte(end)) {
+                    out.push("Lazy")
+                    i = end
+                    continue
+                }
+            }
+            if t2o_starts_with_at(src, i, "once_cell::unsync::Lazy") {
+                let end = i + 23
+                if end >= n || !t2o_is_ident_cont(src.byte(end)) {
+                    out.push("Lazy")
+                    i = end
+                    continue
+                }
+            }
+        }
+
+        let step = t2o_utf8_char_len(ch)
+        let next_i = if i + step <= n { i + step } else { n }
+        out.push(t2o_slice(src, i, next_i))
+        i = next_i
+    }
+    out
+}
+
+priv fn t2o_default_for_type(ty: str) -> str {
+    let t = t2o_trim(ty)
+    if t == "bool" {
+        return "false"
+    }
+    if t == "str" || t == "&str" || t == "String" {
+        return "\"\""
+    }
+    "0"
+}
+
+priv fn t2o_emit_lazy_force(init_expr: str, var_name: str, id: u64) -> str {
+    "{ if __t2o_init_$var_name { __t2o_val_$var_name } else { let __t2o_lv_$id = $init_expr; __t2o_val_$var_name = __t2o_lv_$id; __t2o_init_$var_name = true; __t2o_lv_$id } }"
+}
+
+// Extracts `T` from `OnceCell<T>`, `Lazy<T>`, or `UnsafeCell<T>`.
+priv fn t2o_extract_generic_arg(ty: str, wrapper: str) -> str {
+    let t = t2o_trim(ty)
+    if t.starts_with(wrapper) {
+        let rest = t2o_trim(t2o_slice(t, wrapper.len(), t.len()))
+        if rest.starts_with("<") && rest.ends_with(">") && rest.len() >= 2 {
+            return t2o_trim(t2o_slice(rest, 1, rest.len() - 1))
+        }
+    }
+    ""
+}
+
+// Checks whether a unary `*` is valid at the current position (not binary multiply).
+priv fn t2o_is_prefix_pos(prev_sig: u8) -> bool {
+    prev_sig == 0 || prev_sig == '(' || prev_sig == '[' || prev_sig == '{' ||
+    prev_sig == ',' || prev_sig == ';' || prev_sig == '=' || prev_sig == ':' ||
+    prev_sig == '+' || prev_sig == '-' || prev_sig == '*' || prev_sig == '/' ||
+    prev_sig == '%' || prev_sig == '&' || prev_sig == '|' || prev_sig == '^' ||
+    prev_sig == '!' || prev_sig == '<' || prev_sig == '>' || prev_sig == '?'
+}
+
+// Attempts to lower a `let [mut] NAME [: TYPE] = RHS;` or `static NAME: TYPE = RHS;`
+// declaration for OnceCell, Lazy, UnsafeCell, or AtomicBool.
+// Returns .Some((end_pos_after_semi, emitted)) when matched.
+priv fn t2o_try_lower_decl(src: str, pos: u64, mut st: T2oState) -> Option<(u64, str)> {
+    let n = src.len()
+    let is_static = t2o_starts_with_at(src, pos, "static ")
+    let is_let = t2o_starts_with_at(src, pos, "let ")
+    if !is_static && !is_let {
+        return .None
+    }
+    let kw_len: u64 = if is_static { 7 } else { 4 }
+    let p = t2o_skip_ws(src, pos + kw_len)
+    if t2o_starts_with_at(src, p, "mut ") {
+        p = t2o_skip_ws(src, p + 4)
+    }
+    if p >= n || !t2o_is_ident_start(src.byte(p)) {
+        return .None
+    }
+    let name_end = t2o_scan_ident(src, p)
+    let name = t2o_slice(src, p, name_end)
+    let q = t2o_skip_ws(src, name_end)
+
+    let ty = ""
+    if q < n && src.byte(q) == ':' && (q + 1 >= n || src.byte(q + 1) != ':') {
+        let ty_start = t2o_skip_ws(src, q + 1)
+        let r = ty_start
+        let angle_depth: u64 = 0
+        while r < n {
+            let sk = t2o_skip_non_code(src, r)
+            if sk > r {
+                r = sk
+                continue
+            }
+            let rc = src.byte(r)
+            if rc == '<' {
+                angle_depth += 1
+            } else if rc == '>' && angle_depth > 0 {
+                angle_depth -= 1
+            } else if rc == '=' && angle_depth == 0 {
+                break
+            } else if rc == ';' {
+                return .None
+            }
+            let step = t2o_utf8_char_len(rc)
+            r = if r + step <= n { r + step } else { n }
+        }
+        ty = t2o_trim(t2o_slice(src, ty_start, r))
+        q = r
+    }
+
+    if q >= n || src.byte(q) != '=' {
+        return .None
+    }
+    let rhs_start = t2o_skip_ws(src, q + 1)
+    let rhs_end = rhs_start
+    while rhs_end < n {
+        let sk = t2o_skip_non_code(src, rhs_end)
+        if sk > rhs_end {
+            rhs_end = sk
+            continue
+        }
+        let rc = src.byte(rhs_end)
+        if rc == '(' {
+            let cl = t2o_scan_balanced(src, rhs_end, '(', ')')
+            if cl > rhs_end {
+                rhs_end = cl
+                continue
+            }
+        }
+        if rc == '{' {
+            let cl = t2o_scan_balanced(src, rhs_end, '{', '}')
+            if cl > rhs_end {
+                rhs_end = cl
+                continue
+            }
+        }
+        if rc == '[' {
+            let cl = t2o_scan_balanced(src, rhs_end, '[', ']')
+            if cl > rhs_end {
+                rhs_end = cl
+                continue
+            }
+        }
+        if rc == ';' {
+            break
+        }
+        let step = t2o_utf8_char_len(rc)
+        rhs_end = if rhs_end + step <= n { rhs_end + step } else { n }
+    }
+    if rhs_end >= n || src.byte(rhs_end) != ';' {
+        return .None
+    }
+    let rhs = t2o_trim(t2o_slice(src, rhs_start, rhs_end))
+    let prefix = if is_static { "static mut" } else { "let mut" }
+
+    // OnceCell::new()
+    if rhs.starts_with("OnceCell::new(") && rhs.ends_with(")") {
+        let inner = t2o_extract_generic_arg(ty, "OnceCell")
+        let def_val = t2o_default_for_type(inner)
+        t2o_add_once(mut st, name)
+        if !inner.is_empty() {
+            return .Some((rhs_end + 1, "$prefix __t2o_init_$name: bool = false; $prefix __t2o_val_$name: $inner = $def_val;"))
+        }
+        return .Some((rhs_end + 1, "$prefix __t2o_init_$name: bool = false; $prefix __t2o_val_$name = 0;"))
+    }
+
+    // Lazy::new(|| ...)
+    if rhs.starts_with("Lazy::new(") && rhs.ends_with(")") {
+        let args = t2o_slice(rhs, 10, rhs.len() - 1)
+        let init_body = match t2o_unwrap_zero_arg_closure(args) {
+            .Some(b) => b,
+            .None => t2o_trim(args),
+        }
+        let inner = t2o_extract_generic_arg(ty, "Lazy")
+        let def_val = t2o_default_for_type(inner)
+        t2o_add_lazy(mut st, name, init_body)
+        if !inner.is_empty() {
+            return .Some((rhs_end + 1, "$prefix __t2o_init_$name: bool = false; $prefix __t2o_val_$name: $inner = $def_val;"))
+        }
+        return .Some((rhs_end + 1, "$prefix __t2o_init_$name: bool = false; $prefix __t2o_val_$name = 0;"))
+    }
+
+    // UnsafeCell::new(val)
+    if rhs.starts_with("UnsafeCell::new(") && rhs.ends_with(")") {
+        let val = t2o_trim(t2o_slice(rhs, 16, rhs.len() - 1))
+        let inner = t2o_extract_generic_arg(ty, "UnsafeCell")
+        t2o_add_ucell(mut st, name)
+        if !inner.is_empty() {
+            return .Some((rhs_end + 1, "$prefix $name: $inner = $val;"))
+        }
+        return .Some((rhs_end + 1, "$prefix $name = $val;"))
+    }
+
+    // AtomicBool::new(val)
+    if rhs.starts_with("AtomicBool::new(") && rhs.ends_with(")") {
+        let val = t2o_trim(t2o_slice(rhs, 16, rhs.len() - 1))
+        t2o_add_abool(mut st, name)
+        return .Some((rhs_end + 1, "$prefix $name: bool = $val;"))
+    }
+
+    .None
+}
+
+// Pass 2: lower OnceCell, Lazy, UnsafeCell, and AtomicBool declarations & ops.
+priv fn t2o_lower_body(src: str, mut st: T2oState) -> str {
+    let n = src.len()
+    let out = ""
+    let i: u64 = 0
+    let prev_sig: u8 = 0
+
+    while i < n {
+        let skip_end = t2o_skip_non_code(src, i)
+        if skip_end > i {
+            out.push(t2o_slice(src, i, skip_end))
+            i = skip_end
+            continue
+        }
+        let ch = src.byte(i)
+
+        // Check `let` / `static` declarations
+        if ch == 'l' || ch == 's' {
+            let decl_res = t2o_try_lower_decl(src, i, mut st)
+            if decl_res is .Some((end_pos, emitted)) {
+                out.push(emitted)
+                prev_sig = ';'
+                i = end_pos
+                continue
+            }
+        }
+
+        // Unary `*LAZY` deref
+        if ch == '*' && t2o_is_prefix_pos(prev_sig) {
+            let p = t2o_skip_ws(src, i + 1)
+            if p < n && t2o_is_ident_start(src.byte(p)) {
+                let id_end = t2o_scan_ident(src, p)
+                let id_name = t2o_slice(src, p, id_end)
+                if t2o_find_lazy(st, id_name) is .Some(init_expr) {
+                    let after = t2o_skip_ws(src, id_end)
+                    if after >= n || src.byte(after) != '.' {
+                        let uid = t2o_next_id(mut st)
+                        out.push(t2o_emit_lazy_force(init_expr, id_name, uid))
+                        prev_sig = ')'
+                        i = id_end
+                        continue
+                    }
+                }
+            }
+        }
+
+        // Identifiers: `Lazy::force(&L)`, `UnsafeCell::new(v)`, `AtomicBool::new(v)`,
+        // and method calls on tracked OnceCell / Lazy / UnsafeCell / AtomicBool vars.
+        if t2o_is_ident_start(ch) {
+            let end = t2o_scan_ident(src, i)
+            let ident = t2o_slice(src, i, end)
+
+            if ident == "Lazy" && t2o_starts_with_at(src, end, "::force") {
+                let ap = t2o_skip_ws(src, end + 7)
+                if ap < n && src.byte(ap) == '(' {
+                    let rp = t2o_scan_balanced(src, ap, '(', ')')
+                    if rp > ap {
+                        let arg = t2o_trim(t2o_slice(src, ap + 1, rp - 1))
+                        if arg.starts_with("&") {
+                            arg = t2o_trim(t2o_slice(arg, 1, arg.len()))
+                        }
+                        if t2o_find_lazy(st, arg) is .Some(init_expr) {
+                            let uid = t2o_next_id(mut st)
+                            out.push(t2o_emit_lazy_force(init_expr, arg, uid))
+                            prev_sig = ')'
+                            i = rp
+                            continue
+                        }
+                    }
+                }
+            }
+
+            if ident == "UnsafeCell" && t2o_starts_with_at(src, end, "::new") {
+                let ap = t2o_skip_ws(src, end + 5)
+                if ap < n && src.byte(ap) == '(' {
+                    let rp = t2o_scan_balanced(src, ap, '(', ')')
+                    if rp > ap {
+                        let arg = t2o_trim(t2o_slice(src, ap + 1, rp - 1))
+                        out.push(arg)
+                        prev_sig = ')'
+                        i = rp
+                        continue
+                    }
+                }
+            }
+
+            if ident == "AtomicBool" && t2o_starts_with_at(src, end, "::new") {
+                let ap = t2o_skip_ws(src, end + 5)
+                if ap < n && src.byte(ap) == '(' {
+                    let rp = t2o_scan_balanced(src, ap, '(', ')')
+                    if rp > ap {
+                        let arg = t2o_trim(t2o_slice(src, ap + 1, rp - 1))
+                        out.push(arg)
+                        prev_sig = ')'
+                        i = rp
+                        continue
+                    }
+                }
+            }
+
+            // Method call on tracked variable: `ident.method(args)`
+            let dot = t2o_skip_ws(src, end)
+            if dot < n && src.byte(dot) == '.' {
+                let mstart = t2o_skip_ws(src, dot + 1)
+                if mstart < n && t2o_is_ident_start(src.byte(mstart)) {
+                    let mend = t2o_scan_ident(src, mstart)
+                    let mname = t2o_slice(src, mstart, mend)
+                    let lp = t2o_skip_ws(src, mend)
+                    if lp < n && src.byte(lp) == '(' {
+                        let rp = t2o_scan_balanced(src, lp, '(', ')')
+                        if rp > lp {
+                            let args = t2o_trim(t2o_slice(src, lp + 1, rp - 1))
+
+                            if t2o_has_str(st.once_vars, ident) {
+                                if mname == "get" && args.is_empty() {
+                                    out.push("{ if __t2o_init_$ident { Some(__t2o_val_$ident) } else { None } }")
+                                    prev_sig = '}'
+                                    i = rp
+                                    continue
+                                }
+                                if mname == "set" && !args.is_empty() {
+                                    let uid = t2o_next_id(mut st)
+                                    out.push("{ let __t2o_sv_$uid = $args; if __t2o_init_$ident { Err(__t2o_sv_$uid) } else { __t2o_val_$ident = __t2o_sv_$uid; __t2o_init_$ident = true; Ok(()) } }")
+                                    prev_sig = '}'
+                                    i = rp
+                                    continue
+                                }
+                                if mname == "get_or_init" {
+                                    let init_body = match t2o_unwrap_zero_arg_closure(args) {
+                                        .Some(b) => b,
+                                        .None => args,
+                                    }
+                                    let uid = t2o_next_id(mut st)
+                                    out.push("{ if __t2o_init_$ident { __t2o_val_$ident } else { let __t2o_v_$uid = $init_body; __t2o_val_$ident = __t2o_v_$uid; __t2o_init_$ident = true; __t2o_v_$uid } }")
+                                    prev_sig = '}'
+                                    i = rp
+                                    continue
+                                }
+                                if mname == "get_or_try_init" {
+                                    let init_body = match t2o_unwrap_zero_arg_closure(args) {
+                                        .Some(b) => b,
+                                        .None => args,
+                                    }
+                                    let uid = t2o_next_id(mut st)
+                                    out.push("{ if __t2o_init_$ident { Ok(__t2o_val_$ident) } else { let __t2o_tr_$uid = { $init_body }; if __t2o_tr_$uid.is_ok() { let __t2o_v_$uid = __t2o_tr_$uid.unwrap(); __t2o_val_$ident = __t2o_v_$uid; __t2o_init_$ident = true; Ok(__t2o_v_$uid) } else { __t2o_tr_$uid } } }")
+                                    prev_sig = '}'
+                                    i = rp
+                                    continue
+                                }
+                                if mname == "into_inner" && args.is_empty() {
+                                    out.push("{ if __t2o_init_$ident { Some(__t2o_val_$ident) } else { None } }")
+                                    prev_sig = '}'
+                                    i = rp
+                                    continue
+                                }
+                                if mname == "take" && args.is_empty() {
+                                    out.push("{ if __t2o_init_$ident { __t2o_init_$ident = false; Some(__t2o_val_$ident) } else { None } }")
+                                    prev_sig = '}'
+                                    i = rp
+                                    continue
+                                }
+                            }
+
+                            if t2o_find_lazy(st, ident) is .Some(_lazy_init) {
+                                if mname == "get" && args.is_empty() {
+                                    out.push("{ if __t2o_init_$ident { Some(__t2o_val_$ident) } else { None } }")
+                                    prev_sig = '}'
+                                    i = rp
+                                    continue
+                                }
+                            }
+
+                            if t2o_has_str(st.ucell_vars, ident) {
+                                if (mname == "get" || mname == "get_mut" || mname == "into_inner") && args.is_empty() {
+                                    out.push(ident)
+                                    prev_sig = 'a'
+                                    i = rp
+                                    continue
+                                }
+                            }
+
+                            if t2o_has_str(st.abool_vars, ident) {
+                                if mname == "load" {
+                                    out.push(ident)
+                                    prev_sig = 'a'
+                                    i = rp
+                                    continue
+                                }
+                                if mname == "store" {
+                                    let parts = t2o_split_top_level_commas(args)
+                                    if parts.len() >= 1 {
+                                        let v = parts[0]
+                                        out.push("{ $ident = $v; }")
+                                        prev_sig = '}'
+                                        i = rp
+                                        continue
+                                    }
+                                }
+                                if mname == "swap" {
+                                    let parts = t2o_split_top_level_commas(args)
+                                    if parts.len() >= 1 {
+                                        let v = parts[0]
+                                        let uid = t2o_next_id(mut st)
+                                        out.push("{ let __t2o_prev_$uid = $ident; $ident = $v; __t2o_prev_$uid }")
+                                        prev_sig = '}'
+                                        i = rp
+                                        continue
+                                    }
+                                }
+                                if mname == "compare_exchange" {
+                                    let parts = t2o_split_top_level_commas(args)
+                                    if parts.len() >= 2 {
+                                        let cur = parts[0]
+                                        let nw = parts[1]
+                                        let uid = t2o_next_id(mut st)
+                                        out.push("{ let __t2o_c_$uid = $cur; if $ident == __t2o_c_$uid { $ident = $nw; Ok(__t2o_c_$uid) } else { Err($ident) } }")
+                                        prev_sig = '}'
+                                        i = rp
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            out.push(ident)
+            prev_sig = 'a'
+            i = end
+            continue
+        }
+
+        if !t2o_is_ws(ch) {
+            prev_sig = ch
+        }
+        let step = t2o_utf8_char_len(ch)
+        let next_i = if i + step <= n { i + step } else { n }
+        out.push(t2o_slice(src, i, next_i))
+        i = next_i
+    }
+    out
+}
+
+priv fn lower_tier2_once_cell(src: str) -> str {
+    let normalized = t2o_normalize_paths(src)
+    let st = t2o_new_state()
+    t2o_lower_body(normalized, mut st)
+}
