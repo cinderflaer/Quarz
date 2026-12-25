@@ -77,6 +77,7 @@ priv struct ObjCodegen {
     crate_prefix: str
     consts: Vec<ObjConst>
     fns: Vec<ObjFn>
+    extern_fns: Vec<str>
     locals: Vec<ObjLocal>
     frame_used: i32
     stack_depth: u64
@@ -395,6 +396,9 @@ priv fn obj_resolve_call_symbol(cg: ObjCodegen, callee: str) -> str {
     }
     if obj_find_fn(cg, norm) is .Some(fi) {
         return cg.fns[fi].sym_name.clone()
+    }
+    if cg.extern_fns.contains(norm) {
+        return norm
     }
     obj_mangle_fn(cg.sym_prefix, norm)
 }
@@ -866,6 +870,7 @@ pub fn compile_module_to_object(unit: ModuleUnit) -> ModuleObjResult {
         crate_prefix: unit.crate_prefix.clone(),
         consts: [],
         fns: [],
+        extern_fns: [],
         locals: [],
         frame_used: 0,
         stack_depth: 0,
@@ -876,6 +881,8 @@ pub fn compile_module_to_object(unit: ModuleUnit) -> ModuleObjResult {
     }
 
     let root = ast.nodes[ast.root]
+    let _unused_link_libs: Vec<str> = []
+    obj_collect_extern_info(unit.src, mut cg.extern_fns, mut _unused_link_libs)
     // Pass 1: collect const items and top-level fn declarations.
     for ci in 0..root.child_len {
         let cid = ast.children[root.child_start + ci]
@@ -1574,6 +1581,14 @@ pub fn build_multi_obj_exe(entry_path: str, out_path: str) -> Result<MultiObjLin
     let units = match collect_module_units(entry_path) {
         .Ok(u) => u,
         .Err(e) => return .Err(e),
+    }
+    let dyn_ext_fns: Vec<str> = []
+    let dyn_link_libs: Vec<str> = []
+    for ui in 0..units.len() {
+        obj_collect_extern_info(units[ui].src, mut dyn_ext_fns, mut dyn_link_libs)
+    }
+    if !dyn_link_libs.is_empty() {
+        return build_multi_obj_dynamic_exe(entry_path, out_path, parse_link_flags([]))
     }
     let workers = quarz_par.detect_workers()
     let built = match compile_and_link_units(move units, workers) {
@@ -2472,5 +2487,681 @@ priv fn build_cargo_workspace_with_features(
             exe_bytes: total_exe_bytes,
             workers_used: max_workers,
         },
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic ELF64 multi-.o linking (`-l`/`-L` + `#[link(name = "...")] extern "C"`)
+// ---------------------------------------------------------------------------
+
+pub struct DynamicLinkOptions {
+    pub needed_libs: Vec<str>
+    pub lib_dirs: Vec<str>
+}
+
+pub fn parse_link_flags(args: [str]) -> DynamicLinkOptions {
+    let needed_libs: Vec<str> = []
+    let lib_dirs: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-l" {
+            if i + 1 < args.len() {
+                let lib = args[i + 1].trim()
+                if !lib.is_empty() && !needed_libs.contains(lib) {
+                    needed_libs.push(lib)
+                }
+                i += 2
+                continue
+            }
+        } else if a.starts_with("-l") && a.len() > 2 {
+            let lib = a[2..].trim()
+            if !lib.is_empty() && !needed_libs.contains(lib) {
+                needed_libs.push(lib)
+            }
+        } else if a == "-L" {
+            if i + 1 < args.len() {
+                let dir = args[i + 1].trim()
+                if !dir.is_empty() && !lib_dirs.contains(dir) {
+                    lib_dirs.push(dir)
+                }
+                i += 2
+                continue
+            }
+        } else if a.starts_with("-L") && a.len() > 2 {
+            let dir = a[2..].trim()
+            if !dir.is_empty() && !lib_dirs.contains(dir) {
+                lib_dirs.push(dir)
+            }
+        }
+        i += 1
+    }
+    DynamicLinkOptions {
+        needed_libs: needed_libs,
+        lib_dirs: lib_dirs,
+    }
+}
+
+priv fn obj_parse_link_attr_name(line: str) -> Option<str> {
+    let t = line.trim()
+    if !t.starts_with("#[") || !t.contains("link(") {
+        return .None
+    }
+    let name_pos = try {
+        t.find("name")?
+    } catch {
+        NotFound {} => return .None,
+    }
+    let after = t[name_pos + 4..].trim_view()
+    if !after.starts_with("=") {
+        return .None
+    }
+    let val = after[1..].trim_view()
+    if val.len() < 2 || val.byte(0) != '"' {
+        return .None
+    }
+    let inner = val[1..]
+    let end_q = try {
+        inner.find("\"")?
+    } catch {
+        NotFound {} => return .None,
+    }
+    if end_q == 0 {
+        return .None
+    }
+    .Some(inner[0..end_q].clone())
+}
+
+priv fn obj_is_extern_block_start(line: str) -> bool {
+    let t = line.trim()
+    let rest = if t.starts_with("unsafe ") { t[7..].trim_view() } else { t.trim_view() }
+    if !rest.starts_with("extern ") {
+        return false
+    }
+    let after = rest[7..].trim_view()
+    after.starts_with("\"C\"") || after.starts_with("{")
+}
+
+priv fn obj_collect_extern_info(src: str, mut extern_fns: Vec<str>, mut link_libs: Vec<str>) {
+    let in_extern = false
+    let brace_depth: i64 = 0
+    for raw_line in src.lines() {
+        let t = raw_line.trim()
+        if t.is_empty() || t.starts_with("//") {
+            continue
+        }
+        if obj_parse_link_attr_name(t) is .Some(lib_name) {
+            if !link_libs.contains(lib_name) {
+                link_libs.push(lib_name)
+            }
+            continue
+        }
+        if !in_extern {
+            if obj_is_extern_block_start(t) && t.contains("{") {
+                in_extern = true
+                brace_depth = 0
+                for bi in 0..t.len() {
+                    let b = t.byte(bi)
+                    if b == '{' { brace_depth += 1 }
+                    else if b == '}' { brace_depth -= 1 }
+                }
+                if t.contains("fn ") {
+                    let fname = obj_extract_ident_after(t, "fn ")
+                    if !fname.is_empty() && !extern_fns.contains(fname) {
+                        extern_fns.push(fname)
+                    }
+                }
+                if brace_depth <= 0 {
+                    in_extern = false
+                    brace_depth = 0
+                }
+            }
+            continue
+        }
+        if t.contains("fn ") {
+            let fname = obj_extract_ident_after(t, "fn ")
+            if !fname.is_empty() && !extern_fns.contains(fname) {
+                extern_fns.push(fname)
+            }
+        }
+        for bi in 0..t.len() {
+            let b = t.byte(bi)
+            if b == '{' { brace_depth += 1 }
+            else if b == '}' { brace_depth -= 1 }
+        }
+        if brace_depth <= 0 {
+            in_extern = false
+            brace_depth = 0
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum DynSecClass {
+    Ignore
+    Text
+    Rodata
+    Bss
+    Abs
+}
+
+@derive(Copy, Eq)
+priv struct DynPlacedSec {
+    class: DynSecClass
+    off: u64
+    size: u64
+}
+
+@derive(Copy, Eq)
+priv struct DynSymDef {
+    class: DynSecClass
+    off: u64
+}
+
+priv fn dyn_align_up(val: u64, align: u64) -> Result<u64, str> {
+    if align <= 1 {
+        return .Ok(val)
+    }
+    if (align & (align - 1)) != 0 {
+        return .Err("invalid section alignment $align")
+    }
+    let mask = align - 1
+    if val > std.u64.MAX - mask {
+        return .Err("section offset overflow")
+    }
+    .Ok((val + mask) & (mask ^ std.u64.MAX))
+}
+
+priv fn dyn_classify_section(sec: quarz_elf_link.ElfSection) -> Result<DynSecClass, str> {
+    if (sec.sh_flags & quarz_elf_link.SHF_ALLOC) == 0 {
+        return .Ok(.Ignore)
+    }
+    if sec.sh_type == quarz_elf_link.SHT_NOBITS {
+        return .Ok(.Bss)
+    }
+    if sec.sh_type != quarz_elf_link.SHT_PROGBITS {
+        return .Ok(.Ignore)
+    }
+    if (sec.sh_flags & quarz_elf_link.SHF_EXECINSTR) != 0 || sec.name == ".text" || sec.name.starts_with(".text.") {
+        return .Ok(.Text)
+    }
+    if (sec.sh_flags & quarz_elf_link.SHF_WRITE) != 0 || sec.name == ".data" || sec.name.starts_with(".data.") {
+        if sec.sh_size > 0 {
+            return .Err("unsupported writable .data section '${sec.name}' in dynamic link")
+        }
+        return .Ok(.Ignore)
+    }
+    .Ok(.Rodata)
+}
+
+priv fn dyn_sec_vaddr(cls: DynSecClass, layout: quarz_elf_link.DynLayout) -> u64 {
+    match cls {
+        .Text => layout.text_vaddr,
+        .Rodata => layout.rodata_vaddr,
+        .Bss => layout.bss_vaddr,
+        .Abs | .Ignore => 0,
+    }
+}
+
+priv fn dyn_write_u32_le(mut buf: Vec<u8>, off: u64, v: u32) -> Result<(), str> {
+    if off + 4 > buf.len() {
+        return .Err("relocation patch out of bounds at offset $off")
+    }
+    buf[off] = (v & 0xFF).to_u8()
+    buf[off + 1] = ((v >> 8) & 0xFF).to_u8()
+    buf[off + 2] = ((v >> 16) & 0xFF).to_u8()
+    buf[off + 3] = ((v >> 24) & 0xFF).to_u8()
+    .Ok(())
+}
+
+priv fn dyn_write_u64_le(mut buf: Vec<u8>, off: u64, v: u64) -> Result<(), str> {
+    if off + 8 > buf.len() {
+        return .Err("relocation patch out of bounds at offset $off")
+    }
+    for i in 0..8 {
+        buf[off + i] = ((v >> (i * 8)) & 0xFF).to_u8()
+    }
+    .Ok(())
+}
+
+priv fn dyn_find_or_add_import(mut imports: Vec<quarz_elf_link.DynImport>, name: str) -> u64 {
+    for i in 0..imports.len() {
+        if imports[i].name == name {
+            return i
+        }
+    }
+    let idx = imports.len()
+    imports.push(quarz_elf_link.DynImport { name: name.clone(), call_patches: [] })
+    idx
+}
+
+priv fn dyn_build_runpath(env: quarz_elf_link.DynEnv, lib_dirs: [str]) -> str {
+    let parts: Vec<str> = []
+    if !env.runpath.is_empty() {
+        parts.push(env.runpath.clone())
+    } else {
+        let interp_dir = parent_dir(env.interp)
+        if !interp_dir.is_empty() {
+            parts.push(interp_dir)
+        }
+    }
+    for i in 0..lib_dirs.len() {
+        let d = lib_dirs[i].trim()
+        if !d.is_empty() && !parts.contains(d) {
+            parts.push(d)
+        }
+    }
+    std.text.join(parts, ":")
+}
+
+priv fn dyn_resolve_sonames(needed_libs: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..needed_libs.len() {
+        let raw = needed_libs[i].trim()
+        if raw.is_empty() {
+            continue
+        }
+        let soname = quarz_elf_link.default_lib_soname(raw)
+        if !out.contains(soname) {
+            out.push(soname)
+        }
+    }
+    out
+}
+
+/// Combines compiled ELF64 `.o` objects, resolves internal cross-`.o` relocations,
+/// collects unresolved `extern "C"` call sites as `quarz_elf_link.DynImport` entries,
+/// and emits a live dynamically-linked Linux x86-64 ELF64 executable using
+/// `quarz_elf_link.discover_host_dyn_env` + `quarz_elf_link.emit_dynamic_elf64`.
+pub fn link_objects_dynamic(objs: [Vec<u8>], opts: DynamicLinkOptions) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let n_obj = objs.len()
+    if n_obj == 0 {
+        return .Err("cannot dynamically link zero objects")
+    }
+    let parsed: Vec<quarz_elf_link.ElfObject> = Vec.with_capacity(n_obj)
+    for oi in 0..n_obj {
+        let obj = try {
+            quarz_elf_link.parse_object(objs[oi].view_of())?
+        } catch {
+            _ => return .Err("failed to parse ELF64 object #$oi for dynamic link"),
+        }
+        parsed.push(move obj)
+    }
+
+    // Pass 1: concatenate sections into flat .text / .rodata / .bss regions.
+    let placed_all: Vec<Vec<DynPlacedSec>> = Vec.with_capacity(n_obj)
+    let code: Vec<u8> = []
+    let rodata: Vec<u8> = []
+    let bss_size: u64 = 0
+
+    for oi in 0..n_obj {
+        let secs = parsed[oi].sections.view_of()
+        let p_vec: Vec<DynPlacedSec> = Vec.with_capacity(secs.len())
+        for si in 0..secs.len() {
+            let sec = secs[si]
+            let cls = match dyn_classify_section(sec) {
+                .Ok(c) => c,
+                .Err(e) => return .Err(e),
+            }
+            let al = if sec.sh_addralign == 0 { 1 } else { sec.sh_addralign }
+            match cls {
+                .Ignore | .Abs => {
+                    p_vec.push(DynPlacedSec { class: .Ignore, off: 0, size: 0 })
+                },
+                .Text => {
+                    let off = match dyn_align_up(code.len(), al) {
+                        .Ok(v) => v,
+                        .Err(e) => return .Err(e),
+                    }
+                    if off > code.len() { code.resize_u8(off, 0) }
+                    let sdata = sec.data.view_of()
+                    for b in 0..sdata.len() { code.push(sdata[b]) }
+                    let end_off = off + sec.sh_size
+                    if end_off > code.len() { code.resize_u8(end_off, 0) }
+                    p_vec.push(DynPlacedSec { class: .Text, off: off, size: sec.sh_size })
+                },
+                .Rodata => {
+                    let off = match dyn_align_up(rodata.len(), al) {
+                        .Ok(v) => v,
+                        .Err(e) => return .Err(e),
+                    }
+                    if off > rodata.len() { rodata.resize_u8(off, 0) }
+                    let sdata = sec.data.view_of()
+                    for b in 0..sdata.len() { rodata.push(sdata[b]) }
+                    let end_off = off + sec.sh_size
+                    if end_off > rodata.len() { rodata.resize_u8(end_off, 0) }
+                    p_vec.push(DynPlacedSec { class: .Rodata, off: off, size: sec.sh_size })
+                },
+                .Bss => {
+                    let off = match dyn_align_up(bss_size, al) {
+                        .Ok(v) => v,
+                        .Err(e) => return .Err(e),
+                    }
+                    bss_size = off + sec.sh_size
+                    p_vec.push(DynPlacedSec { class: .Bss, off: off, size: sec.sh_size })
+                },
+            }
+        }
+        placed_all.push(move p_vec)
+    }
+
+    // Pass 2: collect global & weak defined symbols across all objects.
+    let globals: Map<str, DynSymDef> = Map.new()
+    let weaks: Map<str, DynSymDef> = Map.new()
+    for oi in 0..n_obj {
+        let syms = parsed[oi].symbols.view_of()
+        let n_sec = placed_all[oi].len()
+        for si in 0..syms.len() {
+            let sym = syms[si]
+            if sym.shndx == quarz_elf_link.SHN_UNDEF {
+                continue
+            }
+            if sym.bind != quarz_elf_link.STB_GLOBAL && sym.bind != quarz_elf_link.STB_WEAK {
+                continue
+            }
+            let def = if sym.shndx == quarz_elf_link.SHN_ABS {
+                DynSymDef { class: .Abs, off: sym.value }
+            } else {
+                let sidx = sym.shndx.to_u64()
+                if sidx >= n_sec {
+                    return .Err("symbol '${sym.name}' references invalid section index $sidx")
+                }
+                let psec = placed_all[oi][sidx]
+                DynSymDef { class: psec.class, off: psec.off + sym.value }
+            }
+            if sym.bind == quarz_elf_link.STB_GLOBAL {
+                if globals.contains(sym.name) {
+                    return .Err("duplicate global symbol '${sym.name}'")
+                }
+                globals.insert(sym.name.clone(), def)
+            } else if !weaks.contains(sym.name) {
+                weaks.insert(sym.name.clone(), def)
+            }
+        }
+    }
+
+    // Pass 3: locate `_start` entry offset inside combined .text.
+    let entry_def = match globals.lookup("_start") {
+        .Some(d) => d,
+        .None => match weaks.lookup("_start") {
+            .Some(d) => d,
+            .None => return .Err("missing _start entry symbol for dynamic link"),
+        },
+    }
+    if entry_def.class != .Text {
+        return .Err("_start entry symbol must be in .text")
+    }
+    let entry_off = entry_def.off
+
+    // Pass 4: gather all unresolved extern "C" call patches before layout.
+    let imports: Vec<quarz_elf_link.DynImport> = []
+    for oi in 0..n_obj {
+        let relas = parsed[oi].relas.view_of()
+        let syms = parsed[oi].symbols.view_of()
+        let n_sec = placed_all[oi].len()
+        for ri in 0..relas.len() {
+            let rsec = relas[ri]
+            let target_idx = rsec.target_shndx.to_u64()
+            if target_idx >= n_sec {
+                return .Err("relocation targets invalid section index $target_idx")
+            }
+            let target = placed_all[oi][target_idx]
+            if target.class != .Text && target.class != .Rodata {
+                continue
+            }
+            let entries = rsec.entries.view_of()
+            for ei in 0..entries.len() {
+                let rel = entries[ei]
+                if rel.rtype == quarz_elf_link.R_X86_64_NONE {
+                    continue
+                }
+                let sidx = rel.sym_idx.to_u64()
+                if sidx >= syms.len() {
+                    return .Err("relocation references invalid symbol index $sidx")
+                }
+                let sym = syms[sidx]
+                if sym.bind == quarz_elf_link.STB_LOCAL {
+                    continue
+                }
+                if globals.contains(sym.name) || weaks.contains(sym.name) {
+                    continue
+                }
+                if sym.name.is_empty() {
+                    return .Err("unresolved anonymous symbol relocation")
+                }
+                if target.class != .Text {
+                    return .Err("unresolved external symbol '${sym.name}' referenced outside .text")
+                }
+                if rel.rtype != quarz_elf_link.R_X86_64_PLT32 && rel.rtype != quarz_elf_link.R_X86_64_PC32 {
+                    return .Err("unsupported external relocation type ${rel.rtype} for '${sym.name}'")
+                }
+                let imp_idx = dyn_find_or_add_import(mut imports, sym.name)
+                imports[imp_idx].call_patches.push(target.off + rel.offset)
+            }
+        }
+    }
+
+    let import_names: Vec<str> = Vec.with_capacity(imports.len())
+    for i in 0..imports.len() {
+        import_names.push(imports[i].name.clone())
+    }
+    let env = quarz_elf_link.discover_host_dyn_env()
+    let runpath = dyn_build_runpath(env, opts.lib_dirs.view_of())
+    let needed_sonames = dyn_resolve_sonames(opts.needed_libs.view_of())
+    let layout = quarz_elf_link.compute_dynamic_layout(
+        code.len(),
+        rodata.len(),
+        bss_size,
+        needed_sonames.view_of(),
+        import_names.view_of(),
+        env.interp,
+        runpath,
+    )
+
+    // Pass 5: resolve all internal cross-.o relocations using exact final layout vaddrs.
+    for oi in 0..n_obj {
+        let relas = parsed[oi].relas.view_of()
+        let syms = parsed[oi].symbols.view_of()
+        let n_sec = placed_all[oi].len()
+        for ri in 0..relas.len() {
+            let rsec = relas[ri]
+            let target_idx = rsec.target_shndx.to_u64()
+            let target = placed_all[oi][target_idx]
+            if target.class != .Text && target.class != .Rodata {
+                continue
+            }
+            let entries = rsec.entries.view_of()
+            for ei in 0..entries.len() {
+                let rel = entries[ei]
+                if rel.rtype == quarz_elf_link.R_X86_64_NONE {
+                    continue
+                }
+                let sym = syms[rel.sym_idx.to_u64()]
+                let s_def = if sym.bind == quarz_elf_link.STB_LOCAL {
+                    if sym.shndx == quarz_elf_link.SHN_ABS {
+                        DynSymDef { class: .Abs, off: sym.value }
+                    } else if sym.shndx == quarz_elf_link.SHN_UNDEF {
+                        return .Err("undefined local symbol '${sym.name}'")
+                    } else {
+                        let sh = sym.shndx.to_u64()
+                        if sh >= n_sec {
+                            return .Err("local symbol '${sym.name}' references invalid section $sh")
+                        }
+                        let ps = placed_all[oi][sh]
+                        DynSymDef { class: ps.class, off: ps.off + sym.value }
+                    }
+                } else {
+                    match globals.lookup(sym.name) {
+                        .Some(d) => d,
+                        .None => match weaks.lookup(sym.name) {
+                            .Some(d) => d,
+                            .None => continue, // handled as DynImport by emit_dynamic_elf64
+                        },
+                    }
+                }
+
+                let s_addr = dyn_sec_vaddr(s_def.class, layout) + s_def.off
+                let p_addr = dyn_sec_vaddr(target.class, layout) + target.off + rel.offset
+                let patch_off = target.off + rel.offset
+                let s_i = s_addr.to_i64()
+                let p_i = p_addr.to_i64()
+                let a_i = rel.addend
+
+                if rel.rtype == quarz_elf_link.R_X86_64_PC32 || rel.rtype == quarz_elf_link.R_X86_64_PLT32 {
+                    let val = s_i + a_i - p_i
+                    if val < -2147483648 || val > 2147483647 {
+                        return .Err("PC32/PLT32 relocation overflow for '${sym.name}'")
+                    }
+                    let u32_v = val.to_i32().to_u32()
+                    let res = if target.class == .Text {
+                        dyn_write_u32_le(mut code, patch_off, u32_v)
+                    } else {
+                        dyn_write_u32_le(mut rodata, patch_off, u32_v)
+                    }
+                    match res {
+                        .Ok(()) => {},
+                        .Err(e) => return .Err(e),
+                    }
+                } else if rel.rtype == quarz_elf_link.R_X86_64_64 {
+                    let u64_v = (s_i + a_i).to_u64()
+                    let res = if target.class == .Text {
+                        dyn_write_u64_le(mut code, patch_off, u64_v)
+                    } else {
+                        dyn_write_u64_le(mut rodata, patch_off, u64_v)
+                    }
+                    match res {
+                        .Ok(()) => {},
+                        .Err(e) => return .Err(e),
+                    }
+                } else if rel.rtype == quarz_elf_link.R_X86_64_32 {
+                    let val = s_i + a_i
+                    if val < 0 || val > 4294967295 {
+                        return .Err("R_X86_64_32 relocation overflow for '${sym.name}'")
+                    }
+                    let u32_v = val.to_i32().to_u32()
+                    let res = if target.class == .Text {
+                        dyn_write_u32_le(mut code, patch_off, u32_v)
+                    } else {
+                        dyn_write_u32_le(mut rodata, patch_off, u32_v)
+                    }
+                    match res {
+                        .Ok(()) => {},
+                        .Err(e) => return .Err(e),
+                    }
+                } else if rel.rtype == quarz_elf_link.R_X86_64_32S {
+                    let val = s_i + a_i
+                    if val < -2147483648 || val > 2147483647 {
+                        return .Err("R_X86_64_32S relocation overflow for '${sym.name}'")
+                    }
+                    let u32_v = val.to_i32().to_u32()
+                    let res = if target.class == .Text {
+                        dyn_write_u32_le(mut code, patch_off, u32_v)
+                    } else {
+                        dyn_write_u32_le(mut rodata, patch_off, u32_v)
+                    }
+                    match res {
+                        .Ok(()) => {},
+                        .Err(e) => return .Err(e),
+                    }
+                } else if rel.rtype == quarz_elf_link.R_X86_64_PC64 {
+                    let u64_v = (s_i + a_i - p_i).to_u64()
+                    let res = if target.class == .Text {
+                        dyn_write_u64_le(mut code, patch_off, u64_v)
+                    } else {
+                        dyn_write_u64_le(mut rodata, patch_off, u64_v)
+                    }
+                    match res {
+                        .Ok(()) => {},
+                        .Err(e) => return .Err(e),
+                    }
+                } else {
+                    return .Err("unsupported internal relocation type ${rel.rtype} for '${sym.name}'")
+                }
+            }
+        }
+    }
+
+    let exe = quarz_elf_link.emit_dynamic_elf64(
+        code.view_of(),
+        rodata.view_of(),
+        bss_size,
+        entry_off,
+        needed_sonames.view_of(),
+        imports.view_of(),
+        env.interp,
+        runpath,
+    )
+    .Ok(exe)
+}
+
+/// Full multi-object dynamic build pipeline for multi-module Rust crates containing
+/// `#[link(name = "...")] extern "C" { fn ...; }` declarations. Compiles each module
+/// to a separate `.o` in parallel, merges discovered `#[link(name = "...")]` libs with
+/// `opts`, emits a live dynamically-linked ELF64 executable via pure Blood, and marks
+/// it executable on disk.
+pub fn build_multi_obj_dynamic_exe(
+    entry_path: str,
+    out_path: str,
+    opts: DynamicLinkOptions,
+) -> Result<MultiObjLinkStats, str> needs { std.sys.Fs, std.sys.Process, std.sys.Threads } {
+    let units = match collect_module_units(entry_path) {
+        .Ok(u) => u,
+        .Err(e) => return .Err(e),
+    }
+    let merged_libs: Vec<str> = []
+    for i in 0..opts.needed_libs.len() {
+        let lib = opts.needed_libs[i].trim()
+        if !lib.is_empty() && !merged_libs.contains(lib) {
+            merged_libs.push(lib)
+        }
+    }
+    let merged_dirs: Vec<str> = []
+    for i in 0..opts.lib_dirs.len() {
+        let d = opts.lib_dirs[i].trim()
+        if !d.is_empty() && !merged_dirs.contains(d) {
+            merged_dirs.push(d)
+        }
+    }
+    let dummy_ext: Vec<str> = []
+    for ui in 0..units.len() {
+        obj_collect_extern_info(units[ui].src, mut dummy_ext, mut merged_libs)
+    }
+    let workers = quarz_par.detect_workers()
+    let (results, workers_used) = compile_modules_parallel(move units, workers)
+    let obj_bytes_list: Vec<Vec<u8>> = Vec.with_capacity(results.len())
+    let total_relocs: u64 = 0
+    let total_syms: u64 = 0
+    for r in move results {
+        if !r.ok {
+            return .Err(r.err)
+        }
+        total_relocs += r.reloc_count
+        total_syms += r.sym_count
+        obj_bytes_list.push(move r.obj_bytes)
+    }
+    let dyn_opts = DynamicLinkOptions {
+        needed_libs: merged_libs,
+        lib_dirs: merged_dirs,
+    }
+    let exe = match link_objects_dynamic(obj_bytes_list.view_of(), dyn_opts) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    let exe_bytes = exe.len()
+    try {
+        std.sys.Fs.write(out_path, exe)?
+    } catch {
+        std.sys.IoError { kind, path } => return .Err("failed to write $path: $kind"),
+    }
+    match chmod_exec(out_path) {
+        .Ok(()) => {},
+        .Err(e) => return .Err("failed to chmod $out_path: $e"),
+    }
+    .Ok(MultiObjLinkStats {
+        obj_count: obj_bytes_list.len(),
+        reloc_count: total_relocs,
+        sym_count: total_syms,
+        exe_bytes: exe_bytes,
+        workers_used: workers_used,
     })
 }
