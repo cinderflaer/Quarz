@@ -1,0 +1,1319 @@
+namespace quarz_blood_driver
+
+// Source-to-source lowering for low-level `#![no_std]` memory primitives:
+// - Fixed arrays `[v; N]`, `[1u8, 2, 3]`, and `b"..."` byte-string arrays -> `Vec<i64>`
+// - Slices `&arr[a..b]` / `&mut arr[a..b]` -> contiguous `Vec<i64>` copies
+// - `MaybeUninit` (`core::mem::` / `std::mem::` / bare): `uninit`, `new`, `write`,
+//   `assume_init`, `as_ptr`, `as_mut_ptr`
+// - Crate/item attribute stripping (`#[inline]`, `#[must_use]`, `#[cold]`,
+//   `#[repr(transparent|C)]`, `#[allow(...)]`, `#[doc = "..."]`, `#![no_std]`,
+//   `#![allow(...)]`, `#![deny(...)]`, `#![cfg_attr(...)]`)
+//
+// Strictly preserves `//` comments, nested `/* */` comments, `"..."` strings,
+// `r#"..."#` raw strings, and char/byte literals outside rewritten positions.
+
+priv struct LlmState {
+    counter: u64
+    array_vars: Vec<str>
+    uninit_vars: Vec<str>
+}
+
+priv fn llm_new_state() -> LlmState {
+    LlmState {
+        counter: 0,
+        array_vars: [],
+        uninit_vars: [],
+    }
+}
+
+priv fn llm_next_id(mut st: LlmState) -> u64 {
+    let id = st.counter
+    st.counter += 1
+    id
+}
+
+priv fn llm_has_name(xs: Vec<str>, name: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == name { return true }
+    }
+    false
+}
+
+priv fn llm_add_name(mut xs: Vec<str>, name: str) {
+    if !name.is_empty() && !llm_has_name(xs, name) {
+        xs.push(name.clone())
+    }
+}
+
+priv fn llm_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn llm_is_ident_cont(b: u8) -> bool {
+    llm_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn llm_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn llm_is_hex_digit(b: u8) -> bool {
+    llm_is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn llm_hex_val(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_i64() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_i64() + 10 }
+    0
+}
+
+priv fn llm_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn llm_is_hws(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn llm_skip_ws(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    let i = pos
+    while i < n && llm_is_ws(src.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn llm_skip_hws(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    let i = pos
+    while i < n && llm_is_hws(src.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn llm_slice(src: str, start: u64, end: u64) -> str {
+    let n = src.len()
+    let s = if start < n { start } else { n }
+    let e = if end < n { end } else { n }
+    if e <= s { return "" }
+    src[s..e].clone()
+}
+
+priv fn llm_scan_ident(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    if pos >= n || !llm_is_ident_start(src.byte(pos)) { return pos }
+    let i = pos + 1
+    while i < n && llm_is_ident_cont(src.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+// Scans a nested Rust block comment starting at `/*`.
+priv fn llm_scan_block_comment(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    if pos + 1 >= n || src.byte(pos) != '/' || src.byte(pos + 1) != '*' {
+        return pos
+    }
+    let depth: u64 = 1
+    let i = pos + 2
+    while i < n && depth > 0 {
+        if i + 1 < n && src.byte(i) == '/' && src.byte(i + 1) == '*' {
+            depth += 1
+            i += 2
+            continue
+        }
+        if i + 1 < n && src.byte(i) == '*' && src.byte(i + 1) == '/' {
+            depth -= 1
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn llm_scan_line_comment(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    if pos + 1 >= n || src.byte(pos) != '/' || src.byte(pos + 1) != '/' {
+        return pos
+    }
+    let i = pos + 2
+    while i < n && src.byte(i) != '\n' {
+        i += 1
+    }
+    i
+}
+
+priv fn llm_scan_str_lit(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    if pos >= n || src.byte(pos) != '"' { return pos }
+    let i = pos + 1
+    while i < n {
+        let b = src.byte(i)
+        if b == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if b == '"' {
+            return i + 1
+        }
+        i += 1
+    }
+    n
+}
+
+// Scans a Rust raw string (`r"..."`, `r#"..."#`, `br#"..."#`).
+// Returns end offset after closing quote + hashes, or `pos` if not a raw string.
+priv fn llm_scan_raw_str(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    let i = pos
+    if i < n && src.byte(i) == 'b' {
+        i += 1
+    }
+    if i >= n || src.byte(i) != 'r' {
+        return pos
+    }
+    i += 1
+    let hashes: u64 = 0
+    while i < n && src.byte(i) == '#' {
+        hashes += 1
+        i += 1
+    }
+    if i >= n || src.byte(i) != '"' {
+        return pos
+    }
+    i += 1
+    while i < n {
+        if src.byte(i) == '"' {
+            let j = i + 1
+            let matched: u64 = 0
+            while j < n && matched < hashes && src.byte(j) == '#' {
+                matched += 1
+                j += 1
+            }
+            if matched == hashes {
+                return j
+            }
+        }
+        i += 1
+    }
+    n
+}
+
+// Scans a char literal without consuming lifetimes like `'static`.
+priv fn llm_scan_char_lit(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    if pos >= n || src.byte(pos) != '\'' { return pos }
+    let i = pos + 1
+    if i < n && src.byte(i) == '\\' {
+        i += 1
+        if i < n && src.byte(i) == 'x' {
+            i += 1
+            if i + 2 <= n { i += 2 }
+        } else if i < n && src.byte(i) == 'u' && i + 1 < n && src.byte(i + 1) == '{' {
+            i += 2
+            while i < n && src.byte(i) != '}' { i += 1 }
+            if i < n { i += 1 }
+        } else if i < n {
+            i += 1
+        }
+    } else if i < n {
+        i += 1
+    }
+    if i < n && src.byte(i) == '\'' {
+        return i + 1
+    }
+    pos + 1
+}
+
+// Scans a byte char literal `b'x'` / `b'\n'` / `b'\x41'`.
+// Returns end offset or `pos` if not a byte char literal.
+priv fn llm_scan_byte_char_lit(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    if pos + 2 >= n || src.byte(pos) != 'b' || src.byte(pos + 1) != '\'' {
+        return pos
+    }
+    let end = llm_scan_char_lit(src, pos + 1)
+    if end > pos + 2 { end } else { pos }
+}
+
+priv fn llm_scan_balanced(src: str, open_pos: u64, open_ch: u8, close_ch: u8) -> u64 {
+    let n = src.len()
+    if open_pos >= n || src.byte(open_pos) != open_ch { return open_pos }
+    let depth: u64 = 1
+    let i = open_pos + 1
+    while i < n && depth > 0 {
+        let b = src.byte(i)
+        if i + 1 < n && b == '/' && src.byte(i + 1) == '/' {
+            i = llm_scan_line_comment(src, i)
+            continue
+        }
+        if i + 1 < n && b == '/' && src.byte(i + 1) == '*' {
+            i = llm_scan_block_comment(src, i)
+            continue
+        }
+        let rend = llm_scan_raw_str(src, i)
+        if rend > i {
+            i = rend
+            continue
+        }
+        if b == 'b' && i + 1 < n && src.byte(i + 1) == '"' {
+            i = llm_scan_str_lit(src, i + 1)
+            continue
+        }
+        if b == '"' {
+            i = llm_scan_str_lit(src, i)
+            continue
+        }
+        if b == '\'' {
+            i = llm_scan_char_lit(src, i)
+            continue
+        }
+        if b == open_ch {
+            depth += 1
+        } else if b == close_ch {
+            depth -= 1
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn llm_skip_ws_and_comments(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    let i = pos
+    while i < n {
+        if llm_is_ws(src.byte(i)) {
+            i += 1
+            continue
+        }
+        if i + 1 < n && src.byte(i) == '/' && src.byte(i + 1) == '/' {
+            i = llm_scan_line_comment(src, i)
+            continue
+        }
+        if i + 1 < n && src.byte(i) == '/' && src.byte(i + 1) == '*' {
+            i = llm_scan_block_comment(src, i)
+            continue
+        }
+        break
+    }
+    i
+}
+
+priv fn llm_split_top(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let start: u64 = 0
+    let p_depth: u64 = 0
+    let b_depth: u64 = 0
+    let c_depth: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if i + 1 < n && ch == '/' && s.byte(i + 1) == '/' {
+            i = llm_scan_line_comment(s, i)
+            continue
+        }
+        if i + 1 < n && ch == '/' && s.byte(i + 1) == '*' {
+            i = llm_scan_block_comment(s, i)
+            continue
+        }
+        let rend = llm_scan_raw_str(s, i)
+        if rend > i {
+            i = rend
+            continue
+        }
+        if ch == 'b' && i + 1 < n && s.byte(i + 1) == '"' {
+            i = llm_scan_str_lit(s, i + 1)
+            continue
+        }
+        if ch == '"' {
+            i = llm_scan_str_lit(s, i)
+            continue
+        }
+        if ch == '\'' {
+            i = llm_scan_char_lit(s, i)
+            continue
+        }
+        if ch == '(' { p_depth += 1 }
+        else if ch == ')' && p_depth > 0 { p_depth -= 1 }
+        else if ch == '[' { b_depth += 1 }
+        else if ch == ']' && b_depth > 0 { b_depth -= 1 }
+        else if ch == '{' { c_depth += 1 }
+        else if ch == '}' && c_depth > 0 { c_depth -= 1 }
+        else if ch == sep && p_depth == 0 && b_depth == 0 && c_depth == 0 {
+            out.push(llm_slice(s, start, i).trim())
+            start = i + 1
+        }
+        i += 1
+    }
+    let tail = llm_slice(s, start, n).trim()
+    if !tail.is_empty() || out.len() > 0 {
+        if !tail.is_empty() {
+            out.push(move tail)
+        }
+    }
+    out
+}
+
+priv fn llm_find_top_byte(s: str, target: u8) -> Option<u64> {
+    let n = s.len()
+    let p_depth: u64 = 0
+    let b_depth: u64 = 0
+    let c_depth: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if i + 1 < n && ch == '/' && s.byte(i + 1) == '/' {
+            i = llm_scan_line_comment(s, i)
+            continue
+        }
+        if i + 1 < n && ch == '/' && s.byte(i + 1) == '*' {
+            i = llm_scan_block_comment(s, i)
+            continue
+        }
+        let rend = llm_scan_raw_str(s, i)
+        if rend > i {
+            i = rend
+            continue
+        }
+        if ch == 'b' && i + 1 < n && s.byte(i + 1) == '"' {
+            i = llm_scan_str_lit(s, i + 1)
+            continue
+        }
+        if ch == '"' {
+            i = llm_scan_str_lit(s, i)
+            continue
+        }
+        if ch == '\'' {
+            i = llm_scan_char_lit(s, i)
+            continue
+        }
+        if ch == '(' { p_depth += 1 }
+        else if ch == ')' && p_depth > 0 { p_depth -= 1 }
+        else if ch == '[' { b_depth += 1 }
+        else if ch == ']' && b_depth > 0 { b_depth -= 1 }
+        else if ch == '{' { c_depth += 1 }
+        else if ch == '}' && c_depth > 0 { c_depth -= 1 }
+        else if ch == target && p_depth == 0 && b_depth == 0 && c_depth == 0 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+// Parse top-level `..` inside `[a..b]`, `[..b]`, `[a..]`.
+priv fn llm_parse_slice_range(inner: str) -> Option<(str, str)> {
+    let n = inner.len()
+    let p_depth: u64 = 0
+    let b_depth: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let ch = inner.byte(i)
+        if ch == '"' {
+            i = llm_scan_str_lit(inner, i)
+            continue
+        }
+        if ch == '\'' {
+            i = llm_scan_char_lit(inner, i)
+            continue
+        }
+        if ch == '(' { p_depth += 1 }
+        else if ch == ')' && p_depth > 0 { p_depth -= 1 }
+        else if ch == '[' { b_depth += 1 }
+        else if ch == ']' && b_depth > 0 { b_depth -= 1 }
+        else if ch == '.' && i + 1 < n && inner.byte(i + 1) == '.' && p_depth == 0 && b_depth == 0 {
+            if i + 2 < n && inner.byte(i + 2) == '=' { return .None }
+            let lo = llm_slice(inner, 0, i).trim()
+            let hi = llm_slice(inner, i + 2, n).trim()
+            return .Some((lo, hi))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn llm_is_int_suffix(s: str) -> bool {
+    s == "u8" || s == "u16" || s == "u32" || s == "u64" || s == "u128" || s == "usize" ||
+    s == "i8" || s == "i16" || s == "i32" || s == "i64" || s == "i128" || s == "isize"
+}
+
+// Strip integer type suffix from a numeric literal (e.g. `0u8` -> `0`, `0x1fu8` -> `0x1f`).
+priv fn llm_strip_int_suffix(tok: str) -> str {
+    let t = tok.trim()
+    let n = t.len()
+    if n == 0 { return "" }
+    let first = t.byte(0)
+    if !llm_is_digit(first) && first != '-' { return t }
+    let i: u64 = 0
+    if t.byte(i) == '-' { i += 1 }
+    if i >= n || !llm_is_digit(t.byte(i)) { return t }
+    let is_hex = false
+    if t.byte(i) == '0' && i + 1 < n && (t.byte(i + 1) == 'x' || t.byte(i + 1) == 'X') {
+        is_hex = true
+        i += 2
+    } else if t.byte(i) == '0' && i + 1 < n && (t.byte(i + 1) == 'b' || t.byte(i + 1) == 'B') {
+        i += 2
+    } else if t.byte(i) == '0' && i + 1 < n && (t.byte(i + 1) == 'o' || t.byte(i + 1) == 'O') {
+        i += 2
+    }
+    while i < n {
+        let ch = t.byte(i)
+        let ok = if is_hex { llm_is_hex_digit(ch) || ch == '_' } else { llm_is_digit(ch) || ch == '_' }
+        if !ok { break }
+        i += 1
+    }
+    if i < n && llm_is_int_suffix(llm_slice(t, i, n)) {
+        return llm_slice(t, 0, i)
+    }
+    t
+}
+
+// Decode a Rust byte-string literal body (between quotes) into byte values.
+priv fn llm_decode_byte_str(body: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let n = body.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = body.byte(i)
+        if ch == '\\' && i + 1 < n {
+            let esc = body.byte(i + 1)
+            if esc == 'n' { out.push(10); i += 2; continue }
+            if esc == 'r' { out.push(13); i += 2; continue }
+            if esc == 't' { out.push(9); i += 2; continue }
+            if esc == '0' { out.push(0); i += 2; continue }
+            if esc == '\\' { out.push(92); i += 2; continue }
+            if esc == '"' { out.push(34); i += 2; continue }
+            if esc == '\'' { out.push(39); i += 2; continue }
+            if esc == 'x' && i + 3 < n && llm_is_hex_digit(body.byte(i + 2)) && llm_is_hex_digit(body.byte(i + 3)) {
+                let val = llm_hex_val(body.byte(i + 2)) * 16 + llm_hex_val(body.byte(i + 3))
+                out.push(val)
+                i += 4
+                continue
+            }
+            if esc == '\n' {
+                i += 2
+                while i < n && llm_is_ws(body.byte(i)) { i += 1 }
+                continue
+            }
+            out.push(esc.to_i64())
+            i += 2
+            continue
+        }
+        out.push(ch.to_i64())
+        i += 1
+    }
+    out
+}
+
+// Decode a byte char literal `b'...'` to its integer value.
+priv fn llm_decode_byte_char(lit: str) -> Option<i64> {
+    if lit.len() < 4 || lit.byte(0) != 'b' || lit.byte(1) != '\'' || lit.byte(lit.len() - 1) != '\'' {
+        return .None
+    }
+    let body = llm_slice(lit, 2, lit.len() - 1)
+    let bytes = llm_decode_byte_str(body)
+    if bytes.len() == 1 { return .Some(bytes[0]) }
+    .None
+}
+
+// Emit a `Vec<i64>` buffer filled from a list of byte values.
+priv fn llm_emit_byte_vec(mut st: LlmState, bytes: Vec<i64>) -> str {
+    let id = llm_next_id(mut st)
+    let out = "{ let mut __llm_a_$id: Vec<i64> = Vec::new(); "
+    for i in 0..bytes.len() {
+        let v = bytes[i]
+        out.push("__llm_a_$id.push($v); ")
+    }
+    out.push("__llm_a_$id }")
+    out
+}
+
+// Check if `#[...]` / `#![...]` attribute should be stripped.
+priv fn llm_should_strip_attr(is_inner: bool, inner: str) -> bool {
+    let t = inner.trim()
+    let id_end = llm_scan_ident(t, 0)
+    if id_end == 0 { return false }
+    let head = llm_slice(t, 0, id_end)
+    let rest = llm_slice(t, id_end, t.len()).trim()
+    if is_inner {
+        return head == "no_std" || head == "allow" || head == "deny" || head == "cfg_attr"
+    }
+    if head == "inline" || head == "must_use" || head == "cold" || head == "allow" {
+        return true
+    }
+    if head == "doc" {
+        return rest.starts_with("=") || rest.starts_with("(")
+    }
+    if head == "repr" {
+        if rest.starts_with("(") && rest.ends_with(")") {
+            let rarg = llm_slice(rest, 1, rest.len() - 1).trim()
+            return rarg == "transparent" || rarg == "C"
+        }
+        return false
+    }
+    false
+}
+
+// Match `[T; N]` array type and return `Some(N)` if matched.
+priv fn llm_parse_array_type_len(ty: str) -> Option<str> {
+    let t = ty.trim()
+    if t.len() < 4 || t.byte(0) != '[' || t.byte(t.len() - 1) != ']' {
+        return .None
+    }
+    let inner = llm_slice(t, 1, t.len() - 1)
+    if llm_find_top_byte(inner, ';') is .Some(semi) {
+        let len_str = llm_slice(inner, semi + 1, inner.len()).trim()
+        if !len_str.is_empty() {
+            return .Some(llm_strip_int_suffix(len_str))
+        }
+    }
+    .None
+}
+
+// Match `MaybeUninit<T>` / `core::mem::MaybeUninit<T>` / `std::mem::MaybeUninit<T>`.
+// Returns `Some(T)` if matched.
+priv fn llm_parse_maybe_uninit_type(ty: str) -> Option<str> {
+    let t = ty.trim()
+    let prefix = ""
+    if t.starts_with("core::mem::MaybeUninit<") {
+        prefix = "core::mem::MaybeUninit<"
+    } else if t.starts_with("std::mem::MaybeUninit<") {
+        prefix = "std::mem::MaybeUninit<"
+    } else if t.starts_with("MaybeUninit<") {
+        prefix = "MaybeUninit<"
+    } else {
+        return .None
+    }
+    if !t.ends_with(">") { return .None }
+    let inner = llm_slice(t, prefix.len(), t.len() - 1).trim()
+    .Some(inner)
+}
+
+// Try matching `MaybeUninit::...` / `core::mem::MaybeUninit::...` / `std::mem::MaybeUninit::...`
+// starting at `pos`. Returns `Some((method_name, generic_arg, open_paren_pos, close_paren_pos))`.
+priv fn llm_match_maybe_uninit_call(src: str, pos: u64) -> Option<(str, str, u64, u64)> {
+    let n = src.len()
+    let p = pos
+    if llm_slice(src, p, p + 11) == "core::mem::" {
+        p += 11
+    } else if llm_slice(src, p, p + 10) == "std::mem::" {
+        p += 10
+    }
+    if llm_slice(src, p, p + 11) != "MaybeUninit" {
+        return .None
+    }
+    p += 11
+    if p < n && llm_is_ident_cont(src.byte(p)) {
+        return .None
+    }
+    p = llm_skip_ws(src, p)
+    if p + 1 >= n || src.byte(p) != ':' || src.byte(p + 1) != ':' {
+        return .None
+    }
+    p = llm_skip_ws(src, p + 2)
+    let garg = ""
+    if p < n && src.byte(p) == '<' {
+        let g_end = llm_scan_balanced(src, p, '<', '>')
+        if g_end <= p + 1 { return .None }
+        garg = llm_slice(src, p + 1, g_end - 1).trim()
+        p = llm_skip_ws(src, g_end)
+        if p + 1 >= n || src.byte(p) != ':' || src.byte(p + 1) != ':' {
+            return .None
+        }
+        p = llm_skip_ws(src, p + 2)
+    }
+    let m_end = llm_scan_ident(src, p)
+    if m_end == p { return .None }
+    let mname = llm_slice(src, p, m_end)
+    if mname != "uninit" && mname != "new" {
+        return .None
+    }
+    let lp = llm_skip_ws(src, m_end)
+    if lp >= n || src.byte(lp) != '(' { return .None }
+    let rp = llm_scan_balanced(src, lp, '(', ')')
+    if rp <= lp + 1 { return .None }
+    .Some((mname, garg, lp, rp))
+}
+
+priv fn llm_emit_zero_vec(mut st: LlmState, elem: str, count: str) -> str {
+    let id = llm_next_id(mut st)
+    let e = llm_lower_inner(mut st, elem)
+    let c = llm_lower_inner(mut st, llm_strip_int_suffix(count))
+    "{ let mut __llm_a_$id: Vec<i64> = Vec::new(); let __llm_v_$id = $e; let __llm_n_$id = $c; let mut __llm_i_$id: i64 = 0; while __llm_i_$id < __llm_n_$id { __llm_a_$id.push(__llm_v_$id); __llm_i_$id += 1; } __llm_a_$id }"
+}
+
+priv fn llm_emit_slice_copy(mut st: LlmState, vec_name: str, lo: str, hi: str) -> str {
+    let id = llm_next_id(mut st)
+    let lo_expr = if lo.is_empty() { "0" } else { llm_lower_inner(mut st, lo) }
+    let hi_expr = if hi.is_empty() { "$vec_name.len()" } else { llm_lower_inner(mut st, hi) }
+    "{ let mut __llm_s_$id: Vec<i64> = Vec::new(); let mut __llm_i_$id: i64 = $lo_expr; let __llm_e_$id: i64 = $hi_expr; while __llm_i_$id < __llm_e_$id { __llm_s_$id.push($vec_name[__llm_i_$id]); __llm_i_$id += 1; } __llm_s_$id }"
+}
+
+// Check if the character before `[` indicates an expression/value position
+// (so `[a, b]` / `[0; N]` is an array literal, not indexing or a type).
+priv fn llm_prev_non_ws_is_value_ctx(src: str, pos: u64) -> bool {
+    if pos == 0 { return false }
+    let i = pos
+    while i > 0 {
+        i -= 1
+        let ch = src.byte(i)
+        if llm_is_ws(ch) { continue }
+        if ch == '=' || ch == '(' || ch == '{' || ch == ',' || ch == ';' ||
+           ch == '+' || ch == '-' || ch == '*' || ch == '/' || ch == '%' ||
+           ch == '&' || ch == '|' || ch == '^' || ch == '!' || ch == '?' {
+            // Exclude `->` (return type) and `::`.
+            if ch == '-' && i + 1 < src.len() && src.byte(i + 1) == '>' { return false }
+            return true
+        }
+        if ch == '>' {
+            // `=>` allows a value literal; `->` and generic `<T>` do not.
+            if i > 0 && src.byte(i - 1) == '=' { return true }
+            return false
+        }
+        if ch == ':' || ch == ')' || ch == ']' || ch == '}' || ch == '<' || ch == '.' {
+            return false
+        }
+        if llm_is_ident_cont(ch) {
+            let end = i + 1
+            let start = i
+            while start > 0 && llm_is_ident_cont(src.byte(start - 1)) {
+                start -= 1
+            }
+            let kw = llm_slice(src, start, end)
+            return kw == "return" || kw == "else" || kw == "in" || kw == "match" || kw == "let"
+        }
+        return false
+    }
+    true
+}
+
+priv fn llm_emit_vec_repeat_stmts(mut st: LlmState, ident: str, elem: str, count: str) -> str {
+    let id = llm_next_id(mut st)
+    let e = llm_lower_inner(mut st, elem)
+    let c = llm_lower_inner(mut st, llm_strip_int_suffix(count))
+    "let mut $ident: Vec<i64> = Vec::new(); let __llm_v_$id = $e; let __llm_n_$id = $c; let mut __llm_i_$id: i64 = 0; while __llm_i_$id < __llm_n_$id { $ident.push(__llm_v_$id); __llm_i_$id += 1; }"
+}
+
+priv fn llm_emit_vec_list_stmts(mut st: LlmState, ident: str, elems: Vec<str>) -> str {
+    let out = "let mut $ident: Vec<i64> = Vec::new();"
+    for i in 0..elems.len() {
+        let e = llm_lower_inner(mut st, elems[i])
+        out.push(" $ident.push($e);")
+    }
+    out
+}
+
+priv fn llm_emit_vec_bytes_stmts(ident: str, bytes: Vec<i64>) -> str {
+    let out = "let mut $ident: Vec<i64> = Vec::new();"
+    for i in 0..bytes.len() {
+        let v = bytes[i]
+        out.push(" $ident.push($v);")
+    }
+    out
+}
+
+// Find matching `;` at top level starting from `start`, or return `start`.
+priv fn llm_find_stmt_semi(src: str, start: u64) -> Option<u64> {
+    let n = src.len()
+    let p_depth: u64 = 0
+    let b_depth: u64 = 0
+    let c_depth: u64 = 0
+    let i = start
+    while i < n {
+        let ch = src.byte(i)
+        if i + 1 < n && ch == '/' && src.byte(i + 1) == '/' {
+            i = llm_scan_line_comment(src, i)
+            continue
+        }
+        if i + 1 < n && ch == '/' && src.byte(i + 1) == '*' {
+            i = llm_scan_block_comment(src, i)
+            continue
+        }
+        let rend = llm_scan_raw_str(src, i)
+        if rend > i {
+            i = rend
+            continue
+        }
+        if ch == 'b' && i + 1 < n && src.byte(i + 1) == '"' {
+            i = llm_scan_str_lit(src, i + 1)
+            continue
+        }
+        if ch == '"' {
+            i = llm_scan_str_lit(src, i)
+            continue
+        }
+        if ch == '\'' {
+            i = llm_scan_char_lit(src, i)
+            continue
+        }
+        if ch == '(' { p_depth += 1 }
+        else if ch == ')' && p_depth > 0 { p_depth -= 1 }
+        else if ch == '[' { b_depth += 1 }
+        else if ch == ']' && b_depth > 0 { b_depth -= 1 }
+        else if ch == '{' { c_depth += 1 }
+        else if ch == '}' && c_depth > 0 { c_depth -= 1 }
+        else if ch == ';' && p_depth == 0 && b_depth == 0 && c_depth == 0 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+// Lower a `let [mut] ident = <rhs>;` array/bstr/MaybeUninit statement directly
+// into `let mut ident: Vec<i64> = Vec::new(); ...` so both ELF64 and WASM
+// codegen see `ident` as a `Vec<i64>` directly.
+priv fn llm_try_lower_vec_rhs(mut st: LlmState, ident: str, rhs: str) -> Option<str> {
+    let t = rhs.trim()
+    let tn = t.len()
+    if tn == 0 { return .None }
+    // `*b"..."`
+    if tn >= 4 && t.byte(0) == '*' && t.byte(1) == 'b' && t.byte(2) == '"' {
+        let bend = llm_scan_str_lit(t, 2)
+        if bend == tn {
+            let body = llm_slice(t, 3, bend - 1)
+            return .Some(llm_emit_vec_bytes_stmts(ident, llm_decode_byte_str(body)))
+        }
+    }
+    // `b"..."`
+    if tn >= 3 && t.byte(0) == 'b' && t.byte(1) == '"' {
+        let bend = llm_scan_str_lit(t, 1)
+        if bend == tn {
+            let body = llm_slice(t, 2, bend - 1)
+            return .Some(llm_emit_vec_bytes_stmts(ident, llm_decode_byte_str(body)))
+        }
+    }
+    // `&arr[a..b]` / `&mut arr[a..b]`
+    if t.byte(0) == '&' {
+        let vp = llm_skip_ws(t, 1)
+        let m_end = llm_scan_ident(t, vp)
+        if m_end > vp && llm_slice(t, vp, m_end) == "mut" {
+            vp = llm_skip_ws(t, m_end)
+        }
+        let v_end = llm_scan_ident(t, vp)
+        if v_end > vp {
+            let v_name = llm_slice(t, vp, v_end)
+            let br_p = llm_skip_ws(t, v_end)
+            if br_p < tn && t.byte(br_p) == '[' {
+                let br_end = llm_scan_balanced(t, br_p, '[', ']')
+                if br_end == tn && br_end > br_p + 1 {
+                    let inner = llm_slice(t, br_p + 1, br_end - 1)
+                    if llm_parse_slice_range(inner) is .Some((lo, hi)) {
+                        let id = llm_next_id(mut st)
+                        let lo_expr = if lo.is_empty() { "0" } else { llm_lower_inner(mut st, lo) }
+                        let hi_expr = if hi.is_empty() { "$v_name.len()" } else { llm_lower_inner(mut st, hi) }
+                        return .Some("let mut $ident: Vec<i64> = Vec::new(); let mut __llm_i_$id: i64 = $lo_expr; let __llm_e_$id: i64 = $hi_expr; while __llm_i_$id < __llm_e_$id { $ident.push($v_name[__llm_i_$id]); __llm_i_$id += 1; }")
+                    }
+                }
+            }
+        }
+    }
+    // `[...]`
+    if tn >= 2 && t.byte(0) == '[' {
+        let close_pos = llm_scan_balanced(t, 0, '[', ']')
+        if close_pos == tn {
+            let inner = llm_slice(t, 1, close_pos - 1).trim()
+            if inner.is_empty() {
+                return .Some("let mut $ident: Vec<i64> = Vec::new();")
+            }
+            if llm_find_top_byte(inner, ';') is .Some(semi) {
+                let elem = llm_slice(inner, 0, semi).trim()
+                let count = llm_slice(inner, semi + 1, inner.len()).trim()
+                if !elem.is_empty() && !count.is_empty() {
+                    return .Some(llm_emit_vec_repeat_stmts(mut st, ident, elem, count))
+                }
+            }
+            let elems = llm_split_top(inner, ',')
+            if elems.len() > 0 {
+                return .Some(llm_emit_vec_list_stmts(mut st, ident, elems))
+            }
+        }
+    }
+    .None
+}
+
+// Try lowering `let [mut] ident [: Type] = <rhs>`.
+// Handles:
+// - `let [mut] arr: [T; N] = ...`
+// - `let [mut] buf: MaybeUninit<[T; N]> = MaybeUninit::uninit()`
+// - `let [mut] buf: MaybeUninit<T> = MaybeUninit::uninit()`
+// - `let [mut] buf = MaybeUninit::<[T; N]>::uninit()`
+// - `let [mut] arr = [ ... ]` / `let [mut] arr = b"..."` / `let [mut] arr = *b"..."`
+priv fn llm_try_lower_let(mut st: LlmState, src: str, pos: u64) -> Option<(u64, str)> {
+    let n = src.len()
+    let p = llm_skip_ws_and_comments(src, pos + 3)
+    let is_mut = false
+    let m_end = llm_scan_ident(src, p)
+    if llm_slice(src, p, m_end) == "mut" {
+        is_mut = true
+        p = llm_skip_ws_and_comments(src, m_end)
+    }
+    let id_end = llm_scan_ident(src, p)
+    if id_end == p { return .None }
+    let ident = llm_slice(src, p, id_end)
+    let cur = llm_skip_ws_and_comments(src, id_end)
+    let ty_str = ""
+    let has_ty = false
+    if cur < n && src.byte(cur) == ':' {
+        has_ty = true
+        let ty_start = llm_skip_ws_and_comments(src, cur + 1)
+        let tc = ty_start
+        let p_depth: u64 = 0
+        let b_depth: u64 = 0
+        let a_depth: u64 = 0
+        while tc < n {
+            let ch = src.byte(tc)
+            if ch == '(' { p_depth += 1 }
+            else if ch == ')' && p_depth > 0 { p_depth -= 1 }
+            else if ch == '[' { b_depth += 1 }
+            else if ch == ']' && b_depth > 0 { b_depth -= 1 }
+            else if ch == '<' { a_depth += 1 }
+            else if ch == '>' && a_depth > 0 { a_depth -= 1 }
+            else if (ch == '=' || ch == ';') && p_depth == 0 && b_depth == 0 && a_depth == 0 {
+                break
+            }
+            tc += 1
+        }
+        ty_str = llm_slice(src, ty_start, tc).trim()
+        cur = tc
+    }
+    if cur >= n || src.byte(cur) != '=' { return .None }
+    let rhs_start = llm_skip_ws_and_comments(src, cur + 1)
+
+    // Case 1: Type annotation is `MaybeUninit<...>`
+    if has_ty && llm_parse_maybe_uninit_type(ty_str) is .Some(inner_ty) {
+        llm_add_name(mut st.uninit_vars, ident)
+        if llm_parse_array_type_len(inner_ty) is .Some(alen) {
+            llm_add_name(mut st.array_vars, ident)
+            if llm_match_maybe_uninit_call(src, rhs_start) is .Some((mname, _g, lp, rp)) {
+                if mname == "uninit" {
+                    let stmts = llm_emit_vec_repeat_stmts(mut st, ident, "0", alen)
+                    let next = llm_skip_hws(src, rp)
+                    if next < n && src.byte(next) == ';' {
+                        return .Some((next + 1, stmts))
+                    }
+                    return .Some((rp, stmts))
+                }
+                if mname == "new" {
+                    let arg = llm_slice(src, lp + 1, rp - 1).trim()
+                    if llm_try_lower_vec_rhs(mut st, ident, arg) is .Some(stmts) {
+                        let next = llm_skip_hws(src, rp)
+                        if next < n && src.byte(next) == ';' {
+                            return .Some((next + 1, stmts))
+                        }
+                        return .Some((rp, stmts))
+                    }
+                    let mut_kw = if is_mut { "mut " } else { "" }
+                    let rhs_l = llm_lower_inner(mut st, arg)
+                    return .Some((rp, "let $mut_kw$ident: Vec<i64> = $rhs_l"))
+                }
+            }
+        } else {
+            if llm_match_maybe_uninit_call(src, rhs_start) is .Some((mname, _g, lp, rp)) {
+                let mut_kw = if is_mut { "mut " } else { "" }
+                if mname == "uninit" {
+                    return .Some((rp, "let $mut_kw$ident: i64 = 0"))
+                }
+                if mname == "new" {
+                    let arg = llm_slice(src, lp + 1, rp - 1).trim()
+                    let rhs_l = llm_lower_inner(mut st, arg)
+                    return .Some((rp, "let $mut_kw$ident: $inner_ty = $rhs_l"))
+                }
+            }
+        }
+    }
+
+    // Case 2: Type annotation is `[T; N]`
+    if has_ty && llm_parse_array_type_len(ty_str) is .Some(_alen) {
+        llm_add_name(mut st.array_vars, ident)
+        if llm_find_stmt_semi(src, rhs_start) is .Some(semi) {
+            let rhs_raw = llm_slice(src, rhs_start, semi)
+            if llm_try_lower_vec_rhs(mut st, ident, rhs_raw) is .Some(stmts) {
+                return .Some((semi + 1, stmts))
+            }
+        }
+        let mut_kw = if is_mut { "mut " } else { "" }
+        return .Some((rhs_start, "let $mut_kw$ident: Vec<i64> = "))
+    }
+
+    // Case 3: Untyped `let [mut] x = MaybeUninit::<[T; N]>::uninit()` or `::new(...)`
+    if !has_ty && llm_match_maybe_uninit_call(src, rhs_start) is .Some((mname, garg, lp, rp)) {
+        llm_add_name(mut st.uninit_vars, ident)
+        let mut_kw = if is_mut { "mut " } else { "" }
+        if !garg.is_empty() && llm_parse_array_type_len(garg) is .Some(alen) {
+            llm_add_name(mut st.array_vars, ident)
+            if mname == "uninit" {
+                let stmts = llm_emit_vec_repeat_stmts(mut st, ident, "0", alen)
+                let next = llm_skip_hws(src, rp)
+                if next < n && src.byte(next) == ';' {
+                    return .Some((next + 1, stmts))
+                }
+                return .Some((rp, stmts))
+            }
+        }
+        if mname == "uninit" {
+            return .Some((rp, "let $mut_kw$ident: i64 = 0"))
+        }
+        if mname == "new" {
+            let arg = llm_slice(src, lp + 1, rp - 1).trim()
+            if llm_try_lower_vec_rhs(mut st, ident, arg) is .Some(stmts) {
+                let next = llm_skip_hws(src, rp)
+                if next < n && src.byte(next) == ';' {
+                    return .Some((next + 1, stmts))
+                }
+                return .Some((rp, stmts))
+            }
+            let rhs_l = llm_lower_inner(mut st, arg)
+            return .Some((rp, "let $mut_kw$ident = $rhs_l"))
+        }
+    }
+
+    // Case 4: Untyped `let [mut] arr = [...]`, `b"..."`, `*b"..."`, `&arr[a..b]`, or `&mut arr[a..b]`
+    if !has_ty && rhs_start < n {
+        let rc = src.byte(rhs_start)
+        if rc == '[' || rc == '&' ||
+           (rc == 'b' && rhs_start + 1 < n && src.byte(rhs_start + 1) == '"') ||
+           (rc == '*' && rhs_start + 2 < n && src.byte(rhs_start + 1) == 'b' && src.byte(rhs_start + 2) == '"') {
+            if llm_find_stmt_semi(src, rhs_start) is .Some(semi) {
+                let rhs_raw = llm_slice(src, rhs_start, semi)
+                if llm_try_lower_vec_rhs(mut st, ident, rhs_raw) is .Some(stmts) {
+                    llm_add_name(mut st.array_vars, ident)
+                    return .Some((semi + 1, stmts))
+                }
+            }
+            if rc != '&' {
+                llm_add_name(mut st.array_vars, ident)
+            }
+        }
+    }
+
+    .None
+}
+
+// Try lowering method calls on tracked `array_vars` and `uninit_vars`.
+priv fn llm_try_lower_method(mut st: LlmState, src: str, ident: str, dot_pos: u64) -> Option<(u64, str)> {
+    let is_arr = llm_has_name(st.array_vars, ident)
+    let is_uninit = llm_has_name(st.uninit_vars, ident)
+    if !is_arr && !is_uninit { return .None }
+
+    let n = src.len()
+    let mp = llm_skip_ws(src, dot_pos + 1)
+    let m_end = llm_scan_ident(src, mp)
+    if m_end == mp { return .None }
+    let mname = llm_slice(src, mp, m_end)
+    let lp = llm_skip_ws(src, m_end)
+    if lp >= n || src.byte(lp) != '(' { return .None }
+    let rp = llm_scan_balanced(src, lp, '(', ')')
+    if rp <= lp + 1 { return .None }
+    let args_raw = llm_slice(src, lp + 1, rp - 1).trim()
+
+    if mname == "as_ptr" || mname == "as_mut_ptr" {
+        if args_raw.is_empty() {
+            return .Some((rp, ident.clone()))
+        }
+    }
+    if is_uninit && mname == "assume_init" && args_raw.is_empty() {
+        return .Some((rp, ident.clone()))
+    }
+    if is_uninit && mname == "write" && !args_raw.is_empty() {
+        let id = llm_next_id(mut st)
+        let val_l = llm_lower_inner(mut st, args_raw)
+        return .Some((rp, "{ let __llm_w_$id = $val_l; $ident = __llm_w_$id; $ident }"))
+    }
+    .None
+}
+
+// Try lowering an array literal `[elem; count]` or `[e1, e2, ...]`.
+priv fn llm_try_lower_array_lit(mut st: LlmState, src: str, open_pos: u64) -> Option<(u64, str)> {
+    let n = src.len()
+    if open_pos >= n || src.byte(open_pos) != '[' { return .None }
+    if !llm_prev_non_ws_is_value_ctx(src, open_pos) { return .None }
+    let close_pos = llm_scan_balanced(src, open_pos, '[', ']')
+    if close_pos <= open_pos + 1 { return .None }
+    let inner = llm_slice(src, open_pos + 1, close_pos - 1).trim()
+
+    // Empty array literal `[]` -> empty `Vec<i64>`
+    if inner.is_empty() {
+        let id = llm_next_id(mut st)
+        return .Some((close_pos, "{ let mut __llm_a_$id: Vec<i64> = Vec::new(); __llm_a_$id }"))
+    }
+
+    // Repeat literal `[elem; count]`
+    if llm_find_top_byte(inner, ';') is .Some(semi) {
+        let elem = llm_slice(inner, 0, semi).trim()
+        let count = llm_slice(inner, semi + 1, inner.len()).trim()
+        if !elem.is_empty() && !count.is_empty() {
+            return .Some((close_pos, llm_emit_zero_vec(mut st, elem, count)))
+        }
+    }
+
+    // Element list `[e1, e2, ...]`
+    let elems = llm_split_top(inner, ',')
+    if elems.len() > 0 {
+        let id = llm_next_id(mut st)
+        let out = "{ let mut __llm_a_$id: Vec<i64> = Vec::new(); "
+        for i in 0..elems.len() {
+            let e = llm_lower_inner(mut st, elems[i])
+            out.push("__llm_a_$id.push($e); ")
+        }
+        out.push("__llm_a_$id }")
+        return .Some((close_pos, move out))
+    }
+    .None
+}
+
+// Check if byte string literal starting at `pos` is immediately followed by
+// `.as_ptr()` or `.as_bytes()` (preserve for C FFI compatibility).
+priv fn llm_is_bstr_ffi_chain(src: str, end_pos: u64) -> bool {
+    let p = llm_skip_ws(src, end_pos)
+    if p >= src.len() || src.byte(p) != '.' { return false }
+    let mp = llm_skip_ws(src, p + 1)
+    let me = llm_scan_ident(src, mp)
+    let mname = llm_slice(src, mp, me)
+    mname == "as_ptr" || mname == "as_bytes"
+}
+
+priv fn llm_lower_inner(mut st: LlmState, src: str) -> str {
+    let out = ""
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = src.byte(i)
+
+        // Preserve line comments.
+        if i + 1 < n && ch == '/' && src.byte(i + 1) == '/' {
+            let end = llm_scan_line_comment(src, i)
+            out.push(llm_slice(src, i, end))
+            i = end
+            continue
+        }
+        // Preserve nested block comments.
+        if i + 1 < n && ch == '/' && src.byte(i + 1) == '*' {
+            let end = llm_scan_block_comment(src, i)
+            out.push(llm_slice(src, i, end))
+            i = end
+            continue
+        }
+        // Preserve raw strings (`r"..."`, `r#"..."#`, `br#"..."#`).
+        let raw_end = llm_scan_raw_str(src, i)
+        if raw_end > i {
+            out.push(llm_slice(src, i, raw_end))
+            i = raw_end
+            continue
+        }
+        // Preserve normal string literals.
+        if ch == '"' {
+            let end = llm_scan_str_lit(src, i)
+            out.push(llm_slice(src, i, end))
+            i = end
+            continue
+        }
+        // Byte-string array literals `*b"..."` and `b"..."`.
+        if ch == '*' && i + 2 < n && src.byte(i + 1) == 'b' && src.byte(i + 2) == '"' {
+            let bend = llm_scan_str_lit(src, i + 2)
+            let body = llm_slice(src, i + 3, bend - 1)
+            out.push(llm_emit_byte_vec(mut st, llm_decode_byte_str(body)))
+            i = bend
+            continue
+        }
+        if ch == 'b' && i + 1 < n && src.byte(i + 1) == '"' {
+            let bend = llm_scan_str_lit(src, i + 1)
+            if !llm_is_bstr_ffi_chain(src, bend) {
+                let body = llm_slice(src, i + 2, bend - 1)
+                out.push(llm_emit_byte_vec(mut st, llm_decode_byte_str(body)))
+                i = bend
+                continue
+            }
+            out.push(llm_slice(src, i, bend))
+            i = bend
+            continue
+        }
+        // Byte char literal `b'x'` inside value expressions.
+        let bc_end = llm_scan_byte_char_lit(src, i)
+        if bc_end > i {
+            if llm_decode_byte_char(llm_slice(src, i, bc_end)) is .Some(bv) {
+                out.push("$bv")
+                i = bc_end
+                continue
+            }
+            out.push(llm_slice(src, i, bc_end))
+            i = bc_end
+            continue
+        }
+        // Preserve char literals (and skip lifetimes cleanly).
+        if ch == '\'' {
+            let end = llm_scan_char_lit(src, i)
+            out.push(llm_slice(src, i, end))
+            i = end
+            continue
+        }
+
+        // Strip/normalize crate & item attributes `#![...]` / `#[...]`.
+        if ch == '#' && i + 1 < n {
+            let is_inner = false
+            let br_pos: u64 = 0
+            if src.byte(i + 1) == '!' && i + 2 < n && src.byte(i + 2) == '[' {
+                is_inner = true
+                br_pos = i + 2
+            } else if src.byte(i + 1) == '[' {
+                br_pos = i + 1
+            }
+            if br_pos > 0 {
+                let br_end = llm_scan_balanced(src, br_pos, '[', ']')
+                if br_end > br_pos + 1 {
+                    let inner = llm_slice(src, br_pos + 1, br_end - 1)
+                    if llm_should_strip_attr(is_inner, inner) {
+                        i = llm_skip_hws(src, br_end)
+                        continue
+                    }
+                    out.push(llm_slice(src, i, br_end))
+                    i = br_end
+                    continue
+                }
+            }
+        }
+
+        // Slice sub-ranges `&arr[a..b]` and `&mut arr[a..b]` (also `[..b]`, `[a..]`).
+        if ch == '&' {
+            let vp = llm_skip_ws(src, i + 1)
+            let m_end = llm_scan_ident(src, vp)
+            if m_end > vp && llm_slice(src, vp, m_end) == "mut" {
+                vp = llm_skip_ws(src, m_end)
+            }
+            let v_end = llm_scan_ident(src, vp)
+            if v_end > vp {
+                let v_name = llm_slice(src, vp, v_end)
+                let br_p = llm_skip_ws(src, v_end)
+                if br_p < n && src.byte(br_p) == '[' {
+                    let br_end = llm_scan_balanced(src, br_p, '[', ']')
+                    if br_end > br_p + 1 {
+                        let inner = llm_slice(src, br_p + 1, br_end - 1)
+                        if llm_parse_slice_range(inner) is .Some((lo, hi)) {
+                            out.push(llm_emit_slice_copy(mut st, v_name, lo, hi))
+                            i = br_end
+                            continue
+                        }
+                    }
+                }
+            }
+            out.push("&")
+            i += 1
+            continue
+        }
+
+        // Fixed array literals `[v; N]` / `[e1, e2, ...]`.
+        if ch == '[' {
+            if llm_try_lower_array_lit(mut st, src, i) is .Some((next_pos, repl)) {
+                out.push(repl)
+                i = next_pos
+                continue
+            }
+            out.push("[")
+            i += 1
+            continue
+        }
+
+        // Numeric literals with integer type suffixes (e.g. `0u8`, `42usize`).
+        if llm_is_digit(ch) {
+            let j = i
+            let is_hex = false
+            if ch == '0' && i + 1 < n && (src.byte(i + 1) == 'x' || src.byte(i + 1) == 'X') {
+                is_hex = true
+                j = i + 2
+            } else if ch == '0' && i + 1 < n && (src.byte(i + 1) == 'b' || src.byte(i + 1) == 'B') {
+                j = i + 2
+            } else if ch == '0' && i + 1 < n && (src.byte(i + 1) == 'o' || src.byte(i + 1) == 'O') {
+                j = i + 2
+            }
+            while j < n {
+                let c = src.byte(j)
+                let ok = if is_hex { llm_is_hex_digit(c) || c == '_' } else { llm_is_digit(c) || c == '_' }
+                if !ok { break }
+                j += 1
+            }
+            let suf_end = llm_scan_ident(src, j)
+            if suf_end > j && llm_is_int_suffix(llm_slice(src, j, suf_end)) {
+                out.push(llm_slice(src, i, j))
+                i = suf_end
+                continue
+            }
+            out.push(llm_slice(src, i, j))
+            i = j
+            continue
+        }
+
+        // Identifiers, `let`, `MaybeUninit`, and tracked method calls.
+        if llm_is_ident_start(ch) {
+            let end = llm_scan_ident(src, i)
+            let ident = llm_slice(src, i, end)
+            if ident == "let" {
+                if llm_try_lower_let(mut st, src, i) is .Some((next_pos, repl)) {
+                    out.push(repl)
+                    i = next_pos
+                    continue
+                }
+            }
+            // Unwrap `unsafe { ... assume_init() ... }` so WASM codegen accepts it.
+            if ident == "unsafe" && st.uninit_vars.len() > 0 {
+                let bp = llm_skip_ws(src, end)
+                if bp < n && src.byte(bp) == '{' {
+                    let b_end = llm_scan_balanced(src, bp, '{', '}')
+                    if b_end > bp + 1 {
+                        let inner = llm_slice(src, bp + 1, b_end - 1)
+                        if inner.contains("assume_init") {
+                            let inner_l = llm_lower_inner(mut st, inner).trim()
+                            out.push(inner_l)
+                            i = b_end
+                            continue
+                        }
+                    }
+                }
+            }
+            if ident == "MaybeUninit" || ident == "core" || ident == "std" {
+                if llm_match_maybe_uninit_call(src, i) is .Some((mname, garg, lp, rp)) {
+                    if mname == "uninit" {
+                        if !garg.is_empty() && llm_parse_array_type_len(garg) is .Some(alen) {
+                            out.push(llm_emit_zero_vec(mut st, "0", alen))
+                        } else {
+                            out.push("0")
+                        }
+                        i = rp
+                        continue
+                    }
+                    if mname == "new" {
+                        let arg = llm_slice(src, lp + 1, rp - 1).trim()
+                        out.push(llm_lower_inner(mut st, arg))
+                        i = rp
+                        continue
+                    }
+                }
+            }
+            let after_id = llm_skip_ws(src, end)
+            if after_id < n && src.byte(after_id) == '.' {
+                if llm_try_lower_method(mut st, src, ident, after_id) is .Some((next_pos, repl)) {
+                    out.push(repl)
+                    i = next_pos
+                    continue
+                }
+            }
+            out.push(ident)
+            i = end
+            continue
+        }
+
+        out.push(llm_slice(src, i, i + 1))
+        i += 1
+    }
+    out
+}
+
+priv fn lower_lowlevel_mem(src: str) -> str {
+    let st = llm_new_state()
+    llm_lower_inner(mut st, src)
+}
