@@ -1,0 +1,1733 @@
+namespace quarz_msrv
+
+// Pure-Blood `cargo-msrv` static MSRV detector.
+// Single-pass Rust scanner strictly immune to line comments, nested block
+// comments, regular/raw/byte/C string literals, char/byte literals, and
+// lifetimes. Compares detected milestones against `rust-version` in Cargo.toml.
+
+/// Semantic version triple representing a Rust toolchain release.
+@derive(Copy, Eq)
+pub struct Version {
+    pub major: u64 = 1
+    pub minor: u64 = 0
+    pub patch: u64 = 0
+}
+
+/// A single language, stdlib, or manifest feature that raises the MSRV.
+pub struct Finding {
+    pub version: Version
+    pub feature: str
+    pub file: str
+    pub line: u64
+    pub snippet: str
+}
+
+/// MSRV evaluation report for one crate (or workspace root).
+pub struct CrateReport {
+    pub name: str
+    pub manifest_path: str
+    pub edition: str
+    pub declared_msrv: Option<Version>
+    pub detected_msrv: Version
+    pub status: str
+    pub findings: Vec<Finding>
+}
+
+/// Complete report returned by `analyze_path`.
+pub struct MsrvReport {
+    pub root: str
+    pub crates: Vec<CrateReport>
+    pub overall_msrv: Version
+    pub files_scanned: u64
+    pub bytes_scanned: u64
+    pub has_mismatch: bool
+    pub errors: Vec<str>
+}
+
+/// CLI and analyzer options.
+pub struct MsrvOptions {
+    pub json: bool = false
+    pub verify: bool = false
+    pub manifest_path: str = ""
+    pub show_findings: bool = true
+}
+
+/// Constructs a `Version`.
+pub fn version_new(major: u64, minor: u64, patch: u64) -> Version {
+    Version { major: major, minor: minor, patch: patch }
+}
+
+/// Compares two versions lexicographically (`major`, `minor`, `patch`).
+pub fn version_cmp(a: Version, b: Version) -> Ordering {
+    if a.major < b.major { return .Less }
+    if a.major > b.major { return .Greater }
+    if a.minor < b.minor { return .Less }
+    if a.minor > b.minor { return .Greater }
+    if a.patch < b.patch { return .Less }
+    if a.patch > b.patch { return .Greater }
+    .Equal
+}
+
+/// Returns true if `a > b`.
+pub fn version_gt(a: Version, b: Version) -> bool {
+    version_cmp(a, b) is .Greater
+}
+
+/// Formats a `Version` as `M.m` when `patch == 0`, else `M.m.p`.
+pub fn version_to_str(v: Version) -> str {
+    let out = ""
+    std.text.push_u64(mut out, v.major)
+    out.push(".")
+    std.text.push_u64(mut out, v.minor)
+    if v.patch > 0 {
+        out.push(".")
+        std.text.push_u64(mut out, v.patch)
+    }
+    out
+}
+
+/// Parses a Rust version string like `"1.75"`, `"1.75.0"`, or `"1.85.1"`.
+pub fn parse_version(raw: str) -> Option<Version> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let parts = s.split(".")
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    let major = parse_digits(parts[0])
+    let minor = parse_digits(parts[1])
+    let .Some(maj) = major else { return .None }
+    let .Some(min) = minor else { return .None }
+    let pat: u64 = 0
+    if parts.len() == 3 {
+        let .Some(p) = parse_digits(parts[2]) else { return .None }
+        pat = p
+    }
+    .Some(Version { major: maj, minor: min, patch: pat })
+}
+
+priv fn parse_digits(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return .None }
+        let d = (b - 48).to_u64()
+        if acc > (std.u64.MAX - d) / 10 { return .None }
+        acc = acc * 10 + d
+    }
+    .Some(acc)
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    is_ascii_alpha(b) || b == 95
+}
+
+priv fn is_ident_continue(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 95
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13 || b == 10
+}
+
+priv fn bytes_eq_str(data: [u8], start: u64, end: u64, pat: str) -> bool {
+    if end - start != pat.len() { return false }
+    for i in 0..pat.len() {
+        if data[start + i] != pat.byte(i) { return false }
+    }
+    true
+}
+
+priv fn extract_line_snippet(data: [u8], pos: u64) -> str {
+    let n = data.len()
+    let line_start = pos
+    loop {
+        if line_start == 0 { break }
+        if data[line_start - 1] == 10 { break }
+        line_start -= 1
+    }
+    let line_end = pos
+    loop {
+        if line_end >= n { break }
+        if data[line_end] == 10 || data[line_end] == 13 { break }
+        line_end += 1
+    }
+    // Trim leading spaces/tabs and cap snippet length for compact reports.
+    loop {
+        if line_start >= line_end { break }
+        let b = data[line_start]
+        if b == 32 || b == 9 { line_start += 1 } else { break }
+    }
+    let max_len: u64 = 96
+    let capped_end = if line_end - line_start > max_len { line_start + max_len } else { line_end }
+    // Ensure we don't split a multi-byte UTF-8 sequence at capped_end.
+    loop {
+        if capped_end <= line_start || capped_end >= n { break }
+        let cb = data[capped_end]
+        if cb >= 128 && cb < 192 { capped_end -= 1 } else { break }
+    }
+    let slice = data[line_start..capped_end]
+    std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => "<non-utf8>",
+    }
+}
+
+priv fn push_finding(
+    mut findings: Vec<Finding>,
+    mut seen_keys: Set<str>,
+    data: [u8],
+    pos: u64,
+    line: u64,
+    file: str,
+    minor: u64,
+    patch: u64,
+    feature: str,
+) {
+    // Deduplicate identical (file, feature) pairs to keep output concise and bounded.
+    let key = ""
+    key.push(file)
+    key.push("|")
+    key.push(feature)
+    if !seen_keys.insert(move key) { return }
+    let snippet = extract_line_snippet(data, pos)
+    findings.push(Finding {
+        version: version_new(1, minor, patch),
+        feature: feature.clone(),
+        file: file.clone(),
+        line: line,
+        snippet: snippet,
+    })
+}
+
+priv fn record_crate_finding(
+    mut findings: Vec<Finding>,
+    mut seen_keys: Set<str>,
+    file: str,
+    line: u64,
+    minor: u64,
+    feature: str,
+    snippet: str,
+) {
+    let key = ""
+    key.push(file)
+    key.push("|")
+    key.push(feature)
+    if !seen_keys.insert(move key) { return }
+    findings.push(Finding {
+        version: version_new(1, minor, 0),
+        feature: feature.clone(),
+        file: file.clone(),
+        line: line,
+        snippet: snippet.clone(),
+    })
+}
+
+@derive(Copy)
+priv struct LetFrame {
+    pub brace_depth: u64
+    pub saw_eq: bool
+    pub if_depth: u64
+}
+
+@derive(Copy)
+priv struct TraitFrame {
+    pub brace_depth: u64
+}
+
+priv fn check_raw_string(data: [u8], start: u64) -> (bool, u64) {
+    // Assumes `data[start]` is `'r'`. Returns (matched, index_after_closing_quote_and_hashes).
+    let n = data.len()
+    let i = start + 1
+    let hashes: u64 = 0
+    loop {
+        if i >= n { return (false, start) }
+        if data[i] == 35 {
+            hashes += 1
+            i += 1
+        } else {
+            break
+        }
+    }
+    if data[i] != 34 { return (false, start) }
+    i += 1
+    loop {
+        if i >= n { return (false, n) }
+        if data[i] == 34 {
+            let h: u64 = 0
+            let ok = true
+            loop {
+                if h >= hashes { break }
+                if i + 1 + h >= n || data[i + 1 + h] != 35 {
+                    ok = false
+                    break
+                }
+                h += 1
+            }
+            if ok {
+                return (true, i + 1 + hashes)
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn count_newlines(data: [u8], start: u64, end: u64) -> u64 {
+    let count: u64 = 0
+    let i = start
+    loop {
+        if i >= end { break }
+        if data[i] == 10 { count += 1 }
+        i += 1
+    }
+    count
+}
+
+priv fn skip_regular_string(data: [u8], quote_pos: u64) -> u64 {
+    // Assumes `data[quote_pos]` is `'"'`. Returns index right after closing `'"'`.
+    let n = data.len()
+    let i = quote_pos + 1
+    loop {
+        if i >= n { return n }
+        let b = data[i]
+        if b == 92 {
+            // Backslash escape: skip next byte if present.
+            i = if i + 1 < n { i + 2 } else { n }
+            continue
+        }
+        if b == 34 { return i + 1 }
+        i += 1
+    }
+}
+
+priv fn skip_char_literal(data: [u8], tick_pos: u64) -> (bool, u64) {
+    // Distinguishes char literals `'a'`, `'\n'`, `'\''`, `'\x41'`, `'\u{1234}'`
+    // from lifetimes `'a`, `'static`, `'_`.
+    let n = data.len()
+    let i = tick_pos + 1
+    if i >= n { return (false, tick_pos) }
+    if data[i] == 92 {
+        // Escaped char literal: scan until closing single quote (with bound).
+        i += 1
+        if i < n { i += 1 }
+        let limit = if i + 12 < n { i + 12 } else { n }
+        loop {
+            if i >= limit { break }
+            if data[i] == 39 { return (true, i + 1) }
+            i += 1
+        }
+        return (false, tick_pos)
+    }
+    // UTF-8 single scalar value followed immediately by `'`.
+    let b0 = data[i]
+    let char_len: u64 = if b0 < 128 {
+        1
+    } else if b0 >= 192 && b0 < 224 {
+        2
+    } else if b0 >= 224 && b0 < 240 {
+        3
+    } else if b0 >= 240 {
+        4
+    } else {
+        return (false, tick_pos)
+    }
+    if i + char_len < n && data[i + char_len] == 39 {
+        return (true, i + char_len + 1)
+    }
+    (false, tick_pos)
+}
+
+priv fn skip_ws_and_comments(data: [u8], pos: u64) -> (u64, u64) {
+    // Returns (new_pos, newlines_skipped).
+    let n = data.len()
+    let i = pos
+    let nl: u64 = 0
+    loop {
+        if i >= n { break }
+        let b = data[i]
+        if b == 10 {
+            nl += 1
+            i += 1
+            continue
+        }
+        if is_ws(b) {
+            i += 1
+            continue
+        }
+        if b == 47 && i + 1 < n {
+            let b1 = data[i + 1]
+            if b1 == 47 {
+                // Line comment `//...`
+                i += 2
+                loop {
+                    if i >= n || data[i] == 10 { break }
+                    i += 1
+                }
+                continue
+            }
+            if b1 == 42 {
+                // Nested block comment `/* ... */`
+                i += 2
+                let depth: u64 = 1
+                loop {
+                    if i >= n || depth == 0 { break }
+                    if data[i] == 10 { nl += 1 }
+                    if data[i] == 47 && i + 1 < n && data[i + 1] == 42 {
+                        depth += 1
+                        i += 2
+                        continue
+                    }
+                    if data[i] == 42 && i + 1 < n && data[i + 1] == 47 {
+                        depth -= 1
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                }
+                continue
+            }
+        }
+        break
+    }
+    (i, nl)
+}
+
+priv fn read_ident_end(data: [u8], start: u64) -> u64 {
+    let n = data.len()
+    let i = start
+    loop {
+        if i >= n { break }
+        if !is_ident_continue(data[i]) { break }
+        i += 1
+    }
+    i
+}
+
+/// Scans a single Rust source buffer for MSRV-raising language & stdlib milestones.
+/// Strictly ignores line comments, nested block comments, regular/raw/byte strings,
+/// char/byte literals, and lifetimes.
+pub fn scan_rust_bytes(
+    data: [u8],
+    file: str,
+    mut findings: Vec<Finding>,
+    mut seen_keys: Set<str>,
+) {
+    let n = data.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    let brace_depth: u64 = 0
+    let paren_depth: u64 = 0
+    let bracket_depth: u64 = 0
+    let prev_was_dot = false
+    let prev_was_amp = false
+    let prev_was_hash_bracket = false
+    let prev_ident_is_unsafe = false
+    let prev_ident_is_const = false
+    let prev_ident_is_async = false
+    let prev_ident_is_extern = false
+    let prev_ident_is_if = false
+    let prev_ident_is_impl = false
+    let prev_ident_is_dyn = false
+    let prev_ident_is_trait = false
+    let prev_ident_is_fn = false
+    let prev_ident_is_diagnostic = false
+    let prev_ident_is_raw_after_amp = false
+    let prev_was_arrow = false
+    let prev_was_colons = false
+    let prev_was_bang_ready = false
+    let pending_trait = false
+    let in_trait_fn_sig = false
+    let trait_fn_sig_depth: u64 = 0
+    let in_if_let_cond = false
+    let if_let_brace_depth: u64 = 0
+    let if_let_paren_depth: u64 = 0
+    let let_stack = Vec.new<LetFrame>()
+    let trait_stack = Vec.new<TraitFrame>()
+
+    loop {
+        if i >= n { break }
+        let b = data[i]
+
+        // Whitespace
+        if b == 10 {
+            line += 1
+            i += 1
+            continue
+        }
+        if is_ws(b) {
+            i += 1
+            continue
+        }
+
+        // Comments: `//` and nested `/* */`
+        if b == 47 && i + 1 < n {
+            let b1 = data[i + 1]
+            if b1 == 47 {
+                i += 2
+                loop {
+                    if i >= n || data[i] == 10 { break }
+                    i += 1
+                }
+                continue
+            }
+            if b1 == 42 {
+                i += 2
+                let depth: u64 = 1
+                loop {
+                    if i >= n || depth == 0 { break }
+                    if data[i] == 10 { line += 1 }
+                    if data[i] == 47 && i + 1 < n && data[i + 1] == 42 {
+                        depth += 1
+                        i += 2
+                        continue
+                    }
+                    if data[i] == 42 && i + 1 < n && data[i + 1] == 47 {
+                        depth -= 1
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                }
+                continue
+            }
+        }
+
+        // Regular string literal `"..."`
+        if b == 34 {
+            let end = skip_regular_string(data, i)
+            if prev_ident_is_extern {
+                if bytes_eq_str(data, i, end, "\"C-unwind\"") {
+                    push_finding(mut findings, mut seen_keys, data, i, line, file, 71, 0, "extern \"C-unwind\" ABI")
+                }
+            }
+            line += count_newlines(data, i, end)
+            i = end
+            prev_was_dot = false
+            prev_was_amp = false
+            prev_was_hash_bracket = false
+            prev_ident_is_unsafe = false
+            prev_ident_is_const = false
+            prev_ident_is_async = false
+            prev_ident_is_extern = false
+            prev_ident_is_if = false
+            prev_ident_is_raw_after_amp = false
+            prev_was_arrow = false
+            prev_was_colons = false
+            prev_was_bang_ready = false
+            continue
+        }
+
+        // Char literal `'a'`, `'\n'`, etc. (not lifetimes `'a`).
+        if b == 39 {
+            let (is_char, next_i) = skip_char_literal(data, i)
+            if is_char {
+                i = next_i
+                prev_was_dot = false
+                prev_was_amp = false
+                prev_was_hash_bracket = false
+                prev_ident_is_raw_after_amp = false
+                prev_was_arrow = false
+                prev_was_colons = false
+                continue
+            }
+            // Lifetime: skip `'ident` without treating it as a keyword.
+            if i + 1 < n && is_ident_start(data[i + 1]) {
+                i = read_ident_end(data, i + 1)
+                prev_was_dot = false
+                prev_was_amp = false
+                prev_was_hash_bracket = false
+                prev_ident_is_raw_after_amp = false
+                prev_was_arrow = false
+                prev_was_colons = false
+                continue
+            }
+            i += 1
+            continue
+        }
+
+        // Punctuation & delimiters
+        if b == 123 { // '{'
+            if pending_trait {
+                pending_trait = false
+                trait_stack.push(TraitFrame { brace_depth: brace_depth + 1 })
+            }
+            if prev_ident_is_const && !prev_was_dot {
+                push_finding(mut findings, mut seen_keys, data, i, line, file, 79, 0, "inline const { ... } block")
+            }
+            if in_if_let_cond && brace_depth == if_let_brace_depth && paren_depth == if_let_paren_depth {
+                in_if_let_cond = false
+            }
+            if in_trait_fn_sig && brace_depth == trait_fn_sig_depth {
+                in_trait_fn_sig = false
+            }
+            brace_depth += 1
+            prev_was_dot = false
+            prev_was_amp = false
+            prev_was_hash_bracket = false
+            prev_ident_is_unsafe = false
+            prev_ident_is_const = false
+            prev_ident_is_async = false
+            prev_ident_is_extern = false
+            prev_ident_is_if = false
+            prev_ident_is_trait = false
+            prev_ident_is_fn = false
+            prev_ident_is_diagnostic = false
+            prev_ident_is_raw_after_amp = false
+            prev_was_arrow = false
+            prev_was_colons = false
+            prev_was_bang_ready = false
+            i += 1
+            continue
+        }
+        if b == 125 { // '}'
+            if trait_stack.len() > 0 {
+                let top_idx = trait_stack.len() - 1
+                if trait_stack[top_idx].brace_depth == brace_depth {
+                    let _ = trait_stack.pop() catch { NotFound {} => TraitFrame { brace_depth: 0 } }
+                }
+            }
+            if brace_depth > 0 { brace_depth -= 1 }
+            // Drop any let frames that belonged to the closed block.
+            loop {
+                if let_stack.len() == 0 { break }
+                let top = let_stack[let_stack.len() - 1]
+                if top.brace_depth > brace_depth {
+                    let _ = let_stack.pop() catch { NotFound {} => LetFrame { brace_depth: 0, saw_eq: false, if_depth: 0 } }
+                } else {
+                    break
+                }
+            }
+            if in_if_let_cond && brace_depth < if_let_brace_depth {
+                in_if_let_cond = false
+            }
+            prev_was_dot = false
+            prev_was_amp = false
+            prev_was_hash_bracket = false
+            prev_ident_is_unsafe = false
+            prev_ident_is_const = false
+            prev_ident_is_async = false
+            prev_ident_is_extern = false
+            prev_ident_is_if = false
+            prev_ident_is_raw_after_amp = false
+            prev_was_arrow = false
+            prev_was_colons = false
+            prev_was_bang_ready = false
+            i += 1
+            continue
+        }
+        if b == 59 { // ';'
+            pending_trait = false
+            in_if_let_cond = false
+            if in_trait_fn_sig && brace_depth == trait_fn_sig_depth {
+                in_trait_fn_sig = false
+            }
+            if let_stack.len() > 0 {
+                let top = let_stack[let_stack.len() - 1]
+                if top.brace_depth == brace_depth {
+                    let _ = let_stack.pop() catch { NotFound {} => LetFrame { brace_depth: 0, saw_eq: false, if_depth: 0 } }
+                }
+            }
+            prev_was_dot = false
+            prev_was_amp = false
+            prev_was_hash_bracket = false
+            prev_ident_is_unsafe = false
+            prev_ident_is_const = false
+            prev_ident_is_async = false
+            prev_ident_is_extern = false
+            prev_ident_is_if = false
+            prev_ident_is_raw_after_amp = false
+            prev_was_arrow = false
+            prev_was_colons = false
+            prev_was_bang_ready = false
+            i += 1
+            continue
+        }
+        if b == 40 { // '('
+            paren_depth += 1
+            prev_was_dot = false
+            prev_was_amp = false
+            prev_was_hash_bracket = false
+            prev_ident_is_raw_after_amp = false
+            prev_was_arrow = false
+            prev_was_colons = false
+            i += 1
+            continue
+        }
+        if b == 41 { // ')'
+            if paren_depth > 0 { paren_depth -= 1 }
+            prev_was_dot = false
+            prev_was_amp = false
+            prev_was_hash_bracket = false
+            prev_ident_is_raw_after_amp = false
+            prev_was_arrow = false
+            prev_was_colons = false
+            i += 1
+            continue
+        }
+        if b == 91 { // '['
+            if bracket_depth == 0 {
+                // Check if preceded by `#` or `#!` (handled via prev_was_bang_ready for `#`).
+            }
+            bracket_depth += 1
+            prev_was_dot = false
+            prev_was_amp = false
+            prev_ident_is_raw_after_amp = false
+            prev_was_arrow = false
+            prev_was_colons = false
+            i += 1
+            continue
+        }
+        if b == 93 { // ']'
+            if bracket_depth > 0 { bracket_depth -= 1 }
+            prev_was_dot = false
+            prev_was_amp = false
+            prev_was_hash_bracket = false
+            prev_ident_is_raw_after_amp = false
+            prev_was_arrow = false
+            prev_was_colons = false
+            i += 1
+            continue
+        }
+        if b == 35 { // '#' (attribute `#[...]` or `#![...]`)
+            let (after_hash, nl1) = skip_ws_and_comments(data, i + 1)
+            line += nl1
+            let j = after_hash
+            if j < n && data[j] == 33 {
+                let (after_bang, nl2) = skip_ws_and_comments(data, j + 1)
+                line += nl2
+                j = after_bang
+            }
+            if j < n && data[j] == 91 {
+                bracket_depth += 1
+                prev_was_hash_bracket = true
+                i = j + 1
+                prev_was_dot = false
+                prev_was_amp = false
+                prev_ident_is_raw_after_amp = false
+                prev_was_arrow = false
+                prev_was_colons = false
+                continue
+            }
+            prev_was_hash_bracket = false
+            i += 1
+            continue
+        }
+        if b == 46 { // '.'
+            prev_was_dot = true
+            prev_was_amp = false
+            prev_was_hash_bracket = false
+            prev_ident_is_raw_after_amp = false
+            prev_was_arrow = false
+            prev_was_colons = false
+            i += 1
+            continue
+        }
+        if b == 38 { // '&' or '&&'
+            if i + 1 < n && data[i + 1] == 38 {
+                if in_if_let_cond && brace_depth == if_let_brace_depth && paren_depth == if_let_paren_depth {
+                    push_finding(mut findings, mut seen_keys, data, i, line, file, 88, 0, "let chains (if let ... && ...)")
+                }
+                i += 2
+                prev_was_amp = false
+                prev_was_dot = false
+                prev_was_hash_bracket = false
+                prev_ident_is_raw_after_amp = false
+                prev_was_arrow = false
+                prev_was_colons = false
+                continue
+            }
+            prev_was_amp = true
+            prev_was_dot = false
+            prev_was_hash_bracket = false
+            prev_ident_is_raw_after_amp = false
+            prev_was_arrow = false
+            prev_was_colons = false
+            i += 1
+            continue
+        }
+        if b == 45 && i + 1 < n && data[i + 1] == 62 { // '->'
+            prev_was_arrow = true
+            prev_was_dot = false
+            prev_was_amp = false
+            prev_was_hash_bracket = false
+            prev_ident_is_raw_after_amp = false
+            prev_was_colons = false
+            i += 2
+            continue
+        }
+        if b == 58 && i + 1 < n && data[i + 1] == 58 { // '::'
+            prev_was_colons = true
+            prev_was_dot = false
+            prev_was_amp = false
+            prev_was_hash_bracket = false
+            prev_ident_is_raw_after_amp = false
+            prev_was_arrow = false
+            i += 2
+            continue
+        }
+        if b == 61 { // '=' (skip '==' and '=>')
+            if i + 1 < n && (data[i + 1] == 61 || data[i + 1] == 62) {
+                i += 2
+            } else {
+                if let_stack.len() > 0 {
+                    let top_idx = let_stack.len() - 1
+                    if let_stack[top_idx].brace_depth == brace_depth && !let_stack[top_idx].saw_eq {
+                        let_stack[top_idx].saw_eq = true
+                    }
+                }
+                i += 1
+            }
+            prev_was_dot = false
+            prev_was_amp = false
+            prev_was_hash_bracket = false
+            prev_ident_is_raw_after_amp = false
+            prev_was_arrow = false
+            prev_was_colons = false
+            continue
+        }
+
+        // Identifiers & keywords & prefixed string/char/byte/C-string literals
+        if is_ident_start(b) {
+            // Check raw string `r"..."` / `r#"..."#`
+            if b == 114 && i + 1 < n && (data[i + 1] == 34 || data[i + 1] == 35) {
+                let (ok, end) = check_raw_string(data, i)
+                if ok {
+                    line += count_newlines(data, i, end)
+                    i = end
+                    prev_was_dot = false
+                    prev_was_amp = false
+                    prev_was_hash_bracket = false
+                    prev_ident_is_raw_after_amp = false
+                    prev_was_arrow = false
+                    prev_was_colons = false
+                    continue
+                }
+            }
+            // Check byte string `b"..."`, byte char `b'...'`, raw byte string `br"..."` / `br#"..."#`
+            if b == 98 && i + 1 < n {
+                let b1 = data[i + 1]
+                if b1 == 34 {
+                    let end = skip_regular_string(data, i + 1)
+                    line += count_newlines(data, i, end)
+                    i = end
+                    prev_was_dot = false
+                    prev_was_amp = false
+                    prev_was_hash_bracket = false
+                    prev_ident_is_raw_after_amp = false
+                    prev_was_arrow = false
+                    prev_was_colons = false
+                    continue
+                }
+                if b1 == 39 {
+                    let (is_char, next_i) = skip_char_literal(data, i + 1)
+                    if is_char {
+                        i = next_i
+                        prev_was_dot = false
+                        prev_was_amp = false
+                        prev_was_hash_bracket = false
+                        prev_ident_is_raw_after_amp = false
+                        prev_was_arrow = false
+                        prev_was_colons = false
+                        continue
+                    }
+                }
+                if b1 == 114 && i + 2 < n && (data[i + 2] == 34 || data[i + 2] == 35) {
+                    let (ok, end) = check_raw_string(data, i + 1)
+                    if ok {
+                        line += count_newlines(data, i, end)
+                        i = end
+                        prev_was_dot = false
+                        prev_was_amp = false
+                        prev_was_hash_bracket = false
+                        prev_ident_is_raw_after_amp = false
+                        prev_was_arrow = false
+                        prev_was_colons = false
+                        continue
+                    }
+                }
+            }
+            // Check C-string literal `c"..."` and raw C-string `cr"..."` / `cr#"..."#` (Rust 1.77!)
+            if b == 99 && i + 1 < n {
+                let b1 = data[i + 1]
+                if b1 == 34 {
+                    push_finding(mut findings, mut seen_keys, data, i, line, file, 77, 0, "C-string literal (c\"...\")")
+                    let end = skip_regular_string(data, i + 1)
+                    line += count_newlines(data, i, end)
+                    i = end
+                    prev_was_dot = false
+                    prev_was_amp = false
+                    prev_was_hash_bracket = false
+                    prev_ident_is_raw_after_amp = false
+                    prev_was_arrow = false
+                    prev_was_colons = false
+                    continue
+                }
+                if b1 == 114 && i + 2 < n && (data[i + 2] == 34 || data[i + 2] == 35) {
+                    let (ok, end) = check_raw_string(data, i + 1)
+                    if ok {
+                        push_finding(mut findings, mut seen_keys, data, i, line, file, 77, 0, "raw C-string literal (cr\"...\")")
+                        line += count_newlines(data, i, end)
+                        i = end
+                        prev_was_dot = false
+                        prev_was_amp = false
+                        prev_was_hash_bracket = false
+                        prev_ident_is_raw_after_amp = false
+                        prev_was_arrow = false
+                        prev_was_colons = false
+                        continue
+                    }
+                }
+            }
+
+            let start = i
+            let end = read_ident_end(data, i)
+            let (after_ident, _) = skip_ws_and_comments(data, end)
+            let followed_by_bang = after_ident < n && data[after_ident] == 33
+            let followed_by_paren = after_ident < n && data[after_ident] == 40
+            let followed_by_brace = after_ident < n && data[after_ident] == 123
+            let in_trait_body = trait_stack.len() > 0 && trait_stack[trait_stack.len() - 1].brace_depth == brace_depth
+
+            // Attribute checks: `#[expect(...)]`, `#[unsafe(...)]`, `#[diagnostic::...]`
+            if prev_was_hash_bracket {
+                if bytes_eq_str(data, start, end, "expect") && (followed_by_paren || (after_ident < n && data[after_ident] == 93)) {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 81, 0, "#[expect(...)] lint attribute")
+                }
+                if bytes_eq_str(data, start, end, "unsafe") && followed_by_paren {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 85, 0, "#[unsafe(...)] attribute")
+                }
+                if bytes_eq_str(data, start, end, "naked") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 88, 0, "#[naked] function attribute")
+                }
+            }
+            if prev_was_colons && prev_ident_is_diagnostic {
+                if bytes_eq_str(data, start, end, "on_unimplemented") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 78, 0, "#[diagnostic::on_unimplemented]")
+                }
+                if bytes_eq_str(data, start, end, "do_not_recommend") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 85, 0, "#[diagnostic::do_not_recommend]")
+                }
+            }
+
+            // `&raw const` / `&raw mut` (Rust 1.82)
+            if prev_ident_is_raw_after_amp && !prev_was_dot {
+                if bytes_eq_str(data, start, end, "const") || bytes_eq_str(data, start, end, "mut") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 82, 0, "&raw const / &raw mut")
+                }
+            }
+
+            // `unsafe extern` (Rust 1.85)
+            if prev_ident_is_unsafe && !prev_was_dot && bytes_eq_str(data, start, end, "extern") {
+                push_finding(mut findings, mut seen_keys, data, start, line, file, 85, 0, "unsafe extern block")
+            }
+
+            // RPITIT: `trait Foo { fn bar(&self) -> impl Baz; }` (Rust 1.75)
+            if in_trait_fn_sig && prev_was_arrow && bytes_eq_str(data, start, end, "impl") {
+                push_finding(mut findings, mut seen_keys, data, start, line, file, 75, 0, "return-position impl Trait in trait (RPITIT)")
+            }
+
+            // `async fn` in trait (Rust 1.75)
+            if in_trait_body && prev_ident_is_async && bytes_eq_str(data, start, end, "fn") {
+                push_finding(mut findings, mut seen_keys, data, start, line, file, 75, 0, "async fn in trait")
+            }
+
+            // `fn` inside trait header tracking
+            if in_trait_body && bytes_eq_str(data, start, end, "fn") {
+                in_trait_fn_sig = true
+                trait_fn_sig_depth = brace_depth
+            }
+
+            // `trait` block tracking (avoid `impl Trait`, `dyn Trait`, `for Trait`).
+            if !prev_was_dot && bytes_eq_str(data, start, end, "trait") {
+                pending_trait = true
+            }
+
+            // `if let ...` tracking (Rust 1.88 `let` chains)
+            if prev_ident_is_if && bytes_eq_str(data, start, end, "let") {
+                in_if_let_cond = true
+                if_let_brace_depth = brace_depth
+                if_let_paren_depth = paren_depth
+            }
+
+            // `let ... else {` tracking (Rust 1.65)
+            if !prev_was_dot && bytes_eq_str(data, start, end, "let") && !prev_ident_is_if {
+                let_stack.push(LetFrame {
+                    brace_depth: brace_depth,
+                    saw_eq: false,
+                    if_depth: 0,
+                })
+            } else if !prev_was_dot && bytes_eq_str(data, start, end, "if") {
+                if let_stack.len() > 0 {
+                    let top_idx = let_stack.len() - 1
+                    if let_stack[top_idx].brace_depth == brace_depth && let_stack[top_idx].saw_eq {
+                        let_stack[top_idx].if_depth += 1
+                    }
+                }
+            } else if !prev_was_dot && bytes_eq_str(data, start, end, "else") {
+                if let_stack.len() > 0 {
+                    let top_idx = let_stack.len() - 1
+                    if let_stack[top_idx].brace_depth == brace_depth && let_stack[top_idx].saw_eq {
+                        if let_stack[top_idx].if_depth > 0 {
+                            let_stack[top_idx].if_depth -= 1
+                        } else if followed_by_brace {
+                            push_finding(mut findings, mut seen_keys, data, start, line, file, 65, 0, "let ... else")
+                            let _ = let_stack.pop() catch { NotFound {} => LetFrame { brace_depth: 0, saw_eq: false, if_depth: 0 } }
+                        }
+                    }
+                }
+            }
+
+            // Macro milestones
+            if followed_by_bang && !prev_was_dot {
+                if bytes_eq_str(data, start, end, "matches") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 42, 0, "matches! macro")
+                } else if bytes_eq_str(data, start, end, "pin") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 68, 0, "std::pin::pin! macro")
+                } else if bytes_eq_str(data, start, end, "offset_of") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 77, 0, "core::mem::offset_of! macro")
+                }
+            }
+
+            // Dot-method milestones (low false-positive rate)
+            if prev_was_dot {
+                if bytes_eq_str(data, start, end, "total_cmp") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 62, 0, "f32/f64::total_cmp")
+                } else if bytes_eq_str(data, start, end, "is_some_and") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 70, 0, "Option/Result::is_some_and")
+                } else if bytes_eq_str(data, start, end, "is_terminal") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 70, 0, "IsTerminal::is_terminal")
+                } else if bytes_eq_str(data, start, end, "div_ceil") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 73, 0, "int::div_ceil")
+                } else if bytes_eq_str(data, start, end, "next_multiple_of") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 73, 0, "int::next_multiple_of")
+                } else if bytes_eq_str(data, start, end, "with_borrow") || bytes_eq_str(data, start, end, "with_borrow_mut") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 73, 0, "LocalKey::with_borrow")
+                } else if bytes_eq_str(data, start, end, "inspect_err") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 76, 0, "Result::inspect_err")
+                } else if bytes_eq_str(data, start, end, "take_if") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 80, 0, "Option::take_if")
+                } else if bytes_eq_str(data, start, end, "div_duration_f32") || bytes_eq_str(data, start, end, "div_duration_f64") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 80, 0, "Duration::div_duration_f32/f64")
+                } else if bytes_eq_str(data, start, end, "is_none_or") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 82, 0, "Option::is_none_or")
+                } else if bytes_eq_str(data, start, end, "get_disjoint_mut") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 86, 0, "slice/map::get_disjoint_mut")
+                } else if bytes_eq_str(data, start, end, "pop_if") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 86, 0, "Vec::pop_if")
+                } else if bytes_eq_str(data, start, end, "extract_if") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 87, 0, "Vec/BTree::extract_if")
+                }
+            } else {
+                // Type / trait / free-fn milestones
+                if bytes_eq_str(data, start, end, "OnceLock") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 70, 0, "std::sync::OnceLock")
+                } else if bytes_eq_str(data, start, end, "OnceCell") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 70, 0, "std::cell::OnceCell")
+                } else if bytes_eq_str(data, start, end, "IsTerminal") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 70, 0, "std::io::IsTerminal")
+                } else if bytes_eq_str(data, start, end, "IntoFuture") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 64, 0, "std::future::IntoFuture")
+                } else if bytes_eq_str(data, start, end, "available_parallelism") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 59, 0, "std::thread::available_parallelism")
+                } else if bytes_eq_str(data, start, end, "type_name_of_val") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 76, 0, "std::any::type_name_of_val")
+                } else if bytes_eq_str(data, start, end, "LazyLock") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 80, 0, "std::sync::LazyLock")
+                } else if bytes_eq_str(data, start, end, "LazyCell") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 80, 0, "std::cell::LazyCell")
+                } else if bytes_eq_str(data, start, end, "AsyncFn") || bytes_eq_str(data, start, end, "AsyncFnMut") || bytes_eq_str(data, start, end, "AsyncFnOnce") {
+                    push_finding(mut findings, mut seen_keys, data, start, line, file, 85, 0, "AsyncFn / AsyncFnMut / AsyncFnOnce")
+                }
+            }
+
+            // Update keyword state for next token
+            let cur_is_raw_after_amp = prev_was_amp && bytes_eq_str(data, start, end, "raw")
+            prev_ident_is_unsafe = bytes_eq_str(data, start, end, "unsafe")
+            prev_ident_is_const = bytes_eq_str(data, start, end, "const")
+            prev_ident_is_async = bytes_eq_str(data, start, end, "async")
+            prev_ident_is_extern = bytes_eq_str(data, start, end, "extern")
+            prev_ident_is_if = bytes_eq_str(data, start, end, "if")
+            prev_ident_is_impl = bytes_eq_str(data, start, end, "impl")
+            prev_ident_is_dyn = bytes_eq_str(data, start, end, "dyn")
+            prev_ident_is_trait = bytes_eq_str(data, start, end, "trait")
+            prev_ident_is_fn = bytes_eq_str(data, start, end, "fn")
+            prev_ident_is_diagnostic = bytes_eq_str(data, start, end, "diagnostic")
+            prev_ident_is_raw_after_amp = cur_is_raw_after_amp
+            prev_was_dot = false
+            prev_was_amp = false
+            prev_was_hash_bracket = false
+            prev_was_arrow = false
+            prev_was_colons = false
+            prev_was_bang_ready = false
+            let _ = prev_ident_is_impl
+            let _ = prev_ident_is_dyn
+            let _ = prev_ident_is_trait
+            let _ = prev_ident_is_fn
+            let _ = prev_was_bang_ready
+            i = end
+            continue
+        }
+
+        // Any other byte resets adjacent token flags.
+        prev_was_dot = false
+        prev_was_amp = false
+        prev_was_hash_bracket = false
+        prev_ident_is_unsafe = false
+        prev_ident_is_const = false
+        prev_ident_is_async = false
+        prev_ident_is_extern = false
+        prev_ident_is_if = false
+        prev_ident_is_raw_after_amp = false
+        prev_was_arrow = false
+        prev_was_colons = false
+        prev_was_bang_ready = false
+        i += 1
+    }
+}
+
+/// Returns the highest version across all findings (minimum `1.0`).
+pub fn max_finding_version(findings: [Finding]) -> Version {
+    let best = version_new(1, 0, 0)
+    for i in 0..findings.len() {
+        if version_gt(findings[i].version, best) {
+            best = findings[i].version
+        }
+    }
+    best
+}
+
+priv struct ManifestInfo {
+    pub name: str = ""
+    pub edition: str = ""
+    pub rust_version: str = ""
+    pub edition_workspace: bool = false
+    pub rust_version_workspace: bool = false
+    pub ws_edition: str = ""
+    pub ws_rust_version: str = ""
+    pub ws_members: Vec<str>
+    pub has_dep_syntax: bool = false
+    pub is_workspace: bool = false
+}
+
+priv fn strip_toml_comment(line: str) -> str {
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == 92 {
+                escaped = true
+            } else if b == 34 {
+                in_double = false
+            }
+            continue
+        }
+        if in_single {
+            if b == 39 { in_single = false }
+            continue
+        }
+        if b == 34 {
+            in_double = true
+            continue
+        }
+        if b == 39 {
+            in_single = true
+            continue
+        }
+        if b == 35 {
+            return line[0..i].clone()
+        }
+    }
+    line.clone()
+}
+
+priv fn unquote_toml_str(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() >= 2 {
+        let first = s.byte(0)
+        let last = s.byte(s.len() - 1)
+        if (first == 34 && last == 34) || (first == 39 && last == 39) {
+            return s[1..(s.len() - 1)].clone()
+        }
+    }
+    s
+}
+
+priv fn parse_toml_string_array(raw: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    let n = raw.len()
+    loop {
+        if i >= n { break }
+        let b = raw.byte(i)
+        if b == 34 || b == 39 {
+            let quote = b
+            i += 1
+            let start = i
+            loop {
+                if i >= n || raw.byte(i) == quote { break }
+                if quote == 34 && raw.byte(i) == 92 && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                i += 1
+            }
+            if i <= n {
+                out.push(raw[start..i].clone())
+            }
+            if i < n { i += 1 }
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn parse_cargo_toml(content: str) -> ManifestInfo {
+    let info = ManifestInfo { ws_members: Vec.new<str>() }
+    let section = ""
+    let in_members_array = false
+    let members_buf = ""
+    let lines = content.lines()
+
+    for li in 0..lines.len() {
+        let raw_line = strip_toml_comment(lines[li]).trim()
+        if raw_line.is_empty() { continue }
+
+        if in_members_array {
+            members_buf.push(" ")
+            members_buf.push(raw_line)
+            if raw_line.contains("]") {
+                let parsed = parse_toml_string_array(members_buf)
+                for pi in 0..parsed.len() {
+                    info.ws_members.push(parsed[pi].clone())
+                }
+                in_members_array = false
+                members_buf = ""
+            }
+            continue
+        }
+
+        if raw_line.starts_with("[") && raw_line.ends_with("]") {
+            section = raw_line[1..(raw_line.len() - 1)].trim()
+            if section == "workspace" {
+                info.is_workspace = true
+            }
+            continue
+        }
+
+        let eq_pos = raw_line.find("=") catch { NotFound {} => continue }
+        let key = raw_line[0..eq_pos].trim()
+        let val = raw_line[(eq_pos + 1)..raw_line.len()].trim()
+
+        if section == "package" {
+            if key == "name" {
+                info.name = unquote_toml_str(val).clone()
+            } else if key == "edition" {
+                info.edition = unquote_toml_str(val).clone()
+            } else if key == "edition.workspace" && val == "true" {
+                info.edition_workspace = true
+            } else if key == "rust-version" {
+                info.rust_version = unquote_toml_str(val).clone()
+            } else if key == "rust-version.workspace" && val == "true" {
+                info.rust_version_workspace = true
+            }
+        } else if section == "workspace.package" {
+            info.is_workspace = true
+            if key == "edition" {
+                info.ws_edition = unquote_toml_str(val).clone()
+            } else if key == "rust-version" {
+                info.ws_rust_version = unquote_toml_str(val).clone()
+            }
+        } else if section == "workspace" && key == "members" {
+            info.is_workspace = true
+            if val.contains("[") {
+                if val.contains("]") {
+                    let parsed = parse_toml_string_array(val)
+                    for pi in 0..parsed.len() {
+                        info.ws_members.push(parsed[pi].clone())
+                    }
+                } else {
+                    in_members_array = true
+                    members_buf = val.clone()
+                }
+            }
+        } else if section == "features" {
+            if val.contains("\"dep:") || val.contains("'dep:") {
+                info.has_dep_syntax = true
+            }
+        }
+    }
+    info
+}
+
+priv fn join_path(base: str, name: str) -> str {
+    if base.is_empty() || base == "." { return name.clone() }
+    if base.ends_with("/") {
+        let out = base.clone()
+        out.push(name)
+        return out
+    }
+    let out = base.clone()
+    out.push("/")
+    out.push(name)
+    out
+}
+
+priv fn is_safe_member_rel(rel: str) -> bool {
+    if rel.is_empty() { return false }
+    if rel.starts_with("/") { return false }
+    let segs = rel.split("/")
+    for i in 0..segs.len() {
+        if segs[i] == ".." { return false }
+    }
+    true
+}
+
+priv fn should_skip_dir(name: str) -> bool {
+    name == ".git" || name == "target" || name == "node_modules" || name == "vendor" || name == ".cargo"
+}
+
+priv fn walk_rust_files(
+    root: str,
+    mut buf: std.bytes.Bytes,
+    mut findings: Vec<Finding>,
+    mut seen_keys: Set<str>,
+    skip_sub_crates: bool,
+) -> (u64, u64) needs { std.sys.Fs } {
+    let stack = Vec.new<str>()
+    stack.push(root.clone())
+    let files: u64 = 0
+    let bytes: u64 = 0
+
+    loop {
+        if stack.len() == 0 { break }
+        let dir = stack.pop() catch { NotFound {} => break }
+        let entries = std.sys.Fs.list(dir) catch {
+            std.sys.IoError { .. } => continue,
+        }
+
+        // Skip nested crate directories when scanning a workspace root's own `src/`.
+        if skip_sub_crates && dir != root {
+            let has_cargo = for ei in 0..entries.len() {
+                if entries[ei].name == "Cargo.toml" && (entries[ei].kind is .File) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if has_cargo { continue }
+        }
+
+        for ei in 0..entries.len() {
+            let e = entries[ei]
+            if e.kind is .Symlink { continue }
+            let full = join_path(dir, e.name)
+            if e.kind is .Dir {
+                if should_skip_dir(e.name) { continue }
+                stack.push(full)
+            } else if e.kind is .File {
+                if !e.name.ends_with(".rs") { continue }
+                buf.clear()
+                let ok = try {
+                    std.sys.Fs.read_into(full, mut buf)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !ok { continue }
+                files += 1
+                bytes += buf.len()
+                scan_rust_bytes(buf.view_of(), full, mut findings, mut seen_keys)
+            }
+        }
+    }
+    (files, bytes)
+}
+
+priv struct CrateTarget {
+    pub crate_dir: str
+    pub manifest_path: str
+    pub ws_edition: str
+    pub ws_rust_version: str
+    pub skip_sub_crates: bool
+}
+
+priv fn analyze_crate(
+    target: CrateTarget,
+    mut buf: std.bytes.Bytes,
+) -> (Option<CrateReport>, u64, u64) needs { std.sys.Fs } {
+    buf.clear()
+    let read_ok = try {
+        std.sys.Fs.read_into(target.manifest_path, mut buf)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !read_ok { return (.None, 0, 0) }
+    let text = buf.to_str() catch {
+        std.Malformed { .. } => return (.None, 0, 0),
+    }
+    let info = parse_cargo_toml(text)
+    if info.name.is_empty() && !info.is_workspace {
+        return (.None, 0, 0)
+    }
+
+    let edition = if info.edition_workspace { target.ws_edition.clone() } else { info.edition.clone() }
+    let rv_str = if info.rust_version_workspace { target.ws_rust_version.clone() } else { info.rust_version.clone() }
+    let declared: Option<Version> = if rv_str.is_empty() { .None } else { parse_version(rv_str) }
+
+    let findings = Vec.new<Finding>()
+    let seen = Set.new<str>()
+
+    if edition == "2021" {
+        record_crate_finding(mut findings, mut seen, target.manifest_path, 0, 56, "edition = \"2021\"", "edition = \"2021\"")
+    } else if edition == "2024" {
+        record_crate_finding(mut findings, mut seen, target.manifest_path, 0, 85, "edition = \"2024\"", "edition = \"2024\"")
+    }
+    if info.has_dep_syntax {
+        record_crate_finding(mut findings, mut seen, target.manifest_path, 0, 60, "dep: feature syntax", "[features] dep:...")
+    }
+
+    let (fc, bc) = walk_rust_files(target.crate_dir, mut buf, mut findings, mut seen, target.skip_sub_crates)
+    let detected = max_finding_version(findings.view_of())
+    let status = match declared {
+        .None => "unset",
+        .Some(dec) => if version_gt(detected, dec) { "mismatch" } else { "ok" },
+    }
+    let cname = if info.name.is_empty() { "(workspace)" } else { info.name.clone() }
+
+    (.Some(CrateReport {
+        name: cname,
+        manifest_path: target.manifest_path.clone(),
+        edition: edition,
+        declared_msrv: declared,
+        detected_msrv: detected,
+        status: status,
+        findings: findings,
+    }), fc, bc)
+}
+
+priv fn expand_member_dirs(root: str, members: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    for i in 0..members.len() {
+        let pat = members[i].trim()
+        if !is_safe_member_rel(pat) { continue }
+        if pat.ends_with("/*") {
+            let prefix = pat[0..(pat.len() - 2)].clone()
+            if !is_safe_member_rel(prefix) { continue }
+            let parent_dir = join_path(root, prefix)
+            let entries = std.sys.Fs.list(parent_dir) catch {
+                std.sys.IoError { .. } => continue,
+            }
+            for ei in 0..entries.len() {
+                let e = entries[ei]
+                if e.kind is .Symlink { continue }
+                if !(e.kind is .Dir) { continue }
+                let mdir = join_path(parent_dir, e.name)
+                let cm = join_path(mdir, "Cargo.toml")
+                if std.sys.Fs.exists(cm) catch { std.sys.IoError { .. } => false } {
+                    out.push(mdir)
+                }
+            }
+        } else {
+            let mdir = join_path(root, pat)
+            let cm = join_path(mdir, "Cargo.toml")
+            if std.sys.Fs.exists(cm) catch { std.sys.IoError { .. } => false } {
+                out.push(mdir)
+            }
+        }
+    }
+    out
+}
+
+/// Analyzes a single Rust crate or workspace directory (or a path to `Cargo.toml`).
+pub fn analyze_path(input_path: str) -> MsrvReport needs { std.sys.Fs } {
+    let root = input_path.trim()
+    if root.is_empty() { root = "." }
+    let manifest = if root.ends_with("Cargo.toml") {
+        let p = std.path.parent(root) catch { NotFound {} => "." }
+        let m = root.clone()
+        root = p
+        m
+    } else {
+        join_path(root, "Cargo.toml")
+    }
+
+    let report = MsrvReport {
+        root: root.clone(),
+        crates: Vec.new<CrateReport>(),
+        overall_msrv: Version { major: 1, minor: 0, patch: 0 },
+        files_scanned: 0,
+        bytes_scanned: 0,
+        has_mismatch: false,
+        errors: Vec.new<str>(),
+    }
+
+    if !(std.sys.Fs.exists(manifest) catch { std.sys.IoError { .. } => false }) {
+        report.errors.push("Cargo.toml not found: $manifest")
+        return report
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let read_ok = try {
+        std.sys.Fs.read_into(manifest, mut buf)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !read_ok {
+        report.errors.push("failed to read Cargo.toml: $manifest")
+        return report
+    }
+    let root_text = buf.to_str() catch {
+        std.Malformed { .. } => {
+            report.errors.push("invalid UTF-8 in Cargo.toml: $manifest")
+            return report
+        }
+    }
+    let root_info = parse_cargo_toml(root_text)
+
+    if root_info.is_workspace && root_info.ws_members.len() > 0 {
+        let mdirs = expand_member_dirs(root, root_info.ws_members.view_of())
+        // Also analyze root if it is a root package (not virtual).
+        if !root_info.name.is_empty() {
+            let ct = CrateTarget {
+                crate_dir: root.clone(),
+                manifest_path: manifest.clone(),
+                ws_edition: root_info.ws_edition.clone(),
+                ws_rust_version: root_info.ws_rust_version.clone(),
+                skip_sub_crates: true,
+            }
+            let (rep, fc, bc) = analyze_crate(ct, mut buf)
+            report.files_scanned += fc
+            report.bytes_scanned += bc
+            if rep is .Some(cr) {
+                if version_gt(cr.detected_msrv, report.overall_msrv) { report.overall_msrv = cr.detected_msrv }
+                if cr.status == "mismatch" { report.has_mismatch = true }
+                report.crates.push(cr)
+            }
+        }
+        for mi in 0..mdirs.len() {
+            let mdir = mdirs[mi]
+            let mm = join_path(mdir, "Cargo.toml")
+            let ct = CrateTarget {
+                crate_dir: mdir.clone(),
+                manifest_path: mm,
+                ws_edition: root_info.ws_edition.clone(),
+                ws_rust_version: root_info.ws_rust_version.clone(),
+                skip_sub_crates: false,
+            }
+            let (rep, fc, bc) = analyze_crate(ct, mut buf)
+            report.files_scanned += fc
+            report.bytes_scanned += bc
+            if rep is .Some(cr) {
+                if version_gt(cr.detected_msrv, report.overall_msrv) { report.overall_msrv = cr.detected_msrv }
+                if cr.status == "mismatch" { report.has_mismatch = true }
+                report.crates.push(cr)
+            }
+        }
+    } else {
+        let ct = CrateTarget {
+            crate_dir: root.clone(),
+            manifest_path: manifest.clone(),
+            ws_edition: root_info.ws_edition.clone(),
+            ws_rust_version: root_info.ws_rust_version.clone(),
+            skip_sub_crates: false,
+        }
+        let (rep, fc, bc) = analyze_crate(ct, mut buf)
+        report.files_scanned += fc
+        report.bytes_scanned += bc
+        if rep is .Some(cr) {
+            if version_gt(cr.detected_msrv, report.overall_msrv) { report.overall_msrv = cr.detected_msrv }
+            if cr.status == "mismatch" { report.has_mismatch = true }
+            report.crates.push(cr)
+        }
+    }
+
+    report
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+}
+
+/// Formats an `MsrvReport` as JSON.
+pub fn format_report_json(report: MsrvReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"root\":")
+    push_json_str(mut out, report.root)
+    out.push_str(",\"overall_msrv\":")
+    push_json_str(mut out, version_to_str(report.overall_msrv))
+    out.push_str(",\"files_scanned\":")
+    out.push_u64(report.files_scanned)
+    out.push_str(",\"bytes_scanned\":")
+    out.push_u64(report.bytes_scanned)
+    out.push_str(",\"has_mismatch\":")
+    out.push_str(if report.has_mismatch { "true" } else { "false" })
+    out.push_str(",\"crates\":[")
+    for ci in 0..report.crates.len() {
+        if ci > 0 { out.push_str(",") }
+        let c = report.crates[ci]
+        out.push_str("{\"name\":")
+        push_json_str(mut out, c.name)
+        out.push_str(",\"manifest_path\":")
+        push_json_str(mut out, c.manifest_path)
+        out.push_str(",\"edition\":")
+        push_json_str(mut out, c.edition)
+        out.push_str(",\"declared_msrv\":")
+        match c.declared_msrv {
+            .None => out.push_str("null"),
+            .Some(v) => push_json_str(mut out, version_to_str(v)),
+        }
+        out.push_str(",\"detected_msrv\":")
+        push_json_str(mut out, version_to_str(c.detected_msrv))
+        out.push_str(",\"status\":")
+        push_json_str(mut out, c.status)
+        out.push_str(",\"findings\":[")
+        for fi in 0..c.findings.len() {
+            if fi > 0 { out.push_str(",") }
+            let f = c.findings[fi]
+            out.push_str("{\"version\":")
+            push_json_str(mut out, version_to_str(f.version))
+            out.push_str(",\"feature\":")
+            push_json_str(mut out, f.feature)
+            out.push_str(",\"file\":")
+            push_json_str(mut out, f.file)
+            out.push_str(",\"line\":")
+            out.push_u64(f.line)
+            out.push_str(",\"snippet\":")
+            push_json_str(mut out, f.snippet)
+            out.push_str("}")
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}")
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// Formats an `MsrvReport` as human-readable text.
+pub fn format_report_text(report: MsrvReport, show_findings: bool) -> str {
+    let out = ""
+    out.push("MSRV Report: ")
+    out.push(report.root)
+    out.push("\nOverall detected MSRV: ")
+    out.push(version_to_str(report.overall_msrv))
+    out.push(" (")
+    std.text.push_u64(mut out, report.files_scanned)
+    out.push(" files, ")
+    std.text.push_u64(mut out, report.bytes_scanned)
+    out.push(" bytes)\n")
+    for ci in 0..report.crates.len() {
+        let c = report.crates[ci]
+        let dec = match c.declared_msrv {
+            .None => "unset",
+            .Some(v) => version_to_str(v),
+        }
+        out.push("  ")
+        out.push(c.name)
+        out.push(": detected=")
+        out.push(version_to_str(c.detected_msrv))
+        out.push(" declared=")
+        out.push(dec)
+        out.push(" [")
+        out.push(c.status)
+        out.push("]\n")
+        if show_findings {
+            for fi in 0..c.findings.len() {
+                let f = c.findings[fi]
+                if f.version.major == c.detected_msrv.major && f.version.minor == c.detected_msrv.minor {
+                    out.push("    - Rust ")
+                    out.push(version_to_str(f.version))
+                    out.push(": ")
+                    out.push(f.feature)
+                    out.push(" (")
+                    out.push(f.file)
+                    if f.line > 0 {
+                        out.push(":")
+                        std.text.push_u64(mut out, f.line)
+                    }
+                    out.push(")\n")
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn usage_text() -> str {
+    "Usage: quarz-msrv [OPTIONS] [PATH]\n\nOptions:\n  --manifest-path <PATH>  Path to Cargo.toml or workspace directory\n  --verify                Exit 1 if declared rust-version < detected MSRV\n  --json                  Emit structured JSON report\n  -q, --quiet             Suppress per-finding details in text output\n  -h, --help              Show this help\n"
+}
+
+/// CLI entry point for `quarz msrv` / `quarz-msrv`.
+pub fn run_msrv_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let opts = MsrvOptions {}
+    let path = "."
+    let has_path = false
+    let i: u64 = 0
+    loop {
+        if i >= args.len() { break }
+        let a = args[i].clone()
+        if a == "-h" || a == "--help" {
+            let _ = std.sys.Stdio.write_out(usage_text()) catch { std.sys.IoError { .. } => return 2 }
+            return 0
+        } else if a == "--json" {
+            opts.json = true
+        } else if a == "--verify" {
+            opts.verify = true
+        } else if a == "-q" || a == "--quiet" {
+            opts.show_findings = false
+        } else if a == "--manifest-path" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: --manifest-path requires a path")
+                return 2
+            }
+            i += 1
+            opts.manifest_path = args[i].clone()
+        } else if a.starts_with("--manifest-path=") {
+            opts.manifest_path = a[16..a.len()].clone()
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("error: unknown flag: $a")
+            return 2
+        } else {
+            if has_path {
+                std.sys.Stdio.eprintln("error: unexpected extra path argument: $a")
+                return 2
+            }
+            path = a
+            has_path = true
+        }
+        i += 1
+    }
+
+    let target = if opts.manifest_path.is_empty() { path } else { opts.manifest_path }
+    let report = analyze_path(target)
+    if report.errors.len() > 0 {
+        for ei in 0..report.errors.len() {
+            std.sys.Stdio.eprintln("error: ${report.errors[ei]}")
+        }
+        return 2
+    }
+
+    let text = if opts.json {
+        let j = format_report_json(report)
+        j.push("\n")
+        j
+    } else {
+        format_report_text(report, opts.show_findings)
+    }
+    let _ = std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => return 2 }
+
+    if opts.verify && report.has_mismatch {
+        return 1
+    }
+    0
+}

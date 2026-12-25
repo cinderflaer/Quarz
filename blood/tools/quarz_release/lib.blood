@@ -1,0 +1,1053 @@
+namespace quarz_release
+
+// Pure-Blood `cargo-release` / `cargo-set-version` replacement.
+// Default mode is `--dry-run`: never mutates files or git tags unless `--execute` is passed.
+
+@derive(Eq, Show)
+pub enum ReleaseError {
+    InvalidArgs { detail: str }
+    InvalidVersion { detail: str }
+    IoError { detail: str }
+    ManifestError { detail: str }
+    GitError { detail: str }
+}
+
+pub fn format_release_error(e: ReleaseError) -> str {
+    match e {
+        .InvalidArgs { detail } => "invalid arguments: $detail",
+        .InvalidVersion { detail } => "invalid version: $detail",
+        .IoError { detail } => "io error: $detail",
+        .ManifestError { detail } => "manifest error: $detail",
+        .GitError { detail } => "git error: $detail",
+    }
+}
+
+@derive(Eq, Show)
+pub enum BumpKind {
+    Patch
+    Minor
+    Major
+    Alpha
+    Beta
+    Rc
+    Set { version: str }
+}
+
+@derive(Eq, Show)
+pub struct ReleaseOptions {
+    pub bump: BumpKind = .Patch
+    pub manifest_path: str = "Cargo.toml"
+    pub execute: bool = false
+    pub dry_run: bool = true
+    pub json: bool = false
+    pub changelog: bool = true
+    pub changelog_path: str = "CHANGELOG.md"
+    pub tag: bool = false
+    pub tag_prefix: str = "v"
+    pub since_tag: str = ""
+    pub no_git: bool = false
+    pub workspace: bool = true
+    pub help: bool = false
+}
+
+@derive(Eq, Show)
+pub struct FileChange {
+    pub path: str
+    pub scope: str
+    pub old_version: str
+    pub new_version: str
+}
+
+@derive(Eq, Show)
+pub struct ReleasePlan {
+    pub current_version: str
+    pub next_version: str
+    pub tag_name: str
+    pub dry_run: bool
+    pub executed: bool
+    pub changes: Vec<FileChange> = []
+    pub changelog_path: str = "CHANGELOG.md"
+    pub changelog_markdown: str = ""
+    pub warnings: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct JsonFileChange {
+    pub path: str
+    pub scope: str
+    pub old_version: str
+    pub new_version: str
+}
+
+@derive(std.Json)
+priv struct JsonReleasePlan {
+    pub current_version: str
+    pub next_version: str
+    pub tag_name: str
+    pub dry_run: bool
+    pub executed: bool
+    pub changes: Vec<JsonFileChange>
+    pub changelog_path: str
+    pub changelog_markdown: str
+    pub warnings: Vec<str>
+}
+
+priv fn contains_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_shell_meta(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0 || b == ';' || b == '|' || b == '&' || b == '$' || b == '`'
+            || b == '\n' || b == '\r' || b == '<' || b == '>' || b == '('
+            || b == ')' || b == '\'' || b == '"' || b == '\\' || b == ' '
+            || b == '\t'
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_parent_traversal(path: str) -> bool {
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg == ".." {
+            return true
+        }
+        let bparts = seg.split("\\")
+        for j in 0..bparts.len() {
+            if bparts[j] == ".." {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn validate_path_arg(flag: str, value: str) -> str fails { ReleaseError } {
+    let trimmed = value.trim()
+    if trimmed.is_empty() {
+        fail .InvalidArgs { detail: "$flag requires a non-empty path" }
+    }
+    if contains_nul(trimmed) {
+        fail .InvalidArgs { detail: "$flag contains NUL byte" }
+    }
+    if has_parent_traversal(trimmed) {
+        fail .InvalidArgs { detail: "$flag must not contain '..' path traversal" }
+    }
+    trimmed
+}
+
+priv fn validate_tag_token(flag: str, value: str, allow_empty: bool) -> str fails { ReleaseError } {
+    if value.is_empty() {
+        if allow_empty {
+            return ""
+        }
+        fail .InvalidArgs { detail: "$flag requires a non-empty value" }
+    }
+    if has_shell_meta(value) || has_parent_traversal(value) {
+        fail .InvalidArgs { detail: "$flag contains unsafe characters: '$value'" }
+    }
+    if value.starts_with("-") {
+        fail .InvalidArgs { detail: "$flag must not start with '-'" }
+    }
+    value.clone()
+}
+
+pub fn validate_set_version(raw: str) -> quarz_semver.Version fails { ReleaseError } {
+    if raw.is_empty() {
+        fail .InvalidVersion { detail: "version cannot be empty" }
+    }
+    if has_shell_meta(raw) || raw.contains("/") || raw.contains("..") {
+        fail .InvalidVersion { detail: "version contains unsafe characters: '$raw'" }
+    }
+    quarz_semver.parse_version(raw) catch {
+        err => fail .InvalidVersion { detail: "invalid semver '$raw': $err" },
+    }
+}
+
+priv fn parse_flag_eq_value(arg: str, prefix: str) -> Option<str> {
+    if arg.starts_with(prefix) {
+        .Some(arg[prefix.len()..arg.len()].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn parse_bump_level(level: str) -> BumpKind fails { ReleaseError } {
+    match level {
+        "patch" => .Patch,
+        "minor" => .Minor,
+        "major" => .Major,
+        "alpha" => .Alpha,
+        "beta" => .Beta,
+        "rc" => .Rc,
+        _ => {
+            let _v = validate_set_version(level)?
+            .Set { version: level.clone() }
+        },
+    }
+}
+
+pub fn parse_release_args(args: [str]) -> ReleaseOptions fails { ReleaseError } {
+    let opts = ReleaseOptions {}
+    let saw_bump = false
+    let saw_dry_run_flag = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" || a == "help" {
+            opts.help = true
+            i += 1
+        } else if a == "--execute" {
+            opts.execute = true
+            if !saw_dry_run_flag {
+                opts.dry_run = false
+            }
+            i += 1
+        } else if a == "--dry-run" || a == "-n" {
+            opts.dry_run = true
+            saw_dry_run_flag = true
+            i += 1
+        } else if a == "--json" {
+            opts.json = true
+            i += 1
+        } else if a == "--no-changelog" {
+            opts.changelog = false
+            i += 1
+        } else if a == "--no-git" {
+            opts.no_git = true
+            i += 1
+        } else if a == "--no-workspace" {
+            opts.workspace = false
+            i += 1
+        } else if a == "--tag" {
+            opts.tag = true
+            i += 1
+        } else if a == "--set" {
+            if i + 1 >= args.len() {
+                fail .InvalidArgs { detail: "--set requires a SemVer version" }
+            }
+            let _v = validate_set_version(args[i + 1])?
+            opts.bump = .Set { version: args[i + 1].clone() }
+            saw_bump = true
+            i += 2
+        } else if parse_flag_eq_value(a, "--set=") is .Some(v) {
+            let _parsed = validate_set_version(v)?
+            opts.bump = .Set { version: v }
+            saw_bump = true
+            i += 1
+        } else if a == "--manifest-path" {
+            if i + 1 >= args.len() {
+                fail .InvalidArgs { detail: "--manifest-path requires a value" }
+            }
+            opts.manifest_path = validate_path_arg("--manifest-path", args[i + 1])?
+            i += 2
+        } else if parse_flag_eq_value(a, "--manifest-path=") is .Some(v) {
+            opts.manifest_path = validate_path_arg("--manifest-path", v)?
+            i += 1
+        } else if a == "--changelog" {
+            if i + 1 >= args.len() {
+                fail .InvalidArgs { detail: "--changelog requires a path" }
+            }
+            opts.changelog_path = validate_path_arg("--changelog", args[i + 1])?
+            opts.changelog = true
+            i += 2
+        } else if parse_flag_eq_value(a, "--changelog=") is .Some(v) {
+            opts.changelog_path = validate_path_arg("--changelog", v)?
+            opts.changelog = true
+            i += 1
+        } else if a == "--tag-prefix" {
+            if i + 1 >= args.len() {
+                fail .InvalidArgs { detail: "--tag-prefix requires a value" }
+            }
+            opts.tag_prefix = validate_tag_token("--tag-prefix", args[i + 1], true)?
+            i += 2
+        } else if parse_flag_eq_value(a, "--tag-prefix=") is .Some(v) {
+            opts.tag_prefix = validate_tag_token("--tag-prefix", v, true)?
+            i += 1
+        } else if a == "--since" {
+            if i + 1 >= args.len() {
+                fail .InvalidArgs { detail: "--since requires a git ref" }
+            }
+            opts.since_tag = validate_tag_token("--since", args[i + 1], false)?
+            i += 2
+        } else if parse_flag_eq_value(a, "--since=") is .Some(v) {
+            opts.since_tag = validate_tag_token("--since", v, false)?
+            i += 1
+        } else if a.starts_with("-") {
+            fail .InvalidArgs { detail: "unknown option '$a'" }
+        } else if !saw_bump {
+            opts.bump = parse_bump_level(a)?
+            saw_bump = true
+            i += 1
+        } else {
+            fail .InvalidArgs { detail: "unexpected extra argument '$a'" }
+        }
+    }
+    if opts.dry_run {
+        opts.execute = false
+    }
+    opts
+}
+
+pub fn usage_text() -> str {
+    "usage: quarz release [level] [options]\n  level: patch | minor | major | alpha | beta | rc | <X.Y.Z>\n  --set <X.Y.Z>         Explicit target SemVer version\n  --manifest-path <p>   Path to Cargo.toml (default: Cargo.toml)\n  --changelog <p>       Output changelog path (default: CHANGELOG.md)\n  --no-changelog        Skip CHANGELOG.md generation\n  --no-workspace        Only update root manifest, skip members\n  --tag                 Create annotated git tag (only with --execute)\n  --tag-prefix <pfx>    Tag prefix (default: v)\n  --since <ref>         Collect git log commits since <ref>\n  --no-git              Do not invoke git for log or tagging\n  --execute             Apply edits and tags (default is --dry-run)\n  --dry-run, -n         Preview changes without mutating files or tags\n  --json                Output release plan as JSON\n  --help, -h            Show this help message"
+}
+
+priv fn checked_inc(x: u64, label: str) -> u64 fails { ReleaseError } {
+    if x == std.u64.MAX {
+        fail .InvalidVersion { detail: "$label version overflow" }
+    }
+    x + 1
+}
+
+priv fn pre_kind_name(kind: BumpKind) -> str {
+    match kind {
+        .Alpha => "alpha",
+        .Beta => "beta",
+        .Rc => "rc",
+        _ => "",
+    }
+}
+
+priv fn bump_prerelease(current: quarz_semver.Version, label: str) -> quarz_semver.Version fails { ReleaseError } {
+    if !current.pre.is_empty() {
+        let first = current.pre[0]
+        if first == label {
+            let next_num: u64 = 1
+            if current.pre.len() >= 2 {
+                let parsed = std.num.parse_u64(current.pre[1]) catch {
+                    std.Malformed { .. } => 0,
+                    std.Overflow { .. } => 0,
+                }
+                next_num = checked_inc(parsed, "prerelease")?
+            }
+            let pre: Vec<str> = [label.clone(), std.text.show(next_num)]
+            return quarz_semver.Version {
+                major: current.major,
+                minor: current.minor,
+                patch: current.patch,
+                pre: pre,
+                build: [],
+            }
+        }
+        let pre: Vec<str> = [label.clone(), "1"]
+        return quarz_semver.Version {
+            major: current.major,
+            minor: current.minor,
+            patch: current.patch,
+            pre: pre,
+            build: [],
+        }
+    }
+    let next_patch = checked_inc(current.patch, "patch")?
+    let pre: Vec<str> = [label.clone(), "1"]
+    quarz_semver.Version {
+        major: current.major,
+        minor: current.minor,
+        patch: next_patch,
+        pre: pre,
+        build: [],
+    }
+}
+
+pub fn bump_version(current: quarz_semver.Version, kind: BumpKind) -> quarz_semver.Version fails { ReleaseError } {
+    match kind {
+        .Patch => {
+            if !current.pre.is_empty() {
+                quarz_semver.Version {
+                    major: current.major,
+                    minor: current.minor,
+                    patch: current.patch,
+                    pre: [],
+                    build: [],
+                }
+            } else {
+                quarz_semver.Version {
+                    major: current.major,
+                    minor: current.minor,
+                    patch: checked_inc(current.patch, "patch")?,
+                    pre: [],
+                    build: [],
+                }
+            }
+        },
+        .Minor => quarz_semver.Version {
+            major: current.major,
+            minor: checked_inc(current.minor, "minor")?,
+            patch: 0,
+            pre: [],
+            build: [],
+        },
+        .Major => quarz_semver.Version {
+            major: checked_inc(current.major, "major")?,
+            minor: 0,
+            patch: 0,
+            pre: [],
+            build: [],
+        },
+        .Alpha => bump_prerelease(current, "alpha")?,
+        .Beta => bump_prerelease(current, "beta")?,
+        .Rc => bump_prerelease(current, "rc")?,
+        .Set { version } => validate_set_version(version)?,
+    }
+}
+
+priv fn split_line_ending(line: str) -> (str, str) {
+    if line.ends_with("\r") {
+        (line[0..line.len() - 1].clone(), "\r")
+    } else {
+        (line.clone(), "")
+    }
+}
+
+priv fn parse_section_header(trimmed: str) -> Option<str> {
+    if !trimmed.starts_with("[") {
+        return .None
+    }
+    if trimmed.starts_with("[[") {
+        return .None
+    }
+    let close = trimmed.find("]") catch {
+        NotFound { .. } => return .None,
+    }
+    let inner = trimmed[1..close].trim()
+    .Some(inner)
+}
+
+/// Finds a quoted string value for `version = "..."` on a single TOML line,
+/// returning `(value_start, value_end, value)` byte offsets into `line`.
+/// Returns `.None` for inline tables such as `version = { workspace = true }`.
+priv fn find_version_span(line: str) -> Option<(u64, u64, str)> {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        i += 1
+    }
+    if i >= n || line.byte(i) == '#' {
+        return .None
+    }
+    let key = "version"
+    if i + key.len() > n || line[i..i + key.len()] != key {
+        return .None
+    }
+    i += key.len()
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        i += 1
+    }
+    if i >= n || line.byte(i) != '=' {
+        return .None
+    }
+    i += 1
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        i += 1
+    }
+    if i >= n {
+        return .None
+    }
+    let quote = line.byte(i)
+    if quote != '"' && quote != '\'' {
+        return .None
+    }
+    let val_start = i + 1
+    let val_end = val_start
+    while val_end < n && line.byte(val_end) != quote {
+        val_end += 1
+    }
+    if val_end >= n {
+        return .None
+    }
+    .Some((val_start, val_end, line[val_start..val_end].clone()))
+}
+
+priv fn split_preserve_newlines(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let n = text.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == '\n' {
+            if i > start && text.byte(i - 1) == '\r' {
+                out.push((text[start..i - 1].clone(), "\r\n"))
+            } else {
+                out.push((text[start..i].clone(), "\n"))
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n {
+        out.push((text[start..n].clone(), ""))
+    }
+    out
+}
+
+/// Extracts `version` from a specific TOML section (e.g. `"package"` or `"workspace.package"`).
+pub fn extract_section_version(toml_text: str, target_section: str) -> Option<str> {
+    let section = ""
+    let lines = toml_text.lines()
+    for i in 0..lines.len() {
+        let (clean, _cr) = split_line_ending(lines[i])
+        let trimmed = clean.trim()
+        if parse_section_header(trimmed) is .Some(hdr) {
+            section = hdr
+            continue
+        }
+        if section == target_section {
+            if find_version_span(clean) is .Some((_s, _e, ver)) {
+                return .Some(ver)
+            }
+        }
+    }
+    .None
+}
+
+/// Extracts the primary version from `[workspace.package]` or `[package]`.
+pub fn extract_manifest_version(toml_text: str) -> Option<str> {
+    if extract_section_version(toml_text, "workspace.package") is .Some(v) {
+        return .Some(v)
+    }
+    extract_section_version(toml_text, "package")
+}
+
+/// Replaces `version = "..."` inside `target_section` while preserving all comments,
+/// whitespace, quotes, inline trailing comments, and CRLF/LF line endings byte-for-byte.
+pub fn update_section_version(toml_text: str, target_section: str, new_ver: str) -> (str, Option<str>, bool) {
+    let section = ""
+    let old_ver: Option<str> = .None
+    let changed = false
+    let out = ""
+    let rows = split_preserve_newlines(toml_text)
+    for i in 0..rows.len() {
+        let (line, eol) = rows[i]
+        let trimmed = line.trim()
+        if parse_section_header(trimmed) is .Some(hdr) {
+            section = hdr
+            out.push(line)
+            out.push(eol)
+            continue
+        }
+        if section == target_section && old_ver.is_none() {
+            if find_version_span(line) is .Some((vs, ve, ver)) {
+                old_ver = .Some(ver.clone())
+                if ver != new_ver {
+                    changed = true
+                    out.push(line[0..vs])
+                    out.push(new_ver)
+                    out.push(line[ve..line.len()])
+                    out.push(eol)
+                    continue
+                }
+            }
+        }
+        out.push(line)
+        out.push(eol)
+    }
+    (out, old_ver, changed)
+}
+
+priv fn extract_quoted_items(line: str, mut out: Vec<str>) {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if b == '#' {
+            return
+        }
+        if b == ']' {
+            return
+        }
+        if b == '"' || b == '\'' {
+            let q = b
+            let s = i + 1
+            let e = s
+            while e < n && line.byte(e) != q {
+                e += 1
+            }
+            if e < n && e > s {
+                out.push(line[s..e].clone())
+            }
+            i = e + 1
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn strip_toml_comment_outside_quotes(line: str) -> str {
+    let in_sq = false
+    let in_dq = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == '"' && !in_sq {
+            in_dq = !in_dq
+        } else if b == '\'' && !in_dq {
+            in_sq = !in_sq
+        } else if b == '#' && !in_sq && !in_dq {
+            return line[0..i].clone()
+        }
+    }
+    line.clone()
+}
+
+/// Parses `[workspace]` `members = [...]` (single-line or multi-line).
+pub fn extract_workspace_members(toml_text: str) -> Vec<str> {
+    let members: Vec<str> = []
+    let section = ""
+    let in_members = false
+    let lines = toml_text.lines()
+    for i in 0..lines.len() {
+        let (raw_line, _cr) = split_line_ending(lines[i])
+        let clean = strip_toml_comment_outside_quotes(raw_line)
+        let trimmed = clean.trim()
+        if !in_members {
+            if parse_section_header(trimmed) is .Some(hdr) {
+                section = hdr
+                continue
+            }
+            if section == "workspace" && trimmed.starts_with("members") {
+                let eq_pos = trimmed.find("=") catch {
+                    NotFound { .. } => continue,
+                }
+                let rhs = trimmed[eq_pos + 1..trimmed.len()].trim()
+                if rhs.starts_with("[") {
+                    let after_open = rhs[1..rhs.len()].clone()
+                    extract_quoted_items(after_open, mut members)
+                    if !after_open.contains("]") {
+                        in_members = true
+                    }
+                }
+            }
+        } else {
+            extract_quoted_items(clean, mut members)
+            if clean.contains("]") {
+                in_members = false
+            }
+        }
+    }
+    members
+}
+
+priv fn is_ascii_upper_or_lower_eq(a: u8, lower: u8) -> bool {
+    if a == lower {
+        return true
+    }
+    if lower >= 'a' && lower <= 'z' && a + 32 == lower {
+        return true
+    }
+    false
+}
+
+priv fn starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if !is_ascii_upper_or_lower_eq(s.byte(i), prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_conventional_prefix(subject: str, kind: str) -> bool {
+    if !starts_with_ci(subject, kind) {
+        return false
+    }
+    let n = kind.len()
+    if subject.len() <= n {
+        return false
+    }
+    let next = subject.byte(n)
+    next == ':' || next == '(' || next == '!'
+}
+
+/// Generates a grouped Markdown changelog section from commit subjects.
+pub fn generate_changelog(version: str, commits: [str]) -> str {
+    let features: Vec<str> = []
+    let fixes: Vec<str> = []
+    let perf: Vec<str> = []
+    let other: Vec<str> = []
+
+    for i in 0..commits.len() {
+        let msg = commits[i].trim()
+        if msg.is_empty() {
+            continue
+        }
+        if has_conventional_prefix(msg, "feat") {
+            features.push(msg)
+        } else if has_conventional_prefix(msg, "fix") {
+            fixes.push(msg)
+        } else if has_conventional_prefix(msg, "perf") {
+            perf.push(msg)
+        } else {
+            other.push(msg)
+        }
+    }
+
+    let out = "## [$version]\n"
+    if !features.is_empty() {
+        out.push("\n### Features\n")
+        for i in 0..features.len() {
+            out.push("- ")
+            out.push(features[i])
+            out.push("\n")
+        }
+    }
+    if !fixes.is_empty() {
+        out.push("\n### Fixes\n")
+        for i in 0..fixes.len() {
+            out.push("- ")
+            out.push(fixes[i])
+            out.push("\n")
+        }
+    }
+    if !perf.is_empty() {
+        out.push("\n### Performance\n")
+        for i in 0..perf.len() {
+            out.push("- ")
+            out.push(perf[i])
+            out.push("\n")
+        }
+    }
+    if !other.is_empty() {
+        out.push("\n### Other\n")
+        for i in 0..other.len() {
+            out.push("- ")
+            out.push(other[i])
+            out.push("\n")
+        }
+    }
+    if features.is_empty() && fixes.is_empty() && perf.is_empty() && other.is_empty() {
+        out.push("\n- Release $version\n")
+    }
+    out
+}
+
+/// Inserts a new changelog entry directly after a top-level `# Changelog` header
+/// when present, otherwise prepends it to the existing file content.
+pub fn prepend_changelog_entry(existing: str, entry: str) -> str {
+    let trimmed = existing.trim()
+    if trimmed.is_empty() {
+        return "# Changelog\n\n$entry"
+    }
+    if existing.starts_with("# Changelog\n") {
+        let rest = existing["# Changelog\n".len()..existing.len()].clone()
+        let cleaned = rest.trim()
+        if cleaned.is_empty() {
+            return "# Changelog\n\n$entry"
+        }
+        return "# Changelog\n\n$entry\n$rest"
+    }
+    "$entry\n$existing"
+}
+
+priv fn parent_dir_of(path: str) -> str {
+    let p = try std.path.parent(path)
+    match p {
+        .Ok(dir) if !dir.is_empty() => dir,
+        _ => ".",
+    }
+}
+
+priv fn collect_git_commits(repo_dir: str, since_tag: str) -> Vec<str> needs { std.sys.Process } fails { ReleaseError } {
+    if contains_nul(repo_dir) || has_parent_traversal(repo_dir) {
+        fail .GitError { detail: "unsafe repository directory" }
+    }
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, repo_dir)
+    std.sys.arg(mut cmd, "log")
+    std.sys.arg(mut cmd, "--no-merges")
+    std.sys.arg(mut cmd, "--format=%s")
+    if !since_tag.is_empty() {
+        let _ok = validate_tag_token("--since", since_tag, false)?
+        std.sys.arg(mut cmd, "$since_tag..HEAD")
+    } else {
+        std.sys.arg(mut cmd, "-n")
+        std.sys.arg(mut cmd, "50")
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail .GitError { detail: "git log failed (io error)" },
+        std.sys.Nonzero { .. } => fail .GitError { detail: "git log exited non-zero" },
+    }
+    let text = out.stdout
+    let commits: Vec<str> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let (clean, _cr) = split_line_ending(lines[i])
+        let trimmed = clean.trim()
+        if !trimmed.is_empty() {
+            commits.push(trimmed)
+        }
+    }
+    commits
+}
+
+priv fn create_git_tag(repo_dir: str, tag_name: str) needs { std.sys.Process } fails { ReleaseError } {
+    if contains_nul(repo_dir) || has_parent_traversal(repo_dir) {
+        fail .GitError { detail: "unsafe repository directory" }
+    }
+    let safe_tag = validate_tag_token("tag", tag_name, false)?
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, repo_dir)
+    std.sys.arg(mut cmd, "tag")
+    std.sys.arg(mut cmd, "-a")
+    std.sys.arg(mut cmd, safe_tag)
+    std.sys.arg(mut cmd, "-m")
+    std.sys.arg(mut cmd, "Release $safe_tag")
+    let _out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail .GitError { detail: "git tag failed (io error)" },
+        std.sys.Nonzero { .. } => fail .GitError { detail: "git tag exited non-zero" },
+    }
+}
+
+priv struct PendingWrite {
+    pub path: str
+    pub content: str
+}
+
+/// Plans (and only when `opts.execute && !opts.dry_run`, applies) a version release.
+pub fn run_release_plan(opts: ReleaseOptions) -> ReleasePlan needs { std.sys.Fs, std.sys.Process } fails { ReleaseError } {
+    let manifest_path = validate_path_arg("--manifest-path", opts.manifest_path)?
+    let root_text = std.sys.Fs.read_text(manifest_path) catch {
+        std.sys.IoError { .. } => fail .IoError { detail: "cannot read '$manifest_path'" },
+        std.Malformed { .. } => fail .IoError { detail: "invalid UTF-8 in '$manifest_path'" },
+    }
+    let cur_str = match extract_manifest_version(root_text) {
+        .Some(v) => v,
+        .None => fail .ManifestError { detail: "no version found in [package] or [workspace.package] of '$manifest_path'" },
+    }
+    let cur_ver = quarz_semver.parse_version(cur_str) catch {
+        err => fail .InvalidVersion { detail: "manifest version '$cur_str' is invalid SemVer: $err" },
+    }
+    let next_ver = bump_version(cur_ver, opts.bump)?
+    let next_str = quarz_semver.version_to_str(next_ver)
+    let tag_name = "${opts.tag_prefix}$next_str"
+
+    let changes: Vec<FileChange> = []
+    let writes: Vec<PendingWrite> = []
+    let warnings: Vec<str> = []
+
+    let (ws_updated, ws_old, ws_changed) = update_section_version(root_text, "workspace.package", next_str)
+    let (pkg_updated, pkg_old, pkg_changed) = update_section_version(ws_updated, "package", next_str)
+
+    if ws_old is .Some(old_v) {
+        changes.push(FileChange {
+            path: manifest_path.clone(),
+            scope: "workspace.package",
+            old_version: old_v,
+            new_version: next_str.clone(),
+        })
+    }
+    if pkg_old is .Some(old_v) {
+        changes.push(FileChange {
+            path: manifest_path.clone(),
+            scope: "package",
+            old_version: old_v,
+            new_version: next_str.clone(),
+        })
+    }
+    if ws_changed || pkg_changed {
+        writes.push(PendingWrite { path: manifest_path.clone(), content: pkg_updated })
+    }
+
+    let root_dir = parent_dir_of(manifest_path)
+    if opts.workspace {
+        let members = extract_workspace_members(root_text)
+        for i in 0..members.len() {
+            let member = members[i].trim()
+            if member.is_empty() || member.contains("*") {
+                continue
+            }
+            if has_parent_traversal(member) || contains_nul(member) {
+                warnings.push("skipped unsafe workspace member path: '$member'")
+                continue
+            }
+            let member_manifest = std.path.join(std.path.join(root_dir, member), "Cargo.toml")
+            if !(std.sys.Fs.exists(member_manifest) ?? false) {
+                warnings.push("member manifest not found: '$member_manifest'")
+                continue
+            }
+            let mtext = std.sys.Fs.read_text(member_manifest) catch {
+                std.sys.IoError { .. } => {
+                    warnings.push("cannot read '$member_manifest'")
+                    continue
+                },
+                std.Malformed { .. } => {
+                    warnings.push("invalid UTF-8 in '$member_manifest'")
+                    continue
+                },
+            }
+            let (mupdated, mold, mchanged) = update_section_version(mtext, "package", next_str)
+            if mold is .Some(old_v) {
+                changes.push(FileChange {
+                    path: member_manifest.clone(),
+                    scope: "member",
+                    old_version: old_v,
+                    new_version: next_str.clone(),
+                })
+                if mchanged {
+                    writes.push(PendingWrite { path: member_manifest, content: mupdated })
+                }
+            }
+        }
+    }
+
+    let changelog_md = ""
+    let cl_path = if opts.changelog_path == "CHANGELOG.md" && root_dir != "." {
+        std.path.join(root_dir, "CHANGELOG.md")
+    } else {
+        validate_path_arg("--changelog", opts.changelog_path)?
+    }
+
+    if opts.changelog {
+        let commits: Vec<str> = []
+        if !opts.no_git {
+            commits = collect_git_commits(root_dir, opts.since_tag) catch {
+                err => {
+                    warnings.push(format_release_error(err))
+                    []
+                },
+            }
+        }
+        changelog_md = generate_changelog(next_str, commits.view_of())
+    }
+
+    let will_execute = opts.execute && !opts.dry_run
+    if will_execute {
+        for i in 0..writes.len() {
+            let w = writes[i]
+            std.sys.write_text(w.path, w.content) catch {
+                err => fail .IoError { detail: "cannot write '${w.path}': $err" },
+            }
+        }
+        if opts.changelog && !changelog_md.is_empty() {
+            let existing = if std.sys.Fs.exists(cl_path) ?? false {
+                std.sys.Fs.read_text(cl_path) catch {
+                    std.sys.IoError { .. } => {
+                        warnings.push("cannot read existing changelog '$cl_path'")
+                        ""
+                    },
+                    std.Malformed { .. } => {
+                        warnings.push("invalid UTF-8 in existing changelog '$cl_path'")
+                        ""
+                    },
+                }
+            } else {
+                ""
+            }
+            let merged = prepend_changelog_entry(existing, changelog_md)
+            std.sys.write_text(cl_path, merged) catch {
+                err => fail .IoError { detail: "cannot write '$cl_path': $err" },
+            }
+        }
+        if opts.tag && !opts.no_git {
+            create_git_tag(root_dir, tag_name)?
+        }
+    }
+
+    ReleasePlan {
+        current_version: cur_str,
+        next_version: next_str,
+        tag_name: tag_name,
+        dry_run: !will_execute,
+        executed: will_execute,
+        changes: changes,
+        changelog_path: cl_path,
+        changelog_markdown: changelog_md,
+        warnings: warnings,
+    }
+}
+
+pub fn format_plan_json(plan: ReleasePlan) -> str {
+    let jchanges: Vec<JsonFileChange> = []
+    for i in 0..plan.changes.len() {
+        let c = plan.changes[i]
+        jchanges.push(JsonFileChange {
+            path: c.path.clone(),
+            scope: c.scope.clone(),
+            old_version: c.old_version.clone(),
+            new_version: c.new_version.clone(),
+        })
+    }
+    let j = JsonReleasePlan {
+        current_version: plan.current_version.clone(),
+        next_version: plan.next_version.clone(),
+        tag_name: plan.tag_name.clone(),
+        dry_run: plan.dry_run,
+        executed: plan.executed,
+        changes: jchanges,
+        changelog_path: plan.changelog_path.clone(),
+        changelog_markdown: plan.changelog_markdown.clone(),
+        warnings: plan.warnings.clone(),
+    }
+    std.json.encode(j)
+}
+
+pub fn format_plan_text(plan: ReleasePlan) -> str {
+    let mode = if plan.executed { "EXECUTED" } else { "DRY RUN" }
+    let out = "[$mode] release ${plan.current_version} -> ${plan.next_version} (tag: ${plan.tag_name})\n"
+    if plan.changes.is_empty() {
+        out.push("No manifest changes.\n")
+    } else {
+        out.push("Manifest updates:\n")
+        for i in 0..plan.changes.len() {
+            let c = plan.changes[i]
+            out.push("  - ${c.path} [${c.scope}]: ${c.old_version} -> ${c.new_version}\n")
+        }
+    }
+    if !plan.changelog_markdown.is_empty() {
+        out.push("\nChangelog (${plan.changelog_path}):\n")
+        out.push(plan.changelog_markdown)
+    }
+    for i in 0..plan.warnings.len() {
+        out.push("warning: ")
+        out.push(plan.warnings[i])
+        out.push("\n")
+    }
+    if plan.dry_run {
+        out.push("\nDry run only. Pass --execute to apply changes.\n")
+    }
+    out
+}
+
+pub fn run_release_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let opts = parse_release_args(args) catch {
+        err => {
+            std.sys.Stdio.eprintln(format_release_error(err))
+            return 2
+        },
+    }
+    if opts.help {
+        std.sys.Stdio.write_out(usage_text()) catch { std.sys.IoError { .. } => return 1 }
+        std.sys.Stdio.write_out("\n") catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    let plan = run_release_plan(opts) catch {
+        err => {
+            std.sys.Stdio.eprintln(format_release_error(err))
+            return 1
+        },
+    }
+    let output = if opts.json {
+        format_plan_json(plan)
+    } else {
+        format_plan_text(plan)
+    }
+    std.sys.Stdio.write_out(output) catch { std.sys.IoError { .. } => return 1 }
+    if opts.json {
+        std.sys.Stdio.write_out("\n") catch { std.sys.IoError { .. } => return 1 }
+    }
+    0
+}
