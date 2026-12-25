@@ -349,9 +349,9 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 | **`lint --bench 500`** (300 Clippy Rules) | **`125.7 MB/s`** (`93 ms`, `280,000` findings, `72,000` autofixes) | `128.4 MB/s` (`91 ms`) | `18/18` extended crates.io `PASS` |
 | **Test & E2E Suites** | **`2,216/2,216` native tests** · **`854/854` live E2E** · **`0` lint findings** | `2,185/2,185` native · `790/790` E2E | **2,200+ native test milestone (+31 tests, +64 E2E!)** |
 
-## Wave 29: `18/18` `CHECK` + `0 FMT_MISMATCH` Across 18 Crates, `5/12` (`6/18`) Live `NATIVE_BUILD` (`18.09x` / `82.95x`), 2,251 Tests & `918/918` E2E
+## Wave 29: `18/18` `CHECK` + `0 FMT_MISMATCH` Across 18 Crates, `5/12` (`6/18`) Live `NATIVE_BUILD` (`18.09x` / `82.95x`), 2,252 Tests & `918/918` E2E
 
-Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 logical CPUs), **Blood `0.0.23`**, quiet host, unified `--release --opt 3` binary (`13 MB`, **2,251/2,251 native tests passing, 0 lint findings, 918/918 master E2E suite passing**).
+Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 logical CPUs), **Blood `0.0.23`**, quiet host, unified `--release --opt 3` binary (`13 MB`, **2,252/2,252 native tests passing, 0 lint findings, 918/918 master E2E suite passing**).
 
 | Benchmark | `quarz` (Wave 29) | `rustc 1.95.0` / Wave 28 | Delta / Milestone |
 |---|---|---|---|
@@ -359,7 +359,7 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 | **Extended 18-Crate Scoreboard** (`--extended --check-rustfmt --verify-rustc`) | **FETCH `18/18`**, **CHECK `18/18`**, **LINT `18/18`**, **FMT `16/18` (`0 FMT_MISMATCH`)**, **NATIVE_BUILD `6/18`** (`+byteorder` `30/213 ms`, `7.1x`), **RUSTC_ORACLE `18/18`** | W28: `17/18` CHECK, `1 FMT_MISMATCH`, `4/18` BUILD | **100% CHECK/LINT/ORACLE + `0` `FMT_MISMATCH` across all 18 crates!** |
 | **`fmt bench 1024`** & 488 RO `--check` | **`356.60 MB/s`** (`28 ms`) · **`0/488` RO diffs** | `353.33 MB/s` · `0/488` RO diffs | `0/488` RO diffs + `0` `FMT_MISMATCH` on 18 crates |
 | **`lint --bench 500`** (300 Clippy Rules) | **`117.5 MB/s`** (`99 ms`, `280,000` findings, `72,000` autofixes) | `125.7 MB/s` (`93 ms`) | `18/18` extended crates.io `PASS` |
-| **Test & E2E Suites** | **`2,251/2,251` native tests** · **`918/918` live E2E** · **`0` lint findings** | `2,216/2,216` native · `854/854` E2E | **900+ E2E milestone (+35 tests, +64 E2E!)** |
+| **Test & E2E Suites** | **`2,252/2,252` native tests** · **`918/918` live E2E** · **`0` lint findings** | `2,216/2,216` native · `854/854` E2E | **900+ E2E milestone (+36 tests, +64 E2E!)** |
 
 ## Reproducing a Benchmark
 

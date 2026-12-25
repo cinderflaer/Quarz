@@ -2,7 +2,7 @@
 
 Live timed scoreboard of `quarz` (`quarz 0.1.0 (pure blood v0.0.23)`, Wave 29 unified build) against 12 canonical + 18 extended real, unmodified crates.io crates using the pure-Blood runner at [blood/tools/quarz_crates_scoreboard/](/blood/tools/quarz_crates_scoreboard/).
 
-- **Wave 29 Unified Build:** `feat/w29-unified` (**2,251/2,251** native tests, **918/918** live E2E, **0** lint findings, `13 MB` binary)
+- **Wave 29 Unified Build:** `feat/w29-unified` (**2,252/2,252** native tests, **918/918** live E2E, **0** lint findings, `13 MB` binary)
 - **Flags:** `--check-rustfmt --verify-rustc` (+ `--extended` 18-crate Tier-4 preview: `CHECK 18/18`, `LINT 18/18`, `0 FMT_MISMATCH` across all 18 crates, `RUSTC_ORACLE 18/18`)
 - **Offline mode:** `false` (live sparse-index fetch + SHA-256 verification via `quarz_registry`)
 

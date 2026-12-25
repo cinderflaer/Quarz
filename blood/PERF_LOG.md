@@ -5,9 +5,9 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ---
 
-## Wave 29: `18/18` `CHECK`, `0 FMT_MISMATCH` Across 18 Crates, `5/12` (`6/18`) Live `NATIVE_BUILD`, 2,251 Tests & 918/918 E2E (`feat/w29-unified`, Blood `v0.0.23`)
+## Wave 29: `18/18` `CHECK`, `0 FMT_MISMATCH` Across 18 Crates, `5/12` (`6/18`) Live `NATIVE_BUILD`, 2,252 Tests & 918/918 E2E (`feat/w29-unified`, Blood `v0.0.23`)
 
-- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,251/2,251 passed (0 failed)** · `quarz e2e-test run` **918/918 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs**.
+- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,252/2,252 passed (0 failed)** · `quarz e2e-test run` **918/918 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs**.
 - **Binary:** `quarz` (`13 MB`, `--release --opt 3`).
 - **Key Wave 29 breakthroughs:** **`18/18` `CHECK` (100%)**, **`18/18` `LINT` (100%)**, **`0 FMT_MISMATCH` across all 18 crates** (`16/18` PASS + `2 UPSTREAM_UNFMT`), **`5/12` canonical (`6/18` extended) live `NATIVE_BUILD`** (`once_cell 1.21.3` `10/214 ms` `21.4x`, `byteorder 1.5.0` `30/213 ms` `7.1x`, canonical `mean_build_speedup` **`18.09x`**, `mean_size_ratio` **`82.95x`**), 900+ E2E milestone (**918/918**), `tier4_crates_lower.blood`, and Public Release Package (MIT `LICENSE`, `README.md` w/ header banner, `skills/quarz/`, `docs/{GETTING_STARTED,CLI_REFERENCE}.md`).
 
@@ -18,7 +18,7 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 | **`quarz fmt bench 1024`** / 488 RO `--check` | `353.33 MB/s` | **`356.60 MB/s`** (`28 ms`) · **`0/488` RO diffs** | `0/488` RO diffs + `0` `FMT_MISMATCH` on 18 crates |
 | **`quarz lint --bench 500`** (300 Clippy rules) | `125.7 MB/s` | **`117.5 MB/s`** (`99 ms`, `18/18` crates.io `PASS`) | 0 workspace lint findings |
 | Master E2E suite (`quarz e2e-test run`) | `854/854` | **`918/918`** | **+64 live E2E cases (900+ milestone!)** |
-| Native workspace test suite (`--all-reaching --engine native`) | `2,216/2,216` | **`2,251/2,251`** | **+35 native tests (0 failed, 0 lint)** |
+| Native workspace test suite (`--all-reaching --engine native`) | `2,216/2,216` | **`2,252/2,252`** | **+36 native tests (0 failed, 0 lint)** |
 
 ---
 

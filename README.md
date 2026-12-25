@@ -13,7 +13,7 @@ Quarz is an experimental, ultra-fast Rust compiler, formatter, linter, LSP serve
 
 ## Verified Numbers (Wave 29)
 
-Measured on Linux 7.3.10 x86-64 (AMD Ryzen 5 7600, 12 logical CPUs) with the `--release --opt 3` Pure Blood binary (`quarz 0.1.0 (pure blood v0.0.23)`, `13 MB`, **2,251/2,251** native tests, **918/918** live E2E, **0** lint findings) against `rustc 1.95.0`. Full raw tables live in [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) and [`/blood/BENCHMARKS.md`](/blood/BENCHMARKS.md).
+Measured on Linux 7.3.10 x86-64 (AMD Ryzen 5 7600, 12 logical CPUs) with the `--release --opt 3` Pure Blood binary (`quarz 0.1.0 (pure blood v0.0.23)`, `13 MB`, **2,252/2,252** native tests, **918/918** live E2E, **0** lint findings) against `rustc 1.95.0`. Full raw tables live in [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) and [`/blood/BENCHMARKS.md`](/blood/BENCHMARKS.md).
 
 | Benchmark | Quarz (Wave 29) | Reference (`rustc 1.95.0` / corpus) | Result |
 | :--- | :--- | :--- | :--- |
