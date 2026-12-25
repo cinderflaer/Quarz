@@ -219,6 +219,20 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 | `doc` `ripgrep` / `Alagaësia: World` (RO) | **`21 ms` (`6.49 MB`)** / **`27 ms` (`5.68 MB`)** | — | Streaming HTML + search index |
 | `daemon bench 200` (inproc) | cold `0.542 ms`, **warm `1.0 µs` p50**, splice `33.8 µs` | — | — |
 
+## Wave 19: Fast `-O3` + 10 New Ecosystem Submodules + 5 Real-World Rust Codebases + 217/217 E2E (`v0.0.23`)
+
+Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 logical CPUs), **Blood `0.0.23`**, quiet host (`loadavg 3.11`), unified `--release --opt 3` binary (`7.9 MB`, **1,379/1,379 native tests passing, 0 lint findings, 217/217 master E2E suite passing**), vs `rustc 1.95.0` / `cargo 1.95.0`.
+
+| Benchmark | `quarz` (Wave 19) | Rust Toolchain (`1.95.0`) | Delta / Speedup |
+|---|---|---|---|
+| `fib(35)` (`--release` `-O3`) | **`6.66 ms` compile**, **`1.0 KB`** bin, **`31.19 ms` run** (1.59× faster than W18!) | `rustc -O`: `124.86 ms`, `531.9 KB`, `19.89 ms` | **18.7× faster compile**, **532× smaller bin** |
+| `sieve(100_000)` (`--release` `-O3`) | **`6.16 ms` compile**, **`1.4 KB`** bin, **`1.90 ms` run** | `rustc -O`: `147.53 ms`, `532.2 KB`, `1.71 ms` | **23.9× faster compile**, within 11% of LLVM |
+| 5 Real-World Rust Codebases (`itoa`, `fastrand`, `fnv+crc32`, `hex+rle`, `mini_ecs`) | **`6.40–7.49 ms`** (`6.45–6.91 MB` MaxRSS, **`1.1–3.1 KB`** bins, **5/5 bit-exact stdout**) | `cargo --release`: **`199.8–236.8 ms` cold** / **`19.1–20.3 ms` warm** (`144–156 MB`, `532 KB`) | **27–33× faster than cold `cargo`**, **2.6–3.1× faster than warm `cargo`!** |
+| `quarz udeps --json` (`ripgrep` / `Alagaësia`) | **`5.75 ms` (`5.02 MB`)** / **`8.19 ms` (`4.81 MB`)** | — | `0` unused across both workspaces |
+| `quarz loc --json` (`ripgrep` / `Alagaësia`) | **`8.03 ms` (`4.74 MB`)** / **`13.82 ms` (`4.73 MB`)** | — | Full language/comment/blank breakdown |
+| `quarz bloat` / `expand` / `deny check` | **`5.08 ms`** (`7.9 MB` ELF64) / **`2.15 ms`** / **`1.50 ms`** | — | `4.5–11.7 MB` MaxRSS |
+| `quarz lsp bench` (12T, 35+ methods) | `ripgrep` **13 ms / `9.74 MB` RSS** (`6.35 MB` Δ); `Alagaësia` **19 ms / `10.69 MB` RSS** (`7.24 MB` Δ, **`510 ns` def**) | — | Sub-10MB total RSS on `ripgrep` |
+
 ## Reproducing a Benchmark
 
 In `/nix/blood.nix`, `build-quarz-blood [OUT] [BLOOD_DIR]` builds `quarz_blood_driver` cleanly inside `nix develop` using an isolated temp `--db` and `--release --opt 3` (pure Nix build sandboxes without `nix-ld` cannot invoke `blood` through `ld-linux-x86-64.so.2`, because `/proc/self/exe` points to the loader and fails Blood's `std-store` K2 sysroot check).

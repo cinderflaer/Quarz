@@ -5,6 +5,24 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ---
 
+## Wave 19 — Fast `-O3` + 10 New Ecosystem Submodules + 5 Real-World Rust Codebases + 217/217 E2E (`feat/w19-unified`, Blood `v0.0.23`)
+
+- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **1,379/1,379 passed (0 failed)** · `quarz e2e-test run` **217/217 passed (0 failed)**.
+- **Binary:** `/home/cinder/.local/bin/{quarz,quarz-blood}` (`7.9 MB`, `--release --opt 3`).
+- **10 new pure-Blood submodules wired:** `miri`, `expand`, `udeps`/`machete`, `nextest`, `cov`/`coverage`, `bench-cmp` (`bench --compare`), `deny`, `outdated`, `toolchain`/`rustup`, `loc`/`stats`/`tokei`, plus `bloat_pro` ELF64/PE64/WASM symbol demangling.
+
+| Metric | Wave 18 (`ec7c79add8`) | Wave 19 (`feat/w19-unified`) | Delta / vs Rust `1.95.0` |
+|---|---:|---:|---|
+| `fib(35)` `-O3` native runtime | `49.44 ms` | **`31.19 ms`** (`6.66 ms` compile, `1.0 KB` bin) | **1.59× faster runtime vs W18**, **18.7× faster compile than `rustc -O`** |
+| 5 Real-World Rust Codebases (`--release`) | — | **`6.40–7.49 ms`** (`6.45–6.91 MB`, `1.1–3.1 KB`) | **27–33× faster than cold `cargo`**, **2.6–3.1× faster than warm `cargo`!** |
+| LSP `VmRSS` / `VmHWM` (`ripgrep`, 105f, 35+ methods) | `10,972 kB` (`7.13 MB` Δ) | **`9,976 kB` (`9.74 MB` total, `6.35 MB` Δ)**, cold **`13 ms`** | **Sub-10MB total process RSS** |
+| LSP `VmRSS` / `VmHWM` (`Alagaësia: World`, 175f RO) | `11,664 kB` (`7.89 MB` Δ) | **`10,944 kB` (`10.69 MB` total, `7.24 MB` Δ)**, cold **`19 ms`** | **-83.8% RAM vs W15**, def **`510 ns`** |
+| `quarz lint` built-in Clippy rules | `130` | **`155`** | **+25 rules** (0 findings across workspace) |
+| Master E2E suite (`quarz e2e-test run`) | `124/124` | **`217/217`** | **+93 E2E cases** |
+| Native workspace test suite (`--all-reaching --engine native`) | `1,219/1,219` | **`1,379/1,379`** | **+160 tests** (0 failed, 0 lint) |
+
+---
+
 ## Wave 18 — Optimizing Codegen (`-O3`), 278 MB/s `fmt`, 130 Clippy Rules, Sub-11MB LSP & Head-to-Head vs Rust (`feat/w18-unified`, Blood `v0.0.23`)
 
 - **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **1,219/1,219 passed (0 failed)** · `quarz e2e-test run` **124/124 passed (0 failed)**.
