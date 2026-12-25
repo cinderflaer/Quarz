@@ -1,0 +1,1586 @@
+namespace quarz_blood_driver
+
+// Source-to-source lowering for Rust std sync, interior mutability, smart
+// pointers, paths, and monotonic Instant. Runs identically ahead of both
+// `compile_x86_64_elf_opt` (ELF64) and `compile_rust_to_wasm` (WASM 1.0):
+//
+// - `Rc::new(v)` / `Arc::new(v)` (`.clone()`, `Rc::clone`, `Arc::clone`, `*rc`, `.as_ref()`, field access)
+// - `Cell::new(v)` (`.get()`, `.set(x)`, `.replace(x)`)
+// - `RefCell::new(v)` (`.borrow()`, `.borrow_mut()`, runtime borrow-flag panic on overlap, `drop(g)` & block-exit release)
+// - `Mutex::new(v)` (`.lock().unwrap()` / `.expect(...)`, guard deref/read/write, `drop(g)` & block-exit release)
+// - `AtomicI64` / `AtomicUsize` / `AtomicBool` (`::new`, `.load`, `.store`, `.fetch_add`, `.fetch_sub`, `.swap`, `.compare_exchange`)
+// - `PathBuf::from(s)` / `Path::new(s)` (`.join`, `.file_name`, `.extension`, `.to_str`, `.as_str`, `.exists`)
+// - `std::time::Instant::now()` + `.elapsed().as_nanos()` / `.as_micros()` / `.as_millis()` (deterministic monotonic counter)
+
+priv struct SspGuard {
+    name: str
+    owner: str
+    is_mut: bool
+    is_mutex: bool
+    depth: u64
+    dropped: bool
+}
+
+priv struct SspState {
+    counter: u64
+    rc_vars: Vec<str>
+    rc_types: Vec<(str, str)>
+    rc_inits: Vec<(str, str)>
+    cell_vars: Vec<str>
+    refcell_vars: Vec<str>
+    mutex_vars: Vec<str>
+    atomic_vars: Vec<str>
+    atomic_bool_vars: Vec<str>
+    path_vars: Vec<str>
+    instant_vars: Vec<str>
+    duration_vars: Vec<str>
+    guards: Vec<SspGuard>
+    brace_depth: u64
+    need_path_helpers: bool
+    need_clock: bool
+}
+
+priv fn ssp_new_state() -> SspState {
+    SspState {
+        counter: 0,
+        rc_vars: [],
+        rc_types: [],
+        rc_inits: [],
+        cell_vars: [],
+        refcell_vars: [],
+        mutex_vars: [],
+        atomic_vars: [],
+        atomic_bool_vars: [],
+        path_vars: [],
+        instant_vars: [],
+        duration_vars: [],
+        guards: [],
+        brace_depth: 0,
+        need_path_helpers: false,
+        need_clock: false,
+    }
+}
+
+priv fn ssp_find_pair(xs: Vec<(str, str)>, name: str) -> str {
+    for i in 0..xs.len() {
+        let (k, v) = xs[i]
+        if k == name { return v.clone() }
+    }
+    ""
+}
+
+priv fn ssp_set_pair(mut xs: Vec<(str, str)>, name: str, val: str) {
+    if val.is_empty() { return }
+    for i in 0..xs.len() {
+        let (k, _v) = xs[i]
+        if k == name {
+            xs[i] = (name.clone(), val.clone())
+            return
+        }
+    }
+    xs.push((name.clone(), val.clone()))
+}
+
+// If `expr` looks like a struct literal `TypeName { ... }`, return `TypeName`.
+priv fn ssp_detect_struct_lit_type(expr: str) -> str {
+    let t = expr.trim()
+    let id_end = ssp_scan_ident(t, 0)
+    if id_end == 0 { return "" }
+    let name = ssp_slice(t, 0, id_end)
+    let after = ssp_skip_ws(t, id_end)
+    if after < t.len() && t.byte(after) == '{' {
+        return name
+    }
+    ""
+}
+
+priv fn ssp_ends_with_stmt_term(s: str) -> bool {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        let b = s.byte(i)
+        if ssp_is_ws(b) { continue }
+        return b == ';' || b == '}'
+    }
+    true
+}
+
+priv fn ssp_next_id(mut st: SspState) -> u64 {
+    let id = st.counter
+    st.counter += 1
+    id
+}
+
+priv fn ssp_has_name(xs: Vec<str>, name: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == name { return true }
+    }
+    false
+}
+
+priv fn ssp_push_unique(mut xs: Vec<str>, name: str) {
+    if !ssp_has_name(xs, name) {
+        xs.push(name.clone())
+    }
+}
+
+priv fn ssp_find_guard(st: SspState, name: str) -> Option<u64> {
+    let i = st.guards.len()
+    while i > 0 {
+        i -= 1
+        if st.guards[i].name == name && !st.guards[i].dropped {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ssp_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn ssp_is_ident_cont(b: u8) -> bool {
+    ssp_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn ssp_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn ssp_skip_ws(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    let i = pos
+    while i < n && ssp_is_ws(src.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn ssp_scan_ident(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    if pos >= n || !ssp_is_ident_start(src.byte(pos)) { return pos }
+    let i = pos + 1
+    while i < n && ssp_is_ident_cont(src.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn ssp_scan_str_lit(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    if pos >= n || src.byte(pos) != '"' { return pos }
+    let i = pos + 1
+    while i < n {
+        let b = src.byte(i)
+        if b == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if b == '"' {
+            return i + 1
+        }
+        i += 1
+    }
+    n
+}
+
+// Scan Rust raw string starting at `r`: `r"..."`, `r#"..."#`, `r##"..."##`.
+// Returns end offset or 0 if not a raw string literal.
+priv fn ssp_scan_raw_str(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    if pos >= n || src.byte(pos) != 'r' { return 0 }
+    let i = pos + 1
+    let hashes: u64 = 0
+    while i < n && src.byte(i) == '#' {
+        hashes += 1
+        i += 1
+    }
+    if i >= n || src.byte(i) != '"' { return 0 }
+    i += 1
+    while i < n {
+        if src.byte(i) == '"' {
+            let ok = true
+            let j: u64 = 0
+            while j < hashes {
+                if i + 1 + j >= n || src.byte(i + 1 + j) != '#' {
+                    ok = false
+                    break
+                }
+                j += 1
+            }
+            if ok {
+                return i + 1 + hashes
+            }
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn ssp_scan_char_lit(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    if pos >= n || src.byte(pos) != '\'' { return pos }
+    let i = pos + 1
+    if i < n && src.byte(i) == '\\' {
+        i += 2
+    } else if i < n {
+        i += 1
+    }
+    if i < n && src.byte(i) == '\'' {
+        return i + 1
+    }
+    // Lifetime token like `'static`.
+    pos + 1
+}
+
+// Scan nested `/* ... */` block comment starting at `pos`.
+priv fn ssp_scan_block_comment(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    if pos + 1 >= n || src.byte(pos) != '/' || src.byte(pos + 1) != '*' { return pos }
+    let depth: u64 = 1
+    let i = pos + 2
+    while i + 1 < n && depth > 0 {
+        if src.byte(i) == '/' && src.byte(i + 1) == '*' {
+            depth += 1
+            i += 2
+            continue
+        }
+        if src.byte(i) == '*' && src.byte(i + 1) == '/' {
+            depth -= 1
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    if depth > 0 { return n }
+    i
+}
+
+priv fn ssp_scan_balanced(src: str, open_pos: u64, open_ch: u8, close_ch: u8) -> u64 {
+    let n = src.len()
+    if open_pos >= n || src.byte(open_pos) != open_ch { return open_pos }
+    let depth: u64 = 1
+    let i = open_pos + 1
+    while i < n && depth > 0 {
+        let b = src.byte(i)
+        if b == '"' {
+            i = ssp_scan_str_lit(src, i)
+            continue
+        }
+        if b == 'r' {
+            let rend = ssp_scan_raw_str(src, i)
+            if rend > 0 {
+                i = rend
+                continue
+            }
+        }
+        if b == '\'' {
+            i = ssp_scan_char_lit(src, i)
+            continue
+        }
+        if i + 1 < n && b == '/' && src.byte(i + 1) == '/' {
+            i += 2
+            while i < n && src.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if i + 1 < n && b == '/' && src.byte(i + 1) == '*' {
+            i = ssp_scan_block_comment(src, i)
+            continue
+        }
+        if b == open_ch {
+            depth += 1
+        } else if b == close_ch {
+            depth -= 1
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn ssp_slice(src: str, start: u64, end: u64) -> str {
+    let n = src.len()
+    let s = if start < n { start } else { n }
+    let e = if end < n { end } else { n }
+    if e <= s { return "" }
+    src[s..e].clone()
+}
+
+priv fn ssp_strip_leading_ref(s: str) -> str {
+    let t = s.trim()
+    if t.starts_with("&") {
+        let rest = t[1..].trim()
+        if rest.starts_with("mut ") {
+            return rest[4..].trim()
+        }
+        return rest
+    }
+    t
+}
+
+priv fn ssp_split_top_args(args: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = args.len()
+    let start: u64 = 0
+    let p_depth: u64 = 0
+    let b_depth: u64 = 0
+    let c_depth: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let ch = args.byte(i)
+        if ch == '"' {
+            i = ssp_scan_str_lit(args, i)
+            continue
+        }
+        if ch == 'r' {
+            let rend = ssp_scan_raw_str(args, i)
+            if rend > 0 {
+                i = rend
+                continue
+            }
+        }
+        if ch == '\'' {
+            i = ssp_scan_char_lit(args, i)
+            continue
+        }
+        if ch == '(' { p_depth += 1 }
+        else if ch == ')' && p_depth > 0 { p_depth -= 1 }
+        else if ch == '[' { b_depth += 1 }
+        else if ch == ']' && b_depth > 0 { b_depth -= 1 }
+        else if ch == '{' { c_depth += 1 }
+        else if ch == '}' && c_depth > 0 { c_depth -= 1 }
+        else if ch == ',' && p_depth == 0 && b_depth == 0 && c_depth == 0 {
+            let part = ssp_slice(args, start, i).trim()
+            if !part.is_empty() { out.push(part.clone()) }
+            start = i + 1
+        }
+        i += 1
+    }
+    let tail = ssp_slice(args, start, n).trim()
+    if !tail.is_empty() { out.push(tail.clone()) }
+    out
+}
+
+// Parse a `::`-separated path starting at `pos`.
+// Returns `(segments, end_pos)`.
+priv fn ssp_scan_path(src: str, pos: u64) -> (Vec<str>, u64) {
+    let segs: Vec<str> = []
+    let p = ssp_skip_ws(src, pos)
+    let n = src.len()
+    while p < n {
+        let id_end = ssp_scan_ident(src, p)
+        if id_end == p { break }
+        segs.push(ssp_slice(src, p, id_end).clone())
+        let after = ssp_skip_ws(src, id_end)
+        if after + 1 < n && src.byte(after) == ':' && src.byte(after + 1) == ':' {
+            p = ssp_skip_ws(src, after + 2)
+            continue
+        }
+        return (move segs, id_end)
+    }
+    (move segs, pos)
+}
+
+// Returns the last two segments of a path as `(type_name, fn_name)`.
+priv fn ssp_path_tail2(segs: Vec<str>) -> Option<(str, str)> {
+    let len = segs.len()
+    if len < 2 { return .None }
+    .Some((segs[len - 2].clone(), segs[len - 1].clone()))
+}
+
+// Scan an expression until `;` at top-level (depth 0).
+priv fn ssp_scan_stmt_end(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    let i = pos
+    let p_depth: u64 = 0
+    let b_depth: u64 = 0
+    let c_depth: u64 = 0
+    while i < n {
+        let ch = src.byte(i)
+        if ch == '"' {
+            i = ssp_scan_str_lit(src, i)
+            continue
+        }
+        if ch == 'r' {
+            let rend = ssp_scan_raw_str(src, i)
+            if rend > 0 {
+                i = rend
+                continue
+            }
+        }
+        if ch == '\'' {
+            i = ssp_scan_char_lit(src, i)
+            continue
+        }
+        if i + 1 < n && ch == '/' && src.byte(i + 1) == '/' {
+            i += 2
+            while i < n && src.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if i + 1 < n && ch == '/' && src.byte(i + 1) == '*' {
+            i = ssp_scan_block_comment(src, i)
+            continue
+        }
+        if ch == '(' { p_depth += 1 }
+        else if ch == ')' && p_depth > 0 { p_depth -= 1 }
+        else if ch == '[' { b_depth += 1 }
+        else if ch == ']' && b_depth > 0 { b_depth -= 1 }
+        else if ch == '{' { c_depth += 1 }
+        else if ch == '}' && c_depth > 0 { c_depth -= 1 }
+        else if ch == ';' && p_depth == 0 && b_depth == 0 && c_depth == 0 {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+// Try to parse a path call like `Type::fn(args)` at `pos`.
+// Returns `Option<(type_name, fn_name, args_raw, end_pos)>`.
+priv fn ssp_match_path_call(src: str, pos: u64) -> Option<(str, str, str, u64)> {
+    let (segs, end_p) = ssp_scan_path(src, pos)
+    if segs.len() < 2 { return .None }
+    let lp = ssp_skip_ws(src, end_p)
+    if lp >= src.len() || src.byte(lp) != '(' { return .None }
+    let rp = ssp_scan_balanced(src, lp, '(', ')')
+    if rp <= lp { return .None }
+    let args_raw = ssp_slice(src, lp + 1, rp - 1)
+    if ssp_path_tail2(segs) is .Some((ty, fn_n)) {
+        return .Some((ty, fn_n, args_raw, rp))
+    }
+    .None
+}
+
+// Emit release statements for any un-dropped guards created at `depth`.
+priv fn ssp_release_guards_at_depth(mut st: SspState, depth: u64) -> str {
+    let out = ""
+    let i = st.guards.len()
+    while i > 0 {
+        i -= 1
+        if !st.guards[i].dropped && st.guards[i].depth >= depth {
+            st.guards[i].dropped = true
+            let owner = st.guards[i].owner
+            if st.guards[i].is_mutex || st.guards[i].is_mut {
+                out.push("$owner[1] = 0; ")
+            } else {
+                out.push("$owner[1] -= 1; ")
+            }
+        }
+    }
+    out
+}
+
+priv fn ssp_emit_guard_release(g: SspGuard) -> str {
+    let owner = g.owner
+    if g.is_mutex || g.is_mut {
+        "$owner[1] = 0;"
+    } else {
+        "$owner[1] -= 1;"
+    }
+}
+
+priv fn ssp_try_lower_let(mut st: SspState, src: str, pos: u64) -> Option<(u64, str)> {
+    let n = src.len()
+    let p = ssp_skip_ws(src, pos + 3)
+    let mut_end = ssp_scan_ident(src, p)
+    if ssp_slice(src, p, mut_end) == "mut" {
+        p = ssp_skip_ws(src, mut_end)
+    }
+    let name_end = ssp_scan_ident(src, p)
+    if name_end == p { return .None }
+    let var_name = ssp_slice(src, p, name_end)
+    p = ssp_skip_ws(src, name_end)
+
+    // Skip optional type annotation `: ...`
+    if p < n && src.byte(p) == ':' {
+        p += 1
+        while p < n && src.byte(p) != '=' && src.byte(p) != ';' {
+            if src.byte(p) == '<' {
+                p = ssp_scan_balanced(src, p, '<', '>')
+                continue
+            }
+            if src.byte(p) == '[' {
+                p = ssp_scan_balanced(src, p, '[', ']')
+                continue
+            }
+            p += 1
+        }
+    }
+    if p >= n || src.byte(p) != '=' { return .None }
+    let rhs_start = ssp_skip_ws(src, p + 1)
+
+    // Case A: Path constructor calls (`Rc::new`, `Arc::new`, `Cell::new`,
+    // `RefCell::new`, `Mutex::new`, `Atomic*::new`, `PathBuf::from`, `Path::new`,
+    // `Instant::now`).
+    if ssp_match_path_call(src, rhs_start) is .Some((ty, fn_n, args_raw, call_end)) {
+        let after = ssp_skip_ws(src, call_end)
+        let semi = if after < n && src.byte(after) == ';' { after + 1 } else { after }
+
+        if (ty == "Rc" || ty == "Arc") && fn_n == "new" {
+            let args = ssp_split_top_args(args_raw)
+            if args.len() == 1 {
+                let inner_expr = args[0].trim()
+                // Unwrap `Rc::new(RefCell::new(v))` / `Arc::new(Mutex::new(v))` / etc.
+                if ssp_match_path_call(inner_expr, 0) is .Some((ity, ifn, iargs_raw, _iend)) {
+                    let iargs = ssp_split_top_args(iargs_raw)
+                    if iargs.len() == 1 {
+                        if ity == "RefCell" && ifn == "new" {
+                            let v = ssp_lower_inner(mut st, iargs[0])
+                            ssp_push_unique(mut st.refcell_vars, var_name)
+                            return .Some((semi, "let mut $var_name: Vec<i64> = Vec::new(); $var_name.push($v); $var_name.push(0);"))
+                        }
+                        if ity == "Mutex" && ifn == "new" {
+                            let v = ssp_lower_inner(mut st, iargs[0])
+                            ssp_push_unique(mut st.mutex_vars, var_name)
+                            return .Some((semi, "let mut $var_name: Vec<i64> = Vec::new(); $var_name.push($v); $var_name.push(0);"))
+                        }
+                        if ity == "Cell" && ifn == "new" {
+                            let v = ssp_lower_inner(mut st, iargs[0])
+                            ssp_push_unique(mut st.cell_vars, var_name)
+                            return .Some((semi, "let mut $var_name: Vec<i64> = Vec::new(); $var_name.push($v);"))
+                        }
+                        if (ity == "AtomicI64" || ity == "AtomicUsize") && ifn == "new" {
+                            let v = ssp_lower_inner(mut st, iargs[0])
+                            ssp_push_unique(mut st.atomic_vars, var_name)
+                            return .Some((semi, "let mut $var_name: Vec<i64> = Vec::new(); $var_name.push($v);"))
+                        }
+                        if ity == "AtomicBool" && ifn == "new" {
+                            let v = ssp_lower_inner(mut st, iargs[0])
+                            ssp_push_unique(mut st.atomic_bool_vars, var_name)
+                            return .Some((semi, "let mut $var_name: Vec<i64> = Vec::new(); $var_name.push(if $v { 1 } else { 0 });"))
+                        }
+                    }
+                }
+                let v = ssp_lower_inner(mut st, inner_expr)
+                let sty = ssp_detect_struct_lit_type(v)
+                ssp_push_unique(mut st.rc_vars, var_name)
+                if !sty.is_empty() {
+                    ssp_set_pair(mut st.rc_types, var_name, sty)
+                    ssp_set_pair(mut st.rc_inits, var_name, v)
+                    return .Some((semi, "let $var_name: $sty = $v;"))
+                }
+                return .Some((semi, "let $var_name = $v;"))
+            }
+        }
+
+        if (ty == "Rc" || ty == "Arc") && fn_n == "clone" {
+            let args = ssp_split_top_args(args_raw)
+            if args.len() == 1 {
+                let inner = ssp_strip_leading_ref(args[0])
+                if ssp_has_name(st.rc_vars, inner) {
+                    ssp_push_unique(mut st.rc_vars, var_name)
+                    let sty = ssp_find_pair(st.rc_types, inner)
+                    let init_e = ssp_find_pair(st.rc_inits, inner)
+                    if !sty.is_empty() && !init_e.is_empty() {
+                        ssp_set_pair(mut st.rc_types, var_name, sty)
+                        ssp_set_pair(mut st.rc_inits, var_name, init_e)
+                        return .Some((semi, "let mut $var_name: $sty = $init_e;"))
+                    }
+                } else if ssp_has_name(st.refcell_vars, inner) {
+                    ssp_push_unique(mut st.refcell_vars, var_name)
+                } else if ssp_has_name(st.mutex_vars, inner) {
+                    ssp_push_unique(mut st.mutex_vars, var_name)
+                } else if ssp_has_name(st.atomic_vars, inner) {
+                    ssp_push_unique(mut st.atomic_vars, var_name)
+                } else if ssp_has_name(st.atomic_bool_vars, inner) {
+                    ssp_push_unique(mut st.atomic_bool_vars, var_name)
+                }
+                return .Some((semi, "let mut $var_name = $inner;"))
+            }
+        }
+
+        if ty == "Cell" && fn_n == "new" {
+            let args = ssp_split_top_args(args_raw)
+            if args.len() == 1 {
+                let v = ssp_lower_inner(mut st, args[0])
+                ssp_push_unique(mut st.cell_vars, var_name)
+                return .Some((semi, "let mut $var_name: Vec<i64> = Vec::new(); $var_name.push($v);"))
+            }
+        }
+
+        if ty == "RefCell" && fn_n == "new" {
+            let args = ssp_split_top_args(args_raw)
+            if args.len() == 1 {
+                let v = ssp_lower_inner(mut st, args[0])
+                ssp_push_unique(mut st.refcell_vars, var_name)
+                return .Some((semi, "let mut $var_name: Vec<i64> = Vec::new(); $var_name.push($v); $var_name.push(0);"))
+            }
+        }
+
+        if ty == "Mutex" && fn_n == "new" {
+            let args = ssp_split_top_args(args_raw)
+            if args.len() == 1 {
+                let v = ssp_lower_inner(mut st, args[0])
+                ssp_push_unique(mut st.mutex_vars, var_name)
+                return .Some((semi, "let mut $var_name: Vec<i64> = Vec::new(); $var_name.push($v); $var_name.push(0);"))
+            }
+        }
+
+        if (ty == "AtomicI64" || ty == "AtomicUsize") && fn_n == "new" {
+            let args = ssp_split_top_args(args_raw)
+            if args.len() == 1 {
+                let v = ssp_lower_inner(mut st, args[0])
+                ssp_push_unique(mut st.atomic_vars, var_name)
+                return .Some((semi, "let mut $var_name: Vec<i64> = Vec::new(); $var_name.push($v);"))
+            }
+        }
+
+        if ty == "AtomicBool" && fn_n == "new" {
+            let args = ssp_split_top_args(args_raw)
+            if args.len() == 1 {
+                let v = ssp_lower_inner(mut st, args[0])
+                ssp_push_unique(mut st.atomic_bool_vars, var_name)
+                return .Some((semi, "let mut $var_name: Vec<i64> = Vec::new(); $var_name.push(if $v { 1 } else { 0 });"))
+            }
+        }
+
+        if (ty == "PathBuf" && fn_n == "from") || (ty == "Path" && fn_n == "new") {
+            let args = ssp_split_top_args(args_raw)
+            if args.len() == 1 {
+                let v = ssp_lower_inner(mut st, args[0])
+                st.need_path_helpers = true
+                ssp_push_unique(mut st.path_vars, var_name)
+                return .Some((semi, "let mut $var_name: String = String::from($v);"))
+            }
+        }
+
+        if ty == "Instant" && fn_n == "now" {
+            // Only rewrite plain `let t = Instant::now();` here.
+            // If chained (`.elapsed()`), let expression-position handler deal with it.
+            if after < n && src.byte(after) == ';' {
+                st.need_clock = true
+                ssp_push_unique(mut st.instant_vars, var_name)
+                return .Some((semi, "__ssp_clk += 1000; let $var_name: i64 = __ssp_clk;"))
+            }
+        }
+    }
+
+    // Case B: `let g = rc.borrow();`, `let mut g = rc.borrow_mut();`,
+    //         `let mut g = m.lock().unwrap();`, `let d = t.elapsed();`,
+    //         `let p2 = p.join("foo");`, `let r2 = r.clone();`.
+    let recv_end = ssp_scan_ident(src, rhs_start)
+    if recv_end > rhs_start {
+        let recv = ssp_slice(src, rhs_start, recv_end)
+        let dot_p = ssp_skip_ws(src, recv_end)
+        if dot_p < n && src.byte(dot_p) == '.' {
+            let m_start = ssp_skip_ws(src, dot_p + 1)
+            let m_end = ssp_scan_ident(src, m_start)
+            let mname = ssp_slice(src, m_start, m_end)
+            let lp = ssp_skip_ws(src, m_end)
+            if lp < n && src.byte(lp) == '(' {
+                let rp = ssp_scan_balanced(src, lp, '(', ')')
+                let after = ssp_skip_ws(src, rp)
+                let args_raw = ssp_slice(src, lp + 1, rp - 1)
+
+                if ssp_has_name(st.refcell_vars, recv) && after < n && src.byte(after) == ';' {
+                    if mname == "borrow" && args_raw.trim().is_empty() {
+                        st.guards.push(SspGuard {
+                            name: var_name.clone(),
+                            owner: recv.clone(),
+                            is_mut: false,
+                            is_mutex: false,
+                            depth: st.brace_depth,
+                            dropped: false,
+                        })
+                        return .Some((after + 1, "if $recv[1] < 0 { panic!(\"RefCell already mutably borrowed\"); } $recv[1] += 1; let $var_name: i64 = $recv[0];"))
+                    }
+                    if mname == "borrow_mut" && args_raw.trim().is_empty() {
+                        st.guards.push(SspGuard {
+                            name: var_name.clone(),
+                            owner: recv.clone(),
+                            is_mut: true,
+                            is_mutex: false,
+                            depth: st.brace_depth,
+                            dropped: false,
+                        })
+                        return .Some((after + 1, "if $recv[1] != 0 { panic!(\"RefCell already borrowed\"); } $recv[1] = -1;"))
+                    }
+                }
+
+                if ssp_has_name(st.mutex_vars, recv) && mname == "lock" && args_raw.trim().is_empty() {
+                    if after < n && src.byte(after) == '.' {
+                        let m2_start = ssp_skip_ws(src, after + 1)
+                        let m2_end = ssp_scan_ident(src, m2_start)
+                        let m2 = ssp_slice(src, m2_start, m2_end)
+                        let lp2 = ssp_skip_ws(src, m2_end)
+                        if (m2 == "unwrap" || m2 == "expect") && lp2 < n && src.byte(lp2) == '(' {
+                            let rp2 = ssp_scan_balanced(src, lp2, '(', ')')
+                            let after2 = ssp_skip_ws(src, rp2)
+                            if after2 < n && src.byte(after2) == ';' {
+                                st.guards.push(SspGuard {
+                                    name: var_name.clone(),
+                                    owner: recv.clone(),
+                                    is_mut: true,
+                                    is_mutex: true,
+                                    depth: st.brace_depth,
+                                    dropped: false,
+                                })
+                                return .Some((after2 + 1, "if $recv[1] != 0 { panic!(\"Mutex already locked\"); } $recv[1] = 1;"))
+                            }
+                        }
+                    }
+                }
+
+                if ssp_has_name(st.rc_vars, recv) && mname == "clone" && args_raw.trim().is_empty() && after < n && src.byte(after) == ';' {
+                    ssp_push_unique(mut st.rc_vars, var_name)
+                    let sty = ssp_find_pair(st.rc_types, recv)
+                    let init_e = ssp_find_pair(st.rc_inits, recv)
+                    if !sty.is_empty() && !init_e.is_empty() {
+                        ssp_set_pair(mut st.rc_types, var_name, sty)
+                        ssp_set_pair(mut st.rc_inits, var_name, init_e)
+                        return .Some((after + 1, "let $var_name: $sty = $init_e;"))
+                    }
+                    return .Some((after + 1, "let $var_name = $recv;"))
+                }
+
+                if ssp_has_name(st.path_vars, recv) && mname == "join" && after < n && src.byte(after) == ';' {
+                    let args = ssp_split_top_args(args_raw)
+                    if args.len() == 1 {
+                        let child = ssp_lower_inner(mut st, args[0])
+                        st.need_path_helpers = true
+                        ssp_push_unique(mut st.path_vars, var_name)
+                        return .Some((after + 1, "let mut $var_name: String = __ssp_path_join($recv, String::from($child));"))
+                    }
+                }
+
+                if ssp_has_name(st.instant_vars, recv) && mname == "elapsed" && args_raw.trim().is_empty() && after < n && src.byte(after) == ';' {
+                    st.need_clock = true
+                    ssp_push_unique(mut st.duration_vars, var_name)
+                    return .Some((after + 1, "__ssp_clk += 1000; let $var_name: i64 = __ssp_clk - $recv;"))
+                }
+            }
+        }
+    }
+
+    .None
+}
+
+// Lower `*g = expr;`, `*g += expr;`, `*g -= expr;`, `*rc.borrow_mut() = expr;`
+// or expression-position `*g`, `*rc`, `*rc.borrow()`, `*m.lock().unwrap()`.
+priv fn ssp_try_lower_deref(mut st: SspState, src: str, star_pos: u64) -> Option<(u64, str)> {
+    let n = src.len()
+    let p = ssp_skip_ws(src, star_pos + 1)
+    let id_end = ssp_scan_ident(src, p)
+    if id_end == p { return .None }
+    let name = ssp_slice(src, p, id_end)
+
+    // 1. Tracked mutable guard (`let mut g = rc.borrow_mut();` / `m.lock().unwrap();`)
+    if ssp_find_guard(st, name) is .Some(gi) {
+        let g = st.guards[gi]
+        let owner = g.owner
+        if g.is_mut {
+            return .Some((id_end, "$owner[0]"))
+        }
+        return .Some((id_end, "$name"))
+    }
+
+    // 2. Tracked `Rc` / `Arc` scalar/struct deref `*rc` (or `*rc.as_ref()`).
+    if ssp_has_name(st.rc_vars, name) {
+        let after = ssp_skip_ws(src, id_end)
+        if after < n && src.byte(after) == '.' {
+            let m_start = ssp_skip_ws(src, after + 1)
+            let m_end = ssp_scan_ident(src, m_start)
+            if ssp_slice(src, m_start, m_end) == "as_ref" {
+                let lp = ssp_skip_ws(src, m_end)
+                if lp < n && src.byte(lp) == '(' {
+                    let rp = ssp_scan_balanced(src, lp, '(', ')')
+                    if rp > lp {
+                        return .Some((rp, "$name"))
+                    }
+                }
+            }
+        }
+        return .Some((id_end, "$name"))
+    }
+
+    // 3. Expression-position `*rc.borrow()`, `*rc.borrow_mut()`, `*m.lock().unwrap()`.
+    let after = ssp_skip_ws(src, id_end)
+    if after >= n || src.byte(after) != '.' { return .None }
+    let m_start = ssp_skip_ws(src, after + 1)
+    let m_end = ssp_scan_ident(src, m_start)
+    let mname = ssp_slice(src, m_start, m_end)
+    let lp = ssp_skip_ws(src, m_end)
+    if lp >= n || src.byte(lp) != '(' { return .None }
+    let rp = ssp_scan_balanced(src, lp, '(', ')')
+    if rp <= lp { return .None }
+
+    if ssp_has_name(st.refcell_vars, name) && mname == "borrow" {
+        return .Some((rp, "{ if $name[1] < 0 { panic!(\"RefCell already mutably borrowed\"); } $name[0] }"))
+    }
+    if ssp_has_name(st.refcell_vars, name) && mname == "borrow_mut" {
+        let after_rp = ssp_skip_ws(src, rp)
+        if after_rp < n && src.byte(after_rp) == '=' && (after_rp + 1 >= n || src.byte(after_rp + 1) != '=') {
+            let stmt_end = ssp_scan_stmt_end(src, after_rp + 1)
+            let rhs = ssp_lower_inner(mut st, ssp_slice(src, after_rp + 1, stmt_end))
+            return .Some((stmt_end, "{ if $name[1] != 0 { panic!(\"RefCell already borrowed\"); } $name[0] = $rhs; }"))
+        }
+        if after_rp + 1 < n && src.byte(after_rp) == '+' && src.byte(after_rp + 1) == '=' {
+            let stmt_end = ssp_scan_stmt_end(src, after_rp + 2)
+            let rhs = ssp_lower_inner(mut st, ssp_slice(src, after_rp + 2, stmt_end))
+            return .Some((stmt_end, "{ if $name[1] != 0 { panic!(\"RefCell already borrowed\"); } $name[0] += $rhs; }"))
+        }
+        if after_rp + 1 < n && src.byte(after_rp) == '-' && src.byte(after_rp + 1) == '=' {
+            let stmt_end = ssp_scan_stmt_end(src, after_rp + 2)
+            let rhs = ssp_lower_inner(mut st, ssp_slice(src, after_rp + 2, stmt_end))
+            return .Some((stmt_end, "{ if $name[1] != 0 { panic!(\"RefCell already borrowed\"); } $name[0] -= $rhs; }"))
+        }
+        return .Some((rp, "{ if $name[1] != 0 { panic!(\"RefCell already borrowed\"); } $name[0] }"))
+    }
+
+    if ssp_has_name(st.mutex_vars, name) && mname == "lock" {
+        let after_rp = ssp_skip_ws(src, rp)
+        if after_rp < n && src.byte(after_rp) == '.' {
+            let m2_start = ssp_skip_ws(src, after_rp + 1)
+            let m2_end = ssp_scan_ident(src, m2_start)
+            let m2 = ssp_slice(src, m2_start, m2_end)
+            let lp2 = ssp_skip_ws(src, m2_end)
+            if (m2 == "unwrap" || m2 == "expect") && lp2 < n && src.byte(lp2) == '(' {
+                let rp2 = ssp_scan_balanced(src, lp2, '(', ')')
+                let after2 = ssp_skip_ws(src, rp2)
+                if after2 < n && src.byte(after2) == '=' && (after2 + 1 >= n || src.byte(after2 + 1) != '=') {
+                    let stmt_end = ssp_scan_stmt_end(src, after2 + 1)
+                    let rhs = ssp_lower_inner(mut st, ssp_slice(src, after2 + 1, stmt_end))
+                    return .Some((stmt_end, "{ if $name[1] != 0 { panic!(\"Mutex already locked\"); } $name[0] = $rhs; }"))
+                }
+                if after2 + 1 < n && src.byte(after2) == '+' && src.byte(after2 + 1) == '=' {
+                    let stmt_end = ssp_scan_stmt_end(src, after2 + 2)
+                    let rhs = ssp_lower_inner(mut st, ssp_slice(src, after2 + 2, stmt_end))
+                    return .Some((stmt_end, "{ if $name[1] != 0 { panic!(\"Mutex already locked\"); } $name[0] += $rhs; }"))
+                }
+                if after2 + 1 < n && src.byte(after2) == '-' && src.byte(after2 + 1) == '=' {
+                    let stmt_end = ssp_scan_stmt_end(src, after2 + 2)
+                    let rhs = ssp_lower_inner(mut st, ssp_slice(src, after2 + 2, stmt_end))
+                    return .Some((stmt_end, "{ if $name[1] != 0 { panic!(\"Mutex already locked\"); } $name[0] -= $rhs; }"))
+                }
+                return .Some((rp2, "{ if $name[1] != 0 { panic!(\"Mutex already locked\"); } $name[0] }"))
+            }
+        }
+    }
+
+    .None
+}
+
+// Lower method calls on tracked variables.
+priv fn ssp_try_lower_method(mut st: SspState, src: str, ident: str, dot_pos: u64) -> Option<(u64, str)> {
+    let n = src.len()
+    let p = ssp_skip_ws(src, dot_pos + 1)
+    let m_end = ssp_scan_ident(src, p)
+    if m_end == p { return .None }
+    let mname = ssp_slice(src, p, m_end)
+    let lp = ssp_skip_ws(src, m_end)
+    if lp >= n || src.byte(lp) != '(' { return .None }
+    let rp = ssp_scan_balanced(src, lp, '(', ')')
+    if rp <= lp { return .None }
+    let args_raw = ssp_slice(src, lp + 1, rp - 1)
+    let args = ssp_split_top_args(args_raw)
+
+    // Rc / Arc
+    if ssp_has_name(st.rc_vars, ident) {
+        if mname == "clone" && args.is_empty() {
+            return .Some((rp, "$ident"))
+        }
+        if mname == "as_ref" && args.is_empty() {
+            return .Some((rp, "$ident"))
+        }
+    }
+
+    // Cell
+    if ssp_has_name(st.cell_vars, ident) {
+        if mname == "get" && args.is_empty() {
+            return .Some((rp, "$ident[0]"))
+        }
+        if mname == "set" && args.len() == 1 {
+            let v = ssp_lower_inner(mut st, args[0])
+            return .Some((rp, "{ $ident[0] = $v; }"))
+        }
+        if mname == "replace" && args.len() == 1 {
+            let id = ssp_next_id(mut st)
+            let v = ssp_lower_inner(mut st, args[0])
+            return .Some((rp, "{ let __ssp_old_$id = $ident[0]; $ident[0] = $v; __ssp_old_$id }"))
+        }
+    }
+
+    // Mutex `.lock().is_ok()` / `.lock().is_err()`
+    if ssp_has_name(st.mutex_vars, ident) && mname == "lock" && args.is_empty() {
+        let after_rp = ssp_skip_ws(src, rp)
+        if after_rp < n && src.byte(after_rp) == '.' {
+            let m2_start = ssp_skip_ws(src, after_rp + 1)
+            let m2_end = ssp_scan_ident(src, m2_start)
+            let m2 = ssp_slice(src, m2_start, m2_end)
+            let lp2 = ssp_skip_ws(src, m2_end)
+            if lp2 < n && src.byte(lp2) == '(' {
+                let rp2 = ssp_scan_balanced(src, lp2, '(', ')')
+                if m2 == "is_ok" { return .Some((rp2, "true")) }
+                if m2 == "is_err" { return .Some((rp2, "false")) }
+            }
+        }
+    }
+
+    // AtomicI64 / AtomicUsize
+    if ssp_has_name(st.atomic_vars, ident) {
+        if mname == "load" && args.len() == 1 {
+            return .Some((rp, "$ident[0]"))
+        }
+        if mname == "store" && args.len() == 2 {
+            let v = ssp_lower_inner(mut st, args[0])
+            return .Some((rp, "{ $ident[0] = $v; }"))
+        }
+        if mname == "fetch_add" && args.len() == 2 {
+            let id = ssp_next_id(mut st)
+            let v = ssp_lower_inner(mut st, args[0])
+            return .Some((rp, "{ let __ssp_old_$id = $ident[0]; $ident[0] = __ssp_old_$id + ($v); __ssp_old_$id }"))
+        }
+        if mname == "fetch_sub" && args.len() == 2 {
+            let id = ssp_next_id(mut st)
+            let v = ssp_lower_inner(mut st, args[0])
+            return .Some((rp, "{ let __ssp_old_$id = $ident[0]; $ident[0] = __ssp_old_$id - ($v); __ssp_old_$id }"))
+        }
+        if mname == "swap" && args.len() == 2 {
+            let id = ssp_next_id(mut st)
+            let v = ssp_lower_inner(mut st, args[0])
+            return .Some((rp, "{ let __ssp_old_$id = $ident[0]; $ident[0] = $v; __ssp_old_$id }"))
+        }
+        if (mname == "compare_exchange" || mname == "compare_exchange_weak") && args.len() == 4 {
+            let id = ssp_next_id(mut st)
+            let cur = ssp_lower_inner(mut st, args[0])
+            let new_v = ssp_lower_inner(mut st, args[1])
+            return .Some((rp, "{ let __ssp_old_$id = $ident[0]; let __ssp_cur_$id = $cur; if __ssp_old_$id == __ssp_cur_$id { $ident[0] = $new_v; Ok(__ssp_old_$id) } else { Err(__ssp_old_$id) } }"))
+        }
+    }
+
+    // AtomicBool
+    if ssp_has_name(st.atomic_bool_vars, ident) {
+        if mname == "load" && args.len() == 1 {
+            return .Some((rp, "($ident[0] != 0)"))
+        }
+        if mname == "store" && args.len() == 2 {
+            let v = ssp_lower_inner(mut st, args[0])
+            return .Some((rp, "{ $ident[0] = if $v { 1 } else { 0 }; }"))
+        }
+        if mname == "swap" && args.len() == 2 {
+            let id = ssp_next_id(mut st)
+            let v = ssp_lower_inner(mut st, args[0])
+            return .Some((rp, "{ let __ssp_old_$id = $ident[0]; $ident[0] = if $v { 1 } else { 0 }; (__ssp_old_$id != 0) }"))
+        }
+        if (mname == "compare_exchange" || mname == "compare_exchange_weak") && args.len() == 4 {
+            let id = ssp_next_id(mut st)
+            let cur = ssp_lower_inner(mut st, args[0])
+            let new_v = ssp_lower_inner(mut st, args[1])
+            return .Some((rp, "{ let __ssp_old_$id = $ident[0]; let __ssp_cur_$id = if $cur { 1 } else { 0 }; if __ssp_old_$id == __ssp_cur_$id { $ident[0] = if $new_v { 1 } else { 0 }; Ok(__ssp_old_$id != 0) } else { Err(__ssp_old_$id != 0) } }"))
+        }
+    }
+
+    // PathBuf / Path
+    if ssp_has_name(st.path_vars, ident) {
+        if mname == "join" && args.len() == 1 {
+            let child = ssp_lower_inner(mut st, args[0])
+            st.need_path_helpers = true
+            return .Some((rp, "__ssp_path_join($ident, String::from($child))"))
+        }
+        if mname == "file_name" && args.is_empty() {
+            st.need_path_helpers = true
+            return .Some((rp, "__ssp_path_file_name($ident)"))
+        }
+        if mname == "extension" && args.is_empty() {
+            st.need_path_helpers = true
+            return .Some((rp, "__ssp_path_extension($ident)"))
+        }
+        if mname == "to_str" && args.is_empty() {
+            return .Some((rp, "Option::Some($ident)"))
+        }
+        if mname == "as_str" && args.is_empty() {
+            return .Some((rp, "$ident"))
+        }
+        if mname == "exists" && args.is_empty() {
+            st.need_path_helpers = true
+            return .Some((rp, "__ssp_path_exists($ident)"))
+        }
+    }
+
+    // Instant `.elapsed().as_nanos()` / `.as_micros()` / `.as_millis()`
+    if ssp_has_name(st.instant_vars, ident) && mname == "elapsed" && args.is_empty() {
+        st.need_clock = true
+        let after_rp = ssp_skip_ws(src, rp)
+        if after_rp < n && src.byte(after_rp) == '.' {
+            let m2_start = ssp_skip_ws(src, after_rp + 1)
+            let m2_end = ssp_scan_ident(src, m2_start)
+            let m2 = ssp_slice(src, m2_start, m2_end)
+            let lp2 = ssp_skip_ws(src, m2_end)
+            if lp2 < n && src.byte(lp2) == '(' {
+                let rp2 = ssp_scan_balanced(src, lp2, '(', ')')
+                if m2 == "as_nanos" {
+                    return .Some((rp2, "{ __ssp_clk += 1000; __ssp_clk - $ident }"))
+                }
+                if m2 == "as_micros" {
+                    return .Some((rp2, "{ __ssp_clk += 1000; (__ssp_clk - $ident) / 1000 }"))
+                }
+                if m2 == "as_millis" {
+                    return .Some((rp2, "{ __ssp_clk += 1000000; (__ssp_clk - $ident) / 1000000 }"))
+                }
+            }
+        }
+        return .Some((rp, "{ __ssp_clk += 1000; __ssp_clk - $ident }"))
+    }
+
+    // Duration `.as_nanos()` / `.as_micros()` / `.as_millis()`
+    if ssp_has_name(st.duration_vars, ident) && args.is_empty() {
+        if mname == "as_nanos" { return .Some((rp, "$ident")) }
+        if mname == "as_micros" { return .Some((rp, "($ident / 1000)")) }
+        if mname == "as_millis" { return .Some((rp, "($ident / 1000000)")) }
+    }
+
+    .None
+}
+
+// Lower expression-position `PathBuf::from(s).join(p)` or `Instant::now().elapsed().as_nanos()`.
+priv fn ssp_try_lower_expr_path_call(mut st: SspState, src: str, pos: u64) -> Option<(u64, str)> {
+    let n = src.len()
+    let (ty, fn_n, args_raw, end_p) = ssp_match_path_call(src, pos) ?? return .None
+    if (ty == "Rc" || ty == "Arc") && fn_n == "clone" {
+        let args = ssp_split_top_args(args_raw)
+        if args.len() == 1 {
+            let inner = ssp_strip_leading_ref(args[0])
+            return .Some((end_p, "$inner"))
+        }
+    }
+    if ty == "Instant" && fn_n == "now" {
+        let after = ssp_skip_ws(src, end_p)
+        if after < n && src.byte(after) == '.' {
+            let m_start = ssp_skip_ws(src, after + 1)
+            let m_end = ssp_scan_ident(src, m_start)
+            if ssp_slice(src, m_start, m_end) == "elapsed" {
+                let lp = ssp_skip_ws(src, m_end)
+                if lp < n && src.byte(lp) == '(' {
+                    let rp = ssp_scan_balanced(src, lp, '(', ')')
+                    let after2 = ssp_skip_ws(src, rp)
+                    if after2 < n && src.byte(after2) == '.' {
+                        let m2_start = ssp_skip_ws(src, after2 + 1)
+                        let m2_end = ssp_scan_ident(src, m2_start)
+                        let m2 = ssp_slice(src, m2_start, m2_end)
+                        let lp2 = ssp_skip_ws(src, m2_end)
+                        if lp2 < n && src.byte(lp2) == '(' {
+                            let rp2 = ssp_scan_balanced(src, lp2, '(', ')')
+                            st.need_clock = true
+                            if m2 == "as_nanos" { return .Some((rp2, "{ __ssp_clk += 1000; 1000 }")) }
+                            if m2 == "as_micros" { return .Some((rp2, "{ __ssp_clk += 1000; 1 }")) }
+                            if m2 == "as_millis" { return .Some((rp2, "{ __ssp_clk += 1000000; 1 }")) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+// Lower `match p.(file_name|extension|to_str)() { Some(s) => ..., None => ... }`
+// into an `if` with an explicitly typed `let s: String = ...;` binding so
+// string methods work identically on x86-64 and WASM.
+priv fn ssp_try_lower_path_match(mut st: SspState, src: str, pos: u64) -> Option<(u64, str)> {
+    let n = src.len()
+    let p = ssp_skip_ws(src, pos + 5) // after `match`
+    let recv_end = ssp_scan_ident(src, p)
+    if recv_end == p { return .None }
+    let recv = ssp_slice(src, p, recv_end)
+    if !ssp_has_name(st.path_vars, recv) { return .None }
+    let dot_p = ssp_skip_ws(src, recv_end)
+    if dot_p >= n || src.byte(dot_p) != '.' { return .None }
+    let m_start = ssp_skip_ws(src, dot_p + 1)
+    let m_end = ssp_scan_ident(src, m_start)
+    let mname = ssp_slice(src, m_start, m_end)
+    if mname != "file_name" && mname != "extension" && mname != "to_str" { return .None }
+    let lp = ssp_skip_ws(src, m_end)
+    if lp >= n || src.byte(lp) != '(' { return .None }
+    let rp = ssp_scan_balanced(src, lp, '(', ')')
+    if rp <= lp || !ssp_slice(src, lp + 1, rp - 1).trim().is_empty() { return .None }
+    let lb = ssp_skip_ws(src, rp)
+    if lb >= n || src.byte(lb) != '{' { return .None }
+    let rb = ssp_scan_balanced(src, lb, '{', '}')
+    if rb <= lb + 1 { return .None }
+    let arms_raw = ssp_slice(src, lb + 1, rb - 1)
+    let arms = ssp_split_top_args(arms_raw)
+    if arms.len() != 2 { return .None }
+
+    let some_bind = ""
+    let some_body = ""
+    let none_body = ""
+    for ai in 0..arms.len() {
+        let arm = arms[ai].trim()
+        let arrow = ssp_find_fat_arrow(arm)
+        if arrow == 0 { return .None }
+        let pat = ssp_slice(arm, 0, arrow).trim()
+        let body = ssp_slice(arm, arrow + 2, arm.len()).trim()
+        if pat == "Option::None" || pat == "None" {
+            none_body = ssp_lower_inner(mut st, body)
+        } else if pat.starts_with("Option::Some(") || pat.starts_with("Some(") {
+            let plp = if pat.starts_with("Option::Some(") { 12 } else { 4 }
+            let prp = ssp_scan_balanced(pat, plp, '(', ')')
+            if prp <= plp + 1 { return .None }
+            some_bind = ssp_slice(pat, plp + 1, prp - 1).trim()
+            some_body = ssp_lower_inner(mut st, body)
+        } else {
+            return .None
+        }
+    }
+    if some_bind.is_empty() || none_body.is_empty() { return .None }
+
+    st.need_path_helpers = true
+    let id = ssp_next_id(mut st)
+    let bind_stmt = if some_bind == "_" {
+        ""
+    } else {
+        "let $some_bind: String = __ssp_pv_$id; "
+    }
+    if mname == "to_str" {
+        return .Some((rb, "{ let __ssp_pv_$id: String = $recv; $bind_stmt$some_body }"))
+    }
+    let has_fn = if mname == "file_name" { "__ssp_path_has_file_name" } else { "__ssp_path_has_extension" }
+    let val_fn = if mname == "file_name" { "__ssp_path_file_name_val" } else { "__ssp_path_extension_val" }
+    if some_bind == "_" {
+        return .Some((rb, "{ if $has_fn($recv) { $some_body } else { $none_body } }"))
+    }
+    .Some((rb, "{ if $has_fn($recv) { let __ssp_pv_$id: String = $val_fn($recv); $bind_stmt$some_body } else { $none_body } }"))
+}
+
+priv fn ssp_find_fat_arrow(s: str) -> u64 {
+    let n = s.len()
+    let i: u64 = 0
+    let p_depth: u64 = 0
+    let c_depth: u64 = 0
+    while i + 1 < n {
+        let ch = s.byte(i)
+        if ch == '"' {
+            i = ssp_scan_str_lit(s, i)
+            continue
+        }
+        if ch == '(' { p_depth += 1 }
+        else if ch == ')' && p_depth > 0 { p_depth -= 1 }
+        else if ch == '{' { c_depth += 1 }
+        else if ch == '}' && c_depth > 0 { c_depth -= 1 }
+        else if ch == '=' && s.byte(i + 1) == '>' && p_depth == 0 && c_depth == 0 {
+            return i
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn ssp_lower_inner(mut st: SspState, src: str) -> str {
+    let out = ""
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = src.byte(i)
+
+        // Preserve line comments.
+        if i + 1 < n && ch == '/' && src.byte(i + 1) == '/' {
+            let start = i
+            i += 2
+            while i < n && src.byte(i) != '\n' { i += 1 }
+            out.push(ssp_slice(src, start, i))
+            continue
+        }
+        // Preserve nested block comments.
+        if i + 1 < n && ch == '/' && src.byte(i + 1) == '*' {
+            let end = ssp_scan_block_comment(src, i)
+            out.push(ssp_slice(src, i, end))
+            i = end
+            continue
+        }
+        // Preserve string literals.
+        if ch == '"' {
+            let end = ssp_scan_str_lit(src, i)
+            out.push(ssp_slice(src, i, end))
+            i = end
+            continue
+        }
+        // Preserve raw string literals `r"..."` / `r#"..."#`.
+        if ch == 'r' {
+            let rend = ssp_scan_raw_str(src, i)
+            if rend > 0 {
+                out.push(ssp_slice(src, i, rend))
+                i = rend
+                continue
+            }
+        }
+        // Preserve char literals (avoid breaking lifetimes).
+        if ch == '\'' {
+            let end = ssp_scan_char_lit(src, i)
+            out.push(ssp_slice(src, i, end))
+            i = end
+            continue
+        }
+
+        // Track brace depth for implicit RAII guard release on block exit.
+        if ch == '{' {
+            st.brace_depth += 1
+            out.push("{")
+            i += 1
+            continue
+        }
+        if ch == '}' {
+            let rel = ssp_release_guards_at_depth(mut st, st.brace_depth)
+            if !rel.is_empty() && ssp_ends_with_stmt_term(out) {
+                out.push(" ")
+                out.push(rel)
+            }
+            if st.brace_depth > 0 {
+                st.brace_depth -= 1
+            }
+            out.push("}")
+            i += 1
+            continue
+        }
+
+        // Deref expressions: `*g`, `*rc`, `*rc.borrow()`, `*rc.borrow_mut()`, `*m.lock().unwrap()`.
+        if ch == '*' {
+            if ssp_try_lower_deref(mut st, src, i) is .Some((next_pos, repl)) {
+                out.push(repl)
+                i = next_pos
+                continue
+            }
+            out.push("*")
+            i += 1
+            continue
+        }
+
+        // Identifiers, keywords, and path calls.
+        if ssp_is_ident_start(ch) {
+            let end = ssp_scan_ident(src, i)
+            let ident = ssp_slice(src, i, end)
+
+            if ident == "let" {
+                if ssp_try_lower_let(mut st, src, i) is .Some((next_pos, repl)) {
+                    out.push(repl)
+                    i = next_pos
+                    continue
+                }
+            }
+
+            if ident == "match" {
+                if ssp_try_lower_path_match(mut st, src, i) is .Some((next_pos, repl)) {
+                    out.push(repl)
+                    i = next_pos
+                    continue
+                }
+            }
+
+            // Explicit `drop(g);` releases RefCell/Mutex borrow guard.
+            if ident == "drop" {
+                let lp = ssp_skip_ws(src, end)
+                if lp < n && src.byte(lp) == '(' {
+                    let rp = ssp_scan_balanced(src, lp, '(', ')')
+                    if rp > lp {
+                        let arg = ssp_slice(src, lp + 1, rp - 1).trim()
+                        if ssp_find_guard(st, arg) is .Some(gi) {
+                            st.guards[gi].dropped = true
+                            let rel = ssp_emit_guard_release(st.guards[gi])
+                            let after = ssp_skip_ws(src, rp)
+                            let next_p = if after < n && src.byte(after) == ';' { after + 1 } else { after }
+                            out.push(rel)
+                            i = next_p
+                            continue
+                        }
+                    }
+                }
+            }
+
+            // Qualified or bare path calls (e.g., `Rc::clone(&a)`, `std::time::Instant::now().elapsed().as_nanos()`).
+            let after_id = ssp_skip_ws(src, end)
+            if after_id + 1 < n && src.byte(after_id) == ':' && src.byte(after_id + 1) == ':' {
+                if ssp_try_lower_expr_path_call(mut st, src, i) is .Some((next_pos, repl)) {
+                    out.push(repl)
+                    i = next_pos
+                    continue
+                }
+            }
+
+            // Method calls on tracked variables.
+            if after_id < n && src.byte(after_id) == '.' {
+                if ssp_try_lower_method(mut st, src, ident, after_id) is .Some((next_pos, repl)) {
+                    out.push(repl)
+                    i = next_pos
+                    continue
+                }
+            }
+
+            out.push(ident)
+            i = end
+            continue
+        }
+
+        out.push(ssp_slice(src, i, i + 1))
+        i += 1
+    }
+    out
+}
+
+// Inject `let mut __ssp_clk: i64 = 0;` at the start of every `fn ... {` body
+// when Instant lowering was triggered.
+priv fn ssp_inject_clock_local(src: str) -> str {
+    let out = ""
+    let n = src.len()
+    let i: u64 = 0
+    let depth: u64 = 0
+    while i < n {
+        let ch = src.byte(i)
+        if i + 1 < n && ch == '/' && src.byte(i + 1) == '/' {
+            let start = i
+            i += 2
+            while i < n && src.byte(i) != '\n' { i += 1 }
+            out.push(ssp_slice(src, start, i))
+            continue
+        }
+        if i + 1 < n && ch == '/' && src.byte(i + 1) == '*' {
+            let end = ssp_scan_block_comment(src, i)
+            out.push(ssp_slice(src, i, end))
+            i = end
+            continue
+        }
+        if ch == '"' {
+            let end = ssp_scan_str_lit(src, i)
+            out.push(ssp_slice(src, i, end))
+            i = end
+            continue
+        }
+        if ch == 'r' {
+            let rend = ssp_scan_raw_str(src, i)
+            if rend > 0 {
+                out.push(ssp_slice(src, i, rend))
+                i = rend
+                continue
+            }
+        }
+        if ch == '\'' {
+            let end = ssp_scan_char_lit(src, i)
+            out.push(ssp_slice(src, i, end))
+            i = end
+            continue
+        }
+        if ch == '{' {
+            depth += 1
+            out.push("{")
+            i += 1
+            continue
+        }
+        if ch == '}' {
+            if depth > 0 { depth -= 1 }
+            out.push("}")
+            i += 1
+            continue
+        }
+        if depth == 0 && ssp_is_ident_start(ch) {
+            let end = ssp_scan_ident(src, i)
+            let ident = ssp_slice(src, i, end)
+            if ident == "fn" {
+                let j = end
+                while j < n && src.byte(j) != '{' && src.byte(j) != ';' {
+                    if src.byte(j) == '"' {
+                        j = ssp_scan_str_lit(src, j)
+                        continue
+                    }
+                    if src.byte(j) == '(' {
+                        j = ssp_scan_balanced(src, j, '(', ')')
+                        continue
+                    }
+                    j += 1
+                }
+                if j < n && src.byte(j) == '{' {
+                    out.push(ssp_slice(src, i, j + 1))
+                    out.push(" let mut __ssp_clk: i64 = 0;")
+                    depth += 1
+                    i = j + 1
+                    continue
+                }
+            }
+            out.push(ident)
+            i = end
+            continue
+        }
+        out.push(ssp_slice(src, i, i + 1))
+        i += 1
+    }
+    out
+}
+
+priv fn ssp_path_helpers() -> str {
+    """
+fn __ssp_path_join(base: String, child: String) -> String {
+    let clen = child.len();
+    if clen > 0 {
+        if child.as_bytes()[0] == 47 {
+            let mut out = String::new();
+            let mut i: usize = 0;
+            while i < clen {
+                out.push(child.as_bytes()[i]);
+                i += 1;
+            }
+            return out;
+        }
+    }
+    let blen = base.len();
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < blen {
+        out.push(base.as_bytes()[i]);
+        i += 1;
+    }
+    if blen > 0 && clen > 0 {
+        if base.as_bytes()[blen - 1] != 47 {
+            out.push(47);
+        }
+    }
+    let mut j: usize = 0;
+    while j < clen {
+        out.push(child.as_bytes()[j]);
+        j += 1;
+    }
+    out
+}
+
+fn __ssp_path_file_name(p: String) -> Option<String> {
+    let mut end = p.len();
+    while end > 0 {
+        if p.as_bytes()[end - 1] == 47 { end -= 1; } else { break; }
+    }
+    if end == 0 {
+        return Option::None;
+    }
+    let mut start = end;
+    while start > 0 {
+        if p.as_bytes()[start - 1] != 47 { start -= 1; } else { break; }
+    }
+    let mut out = String::new();
+    let mut i = start;
+    while i < end {
+        out.push(p.as_bytes()[i]);
+        i += 1;
+    }
+    Option::Some(out)
+}
+
+fn __ssp_path_extension(p: String) -> Option<String> {
+    let mut end = p.len();
+    while end > 0 {
+        if p.as_bytes()[end - 1] == 47 { end -= 1; } else { break; }
+    }
+    if end == 0 {
+        return Option::None;
+    }
+    let mut start = end;
+    while start > 0 {
+        if p.as_bytes()[start - 1] != 47 { start -= 1; } else { break; }
+    }
+    let mut dot = end;
+    while dot > start {
+        dot -= 1;
+        if p.as_bytes()[dot] == 46 {
+            if dot == start {
+                return Option::None;
+            }
+            let mut out = String::new();
+            let mut i = dot + 1;
+            while i < end {
+                out.push(p.as_bytes()[i]);
+                i += 1;
+            }
+            return Option::Some(out);
+        }
+    }
+    Option::None
+}
+
+fn __ssp_path_has_file_name(p: String) -> bool {
+    let mut end = p.len();
+    while end > 0 {
+        if p.as_bytes()[end - 1] == 47 { end -= 1; } else { break; }
+    }
+    end > 0
+}
+
+fn __ssp_path_file_name_val(p: String) -> String {
+    let mut end = p.len();
+    while end > 0 {
+        if p.as_bytes()[end - 1] == 47 { end -= 1; } else { break; }
+    }
+    let mut start = end;
+    while start > 0 {
+        if p.as_bytes()[start - 1] != 47 { start -= 1; } else { break; }
+    }
+    let mut out = String::new();
+    let mut i = start;
+    while i < end {
+        out.push(p.as_bytes()[i]);
+        i += 1;
+    }
+    out
+}
+
+fn __ssp_path_has_extension(p: String) -> bool {
+    let mut end = p.len();
+    while end > 0 {
+        if p.as_bytes()[end - 1] == 47 { end -= 1; } else { break; }
+    }
+    if end == 0 {
+        return false;
+    }
+    let mut start = end;
+    while start > 0 {
+        if p.as_bytes()[start - 1] != 47 { start -= 1; } else { break; }
+    }
+    let mut dot = end;
+    while dot > start {
+        dot -= 1;
+        if p.as_bytes()[dot] == 46 {
+            return dot > start;
+        }
+    }
+    false
+}
+
+fn __ssp_path_extension_val(p: String) -> String {
+    let mut end = p.len();
+    while end > 0 {
+        if p.as_bytes()[end - 1] == 47 { end -= 1; } else { break; }
+    }
+    let mut start = end;
+    while start > 0 {
+        if p.as_bytes()[start - 1] != 47 { start -= 1; } else { break; }
+    }
+    let mut dot = end;
+    while dot > start {
+        dot -= 1;
+        if p.as_bytes()[dot] == 46 {
+            if dot > start {
+                let mut out = String::new();
+                let mut i = dot + 1;
+                while i < end {
+                    out.push(p.as_bytes()[i]);
+                    i += 1;
+                }
+                return out;
+            }
+        }
+    }
+    String::new()
+}
+
+fn __ssp_path_exists(_p: String) -> bool {
+    false
+}
+"""
+}
+
+priv fn lower_std_sync_and_path(src: str) -> str {
+    let st = ssp_new_state()
+    let body = ssp_lower_inner(mut st, src)
+    if st.need_clock {
+        body = ssp_inject_clock_local(body)
+    }
+    if st.need_path_helpers {
+        let out = ssp_path_helpers()
+        out.push("\n")
+        out.push(body)
+        return out
+    }
+    body
+}
