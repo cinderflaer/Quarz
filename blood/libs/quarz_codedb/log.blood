@@ -1,0 +1,969 @@
+namespace quarz_codedb
+
+/// Options controlling streaming `db log` snapshot history inspection.
+@derive(Copy)
+pub struct LogOptions {
+    pub limit: u64
+}
+
+/// Chronological manifest summary for one CodeDB snapshot entry.
+pub struct LogEntry {
+    pub snapshot_id: str
+    pub parent_id: str
+    pub view: str
+    pub message: str
+    pub tree_hash: str
+    pub files: u64
+    pub items: u64
+    pub edges: u64
+    pub bytes: u64
+    pub delta_files: u64
+}
+
+/// Result returned by `log_snapshots`.
+pub struct LogResult {
+    pub total_snapshots: u64
+    pub limit: u64
+    pub truncated: bool
+    pub entries: Vec<LogEntry>
+}
+
+priv const LOG_TABLE_HEADER: str = "snapshot_id | tree_hash | files | items | edges | bytes | delta_files"
+priv const MAX_LOG_META_LEN: u64 = 16384
+
+/// Formats a single `LogEntry` as a pipe-separated table row.
+pub fn format_log_entry_text(e: LogEntry) -> str {
+    let buf = std.bytes.Bytes.with_capacity(
+        e.snapshot_id.len() + e.tree_hash.len() + 96,
+    )
+    buf.push_str(e.snapshot_id)
+    buf.push_str(" | ")
+    buf.push_str(e.tree_hash)
+    buf.push_str(" | ")
+    buf.push_u64(e.files)
+    buf.push_str(" | ")
+    buf.push_u64(e.items)
+    buf.push_str(" | ")
+    buf.push_u64(e.edges)
+    buf.push_str(" | ")
+    buf.push_u64(e.bytes)
+    buf.push_str(" | ")
+    buf.push_u64(e.delta_files)
+    let v = std.bytes.Bytes.into_vec(move buf)
+    std.text.from_utf8(v) catch { std.Malformed { .. } => "<invalid utf8>" }
+}
+
+/// Formats `LogResult` as a table with header and chronological rows.
+pub fn format_log_result_text(res: LogResult) -> str {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    buf.push_str(LOG_TABLE_HEADER)
+    for i in 0..res.entries.len() {
+        buf.push_byte(10)
+        buf.push_str(format_log_entry_text(res.entries[i]))
+    }
+    let v = std.bytes.Bytes.into_vec(move buf)
+    std.text.from_utf8(v) catch { std.Malformed { .. } => "<invalid utf8>" }
+}
+
+priv fn push_log_entry_json(
+    mut buf: std.bytes.Bytes,
+    e: LogEntry,
+    esc_opts: std.json.PutStrOptions,
+) {
+    buf.push_str("{\"snapshot_id\":")
+    std.json.push_str_with(mut buf, e.snapshot_id, esc_opts)
+    buf.push_str(",\"parent_id\":")
+    std.json.push_str_with(mut buf, e.parent_id, esc_opts)
+    buf.push_str(",\"view\":")
+    std.json.push_str_with(mut buf, e.view, esc_opts)
+    buf.push_str(",\"message\":")
+    std.json.push_str_with(mut buf, e.message, esc_opts)
+    buf.push_str(",\"tree_hash\":")
+    std.json.push_str_with(mut buf, e.tree_hash, esc_opts)
+    buf.push_str(",\"files\":")
+    buf.push_u64(e.files)
+    buf.push_str(",\"items\":")
+    buf.push_u64(e.items)
+    buf.push_str(",\"edges\":")
+    buf.push_u64(e.edges)
+    buf.push_str(",\"bytes\":")
+    buf.push_u64(e.bytes)
+    buf.push_str(",\"delta_files\":")
+    buf.push_u64(e.delta_files)
+    buf.push_byte(125)
+}
+
+/// Encodes `LogResult` as a single-line RFC 8259 JSON object.
+pub fn format_log_result_json(res: LogResult) -> str {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    let esc_opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+
+    buf.push_str("{\"total_snapshots\":")
+    buf.push_u64(res.total_snapshots)
+    buf.push_str(",\"limit\":")
+    buf.push_u64(res.limit)
+    buf.push_str(",\"truncated\":")
+    buf.push_str(if res.truncated { "true" } else { "false" })
+    buf.push_str(",\"entries\":[")
+    for i in 0..res.entries.len() {
+        if i > 0 {
+            buf.push_byte(44)
+        }
+        push_log_entry_json(mut buf, res.entries[i], esc_opts)
+    }
+    buf.push_str("]}")
+
+    let v = std.bytes.Bytes.into_vec(move buf)
+    std.text.from_utf8(v) catch { std.Malformed { .. } => "{}" }
+}
+
+priv struct RawHistoryEntry {
+    snapshot_id: str
+    parent_id: str
+    tree_hash: str
+    message: str
+    view: str
+}
+
+priv struct LogScanner {
+    phase: u8
+    sub: u8
+    skip_rem: u64
+    cap_rem: u64
+    cap_active: bool
+    cap_target: u8
+    cap_buf: std.bytes.Bytes
+    u32_len: u64
+    u32_buf: Vec<u8>
+    want_u32: bool
+    want_u8: bool
+    items_left: u64
+    edges_left: u64
+    files_left: u64
+    ih_left: u64
+    hist_left: u64
+    file_count: u64
+    item_count: u64
+    edge_count: u64
+    // Delta tracking (only active in multi-snapshot mode)
+    track_files: bool
+    hash_active: bool
+    hash_rem: u64
+    hash_target: u8
+    field_hasher: quarz_blake3.Hasher
+    cur_path_key: DigestKey
+    curr_files: Map<DigestKey, DigestKey>
+    // Current history entry fields
+    cur_snapshot_id: str
+    cur_parent_id: str
+    cur_tree_hash: str
+    cur_message: str
+    history: Vec<RawHistoryEntry>
+    // Integrity state
+    total_fed: u64
+    hasher: quarz_blake3.Hasher
+    csum: u32
+}
+
+priv fn log_scanner_new(track_files: bool) -> LogScanner {
+    LogScanner {
+        phase: 0,
+        sub: 0,
+        skip_rem: 0,
+        cap_rem: 0,
+        cap_active: false,
+        cap_target: 0,
+        cap_buf: std.bytes.Bytes.with_capacity(64),
+        u32_len: 0,
+        u32_buf: Vec.filled(4, 0),
+        want_u32: true,
+        want_u8: false,
+        items_left: 0,
+        edges_left: 0,
+        files_left: 0,
+        ih_left: 0,
+        hist_left: 0,
+        file_count: 0,
+        item_count: 0,
+        edge_count: 0,
+        track_files: track_files,
+        hash_active: false,
+        hash_rem: 0,
+        hash_target: 0,
+        field_hasher: quarz_blake3.hasher_new(),
+        cur_path_key: DigestKey { a: 0, b: 0 },
+        curr_files: Map.new(),
+        cur_snapshot_id: "",
+        cur_parent_id: "",
+        cur_tree_hash: "",
+        cur_message: "",
+        history: [],
+        total_fed: 0,
+        hasher: quarz_blake3.hasher_new(),
+        csum: 2166136261,
+    }
+}
+
+priv fn log_start_field_hash(mut s: LogScanner, n: u64, target: u8) {
+    s.field_hasher = quarz_blake3.hasher_new()
+    s.hash_rem = n
+    s.hash_target = target
+    s.hash_active = true
+    if n == 0 {
+        log_finish_field_hash(mut s)
+        log_advance_after_field(mut s)
+    }
+}
+
+priv fn log_finish_field_hash(mut s: LogScanner) {
+    let digest = quarz_blake3.hasher_finalize_32(s.field_hasher)
+    let key = digest_key_of(digest.view_of())
+    if s.hash_target == 1 {
+        s.cur_path_key = key
+    } else if s.hash_target == 2 {
+        s.curr_files.insert(s.cur_path_key, key)
+    }
+    s.hash_active = false
+    s.hash_target = 0
+}
+
+priv fn log_cap_or_fail(mut s: LogScanner, n: u64, target: u8) fails { DbError } {
+    let max_len = if target == 4 { MAX_LOG_META_LEN } else { MAX_CAPTURE_HASH_LEN }
+    if n > max_len {
+        fail .CorruptData
+    }
+    s.cap_buf.clear()
+    s.cap_rem = n
+    s.cap_active = true
+    s.cap_target = target
+    if n == 0 {
+        log_finish_cap(mut s)?
+        log_advance_after_field(mut s)
+    }
+}
+
+priv fn log_finish_cap(mut s: LogScanner) fails { DbError } {
+    let text = std.text.from_utf8_slice(s.cap_buf.view_of()) catch {
+        _ => { fail .Utf8Error }
+    }
+    if s.cap_target == 1 {
+        s.cur_snapshot_id = move text
+    } else if s.cap_target == 2 {
+        s.cur_parent_id = move text
+    } else if s.cap_target == 3 {
+        s.cur_tree_hash = move text
+    } else if s.cap_target == 4 {
+        s.cur_message = move text
+    }
+    s.cap_active = false
+    s.cap_buf.clear()
+}
+
+priv fn log_advance_after_field(mut s: LogScanner) {
+    if s.phase == 1 && s.sub == 6 {
+        s.items_left -= 1
+        if s.items_left == 0 {
+            s.phase = 2
+            s.sub = 0
+            s.want_u32 = true
+        } else {
+            s.sub = 0
+            s.want_u32 = true
+        }
+    } else if s.phase == 1 {
+        s.sub += 1
+        if s.sub == 1 {
+            s.want_u8 = true
+        } else if s.sub == 6 {
+            s.skip_rem = 16
+        } else {
+            s.want_u32 = true
+        }
+    } else if s.phase == 3 {
+        if s.sub == 0 {
+            s.sub = 1
+            s.want_u32 = true
+        } else {
+            s.edges_left -= 1
+            if s.edges_left == 0 {
+                s.phase = 4
+                s.sub = 0
+                s.want_u32 = true
+            } else {
+                s.sub = 0
+                s.want_u32 = true
+            }
+        }
+    } else if s.phase == 5 {
+        if s.sub == 0 || s.sub == 1 || s.sub == 2 {
+            s.sub += 1
+            s.want_u32 = true
+        } else if s.sub == 4 {
+            s.ih_left -= 1
+            if s.ih_left == 0 {
+                s.files_left -= 1
+                if s.files_left == 0 {
+                    s.phase = 6
+                    s.sub = 0
+                    s.want_u32 = true
+                } else {
+                    s.sub = 0
+                    s.want_u32 = true
+                }
+            } else {
+                s.want_u32 = true
+            }
+        }
+    } else if s.phase == 7 {
+        if s.sub == 0 || s.sub == 1 || s.sub == 2 {
+            s.sub += 1
+            s.want_u32 = true
+        } else if s.sub == 3 {
+            s.sub = 4
+            s.want_u8 = true
+        }
+    }
+}
+
+priv fn log_on_u32(mut s: LogScanner, v: u64) fails { DbError } {
+    if s.phase == 0 {
+        s.items_left = v
+        if v == 0 {
+            s.phase = 2
+            s.sub = 0
+            s.want_u32 = true
+        } else {
+            s.phase = 1
+            s.sub = 0
+            s.want_u32 = true
+        }
+    } else if s.phase == 1 {
+        s.skip_rem = v
+        if v == 0 {
+            log_advance_after_field(mut s)
+        }
+    } else if s.phase == 2 {
+        s.edge_count = v
+        s.edges_left = v
+        if v == 0 {
+            s.phase = 4
+            s.sub = 0
+            s.want_u32 = true
+        } else {
+            s.phase = 3
+            s.sub = 0
+            s.want_u32 = true
+        }
+    } else if s.phase == 3 {
+        s.skip_rem = v
+        if v == 0 {
+            log_advance_after_field(mut s)
+        }
+    } else if s.phase == 4 {
+        s.file_count = v
+        s.files_left = v
+        if v == 0 {
+            s.phase = 6
+            s.sub = 0
+            s.want_u32 = true
+        } else {
+            s.phase = 5
+            s.sub = 0
+            s.want_u32 = true
+        }
+    } else if s.phase == 5 {
+        if s.sub == 0 && s.track_files {
+            log_start_field_hash(mut s, v, 1)
+        } else if s.sub == 1 && s.track_files {
+            log_start_field_hash(mut s, v, 2)
+        } else if s.sub == 3 {
+            s.item_count += v
+            s.ih_left = v
+            if v == 0 {
+                s.files_left -= 1
+                if s.files_left == 0 {
+                    s.phase = 6
+                    s.sub = 0
+                    s.want_u32 = true
+                } else {
+                    s.sub = 0
+                    s.want_u32 = true
+                }
+            } else {
+                s.sub = 4
+                s.want_u32 = true
+            }
+        } else {
+            s.skip_rem = v
+            if v == 0 {
+                log_advance_after_field(mut s)
+            }
+        }
+    } else if s.phase == 6 {
+        s.hist_left = v
+        if v == 0 {
+            s.phase = 8
+        } else {
+            s.phase = 7
+            s.sub = 0
+            s.want_u32 = true
+        }
+    } else if s.phase == 7 {
+        if s.sub == 0 {
+            log_cap_or_fail(mut s, v, 1)?
+        } else if s.sub == 1 {
+            log_cap_or_fail(mut s, v, 2)?
+        } else if s.sub == 2 {
+            log_cap_or_fail(mut s, v, 3)?
+        } else if s.sub == 3 {
+            log_cap_or_fail(mut s, v, 4)?
+        } else {
+            s.skip_rem = v
+            if v == 0 {
+                log_advance_after_field(mut s)
+            }
+        }
+    } else {
+        fail .CorruptData
+    }
+}
+
+priv fn log_on_u8(mut s: LogScanner, b: u8) fails { DbError } {
+    if s.phase == 1 && s.sub == 1 {
+        let _ = item_kind_from_u8(b)?
+        s.sub = 2
+        s.want_u32 = true
+    } else if s.phase == 7 && s.sub == 4 {
+        let view = view_mode_from_u8(b)?
+        s.history.push(RawHistoryEntry {
+            snapshot_id: std.mem.replace(mut s.cur_snapshot_id, ""),
+            parent_id: std.mem.replace(mut s.cur_parent_id, ""),
+            tree_hash: std.mem.replace(mut s.cur_tree_hash, ""),
+            message: std.mem.replace(mut s.cur_message, ""),
+            view: view_mode_name(view),
+        })
+        s.hist_left -= 1
+        if s.hist_left == 0 {
+            s.phase = 8
+        } else {
+            s.sub = 0
+            s.want_u32 = true
+        }
+    } else {
+        fail .CorruptData
+    }
+}
+
+priv fn log_feed(mut s: LogScanner, data: [u8]) fails { DbError } {
+    let n = data.len()
+    if n == 0 {
+        return
+    }
+    quarz_blake3.hasher_update(mut s.hasher, data)
+    s.csum = fnv1a_32_update(s.csum, data)
+    s.total_fed += n
+
+    let pos: u64 = 0
+    while pos < n {
+        if s.skip_rem > 0 {
+            let avail = n - pos
+            let take = if avail < s.skip_rem { avail } else { s.skip_rem }
+            pos += take
+            s.skip_rem -= take
+            if s.skip_rem == 0 {
+                log_advance_after_field(mut s)
+            }
+        } else if s.hash_active {
+            let avail = n - pos
+            let take = if avail < s.hash_rem { avail } else { s.hash_rem }
+            quarz_blake3.hasher_update(mut s.field_hasher, data[pos..pos + take])
+            pos += take
+            s.hash_rem -= take
+            if s.hash_rem == 0 {
+                log_finish_field_hash(mut s)
+                log_advance_after_field(mut s)
+            }
+        } else if s.cap_active {
+            let avail = n - pos
+            let take = if avail < s.cap_rem { avail } else { s.cap_rem }
+            s.cap_buf.push_bytes(data[pos..pos + take])
+            pos += take
+            s.cap_rem -= take
+            if s.cap_rem == 0 {
+                log_finish_cap(mut s)?
+                log_advance_after_field(mut s)
+            }
+        } else if s.want_u32 {
+            let need = 4 - s.u32_len
+            let avail = n - pos
+            let take = if avail < need { avail } else { need }
+            for k in 0..take {
+                s.u32_buf[s.u32_len + k] = data[pos + k]
+            }
+            pos += take
+            s.u32_len += take
+            if s.u32_len == 4 {
+                let v = std.bytes.load_u32_le(s.u32_buf.view_of(), 0).to_u64()
+                s.u32_len = 0
+                s.want_u32 = false
+                log_on_u32(mut s, v)?
+            }
+        } else if s.want_u8 {
+            let b = data[pos]
+            pos += 1
+            s.want_u8 = false
+            log_on_u8(mut s, b)?
+        } else {
+            fail .CorruptData
+        }
+    }
+}
+
+priv fn log_win_flush_old(
+    mut win: Vec<u8>,
+    mut fed_pos: u64,
+    mut scanner: LogScanner,
+) fails { DbError } {
+    let wlen = win.len()
+    if wlen > fed_pos {
+        log_feed(mut scanner, win.view_of()[fed_pos..wlen])?
+        fed_pos = wlen
+    }
+    if wlen >= STATS_WIN_CAP && fed_pos > STATS_RING_HISTORY {
+        let drop = fed_pos - STATS_RING_HISTORY
+        let keep = wlen - drop
+        for k in 0..keep {
+            win[k] = win[drop + k]
+        }
+        while win.len() > keep {
+            win.pop() catch { NotFound => { break } }
+        }
+        fed_pos -= drop
+    }
+}
+
+priv fn log_lz4_stream(
+    fd: std.os.Fd,
+    mut r: FdByteReader,
+    expected_len: u64,
+    mut scanner: LogScanner,
+) needs { std.sys.Fs } fails { DbError } {
+    let win: Vec<u8> = Vec.with_capacity(STATS_WIN_CAP)
+    let fed_pos: u64 = 0
+    let produced: u64 = 0
+
+    while r.pos < r.buf.len() || r.file_off < r.end_off {
+        if !reader_refill(fd, mut r)? {
+            break
+        }
+        let token = (reader_read_u8(fd, mut r)?).to_u64()
+        let lit_len = token >> 4
+        if lit_len == 15 {
+            lit_len = reader_read_len_ext(fd, mut r, lit_len)?
+        }
+        if produced + lit_len > expected_len || produced + lit_len > MAX_UNCOMPRESSED_BYTES {
+            fail .CorruptData
+        }
+        let rem_lit = lit_len
+        while rem_lit > 0 {
+            if !reader_refill(fd, mut r)? {
+                fail .TruncatedInput
+            }
+            let avail = r.buf.len() - r.pos
+            let take = if avail < rem_lit { avail } else { rem_lit }
+            let src = r.buf.view_of()[r.pos..r.pos + take]
+            for k in 0..take {
+                win.push(src[k])
+            }
+            r.pos += take
+            rem_lit -= take
+            produced += take
+            if win.len() >= STATS_WIN_CAP {
+                log_win_flush_old(mut win, mut fed_pos, mut scanner)?
+            }
+        }
+        if r.pos >= r.buf.len() && r.file_off >= r.end_off {
+            break
+        }
+        let dist = reader_read_u16_le(fd, mut r)?
+        if dist == 0 || dist > win.len() {
+            fail .CompressionError
+        }
+        let m_base = token & 0x0F
+        let match_len = m_base + LZ4_MIN_MATCH
+        if m_base == 15 {
+            match_len = reader_read_len_ext(fd, mut r, match_len)?
+        }
+        if produced + match_len > expected_len || produced + match_len > MAX_UNCOMPRESSED_BYTES {
+            fail .CorruptData
+        }
+        for _ in 0..match_len {
+            let idx = win.len() - dist
+            let b = win[idx]
+            win.push(b)
+            produced += 1
+            if win.len() >= STATS_WIN_CAP {
+                log_win_flush_old(mut win, mut fed_pos, mut scanner)?
+            }
+        }
+    }
+
+    if win.len() > fed_pos {
+        log_feed(mut scanner, win.view_of()[fed_pos..win.len()])?
+    }
+}
+
+priv fn log_raw_stream(
+    fd: std.os.Fd,
+    mut r: FdByteReader,
+    mut scanner: LogScanner,
+) needs { std.sys.Fs } fails { DbError } {
+    while reader_refill(fd, mut r)? {
+        let view = r.buf.view_of()[r.pos..r.buf.len()]
+        log_feed(mut scanner, view)?
+        r.pos = r.buf.len()
+    }
+}
+
+priv fn compute_delta_files(
+    has_prev: bool,
+    prev_files: Map<DigestKey, DigestKey>,
+    curr_files: Map<DigestKey, DigestKey>,
+    file_count: u64,
+) -> u64 {
+    if !has_prev {
+        return file_count
+    }
+    let delta: u64 = 0
+    let matched: u64 = 0
+    let keys = curr_files.keys_view()
+    for i in 0..keys.len() {
+        let pk = keys[i]
+        let .Some(chk) = curr_files.lookup(pk) else { continue }
+        match prev_files.lookup(pk) {
+            .Some(phk) => {
+                matched += 1
+                if phk != chk {
+                    delta += 1
+                }
+            }
+            .None => {
+                delta += 1
+            }
+        }
+    }
+    let removed = if prev_files.len() >= matched { prev_files.len() - matched } else { 0 }
+    delta + removed
+}
+
+priv fn emit_log_entry(
+    move entry: LogEntry,
+    limit: u64,
+    stream_text: bool,
+    mut total_snapshots: u64,
+    mut emitted: u64,
+    mut truncated: bool,
+    mut out_entries: Vec<LogEntry>,
+) needs { std.sys.Stdio } {
+    total_snapshots += 1
+    if limit > 0 && emitted >= limit {
+        truncated = true
+        return
+    }
+    emitted += 1
+    if stream_text {
+        write_out_line(format_log_entry_text(entry))
+    } else {
+        out_entries.push(move entry)
+    }
+}
+
+priv fn scan_one_snapshot_frame(
+    fd: std.os.Fd,
+    snap_off: u64,
+    file_len: u64,
+    force_track: bool,
+    limit: u64,
+    stream_text: bool,
+    mut has_prev: bool,
+    mut prev_files: Map<DigestKey, DigestKey>,
+    mut total_snapshots: u64,
+    mut emitted: u64,
+    mut truncated: bool,
+    mut out_entries: Vec<LogEntry>,
+) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { DbError } {
+    let rem_file = file_len - snap_off
+    if rem_file < HEADER_LEN + QRZC_HEADER_LEN {
+        fail .TruncatedInput
+    }
+    let hdr_buf = std.bytes.Bytes.with_capacity(HEADER_LEN + QRZC_HEADER_LEN)
+    let got = std.sys.Fs.read_at(fd, snap_off, HEADER_LEN + QRZC_HEADER_LEN, mut hdr_buf) catch {
+        _ => { fail .IoError }
+    }
+    if got < HEADER_LEN + QRZC_HEADER_LEN {
+        fail .TruncatedInput
+    }
+    let hdr = hdr_buf.view_of()
+
+    if hdr[0] != 0x51 || hdr[1] != 0x43 || hdr[2] != 0x44 || hdr[3] != 0x42 {
+        fail .BadMagic
+    }
+    if hdr[4] != SNAPSHOT_VERSION {
+        fail .BadVersion
+    }
+    if hdr[5] != 0 || hdr[6] != 0 || hdr[7] != 0 {
+        fail .CorruptData
+    }
+    let raw_bytes = std.bytes.load_u64_le(hdr, 8)
+    if raw_bytes > MAX_UNCOMPRESSED_BYTES {
+        fail .CorruptData
+    }
+    let frame_len = std.bytes.load_u32_le(hdr, 48).to_u64()
+    let snap_len = HEADER_LEN + frame_len
+    if snap_len > rem_file {
+        fail .CorruptData
+    }
+
+    if hdr[52] != 0x51 || hdr[53] != 0x52 || hdr[54] != 0x5A || hdr[55] != 0x43 {
+        fail .CompressionError
+    }
+    if hdr[56] != 1 {
+        fail .CompressionError
+    }
+    let frame_flags = hdr[57]
+    if frame_flags != 0 && frame_flags != 1 {
+        fail .CompressionError
+    }
+    let qrzc_raw = std.bytes.load_u32_le(hdr, 60).to_u64()
+    let qrzc_comp = std.bytes.load_u32_le(hdr, 64).to_u64()
+    let expected_csum = std.bytes.load_u32_le(hdr, 68)
+    if qrzc_raw != raw_bytes || QRZC_HEADER_LEN + qrzc_comp != frame_len {
+        fail .CorruptData
+    }
+
+    let snap_end = snap_off + snap_len
+    let track_files = force_track || snap_off > 0 || snap_end < file_len
+    let scanner = log_scanner_new(track_files)
+    let reader = reader_new(snap_off + HEADER_LEN + QRZC_HEADER_LEN, snap_end)
+    if frame_flags == 1 {
+        log_raw_stream(fd, mut reader, mut scanner)?
+    } else {
+        log_lz4_stream(fd, mut reader, raw_bytes, mut scanner)?
+    }
+
+    if scanner.total_fed != raw_bytes || scanner.phase != 8 {
+        fail .CorruptData
+    }
+    if scanner.csum != expected_csum {
+        fail .ChecksumMismatch
+    }
+    let actual_digest = quarz_blake3.hasher_finalize_32(scanner.hasher)
+    if actual_digest.len() != 32 {
+        fail .ChecksumMismatch
+    }
+    for i in 0..32 {
+        if actual_digest[i] != hdr[16 + i] {
+            fail .ChecksumMismatch
+        }
+    }
+
+    let delta_files = if track_files {
+        let d = compute_delta_files(has_prev, prev_files, scanner.curr_files, scanner.file_count)
+        prev_files = move scanner.curr_files
+        has_prev = true
+        d
+    } else {
+        scanner.file_count
+    }
+
+    let hlen = scanner.history.len()
+    if hlen == 0 {
+        let entry = LogEntry {
+            snapshot_id: "",
+            parent_id: "",
+            view: "files",
+            message: "",
+            tree_hash: "",
+            files: scanner.file_count,
+            items: scanner.item_count,
+            edges: scanner.edge_count,
+            bytes: snap_len,
+            delta_files: delta_files,
+        }
+        emit_log_entry(
+            move entry,
+            limit,
+            stream_text,
+            mut total_snapshots,
+            mut emitted,
+            mut truncated,
+            mut out_entries,
+        )
+    } else {
+        for i in 0..hlen {
+            let cm = scanner.history[i]
+            let is_head = i + 1 == hlen
+            let entry = LogEntry {
+                snapshot_id: cm.snapshot_id.clone(),
+                parent_id: cm.parent_id.clone(),
+                view: cm.view.clone(),
+                message: cm.message.clone(),
+                tree_hash: cm.tree_hash.clone(),
+                files: if is_head { scanner.file_count } else { 0 },
+                items: if is_head { scanner.item_count } else { 0 },
+                edges: if is_head { scanner.edge_count } else { 0 },
+                bytes: if is_head { snap_len } else { 0 },
+                delta_files: if is_head { delta_files } else { 0 },
+            }
+            emit_log_entry(
+                move entry,
+                limit,
+                stream_text,
+                mut total_snapshots,
+                mut emitted,
+                mut truncated,
+                mut out_entries,
+            )
+        }
+    }
+
+    snap_end
+}
+
+priv fn scan_snapshot_file(
+    path: str,
+    force_track: bool,
+    limit: u64,
+    stream_text: bool,
+    mut has_prev: bool,
+    mut prev_files: Map<DigestKey, DigestKey>,
+    mut total_snapshots: u64,
+    mut emitted: u64,
+    mut truncated: bool,
+    mut out_entries: Vec<LogEntry>,
+) needs { std.sys.Fs, std.sys.Stdio } fails { DbError } {
+    let st = std.sys.Fs.lstat(path) catch {
+        _ => { fail .IoError }
+    }
+    let file_len = st.len
+    if file_len < HEADER_LEN + QRZC_HEADER_LEN {
+        fail .TruncatedInput
+    }
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        _ => { fail .IoError }
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+
+    let snap_off: u64 = 0
+    while snap_off < file_len {
+        snap_off = scan_one_snapshot_frame(
+            fd,
+            snap_off,
+            file_len,
+            force_track,
+            limit,
+            stream_text,
+            mut has_prev,
+            mut prev_files,
+            mut total_snapshots,
+            mut emitted,
+            mut truncated,
+            mut out_entries,
+        )?
+    }
+}
+
+priv fn collect_qcdb_files_in_dir(dir: str) -> Vec<str> needs { std.sys.Fs } fails { DbError } {
+    let entries = std.sys.Fs.list(dir) catch {
+        _ => { fail .IoError }
+    }
+    let paths: Vec<str> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        match e.kind {
+            .File => {
+                if e.name.ends_with(".qcdb") {
+                    paths.push(e.name.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    paths.sort_by { a, b => compare_str(a, b) }
+    paths
+}
+
+priv fn run_log_stream(
+    path: str,
+    opts: LogOptions,
+    stream_text: bool,
+) -> LogResult needs { std.sys.Fs, std.sys.Stdio } fails { DbError } {
+    let st = std.sys.Fs.lstat(path) catch {
+        _ => { fail .NotFound }
+    }
+    let has_prev = false
+    let prev_files: Map<DigestKey, DigestKey> = Map.new()
+    let total_snapshots: u64 = 0
+    let emitted: u64 = 0
+    let truncated = false
+    let out_entries: Vec<LogEntry> = []
+
+    if stream_text {
+        write_out_line(LOG_TABLE_HEADER)
+    }
+
+    match st.kind {
+        .Dir => {
+            let names = collect_qcdb_files_in_dir(path)?
+            if names.len() == 0 {
+                fail .NotFound
+            }
+            let force_track = names.len() > 1
+            for i in 0..names.len() {
+                let full = std.path.join(path, names[i])
+                scan_snapshot_file(
+                    full,
+                    force_track,
+                    opts.limit,
+                    stream_text,
+                    mut has_prev,
+                    mut prev_files,
+                    mut total_snapshots,
+                    mut emitted,
+                    mut truncated,
+                    mut out_entries,
+                )?
+            }
+        }
+        .File => {
+            scan_snapshot_file(
+                path,
+                false,
+                opts.limit,
+                stream_text,
+                mut has_prev,
+                mut prev_files,
+                mut total_snapshots,
+                mut emitted,
+                mut truncated,
+                mut out_entries,
+            )?
+        }
+        _ => {
+            fail .InvalidPath
+        }
+    }
+
+    LogResult {
+        total_snapshots: total_snapshots,
+        limit: opts.limit,
+        truncated: truncated,
+        entries: move out_entries,
+    }
+}
+
+/// Streams snapshot headers and file manifests from a `.qcdb` file (single or concatenated)
+/// or a directory of `.qcdb` files, returning chronological `LogEntry` records.
+pub fn log_snapshots(path: str, opts: LogOptions) -> LogResult needs { std.sys.Fs, std.sys.Stdio } fails { DbError } {
+    run_log_stream(path, opts, false)?
+}

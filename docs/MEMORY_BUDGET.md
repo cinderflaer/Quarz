@@ -2,14 +2,14 @@
 
 **Measured binary:** `/home/cinder/.local/bin/quarz` (`quarz 0.1.0 (pure blood v0.0.23)`)  
 **Host:** Linux `7.3.10 x86_64`, 12 CPU threads, Clang `21.1.8`  
-**Audit baseline:** Wave 21 (`base e81bf5d24a`, pre-Wave 21 merge; current Wave 21 binary at `f5a4c1d9f1` is `9.8 MB`, 240 lint rules, 53 LSP methods)  
+**Audit baseline:** Wave 21 (`base e81bf5d24a`, pre-Wave 21 merge; current Wave 22 binary at `f52d0ad18d` is `10 MB`, 280 lint rules, 58 LSP methods, 501 E2E checks)  
 **Tools:** `quarz bloat` (ELF64 section breakdown) and `/run/current-system/sw/bin/time -f '%M'` (peak RSS / `VmHWM` across process tree)
 
 ---
 
 ## 1. Binary Size & Section Breakdown (`quarz bloat`)
 
-`quarz` ships all compiler passes, **240** lint rules (`200` at the `e81bf5d24a` bloat snapshot below), **53** LSP methods (`45` at `e81bf5d24a`), daemon, formatter, package tools, and analyzers in a single standalone pure-Blood ELF64 binary.
+`quarz` ships all compiler passes, **280** lint rules (`200` at the `e81bf5d24a` bloat snapshot below), **58** LSP methods (`45` at `e81bf5d24a`), daemon, formatter, package tools, and analyzers in a single standalone pure-Blood ELF64 binary.
 
 - **File size:** `8,957,872 B` (`8.5 MiB`)
 - **Executable code (`.text`):** `7,704,088 B` (`7.3 MiB`, `86.0%`)
@@ -82,6 +82,8 @@ Target ceiling for `quarz_codedb` import and `stats --json` on read-only `/mnt/b
 |---|---:|---:|---:|---|
 | `db import` | 4,264 | 4,040–4,356 | 4,608 | 3 consecutive runs (`4,356`, `4,040`, `4,144 KB`, ~`4.0–4.25 MiB`); unique call edges deduped via `edge_seen: Set<DigestKey>` and streamed through a temp `.edges` file (zero in-RAM `Vec<CallEdge>`); `16 KiB` chunks / `12 KiB` flush |
 | `stats --json` | n/a (new) | 2,860–2,952 | 4,608 | 3 consecutive runs (`2,860`, `2,940`, `2,952 KB`, ~`2.8–2.9 MiB`); streaming LZ4 decoder + `PayloadScanner` state machine (`~161 KB` heap); verifies FNV-1a + BLAKE3 without loading `CodeDb` into RAM |
+| `db grep` (W22) | — | 5,018 (`4.90 MB`) | — | Wave 22 streaming grep on `Alagaësia: World`: `21.28 ms`, 331 hits |
+| `db log` (W23 target) | — | *(in progress)* | 4,096 | Target `< 4.0 MiB` (`< 4,096 KB`) Peak RSS without decompressing item blobs |
 
 Sample `stats --json` output on read-only `/mnt/bigdrive/Projects/Alagaësia: World`:
 

@@ -15,12 +15,12 @@ quarz-blood lsp self-test                   # built-in initialize -> didOpen -> 
 - **Core state & index (`quarz_lsp_core`):** Tracks server lifecycle (`Uninitialized`, `Initialized`, `ShuttingDown`, `Exited`), open UTF-16 documents, diagnostics, and `WorkspaceIndex`.
 - **Workspace scanning:** `initialize` reads `rootUri`, `rootPath`, or `workspaceFolders[0].uri` and runs `WorkspaceIndex.scan_workspace(root_dir, 12)` (`DEFAULT_SCAN_THREADS = 12`).
 - **Incremental sync:** Advertises `textDocumentSync: { openClose: true, change: 2, save: { includeText: true } }`. Every `didOpen`, `didChange`, and `didSave` re-indexes the document and pushes `textDocument/publishDiagnostics`.
-- **Formatting & lint integration:** Uses `quarz_fmt` (**0 diffs** across 488 RO files, **`312.80 MB/s`** `bench 1024`) for document/range formatting and `quarz_lint_core` (**240** rules) for diagnostics.
+- **Formatting & lint integration:** Uses `quarz_fmt` (**0 diffs** across 488 RO files, **`319.49 MB/s`** `bench 1024`) for document/range formatting and `quarz_lint_core` (**280** rules) for diagnostics.
 - **Cancellation:** Honors `$/cancelRequest` and returns JSON-RPC error `-32800` for cancelled requests.
 
-## Supported LSP Methods (53 Routed)
+## Supported LSP Methods (58 Routed)
 
-Verified directly against `route_message` in `/blood/tools/quarz_lsp_server/main.blood` on base commit `f5a4c1d9f1` (Wave 22 expanding to 58 methods + cross-crate workspace `rename`):
+Verified directly against `route_message` in `/blood/tools/quarz_lsp_server/main.blood` on base commit `f52d0ad18d`:
 
 | Category | Method | Server Capability / Notes |
 |---|---|---|
@@ -77,6 +77,11 @@ Verified directly against `route_message` in `/blood/tools/quarz_lsp_server/main
 | Workspace | `workspace/didCreateFiles` | Indexes newly created workspace files (W21) |
 | Workspace | `workspace/didDeleteFiles` | Evicts deleted files from workspace index (W21) |
 | Workspace | `workspace/didRenameFiles` | Updates index entries for renamed files (W21) |
+| Color | `textDocument/documentColor` | Color literal ranges in active document (W22) |
+| Color | `textDocument/colorPresentation` | Color format presentations (W22) |
+| Navigation | `rust-analyzer/matchingBrace` | Jump to matching delimiter (W22) |
+| Editing | `rust-analyzer/joinLines` | Smart line joining (W22) |
+| Editing | `rust-analyzer/moveItem` | Move item up/down across siblings (W22) |
 
 Semantic token types: `namespace`, `type`, `class`, `enum`, `interface`, `struct`, `typeParameter`, `parameter`, `variable`, `property`, `enumMember`, `function`, `method`, `macro`, `keyword`, `comment`, `string`, `number`, `operator`.
 Semantic token modifiers: `declaration`, `definition`, `readonly`, `static`, `deprecated`, `public`.
@@ -84,6 +89,13 @@ Semantic token modifiers: `declaration`, `definition`, `readonly`, `static`, `de
 ## Verified Latency & Memory (`--release --opt 3`)
 
 Measured on Linux 7.3.10 x86_64 (AMD Ryzen 5 7600, 12T) via `quarz lsp bench`:
+
+### Wave 22 Quiet-Host `lsp bench` (12T, 58 Routed Methods)
+
+| Corpus | Cold Index | `completion` | `didChange` | `VmRSS` | `definition` |
+|---|---:|---:|---:|---:|---:|
+| `ripgrep` (105f, 5,201 sym) | **`12.5 ms`** | **`21.39 µs`** | **`110.70 µs`** | **`9.91 MB`** (sub-10 MB) | — |
+| `Alagaësia: World` (175f RO, 4,335 sym) | **`19.0 ms`** | **`23.86 µs`** | — | — | **`500 ns`** |
 
 ### Wave 21 Quiet-Host `lsp bench` (12T, 53 Routed Methods)
 

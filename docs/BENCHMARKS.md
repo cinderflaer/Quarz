@@ -4,6 +4,22 @@ This guide summarizes verified `--release --opt 3` measurements recorded in [`/b
 
 **Host:** Linux 7.3.10 x86_64 · AMD Ryzen 5 7600 6-Core Processor (12 logical CPUs) · Blood `v0.0.23` (`#304e45c1`, store vintage `#ce5d0f30`).
 
+## Wave 22: Standalone CLI Apps (`mini_wc`/`mini_grep`), 280 Clippy Rules, 58-Method LSP, ARM64 ELF64, `deadcode`/`sbom`/`ws`/`db grep`
+
+Binary: `quarz 0.1.0 (pure blood v0.0.23)` (`10 MB`, `--release --opt 3`), **134** workspace packages, **649** `.blood` files, **1,759/1,759** native tests passing, **0** lint findings, **501/501** master E2E suite passing (`280` Clippy rules, `58` routed LSP methods). Quiet host. Base commit: `f52d0ad18d`.
+
+| Benchmark | `quarz` (Wave 22) | Rust Toolchain (`1.95.0`) | Delta / Speedup |
+|---|---|---|---|
+| **`mini_wc`** (10,000-line file, `args`+`fs`+`HashSet`, bit-exact stdout) | **`9.31 ms` compile**, **`7.98 MB` RSS**, **`6,016 B`** bin, `6.87 ms` run | `cargo -r`: **`340.46 ms` cold** / **`22.39 ms` warm** (`181.9 MB`, `562.3 KB`); `rustc -O`: `247.04 ms` | **36.6× cold `cargo`**, **2.41× warm `cargo`**, **93.5× smaller bin** |
+| **`mini_grep`** (10,000-line file, `args`+`fs`+`BTreeMap`+`exit`, bit-exact) | **`8.88 ms` compile**, **`8.16 MB` RSS**, **`5,936 B`** bin, `3.30 ms` run | `cargo -r`: **`369.72 ms` cold** / **`23.12 ms` warm** (`181.1 MB`, `564.0 KB`); `rustc -O`: `264.79 ms` | **41.6× cold `cargo`**, **2.60× warm `cargo`**, **95.0× smaller bin** |
+| `quarz deadcode --json` (`Alagaësia` / `ripgrep` / `serde`) | **`14.97` / `10.71` / `10.47 ms`** (`4.96–5.20 MB` RSS) | — | Whole-workspace unused symbol scan |
+| `quarz sbom` CycloneDX 1.5 / SPDX 2.3 (`Alagaësia` 576 pkgs / `ripgrep`) | **`6.10 / 6.98 ms`** (`Alagaësia`) · **`3.73 / 3.93 ms`** (`ripgrep`) | — | Full SBOM generation in `<7 ms` |
+| `quarz ws` (`list --json` / `graph --mermaid`) & `db grep` | `ws`: **`6.86–10.92 ms`**; `db grep` `Alagaësia`: **`21.28 ms`** (`4.90 MB`, 331 hits) | — | Monorepo orchestration + snapshot grep |
+| `lint` (**280 Clippy rules**) & `fmt` (`reorder_imports`, 0/488 RO diffs) | `lint bench 500`: **`121.6 MB/s`** (`96 ms`); `fmt bench 1024`: **`319.49 MB/s`** (**0/488 RO diffs**) | — | +40 Clippy rules (`240 -> 280`), faster than W21 |
+| `build --target aarch64-unknown-linux-gnu` (`EM_AARCH64`) | **`8.53 ms` compile**, **`4,324 B`** valid ARM64 ELF64 + pure-Blood simulator | — | 4 native targets (`x86-64`, `AArch64`, `PE64`, `WASM`) |
+| `lsp bench` (**58 methods**, 12T) | `ripgrep` **cold `12.5 ms`**, `comp` **`21.39 µs`**, `didChange` **`110.70 µs`**, **`9.91 MB` RSS**; `Alagaësia` **cold `19.0 ms`**, `comp` **`23.86 µs`**, `def` **`500 ns`** | — | **Sub-10 MB RSS** on `ripgrep`, `comp <25 µs` |
+| `daemon bench-pipe 2000 16` (`--persist-dir` LZ4+BLAKE3) | **pipe p50 `1.6 µs`**, **p99 `1.9 µs`**, `cold 1.279 ms` | — | Persistent warm workspace cache |
+
 ## Wave 21: Native `f64` SSE2/WASM + Bevy 3D Physics + 4-for-4 Clean Sweep vs `rustc -O` + 240 Clippy Rules + 53-Method LSP
 
 Binary: `quarz 0.1.0 (pure blood v0.0.23)` (`9.8 MB`, `--release --opt 3`), **131** workspace packages, **615** `.blood` files, **1,642/1,642** native tests passing, **0** lint findings, **390/390** master E2E suite passing (`240` Clippy rules, `53` routed LSP methods). Quiet host. Base commit: `f5a4c1d9f1`.
@@ -117,14 +133,12 @@ Binary: `quarz 0.1.0 (pure blood v0.0.23)`, `5.8 MB`, **1,118/1,118** native tes
 | `quarz_codedb` (`Alagaësia: World`, 175f RO) | Peak RSS | `15,216 kB` (`14.86 MB`) | **`8,044 kB` (`7.86 MB`, -47.1%)** + `git-import`/`git-diff` |
 | `quarz e2e-test run` (`quarz_e2e_suite`) | live compiled `/home/cinder/.local/bin/quarz` | — | **`50/50 passed`** (`0 failed`, `0 skipped`) |
 
-### Wave 22 Additions (In Progress)
+### Wave 23 Additions (In Progress)
 
-- `aarch64` backend & daemon persistence.
-- `deadcode` analysis & 280 Clippy rules.
-- `sbom` & `ws` workspace features.
-- Streaming compressed `db grep` (`<4.5 MB` RSS) in `quarz_codedb`.
-- `quarz_e2e_suite`: expansion from `390` to **`460+`** live compiled-binary E2E scenarios.
-- 58-method LSP with cross-crate workspace `rename`.
+- `complexity`, `hack`, and `info` CLI submodules.
+- Coverage-guided `fuzz` engine.
+- Streaming `db log <db> [--limit N] [--json]` (`<4.0 MB` RSS target) in `quarz_codedb`.
+- `quarz_e2e_suite`: expansion from `501` to **`570+`** live compiled-binary E2E scenarios.
 
 ## Wave 16: RAM-Efficient LSP/Daemon + Workspaces + Crates.io Registry + CodeDB + PE64 (`v0.0.23`)
 
