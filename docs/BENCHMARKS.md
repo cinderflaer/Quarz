@@ -4,6 +4,22 @@ This guide summarizes verified `--release --opt 3` measurements recorded in [`/b
 
 **Host:** Linux 7.3.10 x86_64 · AMD Ryzen 5 7600 6-Core Processor (12 logical CPUs) · Blood `v0.0.23` (`#304e45c1`, store vintage `#ce5d0f30`).
 
+## Wave 21: Native `f64` SSE2/WASM + Bevy 3D Physics + 4-for-4 Clean Sweep vs `rustc -O` + 240 Clippy Rules + 53-Method LSP
+
+Binary: `quarz 0.1.0 (pure blood v0.0.23)` (`9.8 MB`, `--release --opt 3`), **131** workspace packages, **615** `.blood` files, **1,642/1,642** native tests passing, **0** lint findings, **390/390** master E2E suite passing (`240` Clippy rules, `53` routed LSP methods). Quiet host. Base commit: `f5a4c1d9f1`.
+
+| Benchmark | `quarz` (Wave 21) | Rust Toolchain (`1.95.0`) | Delta / Speedup |
+|---|---|---|---|
+| `fib(35)` (`-O3` TCO/TRE, `bench-cmp` 5 runs) | **`17.92 ms` run**, **`10.09 ms` compile**, **`7.04 MB` RSS**, **`1,072 B`** bin | `rustc -O`: `18.89 ms` run, `127.16 ms` compile, `144.5 MB` RSS, `544.7 KB` bin | **1.05× faster run**, **12.6× faster compile**, **508× smaller bin** |
+| `sieve(100_000)` (`-O3` broadened, `bench-cmp` 5 runs) | **`0.728 ms` run**, **`11.04 ms` compile**, **`6.89 MB` RSS**, **`1,504 B`** bin | `rustc -O`: `1.192 ms` run, `153.71 ms` compile, `155.8 MB` RSS, `545.0 KB` bin | **1.64× faster run**, **13.9× faster compile**, **362× smaller bin** |
+| `vec_sum(1_000_000)` (`-O3` AVX2 `vpaddq ymm`, 5 runs) | **`4.048 ms` run**, **`15.03 ms` compile**, **`6.96 MB` RSS**, **`1,376 B`** bin | `rustc -O`: `5.059 ms` run, `145.11 ms` compile, `155.1 MB` RSS, `545.0 KB` bin | **1.25× faster run**, **9.7× faster compile**, **396× smaller bin** |
+| **Bevy 3D `f64` Physics** (`Vec3`/`Transform`/`Velocity`, `#[derive]`, `#[cfg(feature="gravity")]`, 10k ticks) | **`0.243 ms` run**, **`10.40 ms` compile**, **`8.23 MB` RSS**, **`5,680 B`** bin | `rustc -O`: `0.598 ms` run, `173.69 ms` (`152.3 MB`); `cargo -r`: **`247.76 ms` cold** / **`22.08 ms` warm** (`571.9 KB`) | **2.46× faster run**, **23.8× cold `cargo`**, **2.12× warm `cargo`**, **101× smaller bin** |
+| `fmt` (`rustfmt.toml`, 0/488 RO diffs) | `ripgrep` **`10.97 ms`**, `serde` **`8.75 ms`**, `Alagaësia` **`15.13 ms`**; `bench 1024`: **`312.80 MB/s`** | — | **0/488 RO diffs** |
+| `lint` (**240 Clippy rules** + `clippy.toml`) | `bench 500`: **`114.0 MB/s`**; `ripgrep` **`14.14 ms`**, `serde` **`11.24 ms`**, `Alagaësia` **`21.58 ms`** | — | +40 rules (`200 -> 240`), 0 lint findings |
+| `audit` / `task` / `package` / `db stats` | `audit Alagaësia` (`576` pkgs) **`4.35 ms`** (`6.47 MB`); `task` **`5.79 ms`**; `package` **`4.37/8.43 ms`**; `db stats` **`16.16 ms`** (**`4.24 MB`** RSS) | — | RustSec audit + `<4.5 MB` RSS `db stats` |
+| `lsp bench` (**53 methods**, 12T) | `ripgrep` **cold `13.9 ms`**, `didChange` **`115.23 µs`**, **`9.73 MB` RSS** (`6.05 MB` Δ); `Alagaësia` **cold `21.1 ms`**, `didChange` **`199.56 µs`**, **`10.71 MB` RSS** (`560 ns` def) | — | **Sub-10 MB RSS** on `ripgrep`, +8 LSP methods |
+| `daemon bench-pipe 2000 16` | **pipe p50 `1.4 µs`**, **p99 `2.2 µs`**, `warm p50 7.3 µs` | — | Sub-1.5 µs pipelined RPC |
+
 ## Wave 20: AVX2 `-O3` Beating `rustc -O`, 200 Clippy Rules, 317 MB/s `fmt`, 45-Method LSP & 7 New Submodules
 
 Binary: `quarz 0.1.0 (pure blood v0.0.23)` (`9.0 MB`, `--release --opt 3`), **129** workspace packages, **581** `.blood` files, **1,510/1,510** native tests passing, **0** lint findings, **294/294** master E2E suite passing (`200` Clippy rules, `45` routed LSP methods). Quiet host. Base commit: `e81bf5d24a`.
@@ -101,11 +117,14 @@ Binary: `quarz 0.1.0 (pure blood v0.0.23)`, `5.8 MB`, **1,118/1,118** native tes
 | `quarz_codedb` (`Alagaësia: World`, 175f RO) | Peak RSS | `15,216 kB` (`14.86 MB`) | **`8,044 kB` (`7.86 MB`, -47.1%)** + `git-import`/`git-diff` |
 | `quarz e2e-test run` (`quarz_e2e_suite`) | live compiled `/home/cinder/.local/bin/quarz` | — | **`50/50 passed`** (`0 failed`, `0 skipped`) |
 
-### Wave 21 Additions
+### Wave 22 Additions (In Progress)
 
-- [`/docs/MEMORY_BUDGET.md`](/docs/MEMORY_BUDGET.md) — Binary bloat breakdown (`quarz bloat`) and per-command `VmHWM` audit across 15 core subcommands.
-- `db stats <db> [--json]` — Streaming RFC 8259 JSON stats in `quarz_codedb`.
-- `quarz_e2e_suite`: expansion from `294` to **`355+`** live compiled-binary E2E scenarios.
+- `aarch64` backend & daemon persistence.
+- `deadcode` analysis & 280 Clippy rules.
+- `sbom` & `ws` workspace features.
+- Streaming compressed `db grep` (`<4.5 MB` RSS) in `quarz_codedb`.
+- `quarz_e2e_suite`: expansion from `390` to **`460+`** live compiled-binary E2E scenarios.
+- 58-method LSP with cross-crate workspace `rename`.
 
 ## Wave 16: RAM-Efficient LSP/Daemon + Workspaces + Crates.io Registry + CodeDB + PE64 (`v0.0.23`)
 

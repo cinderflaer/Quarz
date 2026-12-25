@@ -2,14 +2,14 @@
 
 **Measured binary:** `/home/cinder/.local/bin/quarz` (`quarz 0.1.0 (pure blood v0.0.23)`)  
 **Host:** Linux `7.3.10 x86_64`, 12 CPU threads, Clang `21.1.8`  
-**Audit date:** Wave 21 (`base e81bf5d24a`)  
+**Audit baseline:** Wave 21 (`base e81bf5d24a`, pre-Wave 21 merge; current Wave 21 binary at `f5a4c1d9f1` is `9.8 MB`, 240 lint rules, 53 LSP methods)  
 **Tools:** `quarz bloat` (ELF64 section breakdown) and `/run/current-system/sw/bin/time -f '%M'` (peak RSS / `VmHWM` across process tree)
 
 ---
 
 ## 1. Binary Size & Section Breakdown (`quarz bloat`)
 
-`quarz` ships all compiler passes, 200 lint rules, 45 LSP methods, daemon, formatter, package tools, and analyzers in a single standalone pure-Blood ELF64 binary.
+`quarz` ships all compiler passes, **240** lint rules (`200` at the `e81bf5d24a` bloat snapshot below), **53** LSP methods (`45` at `e81bf5d24a`), daemon, formatter, package tools, and analyzers in a single standalone pure-Blood ELF64 binary.
 
 - **File size:** `8,957,872 B` (`8.5 MiB`)
 - **Executable code (`.text`):** `7,704,088 B` (`7.3 MiB`, `86.0%`)

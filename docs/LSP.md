@@ -15,12 +15,12 @@ quarz-blood lsp self-test                   # built-in initialize -> didOpen -> 
 - **Core state & index (`quarz_lsp_core`):** Tracks server lifecycle (`Uninitialized`, `Initialized`, `ShuttingDown`, `Exited`), open UTF-16 documents, diagnostics, and `WorkspaceIndex`.
 - **Workspace scanning:** `initialize` reads `rootUri`, `rootPath`, or `workspaceFolders[0].uri` and runs `WorkspaceIndex.scan_workspace(root_dir, 12)` (`DEFAULT_SCAN_THREADS = 12`).
 - **Incremental sync:** Advertises `textDocumentSync: { openClose: true, change: 2, save: { includeText: true } }`. Every `didOpen`, `didChange`, and `didSave` re-indexes the document and pushes `textDocument/publishDiagnostics`.
-- **Formatting & lint integration:** Uses `quarz_fmt` (**0 diffs** across 488 RO files, **`316.85 MB/s`** `bench 1024`) for document/range formatting and `quarz_lint_core` (**200** rules) for diagnostics.
+- **Formatting & lint integration:** Uses `quarz_fmt` (**0 diffs** across 488 RO files, **`312.80 MB/s`** `bench 1024`) for document/range formatting and `quarz_lint_core` (**240** rules) for diagnostics.
 - **Cancellation:** Honors `$/cancelRequest` and returns JSON-RPC error `-32800` for cancelled requests.
 
-## Supported LSP Methods (45 Routed)
+## Supported LSP Methods (53 Routed)
 
-Verified directly against `route_message` in `/blood/tools/quarz_lsp_server/main.blood` on base commit `e81bf5d24a`:
+Verified directly against `route_message` in `/blood/tools/quarz_lsp_server/main.blood` on base commit `f5a4c1d9f1` (Wave 22 expanding to 58 methods + cross-crate workspace `rename`):
 
 | Category | Method | Server Capability / Notes |
 |---|---|---|
@@ -69,6 +69,14 @@ Verified directly against `route_message` in `/blood/tools/quarz_lsp_server/main
 | Hierarchy | `textDocument/prepareTypeHierarchy` | Resolves type hierarchy item at cursor |
 | Hierarchy | `typeHierarchy/supertypes` | Supertraits / parent types |
 | Hierarchy | `typeHierarchy/subtypes` | Subtypes / implementors |
+| Formatting | `textDocument/onTypeFormatting` | On-type indentation & punctuation formatting (W21) |
+| Navigation | `textDocument/moniker` | LSIF/SCIP-style symbol monikers (W21) |
+| Inspection | `rust-analyzer/viewSyntaxTree` | CST/AST dump for active document (W21) |
+| Navigation | `rust-analyzer/parentModule` | Enclosing `mod` / crate root lookup (W21) |
+| Workspace | `workspace/didChangeWatchedFiles` | Re-indexes changed files on disk (W21) |
+| Workspace | `workspace/didCreateFiles` | Indexes newly created workspace files (W21) |
+| Workspace | `workspace/didDeleteFiles` | Evicts deleted files from workspace index (W21) |
+| Workspace | `workspace/didRenameFiles` | Updates index entries for renamed files (W21) |
 
 Semantic token types: `namespace`, `type`, `class`, `enum`, `interface`, `struct`, `typeParameter`, `parameter`, `variable`, `property`, `enumMember`, `function`, `method`, `macro`, `keyword`, `comment`, `string`, `number`, `operator`.
 Semantic token modifiers: `declaration`, `definition`, `readonly`, `static`, `deprecated`, `public`.
@@ -76,6 +84,13 @@ Semantic token modifiers: `declaration`, `definition`, `readonly`, `static`, `de
 ## Verified Latency & Memory (`--release --opt 3`)
 
 Measured on Linux 7.3.10 x86_64 (AMD Ryzen 5 7600, 12T) via `quarz lsp bench`:
+
+### Wave 21 Quiet-Host `lsp bench` (12T, 53 Routed Methods)
+
+| Corpus | Cold Index | `didChange` | `VmRSS` | `RSS Δ` | `definition` |
+|---|---:|---:|---:|---:|---:|
+| `ripgrep` (105f, 5,201 sym) | **`13.9 ms`** | **`115.23 µs`** | **`9.73 MB`** (sub-10 MB) | **`6.05 MB`** | — |
+| `Alagaësia: World` (175f RO, 4,335 sym) | **`21.1 ms`** | **`199.56 µs`** | **`10.71 MB`** | — | **`560 ns`** |
 
 ### Wave 20 Quiet-Host `lsp bench` (12T, 45 Routed Methods)
 

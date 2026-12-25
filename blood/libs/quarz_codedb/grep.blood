@@ -1,0 +1,982 @@
+namespace quarz_codedb
+
+/// Options controlling streaming compressed snapshot grep.
+pub struct GrepOptions {
+    pub pattern: str
+    pub ignore_case: bool
+    pub limit: u64
+}
+
+/// A single matching source line discovered inside a `QCDB` snapshot.
+pub struct GrepMatch {
+    pub path: str
+    pub line: u64
+    pub col: u64
+    pub item_name: str
+    pub text: str
+}
+
+/// Result returned by `grep_snapshot`.
+pub struct GrepResult {
+    pub pattern: str
+    pub ignore_case: bool
+    pub limit: u64
+    pub total_matches: u64
+    pub truncated: bool
+    pub matches: Vec<GrepMatch>
+}
+
+priv const MAX_GREP_META_LEN: u64 = 16384
+priv const MAX_GREP_LINE_LEN: u64 = 65536
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn lowercase_pattern_bytes(pattern: str, ignore_case: bool) -> Vec<u8> {
+    let raw = std.bytes.of_str(pattern)
+    if !ignore_case {
+        return raw
+    }
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        out.push(ascii_lower_byte(raw[i]))
+    }
+    out
+}
+
+priv fn find_subslice(hay: [u8], needle: [u8], ignore_case: bool) -> Option<u64> {
+    let hlen = hay.len()
+    let nlen = needle.len()
+    if nlen == 0 || nlen > hlen {
+        return .None
+    }
+    let first = needle[0]
+    let max_start = hlen - nlen
+    let i: u64 = 0
+    while i <= max_start {
+        let hb = if ignore_case { ascii_lower_byte(hay[i]) } else { hay[i] }
+        if hb == first {
+            let ok = true
+            let j: u64 = 1
+            while j < nlen {
+                let a = if ignore_case { ascii_lower_byte(hay[i + j]) } else { hay[i + j] }
+                if a != needle[j] {
+                    ok = false
+                    break
+                }
+                j += 1
+            }
+            if ok {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn trim_trailing_cr(line: [u8]) -> [u8] {
+    if line.len() > 0 && line[line.len() - 1] == 13 {
+        line[0..line.len() - 1]
+    } else {
+        line
+    }
+}
+
+/// Formats a single `GrepMatch` as `path:line:col:text`.
+pub fn format_grep_match_text(m: GrepMatch) -> str {
+    let buf = std.bytes.Bytes.with_capacity(m.path.len() + m.text.len() + 32)
+    buf.push_str(m.path)
+    buf.push_byte(58)
+    buf.push_u64(m.line)
+    buf.push_byte(58)
+    buf.push_u64(m.col)
+    buf.push_byte(58)
+    buf.push_str(m.text)
+    let v = std.bytes.Bytes.into_vec(move buf)
+    std.text.from_utf8(v) catch { std.Malformed { .. } => "<invalid utf8>" }
+}
+
+priv fn push_grep_match_json(mut buf: std.bytes.Bytes, m: GrepMatch, esc_opts: std.json.PutStrOptions) {
+    buf.push_str("{\"path\":")
+    std.json.push_str_with(mut buf, m.path, esc_opts)
+    buf.push_str(",\"line\":")
+    buf.push_u64(m.line)
+    buf.push_str(",\"col\":")
+    buf.push_u64(m.col)
+    buf.push_str(",\"item_name\":")
+    std.json.push_str_with(mut buf, m.item_name, esc_opts)
+    buf.push_str(",\"text\":")
+    std.json.push_str_with(mut buf, m.text, esc_opts)
+    buf.push_byte(125)
+}
+
+/// Encodes `GrepResult` as a single-line RFC 8259 JSON object.
+pub fn format_grep_result_json(res: GrepResult) -> str {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    let esc_opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+
+    buf.push_str("{\"pattern\":")
+    std.json.push_str_with(mut buf, res.pattern, esc_opts)
+    buf.push_str(",\"ignore_case\":")
+    buf.push_str(if res.ignore_case { "true" } else { "false" })
+    buf.push_str(",\"limit\":")
+    buf.push_u64(res.limit)
+    buf.push_str(",\"total_matches\":")
+    buf.push_u64(res.total_matches)
+    buf.push_str(",\"truncated\":")
+    buf.push_str(if res.truncated { "true" } else { "false" })
+    buf.push_str(",\"matches\":[")
+    for i in 0..res.matches.len() {
+        if i > 0 {
+            buf.push_byte(44)
+        }
+        push_grep_match_json(mut buf, res.matches[i], esc_opts)
+    }
+    buf.push_str("]}")
+
+    let v = std.bytes.Bytes.into_vec(move buf)
+    std.text.from_utf8(v) catch { std.Malformed { .. } => "{}" }
+}
+
+priv struct PendingMatch {
+    line_offset: u64
+    col: u64
+    text: str
+}
+
+priv struct GrepScanner {
+    phase: u8
+    sub: u8
+    skip_rem: u64
+    cap_rem: u64
+    cap_active: bool
+    cap_target: u8
+    cap_buf: std.bytes.Bytes
+    u32_len: u64
+    u32_buf: Vec<u8>
+    want_u32: bool
+    want_u8: bool
+    want_item_tail: bool
+    tail_len: u64
+    tail_buf: Vec<u8>
+    items_left: u64
+    edges_left: u64
+    files_left: u64
+    ih_left: u64
+    hist_left: u64
+    // Per-item source scanning state
+    src_active: bool
+    src_rem: u64
+    line_buf: std.bytes.Bytes
+    line_offset: u64
+    cur_item_name: str
+    cur_path: str
+    pending: Vec<PendingMatch>
+    // Match options & accumulation
+    needle: Vec<u8>
+    ignore_case: bool
+    limit: u64
+    total_matches: u64
+    emitted: u64
+    truncated: bool
+    stream_text: bool
+    matches: Vec<GrepMatch>
+    out_buf: std.bytes.Bytes
+    // Integrity state
+    total_fed: u64
+    hasher: quarz_blake3.Hasher
+    csum: u32
+}
+
+priv fn grep_scanner_new(opts: GrepOptions, stream_text: bool) -> GrepScanner {
+    GrepScanner {
+        phase: 0,
+        sub: 0,
+        skip_rem: 0,
+        cap_rem: 0,
+        cap_active: false,
+        cap_target: 0,
+        cap_buf: std.bytes.Bytes.with_capacity(128),
+        u32_len: 0,
+        u32_buf: Vec.filled(4, 0),
+        want_u32: true,
+        want_u8: false,
+        want_item_tail: false,
+        tail_len: 0,
+        tail_buf: Vec.filled(16, 0),
+        items_left: 0,
+        edges_left: 0,
+        files_left: 0,
+        ih_left: 0,
+        hist_left: 0,
+        src_active: false,
+        src_rem: 0,
+        line_buf: std.bytes.Bytes.with_capacity(256),
+        line_offset: 0,
+        cur_item_name: "",
+        cur_path: "",
+        pending: [],
+        needle: lowercase_pattern_bytes(opts.pattern, opts.ignore_case),
+        ignore_case: opts.ignore_case,
+        limit: opts.limit,
+        total_matches: 0,
+        emitted: 0,
+        truncated: false,
+        stream_text: stream_text,
+        matches: [],
+        out_buf: std.bytes.Bytes.with_capacity(512),
+        total_fed: 0,
+        hasher: quarz_blake3.hasher_new(),
+        csum: 2166136261,
+    }
+}
+
+priv fn grep_check_line(mut s: GrepScanner) fails { DbError } {
+    let trimmed = trim_trailing_cr(s.line_buf.view_of())
+    let found = find_subslice(trimmed, s.needle.view_of(), s.ignore_case)
+    if found is .Some(col0) {
+        s.total_matches += 1
+        let can_emit = s.limit == 0 || (s.emitted + s.pending.len()) < s.limit
+        if can_emit {
+            let text = std.text.from_utf8_slice(trimmed) catch { _ => { fail .Utf8Error } }
+            s.pending.push(PendingMatch {
+                line_offset: s.line_offset,
+                col: col0 + 1,
+                text: move text,
+            })
+        } else {
+            s.truncated = true
+        }
+    }
+    s.line_buf.clear()
+    s.line_offset += 1
+}
+
+priv fn grep_flush_pending(mut s: GrepScanner, base_line: u64) {
+    for i in 0..s.pending.len() {
+        let pm = s.pending[i]
+        let abs_line = base_line + pm.line_offset
+        if s.limit > 0 && s.emitted >= s.limit {
+            s.truncated = true
+            break
+        }
+        s.emitted += 1
+        s.matches.push(GrepMatch {
+            path: s.cur_path.clone(),
+            line: abs_line,
+            col: pm.col,
+            item_name: s.cur_item_name.clone(),
+            text: pm.text.clone(),
+        })
+    }
+    s.pending.clear()
+    s.cur_item_name = ""
+    s.cur_path = ""
+    s.line_buf.clear()
+    s.line_offset = 0
+}
+
+priv fn grep_drain_to_stdout(mut s: GrepScanner) needs { std.sys.Stdio } {
+    for i in 0..s.matches.len() {
+        let m = s.matches[i]
+        s.out_buf.clear()
+        s.out_buf.push_str(m.path)
+        s.out_buf.push_byte(58)
+        s.out_buf.push_u64(m.line)
+        s.out_buf.push_byte(58)
+        s.out_buf.push_u64(m.col)
+        s.out_buf.push_byte(58)
+        s.out_buf.push_str(m.text)
+        s.out_buf.push_byte(10)
+        std.sys.Stdio.write_out(s.out_buf.view_of()) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("quarz_codedb: failed writing stdout")
+            }
+        }
+    }
+    s.matches.clear()
+}
+
+priv fn grep_cap_or_skip(mut s: GrepScanner, n: u64, target: u8) fails { DbError } {
+    if n > MAX_GREP_META_LEN {
+        s.skip_rem = n
+        if n == 0 {
+            grep_advance_after_field(mut s)
+        }
+        return
+    }
+    s.cap_buf.clear()
+    s.cap_rem = n
+    s.cap_active = true
+    s.cap_target = target
+    if n == 0 {
+        grep_finish_cap(mut s)?
+        grep_advance_after_field(mut s)
+    }
+}
+
+priv fn grep_finish_cap(mut s: GrepScanner) fails { DbError } {
+    let text = std.text.from_utf8_slice(s.cap_buf.view_of()) catch {
+        _ => { fail .Utf8Error }
+    }
+    if s.cap_target == 1 {
+        s.cur_item_name = move text
+    } else if s.cap_target == 2 {
+        s.cur_path = move text
+    }
+    s.cap_active = false
+    s.cap_buf.clear()
+}
+
+priv fn grep_advance_after_field(mut s: GrepScanner) {
+    if s.phase == 1 && s.sub == 6 {
+        s.items_left -= 1
+        if s.items_left == 0 {
+            s.phase = 2
+            s.sub = 0
+            s.want_u32 = true
+        } else {
+            s.sub = 0
+            s.want_u32 = true
+        }
+    } else if s.phase == 1 {
+        s.sub += 1
+        if s.sub == 1 {
+            s.want_u8 = true
+        } else if s.sub == 6 {
+            s.want_item_tail = true
+            s.tail_len = 0
+        } else {
+            s.want_u32 = true
+        }
+    } else if s.phase == 3 {
+        if s.sub == 0 {
+            s.sub = 1
+            s.want_u32 = true
+        } else {
+            s.edges_left -= 1
+            if s.edges_left == 0 {
+                s.phase = 4
+                s.sub = 0
+                s.want_u32 = true
+            } else {
+                s.sub = 0
+                s.want_u32 = true
+            }
+        }
+    } else if s.phase == 5 {
+        if s.sub == 0 || s.sub == 1 || s.sub == 2 {
+            s.sub += 1
+            s.want_u32 = true
+        } else if s.sub == 4 {
+            s.ih_left -= 1
+            if s.ih_left == 0 {
+                s.files_left -= 1
+                if s.files_left == 0 {
+                    s.phase = 6
+                    s.sub = 0
+                    s.want_u32 = true
+                } else {
+                    s.sub = 0
+                    s.want_u32 = true
+                }
+            } else {
+                s.want_u32 = true
+            }
+        }
+    } else if s.phase == 7 {
+        if s.sub == 0 || s.sub == 1 || s.sub == 2 {
+            s.sub += 1
+            s.want_u32 = true
+        } else if s.sub == 3 {
+            s.sub = 4
+            s.want_u8 = true
+        }
+    }
+}
+
+priv fn grep_on_u32(mut s: GrepScanner, v: u64) fails { DbError } {
+    if s.phase == 0 {
+        s.items_left = v
+        if v == 0 {
+            s.phase = 2
+            s.sub = 0
+            s.want_u32 = true
+        } else {
+            s.phase = 1
+            s.sub = 0
+            s.want_u32 = true
+        }
+    } else if s.phase == 1 {
+        if s.sub == 2 {
+            grep_cap_or_skip(mut s, v, 1)?
+        } else if s.sub == 3 {
+            grep_cap_or_skip(mut s, v, 2)?
+        } else if s.sub == 5 {
+            s.line_buf.clear()
+            s.line_offset = 0
+            s.pending.clear()
+            s.src_rem = v
+            s.src_active = true
+            if v == 0 {
+                s.src_active = false
+                grep_advance_after_field(mut s)
+            }
+        } else {
+            s.skip_rem = v
+            if v == 0 {
+                grep_advance_after_field(mut s)
+            }
+        }
+    } else if s.phase == 2 {
+        s.edges_left = v
+        if v == 0 {
+            s.phase = 4
+            s.sub = 0
+            s.want_u32 = true
+        } else {
+            s.phase = 3
+            s.sub = 0
+            s.want_u32 = true
+        }
+    } else if s.phase == 3 {
+        s.skip_rem = v
+        if v == 0 {
+            grep_advance_after_field(mut s)
+        }
+    } else if s.phase == 4 {
+        s.files_left = v
+        if v == 0 {
+            s.phase = 6
+            s.sub = 0
+            s.want_u32 = true
+        } else {
+            s.phase = 5
+            s.sub = 0
+            s.want_u32 = true
+        }
+    } else if s.phase == 5 {
+        if s.sub == 3 {
+            s.ih_left = v
+            if v == 0 {
+                s.files_left -= 1
+                if s.files_left == 0 {
+                    s.phase = 6
+                    s.sub = 0
+                    s.want_u32 = true
+                } else {
+                    s.sub = 0
+                    s.want_u32 = true
+                }
+            } else {
+                s.sub = 4
+                s.want_u32 = true
+            }
+        } else {
+            s.skip_rem = v
+            if v == 0 {
+                grep_advance_after_field(mut s)
+            }
+        }
+    } else if s.phase == 6 {
+        s.hist_left = v
+        if v == 0 {
+            s.phase = 8
+        } else {
+            s.phase = 7
+            s.sub = 0
+            s.want_u32 = true
+        }
+    } else if s.phase == 7 {
+        s.skip_rem = v
+        if v == 0 {
+            grep_advance_after_field(mut s)
+        }
+    } else {
+        fail .CorruptData
+    }
+}
+
+priv fn grep_on_u8(mut s: GrepScanner, b: u8) fails { DbError } {
+    if s.phase == 1 && s.sub == 1 {
+        let _ = item_kind_from_u8(b)?
+        s.sub = 2
+        s.want_u32 = true
+    } else if s.phase == 7 && s.sub == 4 {
+        let _ = view_mode_from_u8(b)?
+        s.hist_left -= 1
+        if s.hist_left == 0 {
+            s.phase = 8
+        } else {
+            s.sub = 0
+            s.want_u32 = true
+        }
+    } else {
+        fail .CorruptData
+    }
+}
+
+priv fn grep_feed(mut s: GrepScanner, data: [u8]) fails { DbError } {
+    let n = data.len()
+    if n == 0 {
+        return
+    }
+    quarz_blake3.hasher_update(mut s.hasher, data)
+    s.csum = fnv1a_32_update(s.csum, data)
+    s.total_fed += n
+
+    let pos: u64 = 0
+    while pos < n {
+        if s.skip_rem > 0 {
+            let avail = n - pos
+            let take = if avail < s.skip_rem { avail } else { s.skip_rem }
+            pos += take
+            s.skip_rem -= take
+            if s.skip_rem == 0 {
+                grep_advance_after_field(mut s)
+            }
+        } else if s.cap_active {
+            let avail = n - pos
+            let take = if avail < s.cap_rem { avail } else { s.cap_rem }
+            s.cap_buf.push_bytes(data[pos..pos + take])
+            pos += take
+            s.cap_rem -= take
+            if s.cap_rem == 0 {
+                grep_finish_cap(mut s)?
+                grep_advance_after_field(mut s)
+            }
+        } else if s.src_active {
+            let b = data[pos]
+            pos += 1
+            s.src_rem -= 1
+            if b == 10 {
+                grep_check_line(mut s)?
+            } else if s.line_buf.len() < MAX_GREP_LINE_LEN {
+                s.line_buf.push_byte(b)
+            }
+            if s.src_rem == 0 {
+                if s.line_buf.len() > 0 {
+                    grep_check_line(mut s)?
+                }
+                s.src_active = false
+                grep_advance_after_field(mut s)
+            }
+        } else if s.want_item_tail {
+            let need = 16 - s.tail_len
+            let avail = n - pos
+            let take = if avail < need { avail } else { need }
+            for k in 0..take {
+                s.tail_buf[s.tail_len + k] = data[pos + k]
+            }
+            pos += take
+            s.tail_len += take
+            if s.tail_len == 16 {
+                let base_line = std.bytes.load_u64_le(s.tail_buf.view_of(), 8)
+                s.tail_len = 0
+                s.want_item_tail = false
+                grep_flush_pending(mut s, base_line)
+                grep_advance_after_field(mut s)
+            }
+        } else if s.want_u32 {
+            let need = 4 - s.u32_len
+            let avail = n - pos
+            let take = if avail < need { avail } else { need }
+            for k in 0..take {
+                s.u32_buf[s.u32_len + k] = data[pos + k]
+            }
+            pos += take
+            s.u32_len += take
+            if s.u32_len == 4 {
+                let v = std.bytes.load_u32_le(s.u32_buf.view_of(), 0).to_u64()
+                s.u32_len = 0
+                s.want_u32 = false
+                grep_on_u32(mut s, v)?
+            }
+        } else if s.want_u8 {
+            let b = data[pos]
+            pos += 1
+            s.want_u8 = false
+            grep_on_u8(mut s, b)?
+        } else {
+            fail .CorruptData
+        }
+    }
+}
+
+priv fn grep_win_flush_old(
+    mut win: Vec<u8>,
+    mut fed_pos: u64,
+    mut scanner: GrepScanner,
+) fails { DbError } {
+    let wlen = win.len()
+    if wlen > fed_pos {
+        grep_feed(mut scanner, win.view_of()[fed_pos..wlen])?
+        fed_pos = wlen
+    }
+    if wlen >= STATS_WIN_CAP && fed_pos > STATS_RING_HISTORY {
+        let drop = fed_pos - STATS_RING_HISTORY
+        let keep = wlen - drop
+        for k in 0..keep {
+            win[k] = win[drop + k]
+        }
+        while win.len() > keep {
+            win.pop() catch { NotFound => { break } }
+        }
+        fed_pos -= drop
+    }
+}
+
+priv fn grep_lz4_stream(
+    fd: std.os.Fd,
+    mut r: FdByteReader,
+    expected_len: u64,
+    mut scanner: GrepScanner,
+) needs { std.sys.Fs, std.sys.Stdio } fails { DbError } {
+    let win: Vec<u8> = Vec.with_capacity(STATS_WIN_CAP)
+    let fed_pos: u64 = 0
+    let produced: u64 = 0
+
+    while r.pos < r.buf.len() || r.file_off < r.end_off {
+        if !reader_refill(fd, mut r)? {
+            break
+        }
+        let token = (reader_read_u8(fd, mut r)?).to_u64()
+        let lit_len = token >> 4
+        if lit_len == 15 {
+            lit_len = reader_read_len_ext(fd, mut r, lit_len)?
+        }
+        if produced + lit_len > expected_len || produced + lit_len > MAX_UNCOMPRESSED_BYTES {
+            fail .CorruptData
+        }
+        let rem_lit = lit_len
+        while rem_lit > 0 {
+            if !reader_refill(fd, mut r)? {
+                fail .TruncatedInput
+            }
+            let avail = r.buf.len() - r.pos
+            let take = if avail < rem_lit { avail } else { rem_lit }
+            let src = r.buf.view_of()[r.pos..r.pos + take]
+            for k in 0..take {
+                win.push(src[k])
+            }
+            r.pos += take
+            rem_lit -= take
+            produced += take
+            if win.len() >= STATS_WIN_CAP {
+                grep_win_flush_old(mut win, mut fed_pos, mut scanner)?
+                if scanner.stream_text {
+                    grep_drain_to_stdout(mut scanner)
+                }
+            }
+        }
+        if r.pos >= r.buf.len() && r.file_off >= r.end_off {
+            break
+        }
+        let dist = reader_read_u16_le(fd, mut r)?
+        if dist == 0 || dist > win.len() {
+            fail .CompressionError
+        }
+        let m_base = token & 0x0F
+        let match_len = m_base + LZ4_MIN_MATCH
+        if m_base == 15 {
+            match_len = reader_read_len_ext(fd, mut r, match_len)?
+        }
+        if produced + match_len > expected_len || produced + match_len > MAX_UNCOMPRESSED_BYTES {
+            fail .CorruptData
+        }
+        for _ in 0..match_len {
+            let idx = win.len() - dist
+            let b = win[idx]
+            win.push(b)
+            produced += 1
+            if win.len() >= STATS_WIN_CAP {
+                grep_win_flush_old(mut win, mut fed_pos, mut scanner)?
+                if scanner.stream_text {
+                    grep_drain_to_stdout(mut scanner)
+                }
+            }
+        }
+    }
+
+    if win.len() > fed_pos {
+        grep_feed(mut scanner, win.view_of()[fed_pos..win.len()])?
+    }
+    if scanner.stream_text {
+        grep_drain_to_stdout(mut scanner)
+    }
+}
+
+priv fn grep_raw_stream(
+    fd: std.os.Fd,
+    mut r: FdByteReader,
+    mut scanner: GrepScanner,
+) needs { std.sys.Fs, std.sys.Stdio } fails { DbError } {
+    while reader_refill(fd, mut r)? {
+        let view = r.buf.view_of()[r.pos..r.buf.len()]
+        grep_feed(mut scanner, view)?
+        if scanner.stream_text {
+            grep_drain_to_stdout(mut scanner)
+        }
+        r.pos = r.buf.len()
+    }
+}
+
+priv fn run_grep_stream(
+    path: str,
+    opts: GrepOptions,
+    stream_text: bool,
+) -> GrepResult needs { std.sys.Fs, std.sys.Stdio } fails { DbError } {
+    if opts.pattern.is_empty() {
+        fail .CorruptData
+    }
+    let st = std.sys.Fs.lstat(path) catch {
+        _ => { fail .IoError }
+    }
+    let file_len = st.len
+    if file_len < HEADER_LEN + QRZC_HEADER_LEN {
+        fail .TruncatedInput
+    }
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        _ => { fail .IoError }
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+
+    let hdr_buf = std.bytes.Bytes.with_capacity(HEADER_LEN + QRZC_HEADER_LEN)
+    let got = std.sys.Fs.read_at(fd, 0, HEADER_LEN + QRZC_HEADER_LEN, mut hdr_buf) catch {
+        _ => { fail .IoError }
+    }
+    if got < HEADER_LEN + QRZC_HEADER_LEN {
+        fail .TruncatedInput
+    }
+    let hdr = hdr_buf.view_of()
+
+    if hdr[0] != 0x51 || hdr[1] != 0x43 || hdr[2] != 0x44 || hdr[3] != 0x42 {
+        fail .BadMagic
+    }
+    if hdr[4] != SNAPSHOT_VERSION {
+        fail .BadVersion
+    }
+    if hdr[5] != 0 || hdr[6] != 0 || hdr[7] != 0 {
+        fail .CorruptData
+    }
+    let raw_bytes = std.bytes.load_u64_le(hdr, 8)
+    if raw_bytes > MAX_UNCOMPRESSED_BYTES {
+        fail .CorruptData
+    }
+    let frame_len = std.bytes.load_u32_le(hdr, 48).to_u64()
+    if HEADER_LEN + frame_len != file_len {
+        fail .CorruptData
+    }
+
+    if hdr[52] != 0x51 || hdr[53] != 0x52 || hdr[54] != 0x5A || hdr[55] != 0x43 {
+        fail .CompressionError
+    }
+    if hdr[56] != 1 {
+        fail .CompressionError
+    }
+    let frame_flags = hdr[57]
+    if frame_flags != 0 && frame_flags != 1 {
+        fail .CompressionError
+    }
+    let qrzc_raw = std.bytes.load_u32_le(hdr, 60).to_u64()
+    let qrzc_comp = std.bytes.load_u32_le(hdr, 64).to_u64()
+    let expected_csum = std.bytes.load_u32_le(hdr, 68)
+    if qrzc_raw != raw_bytes || QRZC_HEADER_LEN + qrzc_comp != frame_len {
+        fail .CorruptData
+    }
+
+    let scanner = grep_scanner_new(opts, stream_text)
+    let reader = reader_new(HEADER_LEN + QRZC_HEADER_LEN, file_len)
+    if frame_flags == 1 {
+        grep_raw_stream(fd, mut reader, mut scanner)?
+    } else {
+        grep_lz4_stream(fd, mut reader, raw_bytes, mut scanner)?
+    }
+
+    if scanner.total_fed != raw_bytes || scanner.phase != 8 {
+        fail .CorruptData
+    }
+    if scanner.csum != expected_csum {
+        fail .ChecksumMismatch
+    }
+    let actual_digest = quarz_blake3.hasher_finalize_32(scanner.hasher)
+    if actual_digest.len() != 32 {
+        fail .ChecksumMismatch
+    }
+    for i in 0..32 {
+        if actual_digest[i] != hdr[16 + i] {
+            fail .ChecksumMismatch
+        }
+    }
+
+    GrepResult {
+        pattern: opts.pattern.clone(),
+        ignore_case: opts.ignore_case,
+        limit: opts.limit,
+        total_matches: scanner.total_matches,
+        truncated: scanner.truncated,
+        matches: move scanner.matches,
+    }
+}
+
+/// Streams a compressed `QCDB` snapshot on disk and returns matching source lines
+/// while verifying frame structure, FNV-1a checksum, and BLAKE3 digest in bounded RAM.
+pub fn grep_snapshot(path: str, opts: GrepOptions) -> GrepResult needs { std.sys.Fs } fails { DbError } {
+    if opts.pattern.is_empty() {
+        fail .CorruptData
+    }
+    let st = std.sys.Fs.lstat(path) catch {
+        _ => { fail .IoError }
+    }
+    let file_len = st.len
+    if file_len < HEADER_LEN + QRZC_HEADER_LEN {
+        fail .TruncatedInput
+    }
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        _ => { fail .IoError }
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+
+    let hdr_buf = std.bytes.Bytes.with_capacity(HEADER_LEN + QRZC_HEADER_LEN)
+    let got = std.sys.Fs.read_at(fd, 0, HEADER_LEN + QRZC_HEADER_LEN, mut hdr_buf) catch {
+        _ => { fail .IoError }
+    }
+    if got < HEADER_LEN + QRZC_HEADER_LEN {
+        fail .TruncatedInput
+    }
+    let hdr = hdr_buf.view_of()
+
+    if hdr[0] != 0x51 || hdr[1] != 0x43 || hdr[2] != 0x44 || hdr[3] != 0x42 {
+        fail .BadMagic
+    }
+    if hdr[4] != SNAPSHOT_VERSION {
+        fail .BadVersion
+    }
+    if hdr[5] != 0 || hdr[6] != 0 || hdr[7] != 0 {
+        fail .CorruptData
+    }
+    let raw_bytes = std.bytes.load_u64_le(hdr, 8)
+    if raw_bytes > MAX_UNCOMPRESSED_BYTES {
+        fail .CorruptData
+    }
+    let frame_len = std.bytes.load_u32_le(hdr, 48).to_u64()
+    if HEADER_LEN + frame_len != file_len {
+        fail .CorruptData
+    }
+
+    if hdr[52] != 0x51 || hdr[53] != 0x52 || hdr[54] != 0x5A || hdr[55] != 0x43 {
+        fail .CompressionError
+    }
+    if hdr[56] != 1 {
+        fail .CompressionError
+    }
+    let frame_flags = hdr[57]
+    if frame_flags != 0 && frame_flags != 1 {
+        fail .CompressionError
+    }
+    let qrzc_raw = std.bytes.load_u32_le(hdr, 60).to_u64()
+    let qrzc_comp = std.bytes.load_u32_le(hdr, 64).to_u64()
+    let expected_csum = std.bytes.load_u32_le(hdr, 68)
+    if qrzc_raw != raw_bytes || QRZC_HEADER_LEN + qrzc_comp != frame_len {
+        fail .CorruptData
+    }
+
+    let scanner = grep_scanner_new(opts, false)
+    let reader = reader_new(HEADER_LEN + QRZC_HEADER_LEN, file_len)
+    if frame_flags == 1 {
+        while reader_refill(fd, mut reader)? {
+            let view = reader.buf.view_of()[reader.pos..reader.buf.len()]
+            grep_feed(mut scanner, view)?
+            reader.pos = reader.buf.len()
+        }
+    } else {
+        let win: Vec<u8> = Vec.with_capacity(STATS_WIN_CAP)
+        let fed_pos: u64 = 0
+        let produced: u64 = 0
+        while reader.pos < reader.buf.len() || reader.file_off < reader.end_off {
+            if !reader_refill(fd, mut reader)? {
+                break
+            }
+            let token = (reader_read_u8(fd, mut reader)?).to_u64()
+            let lit_len = token >> 4
+            if lit_len == 15 {
+                lit_len = reader_read_len_ext(fd, mut reader, lit_len)?
+            }
+            if produced + lit_len > raw_bytes || produced + lit_len > MAX_UNCOMPRESSED_BYTES {
+                fail .CorruptData
+            }
+            let rem_lit = lit_len
+            while rem_lit > 0 {
+                if !reader_refill(fd, mut reader)? {
+                    fail .TruncatedInput
+                }
+                let avail = reader.buf.len() - reader.pos
+                let take = if avail < rem_lit { avail } else { rem_lit }
+                let src = reader.buf.view_of()[reader.pos..reader.pos + take]
+                for k in 0..take {
+                    win.push(src[k])
+                }
+                reader.pos += take
+                rem_lit -= take
+                produced += take
+                if win.len() >= STATS_WIN_CAP {
+                    grep_win_flush_old(mut win, mut fed_pos, mut scanner)?
+                }
+            }
+            if reader.pos >= reader.buf.len() && reader.file_off >= reader.end_off {
+                break
+            }
+            let dist = reader_read_u16_le(fd, mut reader)?
+            if dist == 0 || dist > win.len() {
+                fail .CompressionError
+            }
+            let m_base = token & 0x0F
+            let match_len = m_base + LZ4_MIN_MATCH
+            if m_base == 15 {
+                match_len = reader_read_len_ext(fd, mut reader, match_len)?
+            }
+            if produced + match_len > raw_bytes || produced + match_len > MAX_UNCOMPRESSED_BYTES {
+                fail .CorruptData
+            }
+            for _ in 0..match_len {
+                let idx = win.len() - dist
+                let b = win[idx]
+                win.push(b)
+                produced += 1
+                if win.len() >= STATS_WIN_CAP {
+                    grep_win_flush_old(mut win, mut fed_pos, mut scanner)?
+                }
+            }
+        }
+        if win.len() > fed_pos {
+            grep_feed(mut scanner, win.view_of()[fed_pos..win.len()])?
+        }
+    }
+
+    if scanner.total_fed != raw_bytes || scanner.phase != 8 {
+        fail .CorruptData
+    }
+    if scanner.csum != expected_csum {
+        fail .ChecksumMismatch
+    }
+    let actual_digest = quarz_blake3.hasher_finalize_32(scanner.hasher)
+    if actual_digest.len() != 32 {
+        fail .ChecksumMismatch
+    }
+    for i in 0..32 {
+        if actual_digest[i] != hdr[16 + i] {
+            fail .ChecksumMismatch
+        }
+    }
+
+    GrepResult {
+        pattern: opts.pattern.clone(),
+        ignore_case: opts.ignore_case,
+        limit: opts.limit,
+        total_matches: scanner.total_matches,
+        truncated: scanner.truncated,
+        matches: move scanner.matches,
+    }
+}

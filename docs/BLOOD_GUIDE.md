@@ -47,7 +47,7 @@ Mandatory conventions:
 3. **Pure Blood only:** Zero `.zig`, `.py`, `.js`, `.c`, `.rs`, `.sh`, or `#!` files in the repository. CI enforces this gate in [`/.github/workflows/ci.yml`](/.github/workflows/ci.yml).
 4. **Markdown links:** Never use `..` segments in Markdown links. Always use repo-root paths starting with `/` (e.g., `/blood/workspace.blood`).
 5. **No wall-clock assertions in tests:** Assert exact functional equivalence in `*_tests.blood`; put timing in `bench` subcommands.
-6. **Current workspace baseline (`e81bf5d24a`, Wave 20):** **129** packages, **581** `.blood` files, **1,510/1,510** native tests passing, **0** lint findings, **294/294** master E2E suite passing.
+6. **Current workspace baseline (`f5a4c1d9f1`, Wave 21):** **131** packages, **615** `.blood` files, **1,642/1,642** native tests passing, **0** lint findings, **390/390** master E2E suite passing.
 
 ## 3. Daily Commands
 
@@ -77,7 +77,7 @@ Run the master end-to-end suite against a compiled `quarz-blood` binary inside i
 ./quarz-blood e2e-test run ./quarz-blood
 ```
 
-`blood/tools/quarz_e2e_suite/` ships **294** compiled-binary E2E checks in Wave 20 and is expanding to **355+** in Wave 21.
+`blood/tools/quarz_e2e_suite/` ships **390** compiled-binary E2E checks in Wave 21 and is expanding to **460+** in Wave 22.
 
 ## 4. Adding a New Package
 

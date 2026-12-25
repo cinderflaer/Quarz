@@ -68,6 +68,6 @@ Every `.blood` file declares `namespace <pkg_name>` on line 1. All packages decl
 ## Related Documentation
 
 - [`/blood/README.md`](/blood/README.md) — Workspace inventory and NixOS quickstart
-- [`/docs/ARCHITECTURE.md`](/docs/ARCHITECTURE.md) — System architecture and storage layer (Wave 20: **129** packages, **1,510** tests)
+- [`/docs/ARCHITECTURE.md`](/docs/ARCHITECTURE.md) — System architecture and storage layer (Wave 21: **131** packages, **1,642** tests)
 - [`/blood/compiler/README.md`](/blood/compiler/README.md) — Full compiler frontend/IR/codegen pipeline
 - [`/blood/tools/README.md`](/blood/tools/README.md) — Daemon server and tooling consumers

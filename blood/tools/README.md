@@ -2,7 +2,7 @@
 
 Pure Blood `0.0.23` developer tools, resident daemon, LSP 3.17 server, Cargo compatibility ops, linting, test runner, documentation generator, store codecs, and unified C-ABI staticlib bundle.
 
-All **41** packages are workspace members via `"tools/*"` in [`/blood/workspace.blood`](/blood/workspace.blood).
+All **43** packages are workspace members via `"tools/*"` in [`/blood/workspace.blood`](/blood/workspace.blood).
 
 ## Quickstart
 
@@ -27,9 +27,10 @@ Every `.blood` file declares `namespace <pkg_name>` on line 1. All packages decl
 | Binary Tools, CLI & FFI | 4 | `quarz_ar`, `quarz_nm`, `quarz_cli_router`, `quarz_staticlib_bundle` |
 | Wave 19 Ecosystem Submodules | 10 | `quarz_miri`, `quarz_expand`, `quarz_udeps`, `quarz_nextest`, `quarz_cov`, `quarz_bench_cmp`, `quarz_deny`, `quarz_outdated`, `quarz_toolchain`, `quarz_loc` |
 | Wave 20 Ecosystem Submodules | 7 | `quarz_asm`, `quarz_fix`, `quarz_semver_check`, `quarz_profile`, `quarz_msrv`, `quarz_license`, `quarz_release` |
-| **Total** | **41** | Includes `quarz_staticlib_bundle` (`libquarz_blood.a`), `quarz_registry`, `quarz_proc_macro_host`, `quarz_e2e_suite`, 10 W19 submodules, and 7 W20 submodules |
+| Wave 21 Ecosystem Submodules | 2 | `quarz_task`, `quarz_package` |
+| **Total** | **43** | Includes `quarz_staticlib_bundle` (`libquarz_blood.a`), `quarz_registry`, `quarz_proc_macro_host`, `quarz_e2e_suite`, 10 W19, 7 W20, and 2 W21 submodules |
 
-## Package Inventory (41 Packages)
+## Package Inventory (43 Packages)
 
 ### Daemon & LSP (3)
 
@@ -37,7 +38,7 @@ Every `.blood` file declares `namespace <pkg_name>` on line 1. All packages decl
 |---|---|---|---|
 | `quarz_daemon_server` | Resident Unix-domain-socket daemon server with `flock`-protected socket lifecycle, stale cleanup, and stat-based compiler digest | `lib.blood`, `wire.blood`, `workspace.blood` | `quarz_daemon_session`, [`quarz_watch`](/blood/pkg/README.md) (`allow_ffi: true`), [`quarz_cas`](/blood/pkg/README.md) |
 | `quarz_daemon_session` | Watch-then-scan incremental session state machine and dirty-path matching semantics (`Witness.DirtySnapshot`) | `lib.blood`, `upper_session.blood` | — |
-| `quarz_lsp_server` | LSP 3.17 server (`serve`, `bench <DIR>`, `self-test`, **45** routed methods incl. `codeLens/resolve`, `workspace/willRenameFiles`, `rust-analyzer/runnables`, `rust-analyzer/relatedTests`, `semanticTokens/range`, pull `diagnostic`, `rust-analyzer/expandMacro`, `typeHierarchy/*`, `linkedEditingRange`) with navigation, completion, signature help, inlay hints, semantic tokens, code actions, document highlight, folding/selection ranges, code lens, call hierarchy, formatting, and diagnostics (`caps: [.Clock, .Env, .Fs, .Stdio, .Process, .Scheduler]`) | `main.blood`, `nav.blood`, `intel.blood`, `diagnostics_pull.blood`, `bench.blood` | [`quarz_lsp_core`](/blood/utils/README.md), [`quarz_fmt`](/blood/utils/README.md), `quarz_lint_core` |
+| `quarz_lsp_server` | LSP 3.17 server (`serve`, `bench <DIR>`, `self-test`, **53** routed methods incl. W21 `onTypeFormatting`, `moniker`, `viewSyntaxTree`, `parentModule`, `didChangeWatchedFiles`, `didCreateFiles`, `didDeleteFiles`, `didRenameFiles`; **`9.73 MB`** sub-10 MB RSS on `ripgrep`) with navigation, completion, signature help, inlay hints, semantic tokens, code actions, document highlight, folding/selection ranges, code lens, call/type hierarchy, formatting, and diagnostics (`caps: [.Clock, .Env, .Fs, .Stdio, .Process, .Scheduler]`) | `main.blood`, `nav.blood`, `intel.blood`, `diagnostics_pull.blood`, `bench.blood` | [`quarz_lsp_core`](/blood/utils/README.md), [`quarz_fmt`](/blood/utils/README.md), `quarz_lint_core` |
 
 ### Cargo & Package Tooling (7)
 
@@ -55,11 +56,11 @@ Every `.blood` file declares `namespace <pkg_name>` on line 1. All packages decl
 
 | Package | Role | Key Files | Deps |
 |---|---|---|---|
-| `quarz_lint_core` | Fast SoA Rust lexer, delimiter-matched parser, and **200**-rule Clippy-class engine (`RULE_COUNT = 200`) with machine-applicable fixes and JSON/text formatting | `lib.blood`, `lexer.blood`, `parser.blood`, `rules.blood`, `types.blood` | — |
+| `quarz_lint_core` | Fast SoA Rust lexer, delimiter-matched parser, and **240**-rule Clippy-class engine (`RULE_COUNT = 240`, `clippy.toml` support) with machine-applicable fixes and JSON/text formatting | `lib.blood`, `lexer.blood`, `parser.blood`, `rules.blood`, `types.blood` | — |
 | `quarz_lint_cli` | `quarz-lint` / `quarz-clippy` CLI with single-pass Rust lexer, 18 lint rules (11 auto-fixable), `-D`/`-W`/`-A` flags, and inline `#[allow\|warn\|deny\|forbid]` | `lib.blood` | [`quarz_par`](/blood/libs/README.md) |
 | `quarz_test_runner` | Test harness, transitive BLAKE3 smart skip cache (`--no-skip`, `--all`), filter engine (`--list`, `-k`/`--filter`, `--exact`, `--skip`, `--ignored`, `--include-ignored`, `--fail-fast`, `--json`), and `should_panic` verifier | `lib.blood` | — |
 | `quarz_doc_gen` | `quarz-doc` Rust doc-comment extractor (`//!`, `///`, `/*! */`, `/** */`, `#[doc = "..."]`), multi-file HTML site generator (`index.html`, inline CSS, `search-index.json`, strict HTML escaping), and doctest runner (`quarz test --doc`: `ignore`, `no_run`, `compile_fail`, hidden `# ` lines) | `lib.blood` | — |
-| `quarz_e2e_suite` | Pure-Blood master E2E suite driving a compiled `quarz` binary inside isolated `TempDir` directories (**294/294** passing in W20; expanding to **355+** in W21; `caps: [.Fs, .Env, .Stdio, .Process, .Clock]`) | `lib.blood`, `types.blood`, `cases_core.blood`, `cases_w19.blood`, `cases_w20.blood` | — |
+| `quarz_e2e_suite` | Pure-Blood master E2E suite driving a compiled `quarz` binary inside isolated `TempDir` directories (**390/390** passing in W21; expanding to **460+** in W22; `caps: [.Fs, .Env, .Stdio, .Process, .Clock]`) | `lib.blood`, `types.blood`, `cases_core.blood`, `cases_w19.blood`, `cases_w20.blood`, `cases_w21.blood` | — |
 | `quarz_fuzz_bench` | Adversarial Rust fuzz corpus and runner across lexer, parser, formatter, linter, and macros (`caps: [.Fs, .Env, .Stdio, .Process, .Clock]`) | `lib.blood`, `corpus.blood`, `runner.blood` | [`rust_lex`](/blood/pkg/README.md), [`quarz_rust_parser`](/blood/compiler/README.md), [`quarz_fmt`](/blood/utils/README.md), `quarz_lint_core`, [`quarz_rust_macros`](/blood/compiler/README.md) |
 
 ### Store & Cache Codecs (4)
@@ -107,9 +108,16 @@ Every `.blood` file declares `namespace <pkg_name>` on line 1. All packages decl
 | `quarz_license` | SPDX license audit & notice generator (`quarz license`, `3.2–87.9 ms`, `--json`, `--notices`) | `lib.blood`, `main.blood`, `license_tests.blood`, `license_security_tests.blood` | [`quarz_lock`](/blood/pkg/README.md) |
 | `quarz_release` | Version bump & release planner (`quarz release`, `9.2 ms` `--dry-run`, `--set`, `--execute`) | `lib.blood`, `main.blood`, `release_tests.blood`, `release_security_tests.blood` | [`quarz_semver`](/blood/pkg/README.md) |
 
+### Wave 21 Ecosystem Submodules (2)
+
+| Package | Role | Key Files | Deps |
+|---|---|---|---|
+| `quarz_task` | Task runner (`quarz task` / `xtask` / `just`, **`5.79 ms`**, `Quarz.toml` / `justfile`, `-j N`, `--dry-run`, `--json`) | `lib.blood`, `main.blood`, `task_tests.blood`, `task_adversarial_tests.blood` | — |
+| `quarz_package` | Reproducible `.crate` packager & publish dry-run (`quarz package` / `quarz publish`, **`4.37/8.43 ms`**, `--list`, dirty refusal) | `lib.blood`, `tar_gz.blood`, `main.blood`, `package_tests.blood`, `package_security_tests.blood`, `roundtrip_tests.blood` | — |
+
 ## Related Documentation
 
-- [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md) — Rust ecosystem tool replacement matrix (**30+** tools landed in W20)
+- [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md) — Rust ecosystem tool replacement matrix (**34+** tools landed in W21)
 - [`/blood/README.md`](/blood/README.md) — Workspace inventory and NixOS quickstart
 - [`/docs/CLI.md`](/docs/CLI.md) — Unified `quarz-blood` CLI reference
 - [`/docs/LSP.md`](/docs/LSP.md) — LSP server architecture and editor configs
