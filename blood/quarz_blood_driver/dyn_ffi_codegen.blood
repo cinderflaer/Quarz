@@ -1,0 +1,2628 @@
+namespace quarz_blood_driver
+
+// `dyn Trait` vtable codegen, `#[repr(C)]` struct layout engine, and System V AMD64
+// `extern "C"` ABI backend targeting both Linux x86-64 ELF64 (`quarz_x86_64` +
+// `quarz_elf64`) and WASM 1.0 (`SEC_TABLE` + `SEC_ELEMENT` + `OP_CALL_INDIRECT`,
+// executed natively by `quarz_wasm_vm`).
+
+// ---------------------------------------------------------------------------
+// 1. `#[repr(C)]` struct layout engine (System V AMD64 C ABI rules)
+// ---------------------------------------------------------------------------
+
+pub struct CFieldDesc {
+    pub name: str
+    pub ty: str
+}
+
+pub struct CFieldLayout {
+    pub name: str
+    pub ty: str
+    pub offset: u64
+    pub size: u64
+    pub align: u64
+}
+
+pub struct CStructLayout {
+    pub name: str
+    pub fields: Vec<CFieldLayout>
+    pub size: u64
+    pub align: u64
+    pub padding_bytes: u64
+}
+
+priv fn align_up_u64(val: u64, align: u64) -> Result<u64, str> {
+    if align <= 1 {
+        return .Ok(val)
+    }
+    let rem = val % align
+    if rem == 0 {
+        return .Ok(val)
+    }
+    let add = align - rem
+    if val > std.u64.MAX - add {
+        return .Err("layout size overflow")
+    }
+    .Ok(val + add)
+}
+
+priv fn find_known_layout(known: [CStructLayout], name: str) -> Option<u64> {
+    for i in 0..known.len() {
+        if known[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Resolves `(size, align)` for a Rust/C ABI type string under System V AMD64.
+priv fn c_type_size_align(ty_raw: str, known: [CStructLayout]) -> Result<(u64, u64), str> {
+    let ty = ty_raw.trim()
+    if ty.is_empty() {
+        return .Err("empty field type")
+    }
+    if ty == "u8" || ty == "i8" || ty == "bool" || ty == "c_char" || ty == "c_uchar" || ty == "c_schar" {
+        return .Ok((1, 1))
+    }
+    if ty == "u16" || ty == "i16" || ty == "c_short" || ty == "c_ushort" {
+        return .Ok((2, 2))
+    }
+    if ty == "u32" || ty == "i32" || ty == "f32" || ty == "char" || ty == "c_int" || ty == "c_uint" {
+        return .Ok((4, 4))
+    }
+    if ty == "u64" || ty == "i64" || ty == "f64" || ty == "usize" || ty == "isize" ||
+        ty == "c_long" || ty == "c_ulong" || ty == "c_longlong" || ty == "c_ulonglong" {
+        return .Ok((8, 8))
+    }
+    if ty == "i128" || ty == "u128" {
+        return .Ok((16, 16))
+    }
+    if ty == "()" {
+        return .Ok((0, 1))
+    }
+    if ty.starts_with("*const ") || ty.starts_with("*mut ") || ty.starts_with("&") {
+        return .Ok((8, 8))
+    }
+    if ty.starts_with("[") && ty.ends_with("]") {
+        let inner = ty[1..(ty.len() - 1)].trim()
+        let semi = inner.find(";") catch {
+            NotFound {} => return .Err("malformed array type: $ty"),
+        }
+        let elem_ty = inner[0..semi].trim()
+        let len_str = inner[(semi + 1)..inner.len()].trim()
+        let count = std.num.parse_u64(len_str) catch {
+            _ => return .Err("invalid array length in type: $ty"),
+        }
+        let (esize, ealign) = c_type_size_align(elem_ty, known)?
+        if count > 0 && esize > std.u64.MAX / count {
+            return .Err("array layout size overflow: $ty")
+        }
+        return .Ok((esize * count, ealign))
+    }
+    if find_known_layout(known, ty) is .Some(idx) {
+        return .Ok((known[idx].size, known[idx].align))
+    }
+    .Err("unknown #[repr(C)] field type: $ty")
+}
+
+/// Computes exact System V AMD64 `#[repr(C)]` struct layout with field offsets,
+/// alignment, trailing padding, and total padding bytes.
+priv fn compute_repr_c_layout(name: str, fields: [CFieldDesc], known: [CStructLayout]) -> Result<CStructLayout, str> {
+    let out_fields: Vec<CFieldLayout> = []
+    let cur: u64 = 0
+    let max_align: u64 = 1
+    let pad_total: u64 = 0
+
+    for i in 0..fields.len() {
+        let fd = fields[i]
+        let (fsize, falign) = c_type_size_align(fd.ty, known)?
+        let aligned = align_up_u64(cur, falign)?
+        pad_total += aligned - cur
+        if aligned > std.u64.MAX - fsize {
+            return .Err("struct layout overflow in $name.${fd.name}")
+        }
+        out_fields.push(CFieldLayout {
+            name: fd.name.clone(),
+            ty: fd.ty.clone(),
+            offset: aligned,
+            size: fsize,
+            align: falign,
+        })
+        cur = aligned + fsize
+        if falign > max_align {
+            max_align = falign
+        }
+    }
+
+    let total_size = align_up_u64(cur, max_align)?
+    pad_total += total_size - cur
+
+    .Ok(CStructLayout {
+        name: name.clone(),
+        fields: move out_fields,
+        size: total_size,
+        align: max_align,
+        padding_bytes: pad_total,
+    })
+}
+
+/// Returns the byte offset of `field_name` inside a `CStructLayout` (`offsetof`).
+priv fn c_field_offset(layout: CStructLayout, field_name: str) -> Option<u64> {
+    for i in 0..layout.fields.len() {
+        if layout.fields[i].name == field_name {
+            return .Some(layout.fields[i].offset)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 2. AST helpers & `DynFfiProgram` IR
+// ---------------------------------------------------------------------------
+
+priv fn df_slice(src: str, s: u64, e: u64) -> str {
+    let n = src.len()
+    if s >= n || e <= s {
+        return ""
+    }
+    let ce = if e > n { n } else { e }
+    let ss = src.floor_char_boundary(s)
+    let ee = src.floor_char_boundary(ce)
+    if ee <= ss {
+        return ""
+    }
+    src[ss..ee].clone()
+}
+
+priv fn df_node_text(ast: quarz_rust_parser.Ast, src: str, id: u64) -> str {
+    let n = ast.nodes[id]
+    df_slice(src, n.start, n.end).trim()
+}
+
+priv fn df_child(ast: quarz_rust_parser.Ast, id: u64, idx: u64) -> u64 {
+    let n = ast.nodes[id]
+    ast.children[n.child_start + idx]
+}
+
+priv fn df_is_repr_c(ast: quarz_rust_parser.Ast, src: str, item_id: u64) -> bool {
+    let n = ast.nodes[item_id]
+    for i in 0..n.child_len {
+        let cid = df_child(ast, item_id, i)
+        if ast.nodes[cid].kind == .Attr {
+            let txt = df_node_text(ast, src, cid)
+            if txt.contains("repr") && txt.contains("C") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn df_is_extern_c_fn(ast: quarz_rust_parser.Ast, src: str, fn_id: u64) -> bool {
+    let n = ast.nodes[fn_id]
+    if (n.aux & quarz_rust_parser.FLAG_EXTERN) == 0 {
+        return false
+    }
+    let txt = df_slice(src, n.start, n.end)
+    let brace = txt.find("{") catch { NotFound {} => txt.len() }
+    let hdr = txt[0..brace]
+    hdr.contains("extern \"C\"") || hdr.contains("extern")
+}
+
+priv fn df_extract_ident_name(raw: str) -> str {
+    let s = raw.trim()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let is_id = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+            (b >= '0' && b <= '9') || b == '_'
+        if !is_id {
+            break
+        }
+        i += 1
+    }
+    s[0..i].clone()
+}
+
+priv fn df_fn_name_from_header(ast: quarz_rust_parser.Ast, src: str, fn_id: u64) -> str {
+    let txt = df_node_text(ast, src, fn_id)
+    let fn_pos = txt.find("fn ") catch { NotFound {} => return "" }
+    let after = txt[(fn_pos + 3)..txt.len()].trim()
+    df_extract_ident_name(after)
+}
+
+priv fn df_struct_name_from_header(ast: quarz_rust_parser.Ast, src: str, id: u64) -> str {
+    let txt = df_node_text(ast, src, id)
+    let kw_pos = txt.find("struct ") catch { NotFound {} => return "" }
+    let after = txt[(kw_pos + 7)..txt.len()].trim()
+    df_extract_ident_name(after)
+}
+
+priv fn df_trait_name_from_header(ast: quarz_rust_parser.Ast, src: str, id: u64) -> str {
+    let txt = df_node_text(ast, src, id)
+    let kw_pos = txt.find("trait ") catch { NotFound {} => return "" }
+    let after = txt[(kw_pos + 6)..txt.len()].trim()
+    df_extract_ident_name(after)
+}
+
+priv fn df_impl_header_names(ast: quarz_rust_parser.Ast, src: str, id: u64) -> (str, str) {
+    // Returns `(trait_name, type_name)` for `impl Trait for Type { ... }`.
+    let txt = df_node_text(ast, src, id)
+    let kw_pos = txt.find("impl ") catch { NotFound {} => return ("", "") }
+    let after = txt[(kw_pos + 5)..txt.len()]
+    let brace = after.find("{") catch { NotFound {} => after.len() }
+    let hdr = after[0..brace].trim()
+    let for_pos = hdr.find(" for ") catch {
+        NotFound {} => return ("", df_extract_ident_name(hdr)),
+    }
+    let tr = hdr[0..for_pos].trim()
+    let ty = hdr[(for_pos + 5)..hdr.len()].trim()
+    (df_extract_ident_name(tr), df_extract_ident_name(ty))
+}
+
+priv fn df_parse_field_desc(ast: quarz_rust_parser.Ast, src: str, fid: u64) -> Result<CFieldDesc, str> {
+    let txt = df_node_text(ast, src, fid)
+    // Strip leading visibility (`pub `, `pub(crate) `)
+    let clean = txt.clone()
+    if clean.starts_with("pub ") {
+        clean = clean[4..clean.len()].trim()
+    }
+    let colon = clean.find(":") catch {
+        NotFound {} => return .Err("field missing type annotation: $txt"),
+    }
+    let fname = clean[0..colon].trim()
+    let fty = clean[(colon + 1)..clean.len()].trim()
+    if fty.ends_with(",") {
+        fty = fty[0..(fty.len() - 1)].trim()
+    }
+    .Ok(CFieldDesc { name: fname.clone(), ty: fty.clone() })
+}
+
+priv fn df_param_name_type(ast: quarz_rust_parser.Ast, src: str, pid: u64) -> (str, str) {
+    let txt = df_node_text(ast, src, pid).trim()
+    if txt == "&self" || txt == "&mut self" || txt == "self" {
+        return ("self", txt.clone())
+    }
+    let colon = txt.find(":") catch {
+        NotFound {} => return (df_extract_ident_name(txt), "i64"),
+    }
+    let pname = txt[0..colon].trim()
+    if pname.starts_with("mut ") {
+        pname = pname[4..pname.len()].trim()
+    }
+    let pty = txt[(colon + 1)..txt.len()].trim()
+    (df_extract_ident_name(pname), pty.clone())
+}
+
+priv fn df_is_dyn_trait_type(ty: str) -> bool {
+    ty.contains("dyn ")
+}
+
+priv fn df_extract_dyn_trait_name(ty: str) -> str {
+    let pos = ty.find("dyn ") catch { NotFound {} => return "" }
+    let after = ty[(pos + 4)..ty.len()].trim()
+    df_extract_ident_name(after)
+}
+
+priv fn df_extract_let_info(ast: quarz_rust_parser.Ast, src: str, stmt_id: u64) -> (str, str) {
+    // Returns `(var_name, type_annotation_or_empty)` from `let [mut] x [: T] = ...;`.
+    let txt = df_node_text(ast, src, stmt_id)
+    let eq = txt.find("=") catch { NotFound {} => txt.len() }
+    let lhs = txt[0..eq].trim()
+    if lhs.starts_with("let ") {
+        lhs = lhs[4..lhs.len()].trim()
+    }
+    if lhs.starts_with("mut ") {
+        lhs = lhs[4..lhs.len()].trim()
+    }
+    let colon = lhs.find(":") catch {
+        NotFound {} => return (df_extract_ident_name(lhs), ""),
+    }
+    let vname = df_extract_ident_name(lhs[0..colon].trim())
+    let vty = lhs[(colon + 1)..lhs.len()].trim()
+    (vname, vty.clone())
+}
+
+priv fn df_parse_int_lit(raw: str) -> Result<i64, str> {
+    let s = raw.trim().replace("_", "")
+    if s.is_empty() {
+        return .Err("empty integer literal")
+    }
+    if s == "true" { return .Ok(1) }
+    if s == "false" { return .Ok(0) }
+    // Strip integer type suffix (`i64`, `u64`, `i32`, `u32`, `u8`, `i8`, `usize`, etc.)
+    let end = s.len()
+    while end > 0 {
+        let b = s.byte(end - 1)
+        let is_hex_or_digit = (b >= '0' && b <= '9') ||
+            ((s.starts_with("0x") || s.starts_with("0X")) &&
+             ((b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')))
+        if is_hex_or_digit {
+            break
+        }
+        end -= 1
+    }
+    let num = s[0..end]
+    if num.starts_with("0x") || num.starts_with("0X") {
+        let val: u64 = 0
+        for i in 2..num.len() {
+            let b = num.byte(i)
+            let d: u64 = if b >= '0' && b <= '9' {
+                (b - '0').to_u64()
+            } else if b >= 'a' && b <= 'f' {
+                (b - 'a' + 10).to_u64()
+            } else if b >= 'A' && b <= 'F' {
+                (b - 'A' + 10).to_u64()
+            } else {
+                return .Err("bad hex literal: $raw")
+            }
+            val = (val << 4) | d
+        }
+        return .Ok(val.to_i64())
+    }
+    let parsed = std.num.parse_i64(num) catch {
+        _ => return .Err("bad integer literal: $raw"),
+    }
+    .Ok(parsed)
+}
+
+/// Parses all `#[repr(C)]` structs from Rust source and returns their exact C ABI layouts.
+priv fn parse_repr_c_structs(src: str) -> Result<Vec<CStructLayout>, str> {
+    let ast = quarz_rust_parser.parse(src)
+    if ast.errors.len() > 0 {
+        return .Err("parse error: ${ast.errors[0].msg}")
+    }
+    let out: Vec<CStructLayout> = []
+    let root = ast.nodes[ast.root]
+    for i in 0..root.child_len {
+        let cid = df_child(ast, ast.root, i)
+        if ast.nodes[cid].kind == .ItemStruct && df_is_repr_c(ast, src, cid) {
+            let sname = df_struct_name_from_header(ast, src, cid)
+            let fields: Vec<CFieldDesc> = []
+            let sn = ast.nodes[cid]
+            for j in 0..sn.child_len {
+                let fcid = df_child(ast, cid, j)
+                if ast.nodes[fcid].kind == .FieldDef {
+                    fields.push(df_parse_field_desc(ast, src, fcid)?)
+                }
+            }
+            let layout = compute_repr_c_layout(sname, fields.view_of(), out.view_of())?
+            out.push(move layout)
+        }
+    }
+    .Ok(move out)
+}
+
+priv struct DfTraitMethod {
+    name: str
+    param_count: u64
+}
+
+priv struct DfTraitDef {
+    name: str
+    methods: Vec<DfTraitMethod>
+}
+
+priv struct DfParam {
+    name: str
+    ty: str
+    is_dyn: bool
+    trait_name: str
+    is_self: bool
+}
+
+priv struct DfFnDef {
+    name: str
+    impl_trait: str
+    impl_type: str
+    is_extern_c: bool
+    params: Vec<DfParam>
+    body_id: u64
+    // Filled per-backend
+    x86_lbl_idx: u64
+    wasm_fn_idx: u32
+    wasm_type_idx: u32
+    wasm_table_slot: u32
+}
+
+priv struct DfVtableDef {
+    trait_name: str
+    type_name: str
+    struct_size: u64
+    struct_align: u64
+    fn_indices: Vec<u64>
+    x86_rodata_off: u64
+    wasm_mem_off: u32
+}
+
+priv struct DfProgram {
+    layouts: Vec<CStructLayout>
+    traits: Vec<DfTraitDef>
+    fns: Vec<DfFnDef>
+    vtables: Vec<DfVtableDef>
+}
+
+priv fn df_find_layout(prog: DfProgram, name: str) -> Option<u64> {
+    for i in 0..prog.layouts.len() {
+        if prog.layouts[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn df_find_trait(prog: DfProgram, name: str) -> Option<u64> {
+    for i in 0..prog.traits.len() {
+        if prog.traits[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn df_find_trait_method(tr: DfTraitDef, mname: str) -> Option<u64> {
+    for i in 0..tr.methods.len() {
+        if tr.methods[i].name == mname {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn df_find_vtable(prog: DfProgram, trait_name: str, type_name: str) -> Option<u64> {
+    for i in 0..prog.vtables.len() {
+        if prog.vtables[i].trait_name == trait_name && prog.vtables[i].type_name == type_name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn df_find_fn(prog: DfProgram, name: str) -> Option<u64> {
+    for i in 0..prog.fns.len() {
+        if prog.fns[i].impl_trait.is_empty() && prog.fns[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn df_find_impl_fn(prog: DfProgram, trait_name: str, type_name: str, mname: str) -> Option<u64> {
+    for i in 0..prog.fns.len() {
+        if prog.fns[i].impl_trait == trait_name &&
+            prog.fns[i].impl_type == type_name &&
+            prog.fns[i].name == mname {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn df_collect_fn_def(
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    fn_id: u64,
+    impl_trait: str,
+    impl_type: str,
+    is_extern_block: bool,
+) -> Result<DfFnDef, str> {
+    let n = ast.nodes[fn_id]
+    let fname = df_fn_name_from_header(ast, src, fn_id)
+    let is_ext = is_extern_block || df_is_extern_c_fn(ast, src, fn_id)
+    let params: Vec<DfParam> = []
+    let body_id: u64 = std.u64.MAX
+
+    for i in 0..n.child_len {
+        let cid = df_child(ast, fn_id, i)
+        let ck = ast.nodes[cid].kind
+        if ck == .Param {
+            let (pname, pty) = df_param_name_type(ast, src, cid)
+            let is_self = pname == "self"
+            let is_dyn = df_is_dyn_trait_type(pty)
+            let tr_name = if is_dyn { df_extract_dyn_trait_name(pty) } else { "" }
+            params.push(DfParam {
+                name: pname,
+                ty: pty,
+                is_dyn: is_dyn,
+                trait_name: tr_name,
+                is_self: is_self,
+            })
+        } else if ck == .Block {
+            body_id = cid
+        }
+    }
+
+    .Ok(DfFnDef {
+        name: fname,
+        impl_trait: impl_trait.clone(),
+        impl_type: impl_type.clone(),
+        is_extern_c: is_ext,
+        params: move params,
+        body_id: body_id,
+        x86_lbl_idx: 0,
+        wasm_fn_idx: 0,
+        wasm_type_idx: 0,
+        wasm_table_slot: 0,
+    })
+}
+
+priv fn df_parse_program(src: str) -> Result<(quarz_rust_parser.Ast, DfProgram), str> {
+    let ast = quarz_rust_parser.parse(src)
+    if ast.errors.len() > 0 {
+        return .Err("parse error: ${ast.errors[0].msg}")
+    }
+
+    let layouts: Vec<CStructLayout> = []
+    let traits: Vec<DfTraitDef> = []
+    let fns: Vec<DfFnDef> = []
+    let root = ast.nodes[ast.root]
+
+    // Pass 1: structs & traits
+    for i in 0..root.child_len {
+        let cid = df_child(ast, ast.root, i)
+        let ck = ast.nodes[cid].kind
+        if ck == .ItemStruct {
+            let sname = df_struct_name_from_header(ast, src, cid)
+            let fields: Vec<CFieldDesc> = []
+            let sn = ast.nodes[cid]
+            for j in 0..sn.child_len {
+                let fcid = df_child(ast, cid, j)
+                if ast.nodes[fcid].kind == .FieldDef {
+                    fields.push(df_parse_field_desc(ast, src, fcid)?)
+                }
+            }
+            let layout = compute_repr_c_layout(sname, fields.view_of(), layouts.view_of())?
+            layouts.push(move layout)
+        } else if ck == .ItemTrait {
+            let tname = df_trait_name_from_header(ast, src, cid)
+            let methods: Vec<DfTraitMethod> = []
+            let tn = ast.nodes[cid]
+            for j in 0..tn.child_len {
+                let mcid = df_child(ast, cid, j)
+                if ast.nodes[mcid].kind == .ItemFn {
+                    let mname = df_fn_name_from_header(ast, src, mcid)
+                    let pcount: u64 = 0
+                    let mn = ast.nodes[mcid]
+                    for k in 0..mn.child_len {
+                        let pk = df_child(ast, mcid, k)
+                        if ast.nodes[pk].kind == .Param {
+                            let (pn, _) = df_param_name_type(ast, src, pk)
+                            if pn != "self" {
+                                pcount += 1
+                            }
+                        }
+                    }
+                    methods.push(DfTraitMethod { name: mname, param_count: pcount })
+                }
+            }
+            traits.push(DfTraitDef { name: tname, methods: move methods })
+        }
+    }
+
+    // Pass 2: free functions, extern "C" fns, and trait impl methods
+    for i in 0..root.child_len {
+        let cid = df_child(ast, ast.root, i)
+        let ck = ast.nodes[cid].kind
+        if ck == .ItemFn {
+            fns.push(df_collect_fn_def(ast, src, cid, "", "", false)?)
+        } else if ck == .ItemImpl {
+            let (tr_name, ty_name) = df_impl_header_names(ast, src, cid)
+            let in_node = ast.nodes[cid]
+            for j in 0..in_node.child_len {
+                let mcid = df_child(ast, cid, j)
+                if ast.nodes[mcid].kind == .ItemFn {
+                    fns.push(df_collect_fn_def(ast, src, mcid, tr_name, ty_name, false)?)
+                }
+            }
+        }
+    }
+
+    // Pass 3: synthesize vtables for every `(trait, concrete_type)` impl pair
+    let vtables: Vec<DfVtableDef> = []
+    let prog = DfProgram {
+        layouts: move layouts,
+        traits: move traits,
+        fns: move fns,
+        vtables: [],
+    }
+    for fi in 0..prog.fns.len() {
+        let tr_name = prog.fns[fi].impl_trait.clone()
+        let ty_name = prog.fns[fi].impl_type.clone()
+        if tr_name.is_empty() || ty_name.is_empty() {
+            continue
+        }
+        let exists = for vi in 0..vtables.len() {
+            if vtables[vi].trait_name == tr_name && vtables[vi].type_name == ty_name {
+                break true
+            }
+        } else {
+            false
+        }
+        if exists {
+            continue
+        }
+        let .Some(ti) = df_find_trait(prog, tr_name) else {
+            return .Err("unknown trait in impl: $tr_name")
+        }
+        let .Some(li) = df_find_layout(prog, ty_name) else {
+            return .Err("unknown struct in impl: $ty_name")
+        }
+        let fn_idxs: Vec<u64> = []
+        for mi in 0..prog.traits[ti].methods.len() {
+            let mname = prog.traits[ti].methods[mi].name.clone()
+            let .Some(impl_fi) = df_find_impl_fn(prog, tr_name, ty_name, mname) else {
+                return .Err("missing method $mname in impl $tr_name for $ty_name")
+            }
+            fn_idxs.push(impl_fi)
+        }
+        vtables.push(DfVtableDef {
+            trait_name: tr_name,
+            type_name: ty_name,
+            struct_size: prog.layouts[li].size,
+            struct_align: prog.layouts[li].align,
+            fn_indices: move fn_idxs,
+            x86_rodata_off: 0,
+            wasm_mem_off: 0,
+        })
+    }
+    prog.vtables = move vtables
+    .Ok((move ast, move prog))
+}
+
+priv fn df_eval_layout_intrinsic(prog: DfProgram, ast: quarz_rust_parser.Ast, src: str, call_id: u64) -> Option<i64> {
+    let n = ast.nodes[call_id]
+    if n.kind != .ExprCall || n.child_len == 0 {
+        return .None
+    }
+    let callee = df_node_text(ast, src, df_child(ast, call_id, 0))
+    if callee == "offsetof" && n.child_len == 3 {
+        let sname = df_node_text(ast, src, df_child(ast, call_id, 1))
+        let fname = df_node_text(ast, src, df_child(ast, call_id, 2))
+        if df_find_layout(prog, sname) is .Some(li) {
+            if c_field_offset(prog.layouts[li], fname) is .Some(off) {
+                return .Some(off.to_i64())
+            }
+        }
+    } else if callee == "sizeof" && n.child_len == 2 {
+        let sname = df_node_text(ast, src, df_child(ast, call_id, 1))
+        if df_find_layout(prog, sname) is .Some(li) {
+            return .Some(prog.layouts[li].size.to_i64())
+        }
+    } else if callee == "alignof" && n.child_len == 2 {
+        let sname = df_node_text(ast, src, df_child(ast, call_id, 1))
+        if df_find_layout(prog, sname) is .Some(li) {
+            return .Some(prog.layouts[li].align.to_i64())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 3. Shared byte patching helpers
+// ---------------------------------------------------------------------------
+
+priv fn df_push_u64_le(mut out: std.bytes.Bytes, v: u64) {
+    out.push_u64_le(v)
+}
+
+priv fn df_patch_u64_le(mut buf: Vec<u8>, off: u64, v: u64) {
+    for i in 0..8 {
+        buf[off + i] = ((v >> (i * 8)) & 0xFF).to_u8()
+    }
+}
+
+priv fn df_align_up_raw(v: u64, a: u64) -> u64 {
+    let rem = v % a
+    if rem == 0 { v } else { v + (a - rem) }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Linux x86-64 ELF64 backend (real .rodata vtables + indirect call r11)
+// ---------------------------------------------------------------------------
+
+priv struct X86Local {
+    name: str
+    /// Offset below `rbp` (`rbp - offset`).
+    /// For scalars: 8B at `[rbp - offset]`.
+    /// For `&dyn Trait` / `Box<dyn Trait>`: 16B fat pointer `{ data_ptr, vtable_ptr }`.
+    /// For structs: `struct_size` bytes rounded up to 8B.
+    offset: i32
+    struct_name: str
+    trait_name: str
+    is_dyn: bool
+    is_struct_ptr: bool
+    is_struct_val: bool
+}
+
+@derive(Copy)
+priv struct X86RodataPatch {
+    imm_off: u64
+    rodata_off: u64
+}
+
+priv struct X86DynCg {
+    asm: quarz_x86_64.Asm
+    rodata: std.bytes.Bytes
+    rodata_patches: Vec<X86RodataPatch>
+    bss_patches: Vec<u64>
+    alloc_lbl: quarz_x86_64.LabelId
+    fn_labels: Vec<quarz_x86_64.LabelId>
+    fn_text_offs: Vec<u64>
+    locals: Vec<X86Local>
+    next_off: i32
+    cur_fn_idx: u64
+    cur_ret_lbl: quarz_x86_64.LabelId
+}
+
+priv fn x86_arg_reg(i: u64) -> quarz_x86_64.Reg {
+    if i == 0 { return .Rdi }
+    if i == 1 { return .Rsi }
+    if i == 2 { return .Rdx }
+    if i == 3 { return .Rcx }
+    if i == 4 { return .R8 }
+    .R9
+}
+
+priv fn x86_find_local(cg: X86DynCg, name: str) -> Option<u64> {
+    let i = cg.locals.len()
+    while i > 0 {
+        i -= 1
+        if cg.locals[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn x86_alloc_local(
+    mut cg: X86DynCg,
+    name: str,
+    bytes: u64,
+    struct_name: str,
+    trait_name: str,
+    is_dyn: bool,
+    is_struct_ptr: bool,
+    is_struct_val: bool,
+) -> i32 {
+    let sz = df_align_up_raw(if bytes == 0 { 8 } else { bytes }, 8).to_i32()
+    cg.next_off += sz
+    let off = cg.next_off
+    cg.locals.push(X86Local {
+        name: name.clone(),
+        offset: off,
+        struct_name: struct_name.clone(),
+        trait_name: trait_name.clone(),
+        is_dyn: is_dyn,
+        is_struct_ptr: is_struct_ptr,
+        is_struct_val: is_struct_val,
+    })
+    off
+}
+
+priv fn x86_emit_load_sized(
+    mut asm: quarz_x86_64.Asm,
+    dst: quarz_x86_64.Reg,
+    base: quarz_x86_64.Reg,
+    disp: i32,
+    size: u64,
+) fails { quarz_x86_64.AsmError } {
+    if size >= 8 {
+        asm.mov_rm(dst, .BaseDisp { base: base, disp: disp })?
+    } else if size == 1 {
+        asm.movzx_rm_b(dst, .BaseDisp { base: base, disp: disp })?
+    } else {
+        // Exact byte-wise zero-extended load for 2-byte and 4-byte `#[repr(C)]` fields.
+        asm.mov_ri64(dst, 0)
+        let tmp: quarz_x86_64.Reg = if dst != .R10 && base != .R10 {
+            .R10
+        } else if dst != .R11 && base != .R11 {
+            .R11
+        } else {
+            .Rcx
+        }
+        for bi in 0..size {
+            asm.movzx_rm_b(tmp, .BaseDisp { base: base, disp: disp + bi.to_i32() })?
+            if bi > 0 {
+                asm.shl_ri(tmp, (bi * 8).to_u8())
+            }
+            asm.alu_rr(.Or, dst, tmp)
+        }
+    }
+}
+
+priv fn x86_emit_store_sized(
+    mut asm: quarz_x86_64.Asm,
+    base: quarz_x86_64.Reg,
+    disp: i32,
+    src: quarz_x86_64.Reg,
+    size: u64,
+) fails { quarz_x86_64.AsmError } {
+    if size >= 8 {
+        asm.mov_mr(.BaseDisp { base: base, disp: disp }, src)?
+    } else if size == 1 {
+        asm.mov_mr_b(.BaseDisp { base: base, disp: disp }, src)?
+    } else {
+        // Exact byte-wise store for 2-byte and 4-byte `#[repr(C)]` fields (never clobbers padding/neighbors).
+        let tmp: quarz_x86_64.Reg = if src != .R10 && base != .R10 {
+            .R10
+        } else if src != .R11 && base != .R11 {
+            .R11
+        } else {
+            .Rcx
+        }
+        asm.mov_rr(tmp, src)
+        for bi in 0..size {
+            asm.mov_mr_b(.BaseDisp { base: base, disp: disp + bi.to_i32() }, tmp)?
+            if bi + 1 < size {
+                asm.shr_ri(tmp, 8)
+            }
+        }
+    }
+}
+
+priv fn x86_emit_mmap_alloc_helper(mut cg: X86DynCg) fails { quarz_x86_64.AsmError } {
+    // Simple Linux x86-64 mmap(NULL, 65536, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+    // bump allocator. Arg: `rdi` = requested bytes. Returns `rax` = 8-byte aligned pointer.
+    cg.asm.bind_label(cg.alloc_lbl)?
+    cg.asm.push_r(.Rbp)
+    cg.asm.mov_rr(.Rbp, .Rsp)
+    // Round rdi up to 8 bytes
+    cg.asm.alu_ri32(.Add, .Rdi, 7)
+    cg.asm.alu_ri32(.And, .Rdi, -8)
+    cg.asm.mov_rr(.R10, .Rdi) // save rounded size
+
+    // Load heap_cur/heap_end address from .bss
+    let bss_patch1 = cg.asm.mov_ri64_placeholder(.R11)
+    cg.bss_patches.push(bss_patch1)
+    cg.asm.mov_rm(.Rax, .BaseDisp { base: .R11, disp: 0 })? // cur
+    cg.asm.mov_rm(.Rcx, .BaseDisp { base: .R11, disp: 8 })? // end
+    cg.asm.mov_rr(.Rdx, .Rax)
+    cg.asm.alu_rr(.Add, .Rdx, .R10) // new_cur
+    cg.asm.alu_rr(.Cmp, .Rdx, .Rcx)
+    let ok_lbl = cg.asm.create_label()
+    let init_lbl = cg.asm.create_label()
+    cg.asm.jcc_label(.BE, ok_lbl)?
+    cg.asm.jmp_label(init_lbl)?
+
+    cg.asm.bind_label(init_lbl)?
+    // Save requested size in r12? Use stack to stay ABI-clean without clobbering callee-saved.
+    cg.asm.push_r(.R10)
+    cg.asm.push_r(.R11)
+    cg.asm.mov_ri64(.Rax, 9)          // SYS_mmap
+    cg.asm.mov_ri64(.Rdi, 0)          // addr = NULL
+    cg.asm.mov_ri64(.Rsi, 65536)      // len = 64 KiB
+    cg.asm.mov_ri64(.Rdx, 3)          // PROT_READ | PROT_WRITE
+    cg.asm.mov_ri64(.R10, 0x22)       // MAP_PRIVATE | MAP_ANONYMOUS
+    cg.asm.mov_ri64(.R8, -1)          // fd = -1
+    cg.asm.mov_ri64(.R9, 0)           // offset = 0
+    cg.asm.syscall()
+    cg.asm.pop_r(.R11)
+    cg.asm.pop_r(.R10)
+    cg.asm.mov_rr(.Rcx, .Rax)
+    cg.asm.alu_ri32(.Add, .Rcx, 65536)
+    cg.asm.mov_mr(.BaseDisp { base: .R11, disp: 8 }, .Rcx)?
+    cg.asm.mov_rr(.Rdx, .Rax)
+    cg.asm.alu_rr(.Add, .Rdx, .R10)
+
+    cg.asm.bind_label(ok_lbl)?
+    cg.asm.mov_mr(.BaseDisp { base: .R11, disp: 0 }, .Rdx)?
+    cg.asm.pop_r(.Rbp)
+    cg.asm.ret()
+}
+
+priv fn x86_emit_expr(
+    mut cg: X86DynCg,
+    prog: DfProgram,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    id: u64,
+) -> Result<(), str> {
+    let n = ast.nodes[id]
+    let k = n.kind
+
+    if k == .ExprParen {
+        if n.child_len == 1 {
+            return x86_emit_expr(mut cg, prog, ast, src, df_child(ast, id, 0))
+        }
+        return .Err("empty paren expression")
+    }
+
+    if k == .ExprLit {
+        let v = df_parse_int_lit(df_node_text(ast, src, id))?
+        cg.asm.mov_ri64(.Rax, v)
+        return .Ok(())
+    }
+
+    if k == .ExprIdent || k == .ExprPath {
+        let name = df_node_text(ast, src, id)
+        if name == "true" {
+            cg.asm.mov_ri64(.Rax, 1)
+            return .Ok(())
+        }
+        if name == "false" {
+            cg.asm.mov_ri64(.Rax, 0)
+            return .Ok(())
+        }
+        let .Some(li) = x86_find_local(cg, name) else {
+            return .Err("unknown local variable: $name")
+        }
+        let loc = cg.locals[li]
+        if loc.is_struct_val {
+            cg.asm.lea(.Rax, .BaseDisp { base: .Rbp, disp: -loc.offset }) catch {
+                _ => return .Err("lea failed"),
+            }
+        } else {
+            cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: -loc.offset }) catch {
+                _ => return .Err("mov_rm failed"),
+            }
+        }
+        return .Ok(())
+    }
+
+    if k == .ExprUnary {
+        let op = n.aux
+        let operand = df_child(ast, id, 0)
+        if op == quarz_rust_parser.unary_op_code(.Ref) || op == quarz_rust_parser.unary_op_code(.RefMut) {
+            let name = df_node_text(ast, src, operand)
+            if x86_find_local(cg, name) is .Some(li) {
+                let loc = cg.locals[li]
+                cg.asm.lea(.Rax, .BaseDisp { base: .Rbp, disp: -loc.offset }) catch {
+                    _ => return .Err("lea ref failed"),
+                }
+                return .Ok(())
+            }
+        }
+        x86_emit_expr(mut cg, prog, ast, src, operand)?
+        if op == quarz_rust_parser.unary_op_code(.Neg) {
+            cg.asm.neg_r(.Rax)
+        } else if op == quarz_rust_parser.unary_op_code(.Not) {
+            // Works cleanly for both integer bitwise `!x` and boolean `!b`.
+            cg.asm.not_r(.Rax)
+        }
+        return .Ok(())
+    }
+
+    if k == .ExprField {
+        let base_id = df_child(ast, id, 0)
+        let base_name = df_node_text(ast, src, base_id)
+        let full_txt = df_node_text(ast, src, id)
+        let dot = full_txt.find(".") catch { NotFound {} => return .Err("bad field expr: $full_txt") }
+        let fname = full_txt[(dot + 1)..full_txt.len()].trim()
+        let .Some(li) = x86_find_local(cg, base_name) else {
+            return .Err("unknown struct base: $base_name")
+        }
+        let loc = cg.locals[li]
+        let .Some(sli) = df_find_layout(prog, loc.struct_name) else {
+            return .Err("unknown struct layout: ${loc.struct_name}")
+        }
+        let .Some(off) = c_field_offset(prog.layouts[sli], fname) else {
+            return .Err("unknown field $fname on ${loc.struct_name}")
+        }
+        let fsize: u64 = 8
+        for fi in 0..prog.layouts[sli].fields.len() {
+            if prog.layouts[sli].fields[fi].name == fname {
+                fsize = prog.layouts[sli].fields[fi].size
+            }
+        }
+        if loc.is_struct_ptr {
+            cg.asm.mov_rm(.R10, .BaseDisp { base: .Rbp, disp: -loc.offset }) catch {
+                _ => return .Err("load struct ptr failed"),
+            }
+            x86_emit_load_sized(mut cg.asm, .Rax, .R10, off.to_i32(), fsize) catch {
+                _ => return .Err("load field failed"),
+            }
+        } else {
+            x86_emit_load_sized(mut cg.asm, .Rax, .Rbp, -loc.offset + off.to_i32(), fsize) catch {
+                _ => return .Err("load field failed"),
+            }
+        }
+        return .Ok(())
+    }
+
+    if k == .ExprBinary {
+        let op = n.aux
+        let lhs = df_child(ast, id, 0)
+        let rhs = df_child(ast, id, 1)
+        x86_emit_expr(mut cg, prog, ast, src, lhs)?
+        cg.asm.push_r(.Rax)
+        x86_emit_expr(mut cg, prog, ast, src, rhs)?
+        cg.asm.mov_rr(.Rcx, .Rax)
+        cg.asm.pop_r(.Rax)
+        if op == quarz_rust_parser.binary_op_code(.Add) {
+            cg.asm.alu_rr(.Add, .Rax, .Rcx)
+        } else if op == quarz_rust_parser.binary_op_code(.Sub) {
+            cg.asm.alu_rr(.Sub, .Rax, .Rcx)
+        } else if op == quarz_rust_parser.binary_op_code(.Mul) {
+            cg.asm.imul_rr(.Rax, .Rcx)
+        } else if op == quarz_rust_parser.binary_op_code(.Div) {
+            cg.asm.cqo()
+            cg.asm.idiv_r(.Rcx)
+        } else if op == quarz_rust_parser.binary_op_code(.Rem) {
+            cg.asm.cqo()
+            cg.asm.idiv_r(.Rcx)
+            cg.asm.mov_rr(.Rax, .Rdx)
+        } else if op == quarz_rust_parser.binary_op_code(.BitAnd) {
+            cg.asm.alu_rr(.And, .Rax, .Rcx)
+        } else if op == quarz_rust_parser.binary_op_code(.BitOr) {
+            cg.asm.alu_rr(.Or, .Rax, .Rcx)
+        } else if op == quarz_rust_parser.binary_op_code(.BitXor) {
+            cg.asm.alu_rr(.Xor, .Rax, .Rcx)
+        } else if op == quarz_rust_parser.binary_op_code(.Shl) {
+            cg.asm.shl_cl(.Rax)
+        } else if op == quarz_rust_parser.binary_op_code(.Shr) {
+            cg.asm.sar_cl(.Rax)
+        } else if op == quarz_rust_parser.binary_op_code(.And) {
+            cg.asm.alu_rr(.And, .Rax, .Rcx)
+        } else if op == quarz_rust_parser.binary_op_code(.Or) {
+            cg.asm.alu_rr(.Or, .Rax, .Rcx)
+        } else {
+            cg.asm.alu_rr(.Cmp, .Rax, .Rcx)
+            let cond: quarz_x86_64.Cond = if op == quarz_rust_parser.binary_op_code(.Eq) {
+                .E
+            } else if op == quarz_rust_parser.binary_op_code(.Ne) {
+                .NE
+            } else if op == quarz_rust_parser.binary_op_code(.Lt) {
+                .L
+            } else if op == quarz_rust_parser.binary_op_code(.Le) {
+                .LE
+            } else if op == quarz_rust_parser.binary_op_code(.Gt) {
+                .G
+            } else {
+                .GE
+            }
+            cg.asm.setcc_r(cond, .Rax)
+            cg.asm.movzx_rb(.Rax, .Rax)
+        }
+        return .Ok(())
+    }
+
+    if k == .ExprCall {
+        if df_eval_layout_intrinsic(prog, ast, src, id) is .Some(val) {
+            cg.asm.mov_ri64(.Rax, val)
+            return .Ok(())
+        }
+        let callee = df_node_text(ast, src, df_child(ast, id, 0))
+        let .Some(fi) = df_find_fn(prog, callee) else {
+            return .Err("unknown function call: $callee")
+        }
+        let argc = n.child_len - 1
+        if argc > 6 {
+            return .Err("call to $callee exceeds 6 System V AMD64 register args")
+        }
+        // Evaluate args and push onto stack to preserve register values.
+        // Handles fat-pointer `&dyn Trait` arguments (2 registers: data_ptr, vtable_ptr).
+        let arg_reg_idx: u64 = 0
+        let pushed_words: u64 = 0
+        let reg_kinds: Vec<u64> = []
+        for ai in 0..argc {
+            let aid = df_child(ast, id, 1 + ai)
+            let is_dyn_param = ai < prog.fns[fi].params.len() && prog.fns[fi].params[ai].is_dyn
+            if is_dyn_param {
+                let raw = df_node_text(ast, src, aid).trim()
+                if raw.starts_with("&") {
+                    raw = raw[1..raw.len()].trim()
+                }
+                let .Some(li) = x86_find_local(cg, raw) else {
+                    return .Err("unknown &dyn arg: $raw")
+                }
+                let loc = cg.locals[li]
+                if loc.is_dyn {
+                    cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: -loc.offset }) catch { _ => return .Err("dyn arg data") }
+                    cg.asm.push_r(.Rax)
+                    cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: -loc.offset + 8 }) catch { _ => return .Err("dyn arg vtable") }
+                    cg.asm.push_r(.Rax)
+                } else {
+                    let tr_name = prog.fns[fi].params[ai].trait_name.clone()
+                    let .Some(vi) = df_find_vtable(prog, tr_name, loc.struct_name) else {
+                        return .Err("no vtable for ${loc.struct_name}: $tr_name")
+                    }
+                    cg.asm.lea(.Rax, .BaseDisp { base: .Rbp, disp: -loc.offset }) catch { _ => return .Err("dyn ref lea") }
+                    cg.asm.push_r(.Rax)
+                    let p_off = cg.asm.mov_ri64_placeholder(.Rax)
+                    cg.rodata_patches.push(X86RodataPatch { imm_off: p_off, rodata_off: prog.vtables[vi].x86_rodata_off })
+                    cg.asm.push_r(.Rax)
+                }
+                pushed_words += 2
+                reg_kinds.push(2)
+            } else {
+                x86_emit_expr(mut cg, prog, ast, src, aid)?
+                cg.asm.push_r(.Rax)
+                pushed_words += 1
+                reg_kinds.push(1)
+            }
+        }
+        if pushed_words > 6 {
+            return .Err("total ABI registers for $callee exceed 6 (rdi..r9)")
+        }
+        // Pop in reverse into rdi, rsi, rdx, rcx, r8, r9.
+        let total = pushed_words
+        while total > 0 {
+            total -= 1
+            cg.asm.pop_r(x86_arg_reg(total))
+        }
+        let _ = arg_reg_idx
+        let _ = reg_kinds
+        cg.asm.call_label(cg.fn_labels[fi]) catch {
+            _ => return .Err("call_label failed for $callee"),
+        }
+        return .Ok(())
+    }
+
+    if k == .ExprMethodCall {
+        // Dynamic dispatch via `&dyn Trait` / `Box<dyn Trait>` fat pointer `{ data_ptr, vtable_ptr }`.
+        let full_txt = df_node_text(ast, src, id)
+        let recv_id = df_child(ast, id, 0)
+        let recv_name = df_node_text(ast, src, recv_id)
+        let dot = full_txt.find(".") catch { NotFound {} => return .Err("bad method call: $full_txt") }
+        let rest = full_txt[(dot + 1)..full_txt.len()]
+        let lparen = rest.find("(") catch { NotFound {} => rest.len() }
+        let mname = rest[0..lparen].trim()
+
+        let .Some(li) = x86_find_local(cg, recv_name) else {
+            return .Err("unknown receiver: $recv_name")
+        }
+        let loc_offset = cg.locals[li].offset
+        let loc_is_dyn = cg.locals[li].is_dyn
+        let loc_trait = cg.locals[li].trait_name.clone()
+        if !loc_is_dyn {
+            return .Err("method call requires &dyn Trait / Box<dyn Trait>: $recv_name")
+        }
+        let .Some(ti) = df_find_trait(prog, loc_trait) else {
+            return .Err("unknown trait on $recv_name: $loc_trait")
+        }
+        let .Some(slot) = df_find_trait_method(prog.traits[ti], mname) else {
+            return .Err("unknown method $mname on trait $loc_trait")
+        }
+        let argc = n.child_len - 1
+        if argc > 5 {
+            return .Err("dyn method call exceeds 5 extra register args")
+        }
+        // Evaluate extra args and push
+        for ai in 0..argc {
+            x86_emit_expr(mut cg, prog, ast, src, df_child(ast, id, 1 + ai))?
+            cg.asm.push_r(.Rax)
+        }
+        // Pop extra args into rsi, rdx, rcx, r8, r9
+        let ai_pop = argc
+        while ai_pop > 0 {
+            ai_pop -= 1
+            cg.asm.pop_r(x86_arg_reg(1 + ai_pop))
+        }
+        // Load fat pointer `{ data_ptr, vtable_ptr }`
+        cg.asm.mov_rm(.Rdi, .BaseDisp { base: .Rbp, disp: -loc_offset }) catch {
+            _ => return .Err("load data_ptr failed"),
+        }
+        cg.asm.mov_rm(.R11, .BaseDisp { base: .Rbp, disp: -loc_offset + 8 }) catch {
+            _ => return .Err("load vtable_ptr failed"),
+        }
+        // Load method function pointer from vtable `[r11 + 24 + slot * 8]` and call indirectly.
+        let vt_disp = (24 + slot * 8).to_i32()
+        cg.asm.mov_rm(.R11, .BaseDisp { base: .R11, disp: vt_disp }) catch {
+            _ => return .Err("load vtable slot failed"),
+        }
+        cg.asm.call_r(.R11)
+        return .Ok(())
+    }
+
+    if k == .ExprIf {
+        let cond_id = df_child(ast, id, 0)
+        let then_id = df_child(ast, id, 1)
+        let has_else = n.child_len >= 3
+        let else_lbl = cg.asm.create_label()
+        let end_lbl = cg.asm.create_label()
+        x86_emit_expr(mut cg, prog, ast, src, cond_id)?
+        cg.asm.test_rr(.Rax, .Rax)
+        cg.asm.jcc_label(.E, if has_else { else_lbl } else { end_lbl }) catch {
+            _ => return .Err("jcc failed"),
+        }
+        x86_emit_block(mut cg, prog, ast, src, then_id)?
+        if has_else {
+            cg.asm.jmp_label(end_lbl) catch { _ => return .Err("jmp failed") }
+            cg.asm.bind_label(else_lbl) catch { _ => return .Err("bind else failed") }
+            let else_id = df_child(ast, id, 2)
+            if ast.nodes[else_id].kind == .Block {
+                x86_emit_block(mut cg, prog, ast, src, else_id)?
+            } else {
+                x86_emit_expr(mut cg, prog, ast, src, else_id)?
+            }
+        }
+        cg.asm.bind_label(end_lbl) catch { _ => return .Err("bind end failed") }
+        return .Ok(())
+    }
+
+    if k == .ExprCast {
+        return x86_emit_expr(mut cg, prog, ast, src, df_child(ast, id, 0))
+    }
+
+    if k == .Block {
+        return x86_emit_block(mut cg, prog, ast, src, id)
+    }
+
+    if k == .ExprReturn {
+        if n.child_len >= 1 {
+            x86_emit_expr(mut cg, prog, ast, src, df_child(ast, id, 0))?
+        }
+        cg.asm.jmp_label(cg.cur_ret_lbl) catch { _ => return .Err("jmp ret failed") }
+        return .Ok(())
+    }
+
+    .Err("unsupported expression in dyn_ffi x86_64: ${df_node_text(ast, src, id)}")
+}
+
+priv fn x86_emit_struct_init(
+    mut cg: X86DynCg,
+    prog: DfProgram,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    struct_name: str,
+    init_id: u64,
+    base_reg: quarz_x86_64.Reg,
+    base_disp: i32,
+) -> Result<(), str> {
+    let .Some(sli) = df_find_layout(prog, struct_name) else {
+        return .Err("unknown struct: $struct_name")
+    }
+    let sn = ast.nodes[init_id]
+    let txt = df_node_text(ast, src, init_id)
+    let brace = txt.find("{") catch { NotFound {} => return .Err("bad struct init: $txt") }
+    let body = txt[(brace + 1)..(txt.len() - 1)].clone()
+    let parts = body.split(",")
+    // Evaluate field initializers by matching AST expr children with parsed field names.
+    let val_idx: u64 = 1
+    for pi in 0..parts.len() {
+        let part = parts[pi].trim()
+        if part.is_empty() {
+            continue
+        }
+        let colon = part.find(":") catch { NotFound {} => return .Err("bad field init: $part") }
+        let fname = part[0..colon].trim()
+        let .Some(off) = c_field_offset(prog.layouts[sli], fname) else {
+            return .Err("unknown field $fname on $struct_name")
+        }
+        let fsize: u64 = 8
+        for fi in 0..prog.layouts[sli].fields.len() {
+            if prog.layouts[sli].fields[fi].name == fname {
+                fsize = prog.layouts[sli].fields[fi].size
+            }
+        }
+        if val_idx < sn.child_len {
+            let expr_id = df_child(ast, init_id, val_idx)
+            val_idx += 1
+            if ast.nodes[expr_id].kind == .FieldDef && ast.nodes[expr_id].child_len >= 1 {
+                expr_id = df_child(ast, expr_id, 0)
+            }
+            if ast.nodes[expr_id].kind == .FieldDef {
+                let fval = df_parse_int_lit(part[(colon + 1)..part.len()].trim())?
+                cg.asm.mov_ri64(.Rax, fval)
+            } else {
+                x86_emit_expr(mut cg, prog, ast, src, expr_id)?
+            }
+        } else {
+            let fval = df_parse_int_lit(part[(colon + 1)..part.len()].trim())?
+            cg.asm.mov_ri64(.Rax, fval)
+        }
+        x86_emit_store_sized(mut cg.asm, base_reg, base_disp + off.to_i32(), .Rax, fsize) catch {
+            _ => return .Err("store field failed"),
+        }
+    }
+    .Ok(())
+}
+
+priv fn x86_emit_stmt(
+    mut cg: X86DynCg,
+    prog: DfProgram,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    sid: u64,
+) -> Result<(), str> {
+    let n = ast.nodes[sid]
+    if n.kind == .StmtEmpty {
+        return .Ok(())
+    }
+    if n.kind == .StmtLet {
+        let (vname, vty) = df_extract_let_info(ast, src, sid)
+        let init_id = df_child(ast, sid, n.child_len - 1)
+        let init_n = ast.nodes[init_id]
+        let init_txt = df_node_text(ast, src, init_id)
+
+        // Case A: `let x = StructName { ... };`
+        if init_n.kind == .ExprStruct {
+            let sname = df_node_text(ast, src, df_child(ast, init_id, 0))
+            let .Some(sli) = df_find_layout(prog, sname) else {
+                return .Err("unknown struct in let: $sname")
+            }
+            let sz = prog.layouts[sli].size
+            let off = x86_alloc_local(mut cg, vname, sz, sname, "", false, false, true)
+            // Zero-initialize padding + fields
+            let zero_off: u64 = 0
+            while zero_off < df_align_up_raw(if sz == 0 { 8 } else { sz }, 8) {
+                cg.asm.mov_ri64(.Rax, 0)
+                cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: -off + zero_off.to_i32() }, .Rax) catch {
+                    _ => return .Err("zero struct failed"),
+                }
+                zero_off += 8
+            }
+            return x86_emit_struct_init(mut cg, prog, ast, src, sname, init_id, .Rbp, -off)
+        }
+
+        // Case B: `let b: Box<dyn Trait> = Box::new(concrete_val);`
+        if df_is_dyn_trait_type(vty) && init_txt.contains("Box::new") {
+            let tr_name = df_extract_dyn_trait_name(vty)
+            let arg_id = df_child(ast, init_id, 1)
+            let arg_name = df_node_text(ast, src, arg_id)
+            let .Some(src_li) = x86_find_local(cg, arg_name) else {
+                return .Err("unknown value passed to Box::new: $arg_name")
+            }
+            let src_struct = cg.locals[src_li].struct_name.clone()
+            let src_off = cg.locals[src_li].offset
+            let .Some(vi) = df_find_vtable(prog, tr_name, src_struct) else {
+                return .Err("no vtable for $src_struct: $tr_name")
+            }
+            let copy_sz = df_align_up_raw(if prog.vtables[vi].struct_size == 0 { 8 } else { prog.vtables[vi].struct_size }, 8)
+            cg.asm.mov_ri64(.Rdi, copy_sz.to_i64())
+            cg.asm.call_label(cg.alloc_lbl) catch { _ => return .Err("alloc call failed") }
+            // Copy struct bytes from stack local to heap (`rax`)
+            let c_off: u64 = 0
+            while c_off < copy_sz {
+                cg.asm.mov_rm(.R10, .BaseDisp { base: .Rbp, disp: -src_off + c_off.to_i32() }) catch {
+                    _ => return .Err("box copy load failed"),
+                }
+                cg.asm.mov_mr(.BaseDisp { base: .Rax, disp: c_off.to_i32() }, .R10) catch {
+                    _ => return .Err("box copy store failed"),
+                }
+                c_off += 8
+            }
+            let fat_off = x86_alloc_local(mut cg, vname, 16, src_struct, tr_name, true, false, false)
+            cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: -fat_off }, .Rax) catch { _ => return .Err("store box data_ptr") }
+            let p_off = cg.asm.mov_ri64_placeholder(.R10)
+            cg.rodata_patches.push(X86RodataPatch { imm_off: p_off, rodata_off: prog.vtables[vi].x86_rodata_off })
+            cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: -fat_off + 8 }, .R10) catch { _ => return .Err("store box vtable_ptr") }
+            return .Ok(())
+        }
+
+        // Case C: `let r: &dyn Trait = &concrete_val;`
+        if df_is_dyn_trait_type(vty) {
+            let tr_name = df_extract_dyn_trait_name(vty)
+            let raw = init_txt.trim()
+            if raw.starts_with("&") {
+                raw = raw[1..raw.len()].trim()
+            }
+            let .Some(src_li) = x86_find_local(cg, raw) else {
+                return .Err("unknown value for &dyn Trait: $raw")
+            }
+            let src_struct = cg.locals[src_li].struct_name.clone()
+            let src_off = cg.locals[src_li].offset
+            let .Some(vi) = df_find_vtable(prog, tr_name, src_struct) else {
+                return .Err("no vtable for $src_struct: $tr_name")
+            }
+            let fat_off = x86_alloc_local(mut cg, vname, 16, src_struct, tr_name, true, false, false)
+            cg.asm.lea(.Rax, .BaseDisp { base: .Rbp, disp: -src_off }) catch {
+                _ => return .Err("lea dyn data_ptr"),
+            }
+            cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: -fat_off }, .Rax) catch { _ => return .Err("store dyn data_ptr") }
+            let p_off = cg.asm.mov_ri64_placeholder(.R10)
+            cg.rodata_patches.push(X86RodataPatch { imm_off: p_off, rodata_off: prog.vtables[vi].x86_rodata_off })
+            cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: -fat_off + 8 }, .R10) catch { _ => return .Err("store dyn vtable_ptr") }
+            return .Ok(())
+        }
+
+        // Case D: scalar local
+        x86_emit_expr(mut cg, prog, ast, src, init_id)?
+        let off = x86_alloc_local(mut cg, vname, 8, "", "", false, false, false)
+        cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: -off }, .Rax) catch {
+            _ => return .Err("store scalar local failed"),
+        }
+        return .Ok(())
+    }
+
+    if n.kind == .StmtExpr && n.child_len >= 1 {
+        let eid = df_child(ast, sid, 0)
+        let en = ast.nodes[eid]
+        if en.kind == .ExprWhile {
+            let cond_id = df_child(ast, eid, 0)
+            let body_id = df_child(ast, eid, 1)
+            let loop_lbl = cg.asm.create_label()
+            let done_lbl = cg.asm.create_label()
+            cg.asm.bind_label(loop_lbl) catch { _ => return .Err("bind loop") }
+            x86_emit_expr(mut cg, prog, ast, src, cond_id)?
+            cg.asm.test_rr(.Rax, .Rax)
+            cg.asm.jcc_label(.E, done_lbl) catch { _ => return .Err("jcc done") }
+            x86_emit_block(mut cg, prog, ast, src, body_id)?
+            cg.asm.jmp_label(loop_lbl) catch { _ => return .Err("jmp loop") }
+            cg.asm.bind_label(done_lbl) catch { _ => return .Err("bind done") }
+            return .Ok(())
+        }
+        if en.kind == .ExprAssign || en.kind == .ExprAssignOp {
+            let lhs_id = df_child(ast, eid, 0)
+            let rhs_id = df_child(ast, eid, 1)
+            let lhs_name = df_node_text(ast, src, lhs_id)
+            x86_emit_expr(mut cg, prog, ast, src, rhs_id)?
+            let .Some(li) = x86_find_local(cg, lhs_name) else {
+                return .Err("unknown assign target: $lhs_name")
+            }
+            let loc = cg.locals[li]
+            if en.kind == .ExprAssignOp {
+                cg.asm.mov_rm(.Rcx, .BaseDisp { base: .Rbp, disp: -loc.offset }) catch { _ => return .Err("load assign") }
+                let op = en.aux
+                if op == quarz_rust_parser.binary_op_code(.AddAssign) {
+                    cg.asm.alu_rr(.Add, .Rcx, .Rax)
+                } else if op == quarz_rust_parser.binary_op_code(.SubAssign) {
+                    cg.asm.alu_rr(.Sub, .Rcx, .Rax)
+                } else if op == quarz_rust_parser.binary_op_code(.MulAssign) {
+                    cg.asm.imul_rr(.Rcx, .Rax)
+                }
+                cg.asm.mov_rr(.Rax, .Rcx)
+            }
+            cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: -loc.offset }, .Rax) catch {
+                _ => return .Err("store assign failed"),
+            }
+            return .Ok(())
+        }
+        return x86_emit_expr(mut cg, prog, ast, src, eid)
+    }
+
+    .Ok(())
+}
+
+priv fn x86_emit_block(
+    mut cg: X86DynCg,
+    prog: DfProgram,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    bid: u64,
+) -> Result<(), str> {
+    let n = ast.nodes[bid]
+    for i in 0..n.child_len {
+        let cid = df_child(ast, bid, i)
+        if ast.nodes[cid].kind == .StmtLet || ast.nodes[cid].kind == .StmtExpr || ast.nodes[cid].kind == .StmtEmpty {
+            x86_emit_stmt(mut cg, prog, ast, src, cid)?
+        } else {
+            x86_emit_expr(mut cg, prog, ast, src, cid)?
+        }
+    }
+    .Ok(())
+}
+
+/// Compiles a Rust source program using `dyn Trait` vtables, `#[repr(C)]` struct layout,
+/// and System V AMD64 `extern "C"` ABI into a standalone Linux x86-64 ELF64 binary.
+priv fn compile_dyn_ffi_x86_64(src: str) -> Result<Vec<u8>, str> {
+    let (ast, prog) = df_parse_program(src)?
+    let .Some(main_idx) = df_find_fn(prog, "main") else {
+        return .Err("missing fn main()")
+    }
+
+    let cg = X86DynCg {
+        asm: quarz_x86_64.Asm.new(),
+        rodata: std.bytes.Bytes.new(),
+        rodata_patches: [],
+        bss_patches: [],
+        alloc_lbl: quarz_x86_64.LabelId { raw: 0 },
+        fn_labels: [],
+        fn_text_offs: [],
+        locals: [],
+        next_off: 0,
+        cur_fn_idx: 0,
+        cur_ret_lbl: quarz_x86_64.LabelId { raw: 0 },
+    }
+    cg.alloc_lbl = cg.asm.create_label()
+
+    // Reserve .rodata vtable slots: [0]=drop(0), [8]=size, [16]=align, [24+i*8]=method_i_vaddr
+    for vt in mut prog.vtables {
+        let off = cg.rodata.len()
+        vt.x86_rodata_off = off
+        df_push_u64_le(mut cg.rodata, 0) // drop fn
+        df_push_u64_le(mut cg.rodata, vt.struct_size)
+        df_push_u64_le(mut cg.rodata, vt.struct_align)
+        for _ in 0..vt.fn_indices.len() {
+            df_push_u64_le(mut cg.rodata, 0) // patched after .text finalize
+        }
+    }
+
+    for fi in 0..prog.fns.len() {
+        let lbl = cg.asm.create_label()
+        prog.fns[fi].x86_lbl_idx = fi
+        cg.fn_labels.push(lbl)
+        cg.fn_text_offs.push(0)
+    }
+
+    // Entry point `_start`: call main(), exit(rax) via Linux SYS_exit (60)
+    cg.asm.call_label(cg.fn_labels[main_idx]) catch { _ => return .Err("entry call failed") }
+    cg.asm.mov_rr(.Rdi, .Rax)
+    cg.asm.mov_ri64(.Rax, 60)
+    cg.asm.syscall()
+
+    x86_emit_mmap_alloc_helper(mut cg) catch { _ => return .Err("alloc helper failed") }
+
+    // Emit each function body
+    for fi in 0..prog.fns.len() {
+        let fn_def = prog.fns[fi]
+        if fn_def.body_id == std.u64.MAX {
+            continue
+        }
+        cg.cur_fn_idx = fi
+        cg.locals.clear()
+        cg.next_off = 0
+        cg.cur_ret_lbl = cg.asm.create_label()
+
+        cg.fn_text_offs[fi] = cg.asm.offset()
+        cg.asm.bind_label(cg.fn_labels[fi]) catch { _ => return .Err("bind fn label failed") }
+        cg.asm.push_r(.Rbp)
+        cg.asm.mov_rr(.Rbp, .Rsp)
+        let sub_patch = cg.asm.sub_rsp_imm32_placeholder()
+
+        // Spill System V AMD64 incoming register params (rdi, rsi, rdx, rcx, r8, r9)
+        let reg_i: u64 = 0
+        for pi in 0..fn_def.params.len() {
+            let p = fn_def.params[pi]
+            if p.is_dyn {
+                let off = x86_alloc_local(mut cg, p.name, 16, "", p.trait_name, true, false, false)
+                cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: -off }, x86_arg_reg(reg_i)) catch { _ => return .Err("spill dyn data") }
+                cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: -off + 8 }, x86_arg_reg(reg_i + 1)) catch { _ => return .Err("spill dyn vtable") }
+                reg_i += 2
+            } else if p.is_self {
+                let off = x86_alloc_local(mut cg, "self", 8, fn_def.impl_type, "", false, true, false)
+                cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: -off }, x86_arg_reg(reg_i)) catch { _ => return .Err("spill self") }
+                reg_i += 1
+            } else {
+                let off = x86_alloc_local(mut cg, p.name, 8, "", "", false, false, false)
+                cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: -off }, x86_arg_reg(reg_i)) catch { _ => return .Err("spill param") }
+                reg_i += 1
+            }
+        }
+
+        cg.asm.mov_ri64(.Rax, 0)
+        x86_emit_block(mut cg, prog, ast, src, fn_def.body_id)?
+        cg.asm.bind_label(cg.cur_ret_lbl) catch { _ => return .Err("bind ret label") }
+        let frame_sz = df_align_up_raw(cg.next_off.to_u64(), 16).to_i32()
+        cg.asm.patch_i32_at(sub_patch, frame_sz)
+        cg.asm.mov_rr(.Rsp, .Rbp)
+        cg.asm.pop_r(.Rbp)
+        cg.asm.ret()
+    }
+
+    let text = quarz_x86_64.Asm.finalize(move cg.asm) catch {
+        _ => return .Err("x86_64 finalize failed"),
+    }
+
+    let base_vaddr: u64 = 0x400000
+    let text_off: u64 = if cg.bss_patches.len() > 0 { 176 } else { 128 }
+    let text_vaddr = base_vaddr + text_off
+    let rodata_vec = std.bytes.Bytes.into_vec(move cg.rodata)
+    let rodata_off = df_align_up_raw(text_off + text.len(), 16)
+    let rodata_vaddr = base_vaddr + rodata_off
+
+    // Patch real method virtual addresses into .rodata vtables!
+    for vi in 0..prog.vtables.len() {
+        let vt_base = prog.vtables[vi].x86_rodata_off
+        for mi in 0..prog.vtables[vi].fn_indices.len() {
+            let impl_fi = prog.vtables[vi].fn_indices[mi]
+            let method_vaddr = text_vaddr + cg.fn_text_offs[impl_fi]
+            df_patch_u64_le(mut rodata_vec, vt_base + 24 + mi * 8, method_vaddr)
+        }
+    }
+
+    // Patch .rodata vtable pointers into .text immediates.
+    for pi in 0..cg.rodata_patches.len() {
+        let p = cg.rodata_patches[pi]
+        df_patch_u64_le(mut text, p.imm_off, rodata_vaddr + p.rodata_off)
+    }
+
+    let total_sz = if rodata_vec.len() > 0 { rodata_off + rodata_vec.len() } else { text_off + text.len() }
+    let bss_vaddr = df_align_up_raw(base_vaddr + total_sz, 0x1000)
+    for bi in 0..cg.bss_patches.len() {
+        df_patch_u64_le(mut text, cg.bss_patches[bi], bss_vaddr)
+    }
+
+    let elf = quarz_elf64.ElfBuilder.new(quarz_elf64.ET_EXEC, quarz_elf64.EM_X86_64)
+    elf.set_entry(text_vaddr)
+    elf.add_phdr(quarz_elf64.Phdr {
+        p_type: quarz_elf64.PT_LOAD,
+        p_flags: quarz_elf64.PF_R | quarz_elf64.PF_X,
+        p_offset: 0,
+        p_vaddr: base_vaddr,
+        p_paddr: base_vaddr,
+        p_filesz: total_sz,
+        p_memsz: total_sz,
+        p_align: 0x1000,
+    })
+    if cg.bss_patches.len() > 0 {
+        elf.add_phdr(quarz_elf64.Phdr {
+            p_type: quarz_elf64.PT_LOAD,
+            p_flags: quarz_elf64.PF_R | quarz_elf64.PF_W,
+            p_offset: 0,
+            p_vaddr: bss_vaddr,
+            p_paddr: bss_vaddr,
+            p_filesz: 0,
+            p_memsz: 0x1000,
+            p_align: 0x1000,
+        })
+    }
+    let _ = elf.add_section(
+        ".text",
+        quarz_elf64.Shdr {
+            sh_name: 0,
+            sh_type: quarz_elf64.SHT_PROGBITS,
+            sh_flags: quarz_elf64.SHF_ALLOC | quarz_elf64.SHF_EXECINSTR,
+            sh_addr: text_vaddr,
+            sh_offset: text_off,
+            sh_size: text.len(),
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: 16,
+            sh_entsize: 0,
+        },
+        text.view_of(),
+    )
+    if rodata_vec.len() > 0 {
+        let _ = elf.add_section(
+            ".rodata",
+            quarz_elf64.Shdr {
+                sh_name: 0,
+                sh_type: quarz_elf64.SHT_PROGBITS,
+                sh_flags: quarz_elf64.SHF_ALLOC,
+                sh_addr: rodata_vaddr,
+                sh_offset: rodata_off,
+                sh_size: rodata_vec.len(),
+                sh_link: 0,
+                sh_info: 0,
+                sh_addralign: 16,
+                sh_entsize: 0,
+            },
+            rodata_vec.view_of(),
+        )
+    }
+    let bytes = elf.finish()
+    match quarz_elf64.validate_full(bytes.view_of()) {
+        .Ok(_) => .Ok(bytes),
+        .Err(_) => .Err("dyn_ffi ELF64 failed validation"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. WASM 1.0 backend (SEC_TABLE + SEC_ELEMENT + OP_CALL_INDIRECT)
+// ---------------------------------------------------------------------------
+
+priv const WASM_SEC_TABLE: u8 = 4
+priv const WASM_SEC_ELEMENT: u8 = 9
+priv const WASM_OP_CALL_INDIRECT: u8 = 0x11
+priv const WASM_ELEM_FUNCREF: u8 = 0x70
+
+priv struct WasmTypeSig {
+    params: Vec<u8>
+    results: Vec<u8>
+}
+
+priv struct WasmDynLocal {
+    name: str
+    local_idx: u32
+    vtable_local_idx: u32
+    struct_name: str
+    trait_name: str
+    is_dyn: bool
+    is_struct_ptr: bool
+    is_struct_val: bool
+    mem_off_local: u32
+}
+
+priv struct WasmDynCg {
+    types: Vec<WasmTypeSig>
+    func_type_idxs: Vec<u32>
+    table_funcs: Vec<u32>
+    data_bytes: std.bytes.Bytes
+    cur_locals: Vec<WasmDynLocal>
+    next_local: u32
+    cb: quarz_wasm_emit.CodeBuilder
+}
+
+priv fn w_intern_type(mut cg: WasmDynCg, params: [u8], results: [u8]) -> u32 {
+    for i in 0..cg.types.len() {
+        let t = cg.types[i]
+        if t.params.len() == params.len() && t.results.len() == results.len() {
+            let same = true
+            for pi in 0..params.len() {
+                if t.params[pi] != params[pi] { same = false }
+            }
+            for ri in 0..results.len() {
+                if t.results[ri] != results[ri] { same = false }
+            }
+            if same { return i.to_u32() }
+        }
+    }
+    let idx = cg.types.len().to_u32()
+    cg.types.push(WasmTypeSig { params: params.to_vec(), results: results.to_vec() })
+    idx
+}
+
+priv fn w_find_local(cg: WasmDynCg, name: str) -> Option<u64> {
+    let i = cg.cur_locals.len()
+    while i > 0 {
+        i -= 1
+        if cg.cur_locals[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn w_alloc_i64_local(mut cg: WasmDynCg, name: str) -> u32 {
+    let idx = cg.next_local
+    cg.next_local += 1
+    cg.cb.add_locals(1, .I64)
+    cg.cur_locals.push(WasmDynLocal {
+        name: name.clone(),
+        local_idx: idx,
+        vtable_local_idx: 0,
+        struct_name: "",
+        trait_name: "",
+        is_dyn: false,
+        is_struct_ptr: false,
+        is_struct_val: false,
+        mem_off_local: 0,
+    })
+    idx
+}
+
+priv fn w_alloc_i32_pair_local(mut cg: WasmDynCg, name: str, struct_name: str, trait_name: str) -> (u32, u32) {
+    let d_idx = cg.next_local
+    let v_idx = cg.next_local + 1
+    cg.next_local += 2
+    cg.cb.add_locals(2, .I32)
+    cg.cur_locals.push(WasmDynLocal {
+        name: name.clone(),
+        local_idx: d_idx,
+        vtable_local_idx: v_idx,
+        struct_name: struct_name.clone(),
+        trait_name: trait_name.clone(),
+        is_dyn: true,
+        is_struct_ptr: false,
+        is_struct_val: false,
+        mem_off_local: 0,
+    })
+    (d_idx, v_idx)
+}
+
+priv fn w_emit_bump_alloc(mut cb: quarz_wasm_emit.CodeBuilder, size_bytes: u32) {
+    // Leaves allocated linear-memory i32 pointer on stack.
+    let sz = df_align_up_raw(if size_bytes == 0 { 8 } else { size_bytes.to_u64() }, 8).to_i32()
+    cb.global_get(0)
+    cb.global_get(0)
+    cb.i32_const(sz)
+    cb.op(quarz_wasm_emit.OP_I32_ADD)
+    cb.global_set(0)
+}
+
+priv fn w_emit_load_sized(mut cb: quarz_wasm_emit.CodeBuilder, offset: u32, size: u64) {
+    // Expects base i32 address on stack; leaves i64 value on stack.
+    if size >= 8 {
+        cb.i64_load(3, offset)
+    } else if size == 4 {
+        cb.op_mem(quarz_wasm_emit.OP_I32_LOAD, 2, offset)
+        cb.op(0xAD) // i64.extend_i32_u
+    } else {
+        // Portable fallback using i32.load + mask (vm supports i32.load/i64.load).
+        cb.op_mem(quarz_wasm_emit.OP_I32_LOAD, 0, offset)
+        if size == 1 {
+            cb.i32_const(0xFF)
+            cb.op(quarz_wasm_emit.OP_I32_AND)
+        } else if size == 2 {
+            cb.i32_const(0xFFFF)
+            cb.op(quarz_wasm_emit.OP_I32_AND)
+        }
+        cb.op(0xAD) // i64.extend_i32_u
+    }
+}
+
+priv fn w_emit_store_sized(mut cb: quarz_wasm_emit.CodeBuilder, ptr_local: u32, val_local: u32, offset: u32, size: u64) {
+    if size >= 8 {
+        cb.local_get(ptr_local)
+        cb.local_get(val_local)
+        cb.i64_store(3, offset)
+    } else if size == 4 {
+        cb.local_get(ptr_local)
+        cb.local_get(val_local)
+        cb.op(0xA7) // i32.wrap_i64
+        cb.op_mem(quarz_wasm_emit.OP_I32_STORE, 2, offset)
+    } else {
+        // Read-modify-write 32-bit word preserving sibling bytes for 1/2-byte `#[repr(C)]` fields.
+        let mask: i32 = if size == 1 { 0xFF } else { 0xFFFF }
+        let inv_mask: i32 = if size == 1 { -256 } else { -65536 }
+        cb.local_get(ptr_local)
+        cb.local_get(ptr_local)
+        cb.op_mem(quarz_wasm_emit.OP_I32_LOAD, 0, offset)
+        cb.i32_const(inv_mask)
+        cb.op(quarz_wasm_emit.OP_I32_AND)
+        cb.local_get(val_local)
+        cb.op(0xA7) // i32.wrap_i64
+        cb.i32_const(mask)
+        cb.op(quarz_wasm_emit.OP_I32_AND)
+        cb.op(quarz_wasm_emit.OP_I32_OR)
+        cb.op_mem(quarz_wasm_emit.OP_I32_STORE, 0, offset)
+    }
+}
+
+priv fn w_emit_expr(
+    mut cg: WasmDynCg,
+    prog: DfProgram,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    id: u64,
+) -> Result<(), str> {
+    let n = ast.nodes[id]
+    let k = n.kind
+
+    if k == .ExprParen {
+        if n.child_len == 1 {
+            return w_emit_expr(mut cg, prog, ast, src, df_child(ast, id, 0))
+        }
+        return .Err("empty paren expr")
+    }
+
+    if k == .ExprLit {
+        let v = df_parse_int_lit(df_node_text(ast, src, id))?
+        cg.cb.i64_const(v)
+        return .Ok(())
+    }
+
+    if k == .ExprIdent || k == .ExprPath {
+        let name = df_node_text(ast, src, id)
+        if name == "true" { cg.cb.i64_const(1); return .Ok(()) }
+        if name == "false" { cg.cb.i64_const(0); return .Ok(()) }
+        let .Some(li) = w_find_local(cg, name) else {
+            return .Err("unknown wasm local: $name")
+        }
+        cg.cb.local_get(cg.cur_locals[li].local_idx)
+        return .Ok(())
+    }
+
+    if k == .ExprUnary {
+        let op = n.aux
+        w_emit_expr(mut cg, prog, ast, src, df_child(ast, id, 0))?
+        if op == quarz_rust_parser.unary_op_code(.Neg) {
+            let tmp = cg.next_local
+            cg.next_local += 1
+            cg.cb.add_locals(1, .I64)
+            cg.cb.local_set(tmp)
+            cg.cb.i64_const(0)
+            cg.cb.local_get(tmp)
+            cg.cb.op(quarz_wasm_emit.OP_I64_SUB)
+        } else if op == quarz_rust_parser.unary_op_code(.Not) {
+            cg.cb.i64_const(-1)
+            cg.cb.op(quarz_wasm_emit.OP_I64_XOR)
+        }
+        return .Ok(())
+    }
+
+    if k == .ExprField {
+        let base_name = df_node_text(ast, src, df_child(ast, id, 0))
+        let full_txt = df_node_text(ast, src, id)
+        let dot = full_txt.find(".") catch { NotFound {} => return .Err("bad field expr: $full_txt") }
+        let fname = full_txt[(dot + 1)..full_txt.len()].trim()
+        let .Some(li) = w_find_local(cg, base_name) else {
+            return .Err("unknown struct base: $base_name")
+        }
+        let loc = cg.cur_locals[li]
+        let .Some(sli) = df_find_layout(prog, loc.struct_name) else {
+            return .Err("unknown struct layout: ${loc.struct_name}")
+        }
+        let .Some(off) = c_field_offset(prog.layouts[sli], fname) else {
+            return .Err("unknown field $fname on ${loc.struct_name}")
+        }
+        let fsize: u64 = 8
+        for fi in 0..prog.layouts[sli].fields.len() {
+            if prog.layouts[sli].fields[fi].name == fname {
+                fsize = prog.layouts[sli].fields[fi].size
+            }
+        }
+        cg.cb.local_get(loc.local_idx)
+        w_emit_load_sized(mut cg.cb, off.to_u32(), fsize)
+        return .Ok(())
+    }
+
+    if k == .ExprBinary {
+        let op = n.aux
+        w_emit_expr(mut cg, prog, ast, src, df_child(ast, id, 0))?
+        w_emit_expr(mut cg, prog, ast, src, df_child(ast, id, 1))?
+        if op == quarz_rust_parser.binary_op_code(.Add) {
+            cg.cb.op(quarz_wasm_emit.OP_I64_ADD)
+        } else if op == quarz_rust_parser.binary_op_code(.Sub) {
+            cg.cb.op(quarz_wasm_emit.OP_I64_SUB)
+        } else if op == quarz_rust_parser.binary_op_code(.Mul) {
+            cg.cb.op(quarz_wasm_emit.OP_I64_MUL)
+        } else if op == quarz_rust_parser.binary_op_code(.Div) {
+            cg.cb.op(quarz_wasm_emit.OP_I64_DIV_S)
+        } else if op == quarz_rust_parser.binary_op_code(.Rem) {
+            cg.cb.op(quarz_wasm_emit.OP_I64_REM_S)
+        } else if op == quarz_rust_parser.binary_op_code(.BitAnd) || op == quarz_rust_parser.binary_op_code(.And) {
+            cg.cb.op(quarz_wasm_emit.OP_I64_AND)
+        } else if op == quarz_rust_parser.binary_op_code(.BitOr) || op == quarz_rust_parser.binary_op_code(.Or) {
+            cg.cb.op(quarz_wasm_emit.OP_I64_OR)
+        } else if op == quarz_rust_parser.binary_op_code(.BitXor) {
+            cg.cb.op(quarz_wasm_emit.OP_I64_XOR)
+        } else if op == quarz_rust_parser.binary_op_code(.Shl) {
+            cg.cb.op(quarz_wasm_emit.OP_I64_SHL)
+        } else if op == quarz_rust_parser.binary_op_code(.Shr) {
+            cg.cb.op(quarz_wasm_emit.OP_I64_SHR_S)
+        } else {
+            let cmp_op: u8 = if op == quarz_rust_parser.binary_op_code(.Eq) {
+                quarz_wasm_emit.OP_I64_EQ
+            } else if op == quarz_rust_parser.binary_op_code(.Ne) {
+                quarz_wasm_emit.OP_I64_NE
+            } else if op == quarz_rust_parser.binary_op_code(.Lt) {
+                quarz_wasm_emit.OP_I64_LT_S
+            } else if op == quarz_rust_parser.binary_op_code(.Le) {
+                quarz_wasm_emit.OP_I64_LE_S
+            } else if op == quarz_rust_parser.binary_op_code(.Gt) {
+                quarz_wasm_emit.OP_I64_GT_S
+            } else {
+                quarz_wasm_emit.OP_I64_GE_S
+            }
+            cg.cb.op(cmp_op)
+            cg.cb.op(0xAD) // i64.extend_i32_u
+        }
+        return .Ok(())
+    }
+
+    if k == .ExprCall {
+        if df_eval_layout_intrinsic(prog, ast, src, id) is .Some(val) {
+            cg.cb.i64_const(val)
+            return .Ok(())
+        }
+        let callee = df_node_text(ast, src, df_child(ast, id, 0))
+        let .Some(fi) = df_find_fn(prog, callee) else {
+            return .Err("unknown wasm function call: $callee")
+        }
+        let argc = n.child_len - 1
+        for ai in 0..argc {
+            let aid = df_child(ast, id, 1 + ai)
+            let is_dyn_param = ai < prog.fns[fi].params.len() && prog.fns[fi].params[ai].is_dyn
+            if is_dyn_param {
+                let raw = df_node_text(ast, src, aid).trim()
+                if raw.starts_with("&") {
+                    raw = raw[1..raw.len()].trim()
+                }
+                let .Some(li) = w_find_local(cg, raw) else {
+                    return .Err("unknown wasm &dyn arg: $raw")
+                }
+                let loc = cg.cur_locals[li]
+                if loc.is_dyn {
+                    cg.cb.local_get(loc.local_idx)
+                    cg.cb.local_get(loc.vtable_local_idx)
+                } else {
+                    let tr_name = prog.fns[fi].params[ai].trait_name.clone()
+                    let .Some(vi) = df_find_vtable(prog, tr_name, loc.struct_name) else {
+                        return .Err("no wasm vtable for ${loc.struct_name}: $tr_name")
+                    }
+                    cg.cb.local_get(loc.local_idx)
+                    cg.cb.i32_const(prog.vtables[vi].wasm_mem_off.to_i32())
+                }
+            } else {
+                w_emit_expr(mut cg, prog, ast, src, aid)?
+            }
+        }
+        cg.cb.call(prog.fns[fi].wasm_fn_idx)
+        return .Ok(())
+    }
+
+    if k == .ExprMethodCall {
+        // Real WASM `call_indirect` dispatch through linear-memory vtable + funcref table!
+        let full_txt = df_node_text(ast, src, id)
+        let recv_name = df_node_text(ast, src, df_child(ast, id, 0))
+        let dot = full_txt.find(".") catch { NotFound {} => return .Err("bad method call: $full_txt") }
+        let rest = full_txt[(dot + 1)..full_txt.len()]
+        let lparen = rest.find("(") catch { NotFound {} => rest.len() }
+        let mname = rest[0..lparen].trim()
+
+        let .Some(li) = w_find_local(cg, recv_name) else {
+            return .Err("unknown wasm receiver: $recv_name")
+        }
+        let loc_local_idx = cg.cur_locals[li].local_idx
+        let loc_vt_idx = cg.cur_locals[li].vtable_local_idx
+        let loc_is_dyn = cg.cur_locals[li].is_dyn
+        let loc_trait = cg.cur_locals[li].trait_name.clone()
+        if !loc_is_dyn {
+            return .Err("wasm method call requires &dyn Trait / Box<dyn Trait>: $recv_name")
+        }
+        let .Some(ti) = df_find_trait(prog, loc_trait) else {
+            return .Err("unknown trait on $recv_name: $loc_trait")
+        }
+        let .Some(slot) = df_find_trait_method(prog.traits[ti], mname) else {
+            return .Err("unknown method $mname on $loc_trait")
+        }
+        let argc = n.child_len - 1
+        // Build expected signature: (data_ptr: i32, extra_args: i64...) -> i64
+        let sig_p: Vec<u8> = [quarz_wasm_emit.BLOCK_I32]
+        for _ in 0..argc {
+            sig_p.push(quarz_wasm_emit.BLOCK_I64)
+        }
+        let exp_type_idx = w_intern_type(mut cg, sig_p.view_of(), [quarz_wasm_emit.BLOCK_I64])
+
+        // Push data_ptr (self), then extra args, then table_idx loaded from vtable memory!
+        cg.cb.local_get(loc_local_idx)
+        for ai in 0..argc {
+            w_emit_expr(mut cg, prog, ast, src, df_child(ast, id, 1 + ai))?
+        }
+        cg.cb.local_get(loc_vt_idx)
+        cg.cb.op_mem(quarz_wasm_emit.OP_I32_LOAD, 2, (12 + slot * 4).to_u32())
+        w_emit_call_indirect_raw(mut cg.cb, exp_type_idx, 0)
+        return .Ok(())
+    }
+
+    if k == .ExprIf {
+        let cond_id = df_child(ast, id, 0)
+        let then_id = df_child(ast, id, 1)
+        let has_else = n.child_len >= 3
+        w_emit_expr(mut cg, prog, ast, src, cond_id)?
+        cg.cb.i64_const(0)
+        cg.cb.op(quarz_wasm_emit.OP_I64_NE)
+        cg.cb.op_block(quarz_wasm_emit.OP_IF, quarz_wasm_emit.BLOCK_I64)
+        w_emit_block(mut cg, prog, ast, src, then_id)?
+        cg.cb.op(quarz_wasm_emit.OP_ELSE)
+        if has_else {
+            let else_id = df_child(ast, id, 2)
+            if ast.nodes[else_id].kind == .Block {
+                w_emit_block(mut cg, prog, ast, src, else_id)?
+            } else {
+                w_emit_expr(mut cg, prog, ast, src, else_id)?
+            }
+        } else {
+            cg.cb.i64_const(0)
+        }
+        cg.cb.op(quarz_wasm_emit.OP_END)
+        return .Ok(())
+    }
+
+    if k == .ExprCast {
+        return w_emit_expr(mut cg, prog, ast, src, df_child(ast, id, 0))
+    }
+
+    if k == .ExprReturn {
+        if n.child_len >= 1 {
+            w_emit_expr(mut cg, prog, ast, src, df_child(ast, id, 0))?
+        } else {
+            cg.cb.i64_const(0)
+        }
+        cg.cb.op(quarz_wasm_emit.OP_RETURN)
+        return .Ok(())
+    }
+
+    if k == .Block {
+        return w_emit_block(mut cg, prog, ast, src, id)
+    }
+
+    .Err("unsupported expression in dyn_ffi wasm: ${df_node_text(ast, src, id)}")
+}
+
+priv fn w_emit_call_indirect_raw(mut cb: quarz_wasm_emit.CodeBuilder, type_idx: u32, table_idx: u32) {
+    // Emits `0x11 <type_idx u32 LEB128> <table_idx u32 LEB128>`.
+    cb.op_u32(WASM_OP_CALL_INDIRECT, type_idx)
+    cb.op(table_idx.to_u8())
+}
+
+priv fn w_emit_expr_v2(
+    mut cg: WasmDynCg,
+    prog: DfProgram,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    id: u64,
+) -> Result<(), str> {
+    let n = ast.nodes[id]
+    if n.kind == .ExprMethodCall {
+        let full_txt = df_node_text(ast, src, id)
+        let recv_name = df_node_text(ast, src, df_child(ast, id, 0))
+        let dot = full_txt.find(".") catch { NotFound {} => return .Err("bad method call: $full_txt") }
+        let rest = full_txt[(dot + 1)..full_txt.len()]
+        let lparen = rest.find("(") catch { NotFound {} => rest.len() }
+        let mname = rest[0..lparen].trim()
+
+        let .Some(li) = w_find_local(cg, recv_name) else {
+            return .Err("unknown wasm receiver: $recv_name")
+        }
+        let loc_local_idx = cg.cur_locals[li].local_idx
+        let loc_vt_idx = cg.cur_locals[li].vtable_local_idx
+        let loc_is_dyn = cg.cur_locals[li].is_dyn
+        let loc_trait = cg.cur_locals[li].trait_name.clone()
+        if !loc_is_dyn {
+            return .Err("wasm method call requires &dyn Trait / Box<dyn Trait>: $recv_name")
+        }
+        let .Some(ti) = df_find_trait(prog, loc_trait) else {
+            return .Err("unknown trait on $recv_name: $loc_trait")
+        }
+        let .Some(slot) = df_find_trait_method(prog.traits[ti], mname) else {
+            return .Err("unknown method $mname on $loc_trait")
+        }
+        let argc = n.child_len - 1
+        let sig_p: Vec<u8> = [quarz_wasm_emit.BLOCK_I32]
+        for _ in 0..argc {
+            sig_p.push(quarz_wasm_emit.BLOCK_I64)
+        }
+        let exp_type_idx = w_intern_type(mut cg, sig_p.view_of(), [quarz_wasm_emit.BLOCK_I64])
+
+        cg.cb.local_get(loc_local_idx)
+        for ai in 0..argc {
+            w_emit_expr_v2(mut cg, prog, ast, src, df_child(ast, id, 1 + ai))?
+        }
+        cg.cb.local_get(loc_vt_idx)
+        cg.cb.op_mem(quarz_wasm_emit.OP_I32_LOAD, 2, (12 + slot * 4).to_u32())
+        w_emit_call_indirect_raw(mut cg.cb, exp_type_idx, 0)
+        return .Ok(())
+    }
+    w_emit_expr(mut cg, prog, ast, src, id)
+}
+
+priv fn w_emit_stmt(
+    mut cg: WasmDynCg,
+    prog: DfProgram,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    sid: u64,
+) -> Result<(), str> {
+    let n = ast.nodes[sid]
+    if n.kind == .StmtEmpty {
+        return .Ok(())
+    }
+    if n.kind == .StmtLet {
+        let (vname, vty) = df_extract_let_info(ast, src, sid)
+        let init_id = df_child(ast, sid, n.child_len - 1)
+        let init_n = ast.nodes[init_id]
+        let init_txt = df_node_text(ast, src, init_id)
+
+        if init_n.kind == .ExprStruct {
+            let sname = df_node_text(ast, src, df_child(ast, init_id, 0))
+            let .Some(sli) = df_find_layout(prog, sname) else {
+                return .Err("unknown wasm struct: $sname")
+            }
+            let ptr_local = cg.next_local
+            cg.next_local += 1
+            cg.cb.add_locals(1, .I32)
+            w_emit_bump_alloc(mut cg.cb, prog.layouts[sli].size.to_u32())
+            cg.cb.local_set(ptr_local)
+
+            let tmp_val = cg.next_local
+            cg.next_local += 1
+            cg.cb.add_locals(1, .I64)
+
+            let txt = df_node_text(ast, src, init_id)
+            let brace = txt.find("{") catch { NotFound {} => return .Err("bad struct init: $txt") }
+            let body = txt[(brace + 1)..(txt.len() - 1)].clone()
+            let parts = body.split(",")
+            let val_idx: u64 = 1
+            for pi in 0..parts.len() {
+                let part = parts[pi].trim()
+                if part.is_empty() { continue }
+                let colon = part.find(":") catch { NotFound {} => return .Err("bad field init: $part") }
+                let fname = part[0..colon].trim()
+                let .Some(off) = c_field_offset(prog.layouts[sli], fname) else {
+                    return .Err("unknown field $fname on $sname")
+                }
+                let fsize: u64 = 8
+                for fi in 0..prog.layouts[sli].fields.len() {
+                    if prog.layouts[sli].fields[fi].name == fname {
+                        fsize = prog.layouts[sli].fields[fi].size
+                    }
+                }
+                if val_idx < init_n.child_len {
+                    let expr_id = df_child(ast, init_id, val_idx)
+                    val_idx += 1
+                    if ast.nodes[expr_id].kind == .FieldDef && ast.nodes[expr_id].child_len >= 1 {
+                        expr_id = df_child(ast, expr_id, 0)
+                    }
+                    if ast.nodes[expr_id].kind == .FieldDef {
+                        let fval = df_parse_int_lit(part[(colon + 1)..part.len()].trim())?
+                        cg.cb.i64_const(fval)
+                    } else {
+                        w_emit_expr_v2(mut cg, prog, ast, src, expr_id)?
+                    }
+                } else {
+                    let fval = df_parse_int_lit(part[(colon + 1)..part.len()].trim())?
+                    cg.cb.i64_const(fval)
+                }
+                cg.cb.local_set(tmp_val)
+                w_emit_store_sized(mut cg.cb, ptr_local, tmp_val, off.to_u32(), fsize)
+            }
+            cg.cur_locals.push(WasmDynLocal {
+                name: vname,
+                local_idx: ptr_local,
+                vtable_local_idx: 0,
+                struct_name: sname,
+                trait_name: "",
+                is_dyn: false,
+                is_struct_ptr: true,
+                is_struct_val: true,
+                mem_off_local: 0,
+            })
+            return .Ok(())
+        }
+
+        if df_is_dyn_trait_type(vty) && init_txt.contains("Box::new") {
+            let tr_name = df_extract_dyn_trait_name(vty)
+            let arg_name = df_node_text(ast, src, df_child(ast, init_id, 1))
+            let .Some(src_li) = w_find_local(cg, arg_name) else {
+                return .Err("unknown value for wasm Box::new: $arg_name")
+            }
+            let src_struct = cg.cur_locals[src_li].struct_name.clone()
+            let src_local_idx = cg.cur_locals[src_li].local_idx
+            let .Some(vi) = df_find_vtable(prog, tr_name, src_struct) else {
+                return .Err("no wasm vtable for $src_struct: $tr_name")
+            }
+            let (d_idx, v_idx) = w_alloc_i32_pair_local(mut cg, vname, src_struct, tr_name)
+            // Copy concrete struct to a fresh heap allocation via global `$sp` bump allocator
+            let copy_sz = df_align_up_raw(if prog.vtables[vi].struct_size == 0 { 8 } else { prog.vtables[vi].struct_size }, 8)
+            w_emit_bump_alloc(mut cg.cb, copy_sz.to_u32())
+            cg.cb.local_set(d_idx)
+            let c_off: u64 = 0
+            while c_off < copy_sz {
+                cg.cb.local_get(d_idx)
+                cg.cb.local_get(src_local_idx)
+                cg.cb.i64_load(3, c_off.to_u32())
+                cg.cb.i64_store(3, c_off.to_u32())
+                c_off += 8
+            }
+            cg.cb.i32_const(prog.vtables[vi].wasm_mem_off.to_i32())
+            cg.cb.local_set(v_idx)
+            return .Ok(())
+        }
+
+        if df_is_dyn_trait_type(vty) {
+            let tr_name = df_extract_dyn_trait_name(vty)
+            let raw = init_txt.trim()
+            if raw.starts_with("&") {
+                raw = raw[1..raw.len()].trim()
+            }
+            let .Some(src_li) = w_find_local(cg, raw) else {
+                return .Err("unknown value for wasm &dyn Trait: $raw")
+            }
+            let src_struct = cg.cur_locals[src_li].struct_name.clone()
+            let src_local_idx = cg.cur_locals[src_li].local_idx
+            let .Some(vi) = df_find_vtable(prog, tr_name, src_struct) else {
+                return .Err("no wasm vtable for $src_struct: $tr_name")
+            }
+            let (d_idx, v_idx) = w_alloc_i32_pair_local(mut cg, vname, src_struct, tr_name)
+            cg.cb.local_get(src_local_idx)
+            cg.cb.local_set(d_idx)
+            cg.cb.i32_const(prog.vtables[vi].wasm_mem_off.to_i32())
+            cg.cb.local_set(v_idx)
+            return .Ok(())
+        }
+
+        w_emit_expr_v2(mut cg, prog, ast, src, init_id)?
+        let lidx = w_alloc_i64_local(mut cg, vname)
+        cg.cb.local_set(lidx)
+        return .Ok(())
+    }
+
+    if n.kind == .StmtExpr && n.child_len >= 1 {
+        let eid = df_child(ast, sid, 0)
+        let en = ast.nodes[eid]
+        if en.kind == .ExprWhile {
+            let cond_id = df_child(ast, eid, 0)
+            let body_id = df_child(ast, eid, 1)
+            cg.cb.op_block(quarz_wasm_emit.OP_BLOCK, quarz_wasm_emit.BLOCK_VOID)
+            cg.cb.op_block(quarz_wasm_emit.OP_LOOP, quarz_wasm_emit.BLOCK_VOID)
+            w_emit_expr_v2(mut cg, prog, ast, src, cond_id)?
+            cg.cb.i64_const(0)
+            cg.cb.op(quarz_wasm_emit.OP_I64_EQ)
+            cg.cb.br_if(1)
+            w_emit_block_void(mut cg, prog, ast, src, body_id)?
+            cg.cb.br(0)
+            cg.cb.op(quarz_wasm_emit.OP_END)
+            cg.cb.op(quarz_wasm_emit.OP_END)
+            return .Ok(())
+        }
+        if en.kind == .ExprAssign || en.kind == .ExprAssignOp {
+            let lhs_name = df_node_text(ast, src, df_child(ast, eid, 0))
+            let .Some(li) = w_find_local(cg, lhs_name) else {
+                return .Err("unknown wasm assign target: $lhs_name")
+            }
+            let loc_local_idx = cg.cur_locals[li].local_idx
+            if en.kind == .ExprAssignOp {
+                cg.cb.local_get(loc_local_idx)
+                w_emit_expr_v2(mut cg, prog, ast, src, df_child(ast, eid, 1))?
+                let op = en.aux
+                if op == quarz_rust_parser.binary_op_code(.AddAssign) {
+                    cg.cb.op(quarz_wasm_emit.OP_I64_ADD)
+                } else if op == quarz_rust_parser.binary_op_code(.SubAssign) {
+                    cg.cb.op(quarz_wasm_emit.OP_I64_SUB)
+                } else if op == quarz_rust_parser.binary_op_code(.MulAssign) {
+                    cg.cb.op(quarz_wasm_emit.OP_I64_MUL)
+                }
+            } else {
+                w_emit_expr_v2(mut cg, prog, ast, src, df_child(ast, eid, 1))?
+            }
+            cg.cb.local_set(loc_local_idx)
+            return .Ok(())
+        }
+        w_emit_expr_v2(mut cg, prog, ast, src, eid)?
+        cg.cb.op(quarz_wasm_emit.OP_DROP)
+        return .Ok(())
+    }
+
+    .Ok(())
+}
+
+priv fn w_emit_block_void(
+    mut cg: WasmDynCg,
+    prog: DfProgram,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    bid: u64,
+) -> Result<(), str> {
+    let n = ast.nodes[bid]
+    for i in 0..n.child_len {
+        let cid = df_child(ast, bid, i)
+        if ast.nodes[cid].kind == .StmtLet || ast.nodes[cid].kind == .StmtExpr || ast.nodes[cid].kind == .StmtEmpty {
+            w_emit_stmt(mut cg, prog, ast, src, cid)?
+        } else {
+            w_emit_expr_v2(mut cg, prog, ast, src, cid)?
+            cg.cb.op(quarz_wasm_emit.OP_DROP)
+        }
+    }
+    .Ok(())
+}
+
+priv fn w_emit_block(
+    mut cg: WasmDynCg,
+    prog: DfProgram,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    bid: u64,
+) -> Result<(), str> {
+    let n = ast.nodes[bid]
+    if n.child_len == 0 {
+        cg.cb.i64_const(0)
+        return .Ok(())
+    }
+    let last_idx = n.child_len - 1
+    let pushed_tail = false
+    for i in 0..n.child_len {
+        let cid = df_child(ast, bid, i)
+        let ck = ast.nodes[cid].kind
+        let is_tail_stmt_expr = i == last_idx && ck == .StmtExpr && ast.nodes[cid].child_len == 1 &&
+            (ast.nodes[cid].aux & quarz_rust_parser.FLAG_SEMI) == 0 &&
+            ast.nodes[df_child(ast, cid, 0)].kind != .ExprAssign &&
+            ast.nodes[df_child(ast, cid, 0)].kind != .ExprAssignOp &&
+            ast.nodes[df_child(ast, cid, 0)].kind != .ExprWhile
+        if is_tail_stmt_expr {
+            w_emit_expr_v2(mut cg, prog, ast, src, df_child(ast, cid, 0))?
+            pushed_tail = true
+        } else if i == last_idx && ck != .StmtLet && ck != .StmtExpr && ck != .StmtEmpty {
+            w_emit_expr_v2(mut cg, prog, ast, src, cid)?
+            pushed_tail = true
+        } else if ck == .StmtLet || ck == .StmtExpr || ck == .StmtEmpty {
+            w_emit_stmt(mut cg, prog, ast, src, cid)?
+        } else {
+            w_emit_expr_v2(mut cg, prog, ast, src, cid)?
+            cg.cb.op(quarz_wasm_emit.OP_DROP)
+        }
+    }
+    if !pushed_tail {
+        cg.cb.i64_const(0)
+    }
+    .Ok(())
+}
+
+priv fn w_emit_section(mut out: std.bytes.Bytes, sec_id: u8, payload: [u8]) {
+    out.push_byte(sec_id)
+    quarz_wasm_emit.encode_u32_leb128(mut out, payload.len().to_u32())
+    out.push_bytes(payload)
+}
+
+/// Compiles a Rust source program using `dyn Trait` vtables, `#[repr(C)]` struct layout,
+/// and `extern "C"` functions into a spec-compliant WASM 1.0 binary with `SEC_TABLE`,
+/// `SEC_ELEMENT`, linear-memory vtables, and real `OP_CALL_INDIRECT` (`0x11`).
+priv fn compile_dyn_ffi_wasm(src: str) -> Result<Vec<u8>, str> {
+    let (ast, prog) = df_parse_program(src)?
+    let .Some(main_idx) = df_find_fn(prog, "main") else {
+        return .Err("missing fn main()")
+    }
+
+    let cg = WasmDynCg {
+        types: [],
+        func_type_idxs: [],
+        table_funcs: [],
+        data_bytes: std.bytes.Bytes.new(),
+        cur_locals: [],
+        next_local: 0,
+        cb: quarz_wasm_emit.CodeBuilder.new(),
+    }
+
+    // Assign function indices & register signatures
+    for fi in 0..prog.fns.len() {
+        let p_bytes: Vec<u8> = []
+        for pi in 0..prog.fns[fi].params.len() {
+            let p = prog.fns[fi].params[pi]
+            if p.is_dyn {
+                p_bytes.push(quarz_wasm_emit.BLOCK_I32)
+                p_bytes.push(quarz_wasm_emit.BLOCK_I32)
+            } else if p.is_self {
+                p_bytes.push(quarz_wasm_emit.BLOCK_I32)
+            } else {
+                p_bytes.push(quarz_wasm_emit.BLOCK_I64)
+            }
+        }
+        let ti = w_intern_type(mut cg, p_bytes.view_of(), [quarz_wasm_emit.BLOCK_I64])
+        prog.fns[fi].wasm_fn_idx = fi.to_u32()
+        prog.fns[fi].wasm_type_idx = ti
+        cg.func_type_idxs.push(ti)
+    }
+
+    // Populate funcref table slots & linear-memory vtables at base offset 256.
+    // Vtable layout in WASM linear memory: [0]=drop(0), [4]=size, [8]=align, [12+i*4]=table_slot.
+    let vtable_base: u32 = 256
+    for vt in mut prog.vtables {
+        vt.wasm_mem_off = vtable_base + cg.data_bytes.len().to_u32()
+        cg.data_bytes.push_u32_le(0) // drop
+        cg.data_bytes.push_u32_le(vt.struct_size.to_u32())
+        cg.data_bytes.push_u32_le(vt.struct_align.to_u32())
+        for mi in 0..vt.fn_indices.len() {
+            let impl_fi = vt.fn_indices[mi]
+            let slot = cg.table_funcs.len().to_u32()
+            cg.table_funcs.push(prog.fns[impl_fi].wasm_fn_idx)
+            cg.data_bytes.push_u32_le(slot)
+        }
+    }
+
+    // Emit function bodies
+    let bodies: Vec<Vec<u8>> = []
+    for fi in 0..prog.fns.len() {
+        let fn_def = prog.fns[fi]
+        cg.cb = quarz_wasm_emit.CodeBuilder.new()
+        cg.cur_locals.clear()
+        let p_slot: u32 = 0
+        for pi in 0..fn_def.params.len() {
+            let p = fn_def.params[pi]
+            if p.is_dyn {
+                cg.cur_locals.push(WasmDynLocal {
+                    name: p.name.clone(),
+                    local_idx: p_slot,
+                    vtable_local_idx: p_slot + 1,
+                    struct_name: "",
+                    trait_name: p.trait_name.clone(),
+                    is_dyn: true,
+                    is_struct_ptr: false,
+                    is_struct_val: false,
+                    mem_off_local: 0,
+                })
+                p_slot += 2
+            } else if p.is_self {
+                cg.cur_locals.push(WasmDynLocal {
+                    name: "self",
+                    local_idx: p_slot,
+                    vtable_local_idx: 0,
+                    struct_name: fn_def.impl_type.clone(),
+                    trait_name: "",
+                    is_dyn: false,
+                    is_struct_ptr: true,
+                    is_struct_val: false,
+                    mem_off_local: 0,
+                })
+                p_slot += 1
+            } else {
+                cg.cur_locals.push(WasmDynLocal {
+                    name: p.name.clone(),
+                    local_idx: p_slot,
+                    vtable_local_idx: 0,
+                    struct_name: "",
+                    trait_name: "",
+                    is_dyn: false,
+                    is_struct_ptr: false,
+                    is_struct_val: false,
+                    mem_off_local: 0,
+                })
+                p_slot += 1
+            }
+        }
+        cg.next_local = p_slot
+        if fn_def.body_id != std.u64.MAX {
+            w_emit_block(mut cg, prog, ast, src, fn_def.body_id)?
+        } else {
+            cg.cb.i64_const(0)
+        }
+        cg.cb.op(quarz_wasm_emit.OP_END)
+        let body = std.mem.replace(mut cg.cb, quarz_wasm_emit.CodeBuilder.new())
+        bodies.push(quarz_wasm_emit.CodeBuilder.finish_bytes(move body))
+    }
+
+    // Assemble WASM 1.0 binary in canonical section order.
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00])
+
+    // 1. SEC_TYPE
+    let sec_type = std.bytes.Bytes.new()
+    quarz_wasm_emit.encode_u32_leb128(mut sec_type, cg.types.len().to_u32())
+    for i in 0..cg.types.len() {
+        sec_type.push_byte(quarz_wasm_emit.TYPE_FUNC)
+        quarz_wasm_emit.encode_u32_leb128(mut sec_type, cg.types[i].params.len().to_u32())
+        sec_type.push_bytes(cg.types[i].params.view_of())
+        quarz_wasm_emit.encode_u32_leb128(mut sec_type, cg.types[i].results.len().to_u32())
+        sec_type.push_bytes(cg.types[i].results.view_of())
+    }
+    w_emit_section(mut out, quarz_wasm_emit.SEC_TYPE, sec_type.view_of())
+
+    // 2. SEC_FUNCTION
+    let sec_fn = std.bytes.Bytes.new()
+    quarz_wasm_emit.encode_u32_leb128(mut sec_fn, cg.func_type_idxs.len().to_u32())
+    for i in 0..cg.func_type_idxs.len() {
+        quarz_wasm_emit.encode_u32_leb128(mut sec_fn, cg.func_type_idxs[i])
+    }
+    w_emit_section(mut out, quarz_wasm_emit.SEC_FUNCTION, sec_fn.view_of())
+
+    // 3. SEC_TABLE (funcref table for `call_indirect`)
+    if cg.table_funcs.len() > 0 {
+        let sec_tbl = std.bytes.Bytes.new()
+        quarz_wasm_emit.encode_u32_leb128(mut sec_tbl, 1)
+        sec_tbl.push_byte(WASM_ELEM_FUNCREF)
+        sec_tbl.push_byte(0x00) // limits: min only
+        quarz_wasm_emit.encode_u32_leb128(mut sec_tbl, cg.table_funcs.len().to_u32())
+        w_emit_section(mut out, WASM_SEC_TABLE, sec_tbl.view_of())
+    }
+
+    // 4. SEC_MEMORY (2 pages = 128 KiB)
+    let sec_mem = std.bytes.Bytes.new()
+    quarz_wasm_emit.encode_u32_leb128(mut sec_mem, 1)
+    sec_mem.push_byte(0x00)
+    quarz_wasm_emit.encode_u32_leb128(mut sec_mem, 2)
+    w_emit_section(mut out, quarz_wasm_emit.SEC_MEMORY, sec_mem.view_of())
+
+    // 5. SEC_GLOBAL (mutable $sp = 1024)
+    let sec_glob = std.bytes.Bytes.new()
+    quarz_wasm_emit.encode_u32_leb128(mut sec_glob, 1)
+    sec_glob.push_byte(quarz_wasm_emit.BLOCK_I32)
+    sec_glob.push_byte(0x01) // mutable
+    sec_glob.push_byte(quarz_wasm_emit.OP_I32_CONST)
+    quarz_wasm_emit.encode_i32_leb128(mut sec_glob, 1024)
+    sec_glob.push_byte(quarz_wasm_emit.OP_END)
+    w_emit_section(mut out, quarz_wasm_emit.SEC_GLOBAL, sec_glob.view_of())
+
+    // 6. SEC_EXPORT (main + memory)
+    let sec_exp = std.bytes.Bytes.new()
+    quarz_wasm_emit.encode_u32_leb128(mut sec_exp, 2)
+    let main_name = std.bytes.of_str("main")
+    quarz_wasm_emit.encode_u32_leb128(mut sec_exp, main_name.len().to_u32())
+    sec_exp.push_bytes(main_name.view_of())
+    sec_exp.push_byte(quarz_wasm_emit.KIND_FUNC)
+    quarz_wasm_emit.encode_u32_leb128(mut sec_exp, prog.fns[main_idx].wasm_fn_idx)
+    let mem_name = std.bytes.of_str("memory")
+    quarz_wasm_emit.encode_u32_leb128(mut sec_exp, mem_name.len().to_u32())
+    sec_exp.push_bytes(mem_name.view_of())
+    sec_exp.push_byte(quarz_wasm_emit.KIND_MEM)
+    quarz_wasm_emit.encode_u32_leb128(mut sec_exp, 0)
+    w_emit_section(mut out, quarz_wasm_emit.SEC_EXPORT, sec_exp.view_of())
+
+    // 7. SEC_ELEMENT (active init of table 0 offset 0 with concrete impl function indices)
+    if cg.table_funcs.len() > 0 {
+        let sec_elem = std.bytes.Bytes.new()
+        quarz_wasm_emit.encode_u32_leb128(mut sec_elem, 1)
+        quarz_wasm_emit.encode_u32_leb128(mut sec_elem, 0) // table 0
+        sec_elem.push_byte(quarz_wasm_emit.OP_I32_CONST)
+        quarz_wasm_emit.encode_i32_leb128(mut sec_elem, 0) // offset 0
+        sec_elem.push_byte(quarz_wasm_emit.OP_END)
+        quarz_wasm_emit.encode_u32_leb128(mut sec_elem, cg.table_funcs.len().to_u32())
+        for i in 0..cg.table_funcs.len() {
+            quarz_wasm_emit.encode_u32_leb128(mut sec_elem, cg.table_funcs[i])
+        }
+        w_emit_section(mut out, WASM_SEC_ELEMENT, sec_elem.view_of())
+    }
+
+    // 8. SEC_CODE
+    let sec_code = std.bytes.Bytes.new()
+    quarz_wasm_emit.encode_u32_leb128(mut sec_code, bodies.len().to_u32())
+    for i in 0..bodies.len() {
+        quarz_wasm_emit.encode_u32_leb128(mut sec_code, bodies[i].len().to_u32())
+        sec_code.push_bytes(bodies[i].view_of())
+    }
+    w_emit_section(mut out, quarz_wasm_emit.SEC_CODE, sec_code.view_of())
+
+    // 9. SEC_DATA (linear-memory vtables at offset 256)
+    if cg.data_bytes.len() > 0 {
+        let sec_data = std.bytes.Bytes.new()
+        quarz_wasm_emit.encode_u32_leb128(mut sec_data, 1)
+        quarz_wasm_emit.encode_u32_leb128(mut sec_data, 0) // memory 0
+        sec_data.push_byte(quarz_wasm_emit.OP_I32_CONST)
+        quarz_wasm_emit.encode_i32_leb128(mut sec_data, vtable_base.to_i32())
+        sec_data.push_byte(quarz_wasm_emit.OP_END)
+        quarz_wasm_emit.encode_u32_leb128(mut sec_data, cg.data_bytes.len().to_u32())
+        sec_data.push_bytes(cg.data_bytes.view_of())
+        w_emit_section(mut out, quarz_wasm_emit.SEC_DATA, sec_data.view_of())
+    }
+
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}

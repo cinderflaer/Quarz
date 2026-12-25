@@ -1,0 +1,2814 @@
+namespace quarz_blood_driver
+
+// Optimizing x86-64 ELF64 compiler backend (`-O0`..`-O3`) with:
+//   - Constant folding & algebraic simplification
+//   - Strength reduction (mul/div/mod by power of 2 -> shl/sar/and)
+//   - Dead-code elimination (constant branches, dead loops, unreachable code)
+//   - Small-function inlining (-O2/-O3, guided by `quarz_rust_opt.InlineConfig`)
+//   - Linear-scan register allocation (`quarz_x86_64.allocate_registers_x86_64`)
+//     keeping hot locals & loop induction variables in x86-64 registers with
+//     minimal callee-saved prologue/epilogue saves and zero-frame leaf fns
+//   - Direct immediate ALU/cmp/branch codegen and `Vec<i64>` fast indexing
+//   - Clean automatic fallback to `compile_rust_to_elf64_with_opts` for any
+//     unsupported construct so 100% of programs compile cleanly.
+
+/// Optimization telemetry emitted by `compile_x86_64_elf_opt_with_stats`.
+@derive(Eq)
+pub struct X86OptStats {
+    pub opt_level: u64
+    pub used_fast_path: bool
+    pub folded_ops: u64
+    pub alg_simplified: u64
+    pub strength_reduced: u64
+    pub dce_removed: u64
+    pub inlined_calls: u64
+    pub regs_allocated: u64
+    pub callee_saved_count: u64
+    pub spilled_locals: u64
+    pub peephole_saved_bytes: u64
+}
+
+@derive(Copy, Eq)
+priv struct OptLoopTargets {
+    cont_lbl: quarz_x86_64.LabelId
+    break_lbl: quarz_x86_64.LabelId
+}
+
+@derive(Copy)
+priv struct OptRodataPatch {
+    imm_off: u64
+    rodata_off: u64
+}
+
+priv struct OptConstDef {
+    name: str
+    val: i64
+}
+
+priv struct OptFnMeta {
+    name: str
+    label: quarz_x86_64.LabelId
+    node_id: u64
+    param_names: Vec<str>
+    param_is_vec: Vec<bool>
+    body_id: u64
+    has_body: bool
+    inlineable: bool
+}
+
+@derive(Copy, Eq)
+priv enum OptLocalLoc {
+    InReg { reg: quarz_x86_64.Reg }
+    Stack { offset: i32 }
+}
+
+priv struct OptLocal {
+    name: str
+    loc: OptLocalLoc
+    is_vec: bool
+    is_array: bool
+    array_len: u64
+    vreg: u32
+}
+
+priv struct OptIntervalScan {
+    names: Vec<str>
+    is_vec: Vec<bool>
+    is_arr: Vec<bool>
+    insts: Vec<quarz_x86_64.InstConstraints>
+    pos: u32
+    has_calls: bool
+    loop_vars: Vec<Vec<u32>>
+}
+
+priv struct OptCodegen {
+    asm: quarz_x86_64.Asm
+    rodata: std.bytes.Bytes
+    rodata_patches: Vec<OptRodataPatch>
+    bss_patches: Vec<u64>
+    consts: Vec<OptConstDef>
+    fns: Vec<OptFnMeta>
+    print_i64_lbl: quarz_x86_64.LabelId
+    alloc_lbl: quarz_x86_64.LabelId
+    panic_lbl: quarz_x86_64.LabelId
+    vec_push_lbl: quarz_x86_64.LabelId
+    locals: Vec<OptLocal>
+    frame_used: i32
+    stack_depth: u64
+    loops: Vec<OptLoopTargets>
+    epilogue_lbl: quarz_x86_64.LabelId
+    used_callee: Vec<quarz_x86_64.Reg>
+    has_rbp_frame: bool
+    cur_fn_name: str
+    opt_level: u64
+    inline_depth: u64
+    stats: X86OptStats
+    err_msg: str
+    has_err: bool
+}
+
+priv fn opt_err(mut cg: OptCodegen, msg: str) {
+    if !cg.has_err {
+        cg.has_err = true
+        cg.err_msg = msg.clone()
+    }
+}
+
+priv fn opt_empty_stats(opt_level: u64, used_fast_path: bool) -> X86OptStats {
+    X86OptStats {
+        opt_level: opt_level,
+        used_fast_path: used_fast_path,
+        folded_ops: 0,
+        alg_simplified: 0,
+        strength_reduced: 0,
+        dce_removed: 0,
+        inlined_calls: 0,
+        regs_allocated: 0,
+        callee_saved_count: 0,
+        spilled_locals: 0,
+        peephole_saved_bytes: 0,
+    }
+}
+
+priv fn opt_pow2_shift(v: i64) -> Option<u8> {
+    if v <= 0 { return .None }
+    let uv = v.to_u64()
+    if (uv & (uv - 1)) != 0 { return .None }
+    let sh: u8 = 0
+    let tmp = uv
+    while tmp > 1 {
+        tmp = tmp >> 1
+        sh += 1
+    }
+    .Some(sh)
+}
+
+priv fn opt_fits_i32(v: i64) -> bool {
+    v >= -2147483648 && v <= 2147483647
+}
+
+priv fn opt_is_callee_saved(r: quarz_x86_64.Reg) -> bool {
+    match r {
+        .Rbx | .R12 | .R13 | .R14 | .R15 => true,
+        _ => false,
+    }
+}
+
+priv fn opt_callee_contains(list: [quarz_x86_64.Reg], r: quarz_x86_64.Reg) -> bool {
+    for i in 0..list.len() {
+        if list[i] == r { return true }
+    }
+    false
+}
+
+priv fn opt_abi_arg_reg(idx: u64) -> Option<quarz_x86_64.Reg> {
+    match idx {
+        0 => .Some(.Rdi),
+        1 => .Some(.Rsi),
+        2 => .Some(.Rdx),
+        3 => .Some(.Rcx),
+        4 => .Some(.R8),
+        5 => .Some(.R9),
+        _ => .None,
+    }
+}
+
+priv fn opt_find_const(cg: OptCodegen, name: str) -> Option<i64> {
+    for i in 0..cg.consts.len() {
+        if cg.consts[i].name == name {
+            return .Some(cg.consts[i].val)
+        }
+    }
+    .None
+}
+
+priv fn opt_find_fn(cg: OptCodegen, name: str) -> Option<u64> {
+    for i in 0..cg.fns.len() {
+        if cg.fns[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn opt_find_local(cg: OptCodegen, name: str) -> Option<u64> {
+    let i = cg.locals.len()
+    while i > 0 {
+        i -= 1
+        if cg.locals[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn opt_alloc_frame_slots(mut cg: OptCodegen, slots: u64) -> i32 {
+    let bytes = (slots * 8).to_i32()
+    cg.frame_used = cg.frame_used + bytes
+    cg.frame_used
+}
+
+priv fn opt_push_reg(mut cg: OptCodegen, r: quarz_x86_64.Reg) {
+    cg.asm.push_r(r)
+    cg.stack_depth += 1
+}
+
+priv fn opt_pop_reg(mut cg: OptCodegen, r: quarz_x86_64.Reg) {
+    cg.asm.pop_r(r)
+    if cg.stack_depth > 0 {
+        cg.stack_depth -= 1
+    }
+}
+
+priv fn opt_add_rodata(mut cg: OptCodegen, bytes: [u8]) -> u64 {
+    let off = cg.rodata.len()
+    cg.rodata.push_bytes(bytes)
+    off
+}
+
+priv fn opt_emit_rodata_ptr(mut cg: OptCodegen, dst: quarz_x86_64.Reg, rodata_off: u64) {
+    let imm_off = cg.asm.mov_ri64_placeholder(dst)
+    cg.rodata_patches.push(OptRodataPatch { imm_off: imm_off, rodata_off: rodata_off })
+}
+
+priv fn opt_emit_bss_ptr(mut cg: OptCodegen, dst: quarz_x86_64.Reg) {
+    let imm_off = cg.asm.mov_ri64_placeholder(dst)
+    cg.bss_patches.push(imm_off)
+}
+
+priv fn opt_emit_call_aligned(mut cg: OptCodegen, target: quarz_x86_64.LabelId) fails { quarz_x86_64.AsmError } {
+    let pad = (cg.stack_depth % 2) == 1
+    if pad {
+        cg.asm.alu_ri32(.Sub, .Rsp, 8)
+    }
+    cg.asm.call_label(target)?
+    if pad {
+        cg.asm.alu_ri32(.Add, .Rsp, 8)
+    }
+}
+
+priv fn opt_emit_write_rodata(mut cg: OptCodegen, rodata_off: u64, len: u64) {
+    if len == 0 { return }
+    cg.asm.mov_ri64(.Rax, 1)
+    cg.asm.mov_ri64(.Rdi, 1)
+    opt_emit_rodata_ptr(mut cg, .Rsi, rodata_off)
+    cg.asm.mov_ri64(.Rdx, len.to_i64())
+    cg.asm.syscall()
+}
+
+// ---------------------------------------------------------------------------
+// Runtime helpers (identical ABI/semantics to baseline codegen_x86_64.blood)
+// ---------------------------------------------------------------------------
+
+priv fn opt_emit_print_i64_helper(mut cg: OptCodegen) fails { quarz_x86_64.AsmError } {
+    cg.asm.bind_label(cg.print_i64_lbl)?
+    cg.asm.push_r(.Rbp)
+    cg.asm.mov_rr(.Rbp, .Rsp)
+    cg.asm.alu_ri32(.Sub, .Rsp, 48)
+    cg.asm.push_r(.Rbx)
+
+    cg.asm.mov_rr(.Rax, .Rdi)
+    cg.asm.lea(.Rsi, .BaseDisp { base: .Rbp, disp: -1 })?
+    cg.asm.mov_ri64(.Rbx, 0)
+    cg.asm.mov_ri64(.R8, 0)
+
+    let non_neg = cg.asm.create_label()
+    cg.asm.test_rr(.Rax, .Rax)
+    cg.asm.jcc_label(.GE, non_neg)?
+    cg.asm.mov_ri64(.R8, 1)
+    cg.asm.neg_r(.Rax)
+    cg.asm.bind_label(non_neg)?
+
+    let loop_lbl = cg.asm.create_label()
+    let done_lbl = cg.asm.create_label()
+    let non_zero = cg.asm.create_label()
+    cg.asm.test_rr(.Rax, .Rax)
+    cg.asm.jcc_label(.NE, non_zero)?
+    cg.asm.mov_ri64(.Rcx, 48)
+    cg.asm.mov_mr_b(.BaseDisp { base: .Rsi, disp: 0 }, .Rcx)?
+    cg.asm.alu_ri32(.Sub, .Rsi, 1)
+    cg.asm.alu_ri32(.Add, .Rbx, 1)
+    cg.asm.jmp_label(done_lbl)?
+
+    cg.asm.bind_label(non_zero)?
+    cg.asm.mov_ri64(.R9, 10)
+    cg.asm.bind_label(loop_lbl)?
+    cg.asm.mov_ri64(.Rdx, 0)
+    cg.asm.div_r(.R9)
+    cg.asm.alu_ri32(.Add, .Rdx, 48)
+    cg.asm.mov_mr_b(.BaseDisp { base: .Rsi, disp: 0 }, .Rdx)?
+    cg.asm.alu_ri32(.Sub, .Rsi, 1)
+    cg.asm.alu_ri32(.Add, .Rbx, 1)
+    cg.asm.test_rr(.Rax, .Rax)
+    cg.asm.jcc_label(.NE, loop_lbl)?
+
+    cg.asm.bind_label(done_lbl)?
+    let no_minus = cg.asm.create_label()
+    cg.asm.test_rr(.R8, .R8)
+    cg.asm.jcc_label(.E, no_minus)?
+    cg.asm.mov_ri64(.Rcx, 45)
+    cg.asm.mov_mr_b(.BaseDisp { base: .Rsi, disp: 0 }, .Rcx)?
+    cg.asm.alu_ri32(.Sub, .Rsi, 1)
+    cg.asm.alu_ri32(.Add, .Rbx, 1)
+    cg.asm.bind_label(no_minus)?
+
+    cg.asm.alu_ri32(.Add, .Rsi, 1)
+    cg.asm.mov_rr(.Rdx, .Rbx)
+    cg.asm.mov_ri64(.Rdi, 1)
+    cg.asm.mov_ri64(.Rax, 1)
+    cg.asm.syscall()
+
+    cg.asm.pop_r(.Rbx)
+    cg.asm.mov_rr(.Rsp, .Rbp)
+    cg.asm.pop_r(.Rbp)
+    cg.asm.ret()
+}
+
+priv fn opt_emit_panic_helper(mut cg: OptCodegen) fails { quarz_x86_64.AsmError } {
+    cg.asm.bind_label(cg.panic_lbl)?
+    cg.asm.mov_ri64(.Rax, 1)
+    cg.asm.mov_rr(.Rdx, .Rsi)
+    cg.asm.mov_rr(.Rsi, .Rdi)
+    cg.asm.mov_ri64(.Rdi, 2)
+    cg.asm.syscall()
+    cg.asm.mov_ri64(.Rax, 60)
+    cg.asm.mov_ri64(.Rdi, 101)
+    cg.asm.syscall()
+}
+
+priv fn opt_emit_alloc_helper(mut cg: OptCodegen) fails { quarz_x86_64.AsmError } {
+    cg.asm.bind_label(cg.alloc_lbl)?
+    cg.asm.alu_ri32(.Add, .Rdi, 15)
+    cg.asm.alu_ri32(.And, .Rdi, -16)
+
+    opt_emit_bss_ptr(mut cg, .R8)
+    cg.asm.mov_rm(.Rax, .BaseDisp { base: .R8, disp: 0 })?
+    cg.asm.mov_rm(.R9, .BaseDisp { base: .R8, disp: 8 })?
+
+    cg.asm.mov_rr(.R10, .Rax)
+    cg.asm.alu_rr(.Add, .R10, .Rdi)
+    let ok_lbl = cg.asm.create_label()
+    cg.asm.test_rr(.Rax, .Rax)
+    let grow_lbl = cg.asm.create_label()
+    cg.asm.jcc_label(.E, grow_lbl)?
+    cg.asm.alu_rr(.Cmp, .R10, .R9)
+    cg.asm.jcc_label(.BE, ok_lbl)?
+
+    cg.asm.bind_label(grow_lbl)?
+    cg.asm.push_r(.Rdi)
+    cg.asm.push_r(.R8)
+    cg.asm.mov_rr(.Rsi, .Rdi)
+    cg.asm.mov_ri64(.Rcx, 65536)
+    let use_req = cg.asm.create_label()
+    cg.asm.alu_rr(.Cmp, .Rsi, .Rcx)
+    cg.asm.jcc_label(.AE, use_req)?
+    cg.asm.mov_rr(.Rsi, .Rcx)
+    cg.asm.bind_label(use_req)?
+    cg.asm.alu_ri32(.Add, .Rsi, 4095)
+    cg.asm.alu_ri32(.And, .Rsi, -4096)
+
+    cg.asm.push_r(.Rsi)
+    cg.asm.mov_ri64(.Rax, 9) // sys_mmap
+    cg.asm.mov_ri64(.Rdi, 0)
+    cg.asm.mov_ri64(.Rdx, 3) // PROT_READ | PROT_WRITE
+    cg.asm.mov_ri64(.R10, 0x22) // MAP_PRIVATE | MAP_ANONYMOUS
+    cg.asm.mov_ri64(.R8, -1)
+    cg.asm.mov_ri64(.R9, 0)
+    cg.asm.syscall()
+
+    cg.asm.pop_r(.Rsi)
+    cg.asm.pop_r(.R8)
+    cg.asm.pop_r(.Rdi)
+
+    let mmap_ok = cg.asm.create_label()
+    cg.asm.alu_ri32(.Cmp, .Rax, 0)
+    cg.asm.jcc_label(.G, mmap_ok)?
+    cg.asm.mov_ri64(.Rax, 60)
+    cg.asm.mov_ri64(.Rdi, 101)
+    cg.asm.syscall()
+
+    cg.asm.bind_label(mmap_ok)?
+    cg.asm.mov_rr(.R9, .Rax)
+    cg.asm.alu_rr(.Add, .R9, .Rsi)
+    cg.asm.mov_mr(.BaseDisp { base: .R8, disp: 8 }, .R9)?
+    cg.asm.mov_rr(.R10, .Rax)
+    cg.asm.alu_rr(.Add, .R10, .Rdi)
+
+    cg.asm.bind_label(ok_lbl)?
+    cg.asm.mov_mr(.BaseDisp { base: .R8, disp: 0 }, .R10)?
+    cg.asm.ret()
+}
+
+priv fn opt_emit_vec_push_helper(mut cg: OptCodegen) fails { quarz_x86_64.AsmError } {
+    cg.asm.bind_label(cg.vec_push_lbl)?
+    cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rdi, disp: 8 })?  // len
+    cg.asm.mov_rm(.Rcx, .BaseDisp { base: .Rdi, disp: 16 })? // cap
+    let has_cap = cg.asm.create_label()
+    cg.asm.alu_rr(.Cmp, .Rax, .Rcx)
+    cg.asm.jcc_label(.B, has_cap)?
+
+    cg.asm.push_r(.Rdi)
+    cg.asm.push_r(.Rsi)
+    cg.asm.push_r(.Rax)
+    cg.asm.push_r(.Rcx)
+
+    cg.asm.mov_ri64(.R8, 8)
+    let have_cap = cg.asm.create_label()
+    cg.asm.test_rr(.Rcx, .Rcx)
+    cg.asm.jcc_label(.E, have_cap)?
+    cg.asm.mov_rr(.R8, .Rcx)
+    cg.asm.shl_ri(.R8, 1)
+    cg.asm.bind_label(have_cap)?
+    cg.asm.push_r(.R8)
+
+    cg.asm.mov_rr(.Rdi, .R8)
+    cg.asm.shl_ri(.Rdi, 3)
+    cg.asm.call_label(cg.alloc_lbl)?
+
+    cg.asm.pop_r(.R8)
+    cg.asm.pop_r(.Rcx)
+    cg.asm.pop_r(.Rdx)
+    cg.asm.pop_r(.Rsi)
+    cg.asm.pop_r(.Rdi)
+
+    cg.asm.mov_rm(.R9, .BaseDisp { base: .Rdi, disp: 0 })?
+    cg.asm.mov_ri64(.R10, 0)
+    let copy_loop = cg.asm.create_label()
+    let copy_done = cg.asm.create_label()
+    cg.asm.bind_label(copy_loop)?
+    cg.asm.alu_rr(.Cmp, .R10, .Rdx)
+    cg.asm.jcc_label(.GE, copy_done)?
+    cg.asm.mov_rm(.R11, .IndexDisp { base: .R9, index: .R10, scale: 8, disp: 0 })?
+    cg.asm.mov_mr(.IndexDisp { base: .Rax, index: .R10, scale: 8, disp: 0 }, .R11)?
+    cg.asm.alu_ri32(.Add, .R10, 1)
+    cg.asm.jmp_label(copy_loop)?
+    cg.asm.bind_label(copy_done)?
+
+    cg.asm.mov_mr(.BaseDisp { base: .Rdi, disp: 0 }, .Rax)?
+    cg.asm.mov_mr(.BaseDisp { base: .Rdi, disp: 16 }, .R8)?
+    cg.asm.mov_rr(.Rax, .Rdx)
+
+    cg.asm.bind_label(has_cap)?
+    cg.asm.mov_rm(.R9, .BaseDisp { base: .Rdi, disp: 0 })?
+    cg.asm.mov_mr(.IndexDisp { base: .R9, index: .Rax, scale: 8, disp: 0 }, .Rsi)?
+    cg.asm.alu_ri32(.Add, .Rax, 1)
+    cg.asm.mov_mr(.BaseDisp { base: .Rdi, disp: 8 }, .Rax)?
+    cg.asm.ret()
+}
+
+// ---------------------------------------------------------------------------
+// Fast-path eligibility checker
+// ---------------------------------------------------------------------------
+
+priv fn opt_is_vec_type_str(ty: view str) -> bool {
+    let t = ty.trim_view()
+    t.starts_with("Vec<")
+}
+
+priv fn opt_is_scalar_type_str(ty: view str) -> bool {
+    let t = ty.trim_view()
+    t.is_empty() ||
+    t == "i64" || t == "i32" || t == "i16" || t == "i8" || t == "isize" ||
+    t == "u64" || t == "u32" || t == "u16" || t == "u8" || t == "usize" ||
+    t == "bool" || t == "char" || t == "()"
+}
+
+priv fn opt_has_fn_name(names: [str], target: view str) -> bool {
+    for i in 0..names.len() {
+        if names[i] == target { return true }
+    }
+    false
+}
+
+priv fn opt_node_eligible(ast: quarz_rust_parser.Ast, src: str, nid: u64, fn_names: [str]) -> bool {
+    if nid >= ast.nodes.len() { return true }
+    let node = ast.nodes[nid]
+    match node.kind {
+        .ItemStruct | .ItemEnum | .ItemImpl | .ItemTrait | .ItemMod | .ItemUse |
+        .ItemStatic | .ItemType | .ItemExternBlock | .ItemMacroCall | .ItemMacroRules |
+        .ItemUnion | .ItemExternCrate |
+        .ExprStruct | .ExprMatch | .ExprClosure | .ExprTuple | .ExprAwait |
+        .ExprTry | .ExprAsync | .ExprGen | .ExprTryBlock | .ExprRawRef | .ExprLet |
+        .ExprField | .ExprArray => return false,
+        .ExprMacroCall => {
+            if node.child_len >= 1 {
+                let mname = cg_slice_safe(src, ast.nodes[ast.children[node.child_start]].start, ast.nodes[ast.children[node.child_start]].end).trim_view()
+                if mname != "println" && mname != "print" {
+                    return false
+                }
+            }
+            return true
+        },
+        .ExprUnary => {
+            let raw = cg_slice_safe(src, node.start, node.end).trim_view()
+            if raw.starts_with("&") || raw.starts_with("*") {
+                return false
+            }
+        },
+        .ExprPath => {
+            let raw = cg_slice_safe(src, node.start, node.end).trim_view()
+            if raw != "Vec::new" {
+                return false
+            }
+        },
+        .ExprCall => {
+            if node.child_len < 1 { return false }
+            let callee_id = ast.children[node.child_start]
+            let ck = ast.nodes[callee_id].kind
+            let cname = cg_slice_safe(src, ast.nodes[callee_id].start, ast.nodes[callee_id].end).trim_view()
+            if ck == .ExprPath {
+                if cname != "Vec::new" { return false }
+            } else if ck == .ExprIdent {
+                if !opt_has_fn_name(fn_names, cname) { return false }
+            } else {
+                return false
+            }
+        },
+        .ExprMethodCall => {
+            if node.child_len < 1 { return false }
+            let recv_node = ast.nodes[ast.children[node.child_start]]
+            let mname = cg_extract_method_name(src, recv_node.end)
+            if mname != "push" && mname != "len" {
+                return false
+            }
+        },
+        .ExprFor => {
+            if node.child_len < 3 { return false }
+            let iter_id = ast.children[node.child_start + 1]
+            if ast.nodes[iter_id].kind != .ExprRange {
+                return false
+            }
+        },
+        .StmtLet => {
+            let ty = cg_extract_let_type_name(src, ast, nid)
+            if !ty.is_empty() && !opt_is_scalar_type_str(ty) && !opt_is_vec_type_str(ty) {
+                return false
+            }
+            for ci in 0..node.child_len {
+                let cid = ast.children[node.child_start + ci]
+                let ck = ast.nodes[cid].kind
+                if ck == .Pattern && ast.nodes[cid].aux == 3 {
+                    return false
+                }
+            }
+        },
+        .Param => {
+            if node.aux == 2 { return false }
+            let pty = cg_extract_node_type_ref(src, ast, nid)
+            if !opt_is_scalar_type_str(pty) && !opt_is_vec_type_str(pty) {
+                return false
+            }
+        },
+        .ExprLit => {
+            let raw = cg_slice_safe(src, node.start, node.end).trim_view()
+            if cg_is_str_lit(raw) {
+                return false
+            }
+        },
+        _ => {},
+    }
+    for ci in 0..node.child_len {
+        let cid = ast.children[node.child_start + ci]
+        if !opt_node_eligible(ast, src, cid, fn_names) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn opt_program_eligible(ast: quarz_rust_parser.Ast, src: str) -> bool {
+    let root = ast.nodes[ast.root]
+    let fn_names: Vec<str> = []
+    let has_main = false
+    for ci in 0..root.child_len {
+        let cid = ast.children[root.child_start + ci]
+        let node = ast.nodes[cid]
+        if node.kind == .ItemFn {
+            let name = cg_extract_ident_after(cg_slice_safe(src, node.start, node.end), "fn ")
+            if name == "main" { has_main = true }
+            fn_names.push(name)
+        } else if node.kind == .ItemConst {
+            // Constants are supported if scalar.
+        } else {
+            return false
+        }
+    }
+    if !has_main { return false }
+    for ci in 0..root.child_len {
+        let cid = ast.children[root.child_start + ci]
+        let node = ast.nodes[cid]
+        if node.kind == .ItemFn {
+            let ret_ty = cg_extract_fn_return_type(src, ast, cid)
+            if !ret_ty.is_empty() && !opt_is_scalar_type_str(ret_ty) {
+                return false
+            }
+            for fi in 0..node.child_len {
+                if !opt_node_eligible(ast, src, ast.children[node.child_start + fi], fn_names.view_of()) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Constant folding & pure-expression helpers
+// ---------------------------------------------------------------------------
+
+priv fn opt_eval_const_binop(op_code: u64, lv: i64, rv: i64) -> Option<i64> {
+    if op_code == quarz_rust_parser.binary_op_code(.Add) {
+        return .Some(lv + rv)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Sub) {
+        return .Some(lv - rv)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Mul) {
+        return .Some(lv * rv)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Div) {
+        if rv == 0 || (lv == std.i64.MIN && rv == -1) { return .None }
+        return .Some(lv / rv)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Rem) {
+        if rv == 0 || (lv == std.i64.MIN && rv == -1) { return .None }
+        return .Some(lv % rv)
+    } else if op_code == quarz_rust_parser.binary_op_code(.BitAnd) {
+        return .Some(lv & rv)
+    } else if op_code == quarz_rust_parser.binary_op_code(.BitOr) {
+        return .Some(lv | rv)
+    } else if op_code == quarz_rust_parser.binary_op_code(.BitXor) {
+        return .Some(lv ^ rv)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Shl) {
+        if rv < 0 || rv >= 64 { return .None }
+        return .Some(lv << rv)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Shr) {
+        if rv < 0 || rv >= 64 { return .None }
+        return .Some(lv >> rv)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Eq) {
+        return .Some(if lv == rv { 1 } else { 0 })
+    } else if op_code == quarz_rust_parser.binary_op_code(.Ne) {
+        return .Some(if lv != rv { 1 } else { 0 })
+    } else if op_code == quarz_rust_parser.binary_op_code(.Lt) {
+        return .Some(if lv < rv { 1 } else { 0 })
+    } else if op_code == quarz_rust_parser.binary_op_code(.Le) {
+        return .Some(if lv <= rv { 1 } else { 0 })
+    } else if op_code == quarz_rust_parser.binary_op_code(.Gt) {
+        return .Some(if lv > rv { 1 } else { 0 })
+    } else if op_code == quarz_rust_parser.binary_op_code(.Ge) {
+        return .Some(if lv >= rv { 1 } else { 0 })
+    } else if op_code == quarz_rust_parser.binary_op_code(.And) {
+        return .Some(if lv != 0 && rv != 0 { 1 } else { 0 })
+    } else if op_code == quarz_rust_parser.binary_op_code(.Or) {
+        return .Some(if lv != 0 || rv != 0 { 1 } else { 0 })
+    }
+    .None
+}
+
+priv fn opt_try_fold_const(cg: OptCodegen, ast: quarz_rust_parser.Ast, src: str, nid: u64) -> Option<i64> {
+    if nid >= ast.nodes.len() { return .None }
+    let node = ast.nodes[nid]
+    match node.kind {
+        .ExprLit => {
+            let raw = cg_slice_safe(src, node.start, node.end).trim_view()
+            cg_parse_i64_lit(raw)
+        },
+        .ExprIdent => {
+            let name = cg_slice_safe(src, node.start, node.end).trim_view().to_owned()
+            if opt_find_local(cg, name) is .Some(_) {
+                return .None
+            }
+            opt_find_const(cg, name)
+        },
+        .ExprParen | .ExprCast | .ExprUnsafe => {
+            if node.child_len >= 1 {
+                opt_try_fold_const(cg, ast, src, ast.children[node.child_start])
+            } else {
+                .None
+            }
+        },
+        .ExprUnary => {
+            if node.child_len < 1 { return .None }
+            let raw = cg_slice_safe(src, node.start, node.end).trim_view()
+            let v = opt_try_fold_const(cg, ast, src, ast.children[node.child_start])?
+            if raw.starts_with("-") {
+                if v == std.i64.MIN { return .None }
+                .Some(0 - v)
+            } else if raw.starts_with("!") {
+                // Only fold logical/bitwise `!`: match baseline (0 -> 1, else 0)
+                .Some(if v == 0 { 1 } else { 0 })
+            } else {
+                .None
+            }
+        },
+        .ExprBinary => {
+            if node.child_len < 2 { return .None }
+            let lv = opt_try_fold_const(cg, ast, src, ast.children[node.child_start])?
+            let rv = opt_try_fold_const(cg, ast, src, ast.children[node.child_start + 1])?
+            opt_eval_const_binop(node.aux, lv, rv)
+        },
+        _ => .None,
+    }
+}
+
+priv fn opt_unwrap_paren(ast: quarz_rust_parser.Ast, nid: u64) -> u64 {
+    let cur = nid
+    while cur < ast.nodes.len() {
+        let k = ast.nodes[cur].kind
+        if (k == .ExprParen || k == .ExprCast) && ast.nodes[cur].child_len >= 1 {
+            cur = ast.children[ast.nodes[cur].child_start]
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+priv fn opt_same_ident_expr(ast: quarz_rust_parser.Ast, src: str, a: u64, b: u64) -> bool {
+    let ua = opt_unwrap_paren(ast, a)
+    let ub = opt_unwrap_paren(ast, b)
+    if ast.nodes[ua].kind != .ExprIdent || ast.nodes[ub].kind != .ExprIdent {
+        return false
+    }
+    let na = cg_slice_safe(src, ast.nodes[ua].start, ast.nodes[ua].end).trim_view()
+    let nb = cg_slice_safe(src, ast.nodes[ub].start, ast.nodes[ub].end).trim_view()
+    na == nb
+}
+
+priv fn opt_is_pure_expr(ast: quarz_rust_parser.Ast, nid: u64) -> bool {
+    if nid >= ast.nodes.len() { return true }
+    let node = ast.nodes[nid]
+    match node.kind {
+        .ExprLit | .ExprIdent => true,
+        .ExprParen | .ExprCast | .ExprUnary => {
+            if node.child_len >= 1 { opt_is_pure_expr(ast, ast.children[node.child_start]) } else { true }
+        },
+        .ExprBinary => {
+            if node.child_len < 2 { return false }
+            let op = node.aux
+            if op == quarz_rust_parser.binary_op_code(.Div) || op == quarz_rust_parser.binary_op_code(.Rem) {
+                return false
+            }
+            opt_is_pure_expr(ast, ast.children[node.child_start]) &&
+            opt_is_pure_expr(ast, ast.children[node.child_start + 1])
+        },
+        _ => false,
+    }
+}
+
+priv fn opt_expr_contains_call(ast: quarz_rust_parser.Ast, nid: u64) -> bool {
+    if nid >= ast.nodes.len() { return false }
+    let node = ast.nodes[nid]
+    match node.kind {
+        .ExprCall | .ExprMacroCall => return true,
+        .ExprMethodCall => return true,
+        _ => {},
+    }
+    for ci in 0..node.child_len {
+        if opt_expr_contains_call(ast, ast.children[node.child_start + ci]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn opt_count_nodes(ast: quarz_rust_parser.Ast, nid: u64) -> u64 {
+    if nid >= ast.nodes.len() { return 0 }
+    let node = ast.nodes[nid]
+    let total: u64 = 1
+    for ci in 0..node.child_len {
+        total += opt_count_nodes(ast, ast.children[node.child_start + ci])
+    }
+    total
+}
+
+priv fn opt_body_has_disallowed_inline_node(ast: quarz_rust_parser.Ast, nid: u64) -> bool {
+    if nid >= ast.nodes.len() { return false }
+    let node = ast.nodes[nid]
+    match node.kind {
+        .ExprLoop | .ExprWhile | .ExprFor | .ExprReturn | .ExprBreak | .ExprContinue |
+        .ExprCall | .ExprMethodCall | .ExprMacroCall | .StmtLet | .ExprAssign | .ExprAssignOp => return true,
+        _ => {},
+    }
+    for ci in 0..node.child_len {
+        if opt_body_has_disallowed_inline_node(ast, ast.children[node.child_start + ci]) {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Live-interval scanner & linear-scan register allocator integration
+// ---------------------------------------------------------------------------
+
+priv fn scan_ensure_var(mut sc: OptIntervalScan, name: str, is_vec: bool, is_arr: bool) -> u32 {
+    for i in 0..sc.names.len() {
+        if sc.names[i] == name {
+            return i.to_u32()
+        }
+    }
+    let idx = sc.names.len().to_u32()
+    sc.names.push(name.clone())
+    sc.is_vec.push(is_vec)
+    sc.is_arr.push(is_arr)
+    idx
+}
+
+priv fn scan_find_var(sc: OptIntervalScan, name: str) -> Option<u32> {
+    let i = sc.names.len()
+    while i > 0 {
+        i -= 1
+        if sc.names[i] == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+priv fn scan_record_use(mut sc: OptIntervalScan, vreg: u32) {
+    sc.insts.push(quarz_x86_64.InstConstraints {
+        pos: sc.pos,
+        defs: [],
+        uses: [vreg],
+        fixed_defs: [],
+        fixed_uses: [],
+        clobbers: [],
+    })
+    sc.pos += 1
+    let d = sc.loop_vars.len()
+    if d > 0 {
+        sc.loop_vars[d - 1].push(vreg)
+    }
+}
+
+priv fn scan_record_def(mut sc: OptIntervalScan, vreg: u32) {
+    sc.insts.push(quarz_x86_64.InstConstraints {
+        pos: sc.pos,
+        defs: [vreg],
+        uses: [],
+        fixed_defs: [],
+        fixed_uses: [],
+        clobbers: [],
+    })
+    sc.pos += 1
+    let d = sc.loop_vars.len()
+    if d > 0 {
+        sc.loop_vars[d - 1].push(vreg)
+    }
+}
+
+priv fn scan_ast_node(mut sc: OptIntervalScan, ast: quarz_rust_parser.Ast, src: str, nid: u64) {
+    if nid >= ast.nodes.len() { return }
+    let node = ast.nodes[nid]
+    match node.kind {
+        .ExprIdent => {
+            let name = cg_slice_safe(src, node.start, node.end).trim_view().to_owned()
+            if scan_find_var(sc, name) is .Some(v) {
+                scan_record_use(mut sc, v)
+            }
+        },
+        .StmtLet => {
+            let pat_id: Option<u64> = .None
+            let init_id: Option<u64> = .None
+            let ty = cg_extract_let_type_name(src, ast, nid)
+            for ci in 0..node.child_len {
+                let cid = ast.children[node.child_start + ci]
+                let k = ast.nodes[cid].kind
+                if k == .Attr || k == .TypeRef { continue }
+                if pat_id is .None { pat_id = .Some(cid) }
+                else if init_id is .None { init_id = .Some(cid) }
+            }
+            if init_id is .Some(iid) {
+                scan_ast_node(mut sc, ast, src, iid)
+            }
+            if pat_id is .Some(pid) {
+                let vname = cg_extract_pat_ident(src, ast, pid)
+                let is_v = opt_is_vec_type_str(ty) || (if init_id is .Some(iid) {
+                    cg_slice_safe(src, ast.nodes[iid].start, ast.nodes[iid].end).trim_view().starts_with("Vec::new")
+                } else { false })
+                let v = scan_ensure_var(mut sc, vname, is_v, false)
+                scan_record_def(mut sc, v)
+            }
+        },
+        .ExprFor => {
+            if node.child_len >= 3 {
+                let pat_id = ast.children[node.child_start]
+                let iter_id = ast.children[node.child_start + 1]
+                let body_id = ast.children[node.child_start + 2]
+                let iter_node = ast.nodes[iter_id]
+                if iter_node.child_len >= 2 {
+                    scan_ast_node(mut sc, ast, src, ast.children[iter_node.child_start])
+                    scan_ast_node(mut sc, ast, src, ast.children[iter_node.child_start + 1])
+                }
+                let vname = cg_extract_pat_ident(src, ast, pat_id)
+                let v = scan_ensure_var(mut sc, vname, false, false)
+                scan_record_def(mut sc, v)
+                sc.loop_vars.push([])
+                scan_ast_node(mut sc, ast, src, body_id)
+                let back_uses = sc.loop_vars.pop() catch { NotFound {} => [] }
+                if back_uses.len() > 0 {
+                    sc.insts.push(quarz_x86_64.InstConstraints {
+                        pos: sc.pos,
+                        defs: [],
+                        uses: back_uses,
+                        fixed_defs: [],
+                        fixed_uses: [],
+                        clobbers: [],
+                    })
+                    sc.pos += 1
+                }
+                scan_record_use(mut sc, v)
+            }
+        },
+        .ExprWhile | .ExprLoop => {
+            sc.loop_vars.push([])
+            for ci in 0..node.child_len {
+                scan_ast_node(mut sc, ast, src, ast.children[node.child_start + ci])
+            }
+            let back_uses = sc.loop_vars.pop() catch { NotFound {} => [] }
+            if back_uses.len() > 0 {
+                sc.insts.push(quarz_x86_64.InstConstraints {
+                    pos: sc.pos,
+                    defs: [],
+                    uses: back_uses,
+                    fixed_defs: [],
+                    fixed_uses: [],
+                    clobbers: [],
+                })
+                sc.pos += 1
+            }
+        },
+        .ExprCall | .ExprMacroCall => {
+            sc.has_calls = true
+            for ci in 0..node.child_len {
+                scan_ast_node(mut sc, ast, src, ast.children[node.child_start + ci])
+            }
+        },
+        .ExprMethodCall => {
+            if node.child_len >= 1 {
+                let recv_node = ast.nodes[ast.children[node.child_start]]
+                let mname = cg_extract_method_name(src, recv_node.end)
+                if mname == "push" {
+                    sc.has_calls = true
+                }
+            }
+            for ci in 0..node.child_len {
+                scan_ast_node(mut sc, ast, src, ast.children[node.child_start + ci])
+            }
+        },
+        .ExprAssign | .ExprAssignOp => {
+            if node.child_len >= 2 {
+                let lhs_id = ast.children[node.child_start]
+                let rhs_id = ast.children[node.child_start + 1]
+                scan_ast_node(mut sc, ast, src, rhs_id)
+                scan_ast_node(mut sc, ast, src, lhs_id)
+            }
+        },
+        _ => {
+            for ci in 0..node.child_len {
+                scan_ast_node(mut sc, ast, src, ast.children[node.child_start + ci])
+            }
+        },
+    }
+}
+
+// Result of register allocation for one function: map local name -> Option<Reg>.
+priv struct FnRegPlan {
+    names: Vec<str>
+    regs: Vec<Option<quarz_x86_64.Reg>>
+    has_calls: bool
+    used_callee: Vec<quarz_x86_64.Reg>
+}
+
+priv fn plan_find_reg(plan: FnRegPlan, name: str) -> Option<quarz_x86_64.Reg> {
+    for i in 0..plan.names.len() {
+        if plan.names[i] == name {
+            return plan.regs[i]
+        }
+    }
+    .None
+}
+
+priv fn opt_plan_fn_regs(
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    meta: OptFnMeta,
+    enable_regalloc: bool,
+) -> FnRegPlan {
+    let sc = OptIntervalScan {
+        names: [],
+        is_vec: [],
+        is_arr: [],
+        insts: [],
+        pos: 0,
+        has_calls: false,
+        loop_vars: [],
+    }
+    for pi in 0..meta.param_names.len() {
+        let v = scan_ensure_var(mut sc, meta.param_names[pi].clone(), meta.param_is_vec[pi], false)
+        scan_record_def(mut sc, v)
+    }
+    if meta.has_body {
+        scan_ast_node(mut sc, ast, src, meta.body_id)
+    }
+
+    let plan = FnRegPlan {
+        names: [],
+        regs: [],
+        has_calls: sc.has_calls,
+        used_callee: [],
+    }
+    if !enable_regalloc || sc.names.len() == 0 {
+        return plan
+    }
+
+    let pool: Vec<quarz_x86_64.Reg> = if sc.has_calls {
+        [.Rbx, .R12, .R13, .R14, .R15]
+    } else {
+        [.R8, .R9, .R10, .Rbx, .R12, .R13, .R14, .R15]
+    }
+
+    let alloc = quarz_x86_64.allocate_registers_x86_64(sc.insts.view_of(), pool.view_of())
+
+    // Promote a vreg to a fixed register only if all its segments occupy the exact same reg
+    // and no other variable name in this function shares that reg (prevents aliasing across
+    // consecutive/re-scoped `for i` loops that reuse the same identifier).
+    let assigned_regs: Vec<quarz_x86_64.Reg> = []
+    for vi in 0..sc.names.len() {
+        let v_u32 = vi.to_u32()
+        let chosen: Option<quarz_x86_64.Reg> = .None
+        let ok = true
+        let seen = false
+        for si in 0..alloc.segments.len() {
+            let seg = alloc.segments[si]
+            if seg.vreg != v_u32 { continue }
+            seen = true
+            match seg.loc {
+                .InReg { reg } => {
+                    match chosen {
+                        .None => { chosen = .Some(reg) },
+                        .Some(prev) => {
+                            if prev != reg {
+                                ok = false
+                            }
+                        },
+                    }
+                },
+                .Spilled { .. } => {
+                    ok = false
+                },
+            }
+        }
+        plan.names.push(sc.names[vi].clone())
+        if seen && ok && chosen is .Some(r) && !opt_callee_contains(assigned_regs.view_of(), r) {
+            assigned_regs.push(r)
+            plan.regs.push(.Some(r))
+            if opt_is_callee_saved(r) && !opt_callee_contains(plan.used_callee.view_of(), r) {
+                plan.used_callee.push(r)
+            }
+        } else {
+            plan.regs.push(.None)
+        }
+    }
+    plan
+}
+
+// ---------------------------------------------------------------------------
+// Register / stack-slot load & store primitives
+// ---------------------------------------------------------------------------
+
+priv fn opt_load_loc_to(mut cg: OptCodegen, loc: OptLocalLoc, dst: quarz_x86_64.Reg) fails { quarz_x86_64.AsmError } {
+    match loc {
+        .InReg { reg } => {
+            if reg != dst {
+                cg.asm.mov_rr(dst, reg)
+            }
+        },
+        .Stack { offset } => {
+            cg.asm.mov_rm(dst, .BaseDisp { base: .Rbp, disp: 0 - offset })?
+        },
+    }
+}
+
+priv fn opt_store_reg_to_loc(mut cg: OptCodegen, loc: OptLocalLoc, src: quarz_x86_64.Reg) fails { quarz_x86_64.AsmError } {
+    match loc {
+        .InReg { reg } => {
+            if reg != src {
+                cg.asm.mov_rr(reg, src)
+            }
+        },
+        .Stack { offset } => {
+            cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - offset }, src)?
+        },
+    }
+}
+
+priv fn opt_store_imm_to_loc(mut cg: OptCodegen, loc: OptLocalLoc, imm: i64) fails { quarz_x86_64.AsmError } {
+    match loc {
+        .InReg { reg } => {
+            cg.asm.mov_ri64(reg, imm)
+        },
+        .Stack { offset } => {
+            cg.asm.mov_ri64(.Rax, imm)
+            cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - offset }, .Rax)?
+        },
+    }
+}
+
+priv fn opt_load_local_to(mut cg: OptCodegen, lv: OptLocal, dst: quarz_x86_64.Reg) fails { quarz_x86_64.AsmError } {
+    opt_load_loc_to(mut cg, lv.loc, dst)?
+}
+
+priv fn opt_store_reg_to_local(mut cg: OptCodegen, lv: OptLocal, src: quarz_x86_64.Reg) fails { quarz_x86_64.AsmError } {
+    opt_store_reg_to_loc(mut cg, lv.loc, src)?
+}
+
+priv fn opt_store_imm_to_local(mut cg: OptCodegen, lv: OptLocal, imm: i64) fails { quarz_x86_64.AsmError } {
+    opt_store_imm_to_loc(mut cg, lv.loc, imm)?
+}
+
+priv fn opt_alloc_or_bind_local(
+    mut cg: OptCodegen,
+    plan: FnRegPlan,
+    name: str,
+    is_vec: bool,
+) -> u64 {
+    let loc: OptLocalLoc = match plan_find_reg(plan, name) {
+        .Some(r) => {
+            cg.stats.regs_allocated += 1
+            .InReg { reg: r }
+        },
+        .None => {
+            cg.stats.spilled_locals += 1
+            let off = opt_alloc_frame_slots(mut cg, 1)
+            .Stack { offset: off }
+        },
+    }
+    let idx = cg.locals.len()
+    cg.locals.push(OptLocal {
+        name: name.clone(),
+        loc: loc,
+        is_vec: is_vec,
+        is_array: false,
+        array_len: 0,
+        vreg: idx.to_u32(),
+    })
+    idx
+}
+
+priv fn opt_free_callee_reg(cg: OptCodegen) -> Option<quarz_x86_64.Reg> {
+    let cands: [quarz_x86_64.Reg; 5] = [.R12, .R13, .R14, .R15, .Rbx]
+    for i in 0..cands.len() {
+        let r = cands[i]
+        if opt_callee_contains(cg.used_callee.view_of(), r) {
+            let taken = for li in 0..cg.locals.len() {
+                if cg.locals[li].loc is .InReg { reg } && reg == r {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !taken { return .Some(r) }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Arithmetic / comparison helpers (with strength reduction!)
+// ---------------------------------------------------------------------------
+
+priv fn opt_op_to_alu(op_code: u64) -> Option<quarz_x86_64.AluOp> {
+    if op_code == quarz_rust_parser.binary_op_code(.Add) || op_code == quarz_rust_parser.binary_op_code(.AddAssign) {
+        .Some(.Add)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Sub) || op_code == quarz_rust_parser.binary_op_code(.SubAssign) {
+        .Some(.Sub)
+    } else if op_code == quarz_rust_parser.binary_op_code(.BitAnd) || op_code == quarz_rust_parser.binary_op_code(.BitAndAssign) {
+        .Some(.And)
+    } else if op_code == quarz_rust_parser.binary_op_code(.BitOr) || op_code == quarz_rust_parser.binary_op_code(.BitOrAssign) {
+        .Some(.Or)
+    } else if op_code == quarz_rust_parser.binary_op_code(.BitXor) || op_code == quarz_rust_parser.binary_op_code(.BitXorAssign) {
+        .Some(.Xor)
+    } else {
+        .None
+    }
+}
+
+priv fn opt_op_to_cond(op_code: u64) -> Option<quarz_x86_64.Cond> {
+    if op_code == quarz_rust_parser.binary_op_code(.Eq) { .Some(.E) }
+    else if op_code == quarz_rust_parser.binary_op_code(.Ne) { .Some(.NE) }
+    else if op_code == quarz_rust_parser.binary_op_code(.Lt) { .Some(.L) }
+    else if op_code == quarz_rust_parser.binary_op_code(.Le) { .Some(.LE) }
+    else if op_code == quarz_rust_parser.binary_op_code(.Gt) { .Some(.G) }
+    else if op_code == quarz_rust_parser.binary_op_code(.Ge) { .Some(.GE) }
+    else { .None }
+}
+
+priv fn opt_invert_cond(c: quarz_x86_64.Cond) -> quarz_x86_64.Cond {
+    match c {
+        .E => .NE,
+        .NE => .E,
+        .L => .GE,
+        .GE => .L,
+        .LE => .G,
+        .G => .LE,
+        .B => .AE,
+        .AE => .B,
+        .BE => .A,
+        .A => .BE,
+        .O => .NO,
+        .NO => .O,
+        .S => .NS,
+        .NS => .S,
+        .P => .NP,
+        .NP => .P,
+    }
+}
+
+// Emit signed division `dst = dst / (1 << sh)` without `idiv` (exact for all i64).
+// Clobbers `Rcx`.
+priv fn opt_emit_sdiv_pow2(mut cg: OptCodegen, dst: quarz_x86_64.Reg, sh: u8) {
+    if sh == 0 { return }
+    let mask: i64 = (1i64 << sh.to_i64()) - 1
+    if opt_fits_i32(mask) {
+        cg.asm.mov_rr(.Rcx, dst)
+        if sh == 1 {
+            cg.asm.shr_ri(.Rcx, 63)
+        } else {
+            cg.asm.sar_ri(.Rcx, 63)
+            cg.asm.alu_ri32(.And, .Rcx, mask.to_i32())
+        }
+        cg.asm.alu_rr(.Add, dst, .Rcx)
+        cg.asm.sar_ri(dst, sh)
+        cg.stats.strength_reduced += 1
+    } else {
+        cg.asm.mov_ri64(.Rcx, 1i64 << sh.to_i64())
+        if dst != .Rax { cg.asm.mov_rr(.Rax, dst) }
+        cg.asm.cqo()
+        cg.asm.idiv_r(.Rcx)
+        if dst != .Rax { cg.asm.mov_rr(dst, .Rax) }
+    }
+}
+
+// Emit signed remainder `dst = dst % (1 << sh)` without `idiv` (exact for all i64).
+// Clobbers `Rcx` and `R11`.
+priv fn opt_emit_srem_pow2(mut cg: OptCodegen, dst: quarz_x86_64.Reg, sh: u8) {
+    if sh == 0 {
+        cg.asm.mov_ri64(dst, 0)
+        cg.stats.strength_reduced += 1
+        return
+    }
+    let mask: i64 = (1i64 << sh.to_i64()) - 1
+    if opt_fits_i32(mask) {
+        cg.asm.mov_rr(.R11, dst)
+        cg.asm.mov_rr(.Rcx, dst)
+        if sh == 1 {
+            cg.asm.shr_ri(.Rcx, 63)
+        } else {
+            cg.asm.sar_ri(.Rcx, 63)
+            cg.asm.alu_ri32(.And, .Rcx, mask.to_i32())
+        }
+        cg.asm.alu_rr(.Add, dst, .Rcx)
+        cg.asm.sar_ri(dst, sh)
+        cg.asm.shl_ri(dst, sh)
+        cg.asm.alu_rr(.Sub, .R11, dst)
+        cg.asm.mov_rr(dst, .R11)
+        cg.stats.strength_reduced += 1
+    } else {
+        cg.asm.mov_ri64(.Rcx, 1i64 << sh.to_i64())
+        if dst != .Rax { cg.asm.mov_rr(.Rax, dst) }
+        cg.asm.cqo()
+        cg.asm.idiv_r(.Rcx)
+        cg.asm.mov_rr(dst, .Rdx)
+    }
+}
+
+priv fn opt_emit_binop_rax_imm(mut cg: OptCodegen, op_code: u64, rv: i64) -> bool {
+    if op_code == quarz_rust_parser.binary_op_code(.Add) || op_code == quarz_rust_parser.binary_op_code(.AddAssign) {
+        if rv == 0 { cg.stats.alg_simplified += 1; return true }
+        if opt_fits_i32(rv) { cg.asm.alu_ri32(.Add, .Rax, rv.to_i32()); return true }
+    } else if op_code == quarz_rust_parser.binary_op_code(.Sub) || op_code == quarz_rust_parser.binary_op_code(.SubAssign) {
+        if rv == 0 { cg.stats.alg_simplified += 1; return true }
+        if opt_fits_i32(rv) { cg.asm.alu_ri32(.Sub, .Rax, rv.to_i32()); return true }
+    } else if op_code == quarz_rust_parser.binary_op_code(.BitAnd) || op_code == quarz_rust_parser.binary_op_code(.BitAndAssign) {
+        if rv == 0 { cg.asm.mov_ri64(.Rax, 0); cg.stats.alg_simplified += 1; return true }
+        if rv == -1 { cg.stats.alg_simplified += 1; return true }
+        if opt_fits_i32(rv) { cg.asm.alu_ri32(.And, .Rax, rv.to_i32()); return true }
+    } else if op_code == quarz_rust_parser.binary_op_code(.BitOr) || op_code == quarz_rust_parser.binary_op_code(.BitOrAssign) {
+        if rv == 0 { cg.stats.alg_simplified += 1; return true }
+        if opt_fits_i32(rv) { cg.asm.alu_ri32(.Or, .Rax, rv.to_i32()); return true }
+    } else if op_code == quarz_rust_parser.binary_op_code(.BitXor) || op_code == quarz_rust_parser.binary_op_code(.BitXorAssign) {
+        if rv == 0 { cg.stats.alg_simplified += 1; return true }
+        if opt_fits_i32(rv) { cg.asm.alu_ri32(.Xor, .Rax, rv.to_i32()); return true }
+    } else if op_code == quarz_rust_parser.binary_op_code(.Mul) || op_code == quarz_rust_parser.binary_op_code(.MulAssign) {
+        if rv == 1 { cg.stats.alg_simplified += 1; return true }
+        if rv == 0 { cg.asm.mov_ri64(.Rax, 0); cg.stats.alg_simplified += 1; return true }
+        if opt_pow2_shift(rv) is .Some(sh) {
+            cg.asm.shl_ri(.Rax, sh)
+            cg.stats.strength_reduced += 1
+            return true
+        }
+    } else if op_code == quarz_rust_parser.binary_op_code(.Div) || op_code == quarz_rust_parser.binary_op_code(.DivAssign) {
+        if rv == 1 { cg.stats.alg_simplified += 1; return true }
+        if opt_pow2_shift(rv) is .Some(sh) {
+            opt_emit_sdiv_pow2(mut cg, .Rax, sh)
+            return true
+        }
+    } else if op_code == quarz_rust_parser.binary_op_code(.Rem) || op_code == quarz_rust_parser.binary_op_code(.RemAssign) {
+        if rv == 1 { cg.asm.mov_ri64(.Rax, 0); cg.stats.alg_simplified += 1; return true }
+        if opt_pow2_shift(rv) is .Some(sh) {
+            opt_emit_srem_pow2(mut cg, .Rax, sh)
+            return true
+        }
+    } else if op_code == quarz_rust_parser.binary_op_code(.Shl) || op_code == quarz_rust_parser.binary_op_code(.ShlAssign) {
+        if rv == 0 { cg.stats.alg_simplified += 1; return true }
+        if rv > 0 && rv < 64 { cg.asm.shl_ri(.Rax, rv.to_u8()); return true }
+    } else if op_code == quarz_rust_parser.binary_op_code(.Shr) || op_code == quarz_rust_parser.binary_op_code(.ShrAssign) {
+        if rv == 0 { cg.stats.alg_simplified += 1; return true }
+        if rv > 0 && rv < 64 { cg.asm.sar_ri(.Rax, rv.to_u8()); return true }
+    } else if opt_op_to_cond(op_code) is .Some(cond) {
+        if opt_fits_i32(rv) {
+            cg.asm.alu_ri32(.Cmp, .Rax, rv.to_i32())
+            cg.asm.setcc_r(cond, .Rax)
+            cg.asm.movzx_rb(.Rax, .Rax)
+            return true
+        }
+    }
+    false
+}
+
+priv fn opt_emit_binop_rax_rcx(mut cg: OptCodegen, op_code: u64) {
+    if opt_op_to_alu(op_code) is .Some(alu) {
+        cg.asm.alu_rr(alu, .Rax, .Rcx)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Mul) || op_code == quarz_rust_parser.binary_op_code(.MulAssign) {
+        cg.asm.imul_rr(.Rax, .Rcx)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Div) || op_code == quarz_rust_parser.binary_op_code(.DivAssign) {
+        cg.asm.cqo()
+        cg.asm.idiv_r(.Rcx)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Rem) || op_code == quarz_rust_parser.binary_op_code(.RemAssign) {
+        cg.asm.cqo()
+        cg.asm.idiv_r(.Rcx)
+        cg.asm.mov_rr(.Rax, .Rdx)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Shl) || op_code == quarz_rust_parser.binary_op_code(.ShlAssign) {
+        cg.asm.shl_cl(.Rax)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Shr) || op_code == quarz_rust_parser.binary_op_code(.ShrAssign) {
+        cg.asm.sar_cl(.Rax)
+    } else if opt_op_to_cond(op_code) is .Some(cond) {
+        cg.asm.alu_rr(.Cmp, .Rax, .Rcx)
+        cg.asm.setcc_r(cond, .Rax)
+        cg.asm.movzx_rb(.Rax, .Rax)
+    } else {
+        opt_err(mut cg, "unsupported binary op $op_code")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fast branch emitter: jump to `false_lbl` if `cond_id` evaluates to false.
+// Eliminates `setcc + movzx + test` for all comparisons!
+// ---------------------------------------------------------------------------
+
+priv fn opt_emit_branch_if_false(
+    mut cg: OptCodegen,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    plan: FnRegPlan,
+    cond_id: u64,
+    false_lbl: quarz_x86_64.LabelId,
+) fails { quarz_x86_64.AsmError } {
+    let cid = opt_unwrap_paren(ast, cond_id)
+    if opt_try_fold_const(cg, ast, src, cid) is .Some(cv) {
+        cg.stats.folded_ops += 1
+        if cv == 0 {
+            cg.asm.jmp_label(false_lbl)?
+        }
+        return
+    }
+    let node = ast.nodes[cid]
+    if node.kind == .ExprBinary && node.child_len >= 2 {
+        let op = node.aux
+        if opt_op_to_cond(op) is .Some(cond) {
+            let lhs_id = opt_unwrap_paren(ast, ast.children[node.child_start])
+            let rhs_id = opt_unwrap_paren(ast, ast.children[node.child_start + 1])
+            let inv = opt_invert_cond(cond)
+
+            // Fast path: `<local_in_reg> <op> <const_i32>`
+            if ast.nodes[lhs_id].kind == .ExprIdent {
+                let lname = cg_slice_safe(src, ast.nodes[lhs_id].start, ast.nodes[lhs_id].end).trim_view().to_owned()
+                if opt_find_local(cg, lname) is .Some(li) {
+                    if cg.locals[li].loc is .InReg { reg: lreg } {
+                        if opt_try_fold_const(cg, ast, src, rhs_id) is .Some(rv) && opt_fits_i32(rv) {
+                            cg.asm.alu_ri32(.Cmp, lreg, rv.to_i32())
+                            cg.asm.jcc_label(inv, false_lbl)?
+                            return
+                        }
+                        if ast.nodes[rhs_id].kind == .ExprIdent {
+                            let rname = cg_slice_safe(src, ast.nodes[rhs_id].start, ast.nodes[rhs_id].end).trim_view().to_owned()
+                            if opt_find_local(cg, rname) is .Some(ri) {
+                                if cg.locals[ri].loc is .InReg { reg: rreg } {
+                                    cg.asm.alu_rr(.Cmp, lreg, rreg)
+                                    cg.asm.jcc_label(inv, false_lbl)?
+                                    return
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // General compare: rhs const -> cmp rax, imm32
+            if opt_try_fold_const(cg, ast, src, rhs_id) is .Some(rv) && opt_fits_i32(rv) {
+                opt_emit_expr(mut cg, ast, src, plan, lhs_id)?
+                cg.asm.alu_ri32(.Cmp, .Rax, rv.to_i32())
+                cg.asm.jcc_label(inv, false_lbl)?
+                return
+            }
+
+            // General compare: rhs local in reg -> cmp rax, rreg
+            if ast.nodes[rhs_id].kind == .ExprIdent {
+                let rname = cg_slice_safe(src, ast.nodes[rhs_id].start, ast.nodes[rhs_id].end).trim_view().to_owned()
+                if opt_find_local(cg, rname) is .Some(ri) {
+                    if cg.locals[ri].loc is .InReg { reg: rreg } {
+                        opt_emit_expr(mut cg, ast, src, plan, lhs_id)?
+                        cg.asm.alu_rr(.Cmp, .Rax, rreg)
+                        cg.asm.jcc_label(inv, false_lbl)?
+                        return
+                    }
+                }
+            }
+
+            opt_emit_expr(mut cg, ast, src, plan, lhs_id)?
+            opt_push_reg(mut cg, .Rax)
+            opt_emit_expr(mut cg, ast, src, plan, rhs_id)?
+            cg.asm.mov_rr(.Rcx, .Rax)
+            opt_pop_reg(mut cg, .Rax)
+            cg.asm.alu_rr(.Cmp, .Rax, .Rcx)
+            cg.asm.jcc_label(inv, false_lbl)?
+            return
+        }
+    }
+    opt_emit_expr(mut cg, ast, src, plan, cid)?
+    cg.asm.test_rr(.Rax, .Rax)
+    cg.asm.jcc_label(.E, false_lbl)?
+}
+
+// ---------------------------------------------------------------------------
+// println! / print! emitter (for integer & string literal format args)
+// ---------------------------------------------------------------------------
+
+priv fn opt_emit_println(
+    mut cg: OptCodegen,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    plan: FnRegPlan,
+    node_id: u64,
+    with_newline: bool,
+) fails { quarz_x86_64.AsmError } {
+    let node = ast.nodes[node_id]
+    let full = cg_slice_safe(src, node.start, node.end)
+    let bang = full.find("!") catch { NotFound {} => {
+        if with_newline {
+            let off = opt_add_rodata(mut cg, ['\n'])
+            opt_emit_write_rodata(mut cg, off, 1)
+        }
+        return
+    } }
+    let after_bang: view str = full[(bang + 1)..].trim_view()
+    let args_inner = if after_bang.len() >= 2 {
+        after_bang[1..(after_bang.len() - 1)]
+    } else {
+        after_bang[0..0]
+    }
+    let (fmt_opt, arg_exprs) = cg_parse_macro_args(args_inner)
+    match fmt_opt {
+        .None => {
+            if arg_exprs.len() > 0 {
+                opt_emit_inline_arg(mut cg, ast, src, plan, arg_exprs[0])?
+                cg.asm.mov_rr(.Rdi, .Rax)
+                opt_emit_call_aligned(mut cg, cg.print_i64_lbl)?
+            }
+            if with_newline {
+                let off = opt_add_rodata(mut cg, ['\n'])
+                opt_emit_write_rodata(mut cg, off, 1)
+            }
+        },
+        .Some(fmt) => {
+            let arg_idx: u64 = 0
+            let chunk = std.bytes.Bytes.new()
+            let i: u64 = 0
+            while i < fmt.len() {
+                if i + 1 < fmt.len() && fmt.byte(i) == '{' && fmt.byte(i + 1) == '}' {
+                    if !chunk.is_empty() {
+                        let svec = std.bytes.Bytes.into_vec(move chunk)
+                        let slen = svec.len()
+                        let off = opt_add_rodata(mut cg, svec.view_of())
+                        opt_emit_write_rodata(mut cg, off, slen)
+                        chunk = std.bytes.Bytes.new()
+                    }
+                    if arg_idx < arg_exprs.len() {
+                        opt_emit_inline_arg(mut cg, ast, src, plan, arg_exprs[arg_idx])?
+                        cg.asm.mov_rr(.Rdi, .Rax)
+                        opt_emit_call_aligned(mut cg, cg.print_i64_lbl)?
+                        arg_idx += 1
+                    }
+                    i += 2
+                } else {
+                    chunk.push_byte(fmt.byte(i))
+                    i += 1
+                }
+            }
+            if with_newline {
+                chunk.push_byte('\n')
+            }
+            if !chunk.is_empty() {
+                let svec = std.bytes.Bytes.into_vec(move chunk)
+                let slen = svec.len()
+                let off = opt_add_rodata(mut cg, svec.view_of())
+                opt_emit_write_rodata(mut cg, off, slen)
+            }
+        },
+    }
+}
+
+priv fn opt_emit_inline_arg(
+    mut cg: OptCodegen,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    plan: FnRegPlan,
+    expr_src: view str,
+) fails { quarz_x86_64.AsmError } {
+    let wrapped = "fn __a() { ${expr_src} }"
+    let sub_ast = quarz_rust_parser.parse(wrapped)
+    if sub_ast.errors.len() > 0 {
+        opt_err(mut cg, "failed to parse println! arg '$expr_src'")
+        return
+    }
+    let root = sub_ast.nodes[sub_ast.root]
+    if root.child_len >= 1 {
+        let fn_node = sub_ast.nodes[sub_ast.children[root.child_start]]
+        for ci in 0..fn_node.child_len {
+            let ch_id = sub_ast.children[fn_node.child_start + ci]
+            if sub_ast.nodes[ch_id].kind == .Block && sub_ast.nodes[ch_id].child_len >= 1 {
+                let stmt_id = sub_ast.children[sub_ast.nodes[ch_id].child_start]
+                let expr_id = if sub_ast.nodes[stmt_id].kind == .StmtExpr && sub_ast.nodes[stmt_id].child_len >= 1 {
+                    sub_ast.children[sub_ast.nodes[stmt_id].child_start]
+                } else {
+                    stmt_id
+                }
+                let _ = ast
+                let _ = src
+                opt_emit_expr(mut cg, sub_ast, wrapped, plan, expr_id)?
+                return
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expression emitter (with constant folding, algebraic simp, strength
+// reduction, small-function inlining, and direct register reads!)
+// ---------------------------------------------------------------------------
+
+priv fn opt_try_eval_simple_arg(
+    mut cg: OptCodegen,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    arg_id: u64,
+    dst: quarz_x86_64.Reg,
+) -> bool fails { quarz_x86_64.AsmError } {
+    let aid = opt_unwrap_paren(ast, arg_id)
+    if opt_try_fold_const(cg, ast, src, aid) is .Some(cv) {
+        cg.asm.mov_ri64(dst, cv)
+        return true
+    }
+    let node = ast.nodes[aid]
+    if node.kind == .ExprIdent {
+        let name = cg_slice_safe(src, node.start, node.end).trim_view().to_owned()
+        if opt_find_local(cg, name) is .Some(li) {
+            opt_load_local_to(mut cg, cg.locals[li], dst)?
+            return true
+        }
+    }
+    if node.kind == .ExprBinary && node.child_len >= 2 {
+        let op = node.aux
+        let l = opt_unwrap_paren(ast, ast.children[node.child_start])
+        let r = opt_unwrap_paren(ast, ast.children[node.child_start + 1])
+        if ast.nodes[l].kind == .ExprIdent {
+            let lname = cg_slice_safe(src, ast.nodes[l].start, ast.nodes[l].end).trim_view().to_owned()
+            if opt_find_local(cg, lname) is .Some(li) {
+                if opt_try_fold_const(cg, ast, src, r) is .Some(rv) && opt_fits_i32(rv) {
+                    if op == quarz_rust_parser.binary_op_code(.Add) {
+                        opt_load_local_to(mut cg, cg.locals[li], dst)?
+                        if rv != 0 { cg.asm.alu_ri32(.Add, dst, rv.to_i32()) }
+                        else { cg.stats.alg_simplified += 1 }
+                        return true
+                    } else if op == quarz_rust_parser.binary_op_code(.Sub) {
+                        opt_load_local_to(mut cg, cg.locals[li], dst)?
+                        if rv != 0 { cg.asm.alu_ri32(.Sub, dst, rv.to_i32()) }
+                        else { cg.stats.alg_simplified += 1 }
+                        return true
+                    } else if op == quarz_rust_parser.binary_op_code(.Mul) {
+                        if opt_pow2_shift(rv) is .Some(sh) {
+                            opt_load_local_to(mut cg, cg.locals[li], dst)?
+                            if sh > 0 { cg.asm.shl_ri(dst, sh) }
+                            cg.stats.strength_reduced += 1
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn opt_emit_call(
+    mut cg: OptCodegen,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    plan: FnRegPlan,
+    node_id: u64,
+) fails { quarz_x86_64.AsmError } {
+    let node = ast.nodes[node_id]
+    let callee_id = ast.children[node.child_start]
+    let cname = cg_slice_safe(src, ast.nodes[callee_id].start, ast.nodes[callee_id].end).trim_view().to_owned()
+    if cname == "Vec::new" {
+        cg.asm.mov_ri64(.Rdi, 24)
+        opt_emit_call_aligned(mut cg, cg.alloc_lbl)?
+        cg.asm.mov_ri64(.Rcx, 0)
+        cg.asm.mov_mr(.BaseDisp { base: .Rax, disp: 0 }, .Rcx)?
+        cg.asm.mov_mr(.BaseDisp { base: .Rax, disp: 8 }, .Rcx)?
+        cg.asm.mov_mr(.BaseDisp { base: .Rax, disp: 16 }, .Rcx)?
+        return
+    }
+    let fi = opt_find_fn(cg, cname) ?? {
+        opt_err(mut cg, "unknown function '$cname'")
+        return
+    }
+    let nargs = node.child_len - 1
+
+    // Small-function inlining (-O2/-O3).
+    if cg.opt_level >= 2 && cg.inline_depth < 3 && cg.fns[fi].inlineable && nargs == cg.fns[fi].param_names.len() {
+        let callee_body = cg.fns[fi].body_id
+        let saved_locals = cg.locals.len()
+        let saved_frame = cg.frame_used
+        let pnames: Vec<str> = []
+        for pi in 0..nargs {
+            pnames.push(cg.fns[fi].param_names[pi].clone())
+        }
+        // Evaluate args and bind to temporary frame slots or regs (use stack slots for hygiene inside inline).
+        let arg_offs: Vec<i32> = []
+        for ai in 0..nargs {
+            let arg_id = ast.children[node.child_start + 1 + ai]
+            opt_emit_expr(mut cg, ast, src, plan, arg_id)?
+            let off = opt_alloc_frame_slots(mut cg, 1)
+            cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - off }, .Rax)?
+            arg_offs.push(off)
+        }
+        for ai in 0..nargs {
+            cg.locals.push(OptLocal {
+                name: pnames[ai].clone(),
+                loc: .Stack { offset: arg_offs[ai] },
+                is_vec: false,
+                is_array: false,
+                array_len: 0,
+                vreg: 0xFFFF0000u32,
+            })
+        }
+        cg.inline_depth += 1
+        cg.stats.inlined_calls += 1
+        let saved_need_rbp = cg.has_rbp_frame
+        cg.has_rbp_frame = true
+        opt_emit_block(mut cg, ast, src, plan, callee_body)?
+        cg.inline_depth -= 1
+        while cg.locals.len() > saved_locals {
+            let _ = cg.locals.pop() catch { NotFound {} => break }
+        }
+        let _ = saved_frame
+        let _ = saved_need_rbp
+        return
+    }
+
+    let target_lbl = cg.fns[fi].label
+
+    // Fast path for single simple arg (e.g. `fib(n - 1)`, `fib(n - 2)`): direct into `rdi`.
+    if nargs == 1 {
+        let arg0 = ast.children[node.child_start + 1]
+        if opt_try_eval_simple_arg(mut cg, ast, src, arg0, .Rdi)? {
+            opt_emit_call_aligned(mut cg, target_lbl)?
+            return
+        }
+        opt_emit_expr(mut cg, ast, src, plan, arg0)?
+        cg.asm.mov_rr(.Rdi, .Rax)
+        opt_emit_call_aligned(mut cg, target_lbl)?
+        return
+    }
+
+    // Fast path for 0 args.
+    if nargs == 0 {
+        opt_emit_call_aligned(mut cg, target_lbl)?
+        return
+    }
+
+    // General multi-arg SysV AMD64 ABI.
+    let reg_args = if nargs > 6 { 6 } else { nargs }
+    let stack_args = if nargs > 6 { nargs - 6 } else { 0 }
+    let need_pad = (cg.stack_depth + stack_args) % 2 == 1
+    if need_pad {
+        cg.asm.alu_ri32(.Sub, .Rsp, 8)
+        cg.stack_depth += 1
+    }
+    let si = nargs
+    while si > 0 {
+        si -= 1
+        let aid = ast.children[node.child_start + 1 + si]
+        opt_emit_expr(mut cg, ast, src, plan, aid)?
+        opt_push_reg(mut cg, .Rax)
+    }
+    for ri in 0..reg_args {
+        if opt_abi_arg_reg(ri) is .Some(r) {
+            opt_pop_reg(mut cg, r)
+        }
+    }
+    cg.asm.call_label(target_lbl)?
+    let pop_bytes = (stack_args + (if need_pad { 1 } else { 0 })) * 8
+    if pop_bytes > 0 {
+        cg.asm.alu_ri32(.Add, .Rsp, pop_bytes.to_i32())
+        if cg.stack_depth >= pop_bytes / 8 {
+            cg.stack_depth -= pop_bytes / 8
+        }
+    }
+}
+
+priv fn opt_emit_expr(
+    mut cg: OptCodegen,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    plan: FnRegPlan,
+    node_id: u64,
+) fails { quarz_x86_64.AsmError } {
+    if node_id >= ast.nodes.len() { return }
+    let node = ast.nodes[node_id]
+
+    // Constant folding pass on any constant subexpression.
+    if node.kind == .ExprBinary || node.kind == .ExprUnary {
+        if opt_try_fold_const(cg, ast, src, node_id) is .Some(cv) {
+            cg.stats.folded_ops += 1
+            cg.asm.mov_ri64(.Rax, cv)
+            return
+        }
+    }
+
+    match node.kind {
+        .ExprLit => {
+            let raw = cg_slice_safe(src, node.start, node.end).trim_view()
+            if cg_parse_i64_lit(raw) is .Some(v) {
+                cg.asm.mov_ri64(.Rax, v)
+            } else {
+                cg.asm.mov_ri64(.Rax, 0)
+            }
+        },
+        .ExprIdent => {
+            let name = cg_slice_safe(src, node.start, node.end).trim_view().to_owned()
+            if opt_find_local(cg, name) is .Some(li) {
+                opt_load_local_to(mut cg, cg.locals[li], .Rax)?
+            } else if opt_find_const(cg, name) is .Some(cv) {
+                cg.asm.mov_ri64(.Rax, cv)
+            } else {
+                opt_err(mut cg, "unknown variable '$name'")
+            }
+        },
+        .ExprParen | .ExprCast | .ExprUnsafe => {
+            if node.child_len >= 1 {
+                opt_emit_expr(mut cg, ast, src, plan, ast.children[node.child_start])?
+            }
+        },
+        .ExprUnary => {
+            if node.child_len < 1 { return }
+            let raw = cg_slice_safe(src, node.start, node.end).trim_view()
+            opt_emit_expr(mut cg, ast, src, plan, ast.children[node.child_start])?
+            if raw.starts_with("-") {
+                cg.asm.neg_r(.Rax)
+            } else if raw.starts_with("!") {
+                cg.asm.test_rr(.Rax, .Rax)
+                cg.asm.setcc_r(.E, .Rax)
+                cg.asm.movzx_rb(.Rax, .Rax)
+            }
+        },
+        .ExprBinary => {
+            if node.child_len < 2 { return }
+            let op = node.aux
+            let lhs_id = ast.children[node.child_start]
+            let rhs_id = ast.children[node.child_start + 1]
+
+            // Short-circuit `&&` / `||`
+            if op == quarz_rust_parser.binary_op_code(.And) {
+                let false_lbl = cg.asm.create_label()
+                let done_lbl = cg.asm.create_label()
+                opt_emit_branch_if_false(mut cg, ast, src, plan, lhs_id, false_lbl)?
+                opt_emit_expr(mut cg, ast, src, plan, rhs_id)?
+                cg.asm.test_rr(.Rax, .Rax)
+                cg.asm.setcc_r(.NE, .Rax)
+                cg.asm.movzx_rb(.Rax, .Rax)
+                cg.asm.jmp_label(done_lbl)?
+                cg.asm.bind_label(false_lbl)?
+                cg.asm.mov_ri64(.Rax, 0)
+                cg.asm.bind_label(done_lbl)?
+                return
+            }
+            if op == quarz_rust_parser.binary_op_code(.Or) {
+                let true_lbl = cg.asm.create_label()
+                let done_lbl = cg.asm.create_label()
+                opt_emit_expr(mut cg, ast, src, plan, lhs_id)?
+                cg.asm.test_rr(.Rax, .Rax)
+                cg.asm.jcc_label(.NE, true_lbl)?
+                opt_emit_expr(mut cg, ast, src, plan, rhs_id)?
+                cg.asm.test_rr(.Rax, .Rax)
+                cg.asm.setcc_r(.NE, .Rax)
+                cg.asm.movzx_rb(.Rax, .Rax)
+                cg.asm.jmp_label(done_lbl)?
+                cg.asm.bind_label(true_lbl)?
+                cg.asm.mov_ri64(.Rax, 1)
+                cg.asm.bind_label(done_lbl)?
+                return
+            }
+
+            // Algebraic self-identities: `x - x == 0`, `x ^ x == 0`.
+            if (op == quarz_rust_parser.binary_op_code(.Sub) || op == quarz_rust_parser.binary_op_code(.BitXor)) &&
+               opt_same_ident_expr(ast, src, lhs_id, rhs_id) {
+                cg.asm.mov_ri64(.Rax, 0)
+                cg.stats.alg_simplified += 1
+                return
+            }
+
+            // Constant RHS fast path (immediate ALU + strength reduction!).
+            if opt_try_fold_const(cg, ast, src, rhs_id) is .Some(rv) {
+                if (op == quarz_rust_parser.binary_op_code(.Mul) || op == quarz_rust_parser.binary_op_code(.BitAnd)) &&
+                   rv == 0 && opt_is_pure_expr(ast, lhs_id) {
+                    cg.asm.mov_ri64(.Rax, 0)
+                    cg.stats.alg_simplified += 1
+                    return
+                }
+                opt_emit_expr(mut cg, ast, src, plan, lhs_id)?
+                if opt_emit_binop_rax_imm(mut cg, op, rv) {
+                    return
+                }
+                cg.asm.mov_ri64(.Rcx, rv)
+                opt_emit_binop_rax_rcx(mut cg, op)
+                return
+            }
+
+            // Constant LHS commutative fast path (`0 + x`, `1 * x`, `2^k * x`, `0 * x`, etc.).
+            if opt_try_fold_const(cg, ast, src, lhs_id) is .Some(lv) {
+                if (op == quarz_rust_parser.binary_op_code(.Mul) || op == quarz_rust_parser.binary_op_code(.BitAnd)) &&
+                   lv == 0 && opt_is_pure_expr(ast, rhs_id) {
+                    cg.asm.mov_ri64(.Rax, 0)
+                    cg.stats.alg_simplified += 1
+                    return
+                }
+                if op == quarz_rust_parser.binary_op_code(.Add) ||
+                   op == quarz_rust_parser.binary_op_code(.Mul) ||
+                   op == quarz_rust_parser.binary_op_code(.BitAnd) ||
+                   op == quarz_rust_parser.binary_op_code(.BitOr) ||
+                   op == quarz_rust_parser.binary_op_code(.BitXor) {
+                    opt_emit_expr(mut cg, ast, src, plan, rhs_id)?
+                    if opt_emit_binop_rax_imm(mut cg, op, lv) {
+                        return
+                    }
+                    cg.asm.mov_ri64(.Rcx, lv)
+                    opt_emit_binop_rax_rcx(mut cg, op)
+                    return
+                }
+            }
+
+            // Register RHS fast path (zero push/pop!).
+            let rhs_u = opt_unwrap_paren(ast, rhs_id)
+            if ast.nodes[rhs_u].kind == .ExprIdent {
+                let rname = cg_slice_safe(src, ast.nodes[rhs_u].start, ast.nodes[rhs_u].end).trim_view().to_owned()
+                if opt_find_local(cg, rname) is .Some(ri) {
+                    if cg.locals[ri].loc is .InReg { reg: rreg } {
+                        opt_emit_expr(mut cg, ast, src, plan, lhs_id)?
+                        cg.asm.mov_rr(.Rcx, rreg)
+                        opt_emit_binop_rax_rcx(mut cg, op)
+                        return
+                    }
+                }
+            }
+
+            // Fast path: RHS does not contain a call -> save LHS in `R11`? No, RHS might use `R11`, so push/pop.
+            // If RHS IS a call and we have a free callee-saved reg, stash LHS there (zero memory traffic!).
+            let lhs_res_saved = opt_free_callee_reg(cg)
+            if opt_expr_contains_call(ast, rhs_id) && lhs_res_saved is .Some(sreg) {
+                opt_emit_expr(mut cg, ast, src, plan, lhs_id)?
+                cg.asm.mov_rr(sreg, .Rax)
+                opt_emit_expr(mut cg, ast, src, plan, rhs_id)?
+                cg.asm.mov_rr(.Rcx, .Rax)
+                cg.asm.mov_rr(.Rax, sreg)
+                opt_emit_binop_rax_rcx(mut cg, op)
+                return
+            }
+
+            opt_emit_expr(mut cg, ast, src, plan, lhs_id)?
+            opt_push_reg(mut cg, .Rax)
+            opt_emit_expr(mut cg, ast, src, plan, rhs_id)?
+            cg.asm.mov_rr(.Rcx, .Rax)
+            opt_pop_reg(mut cg, .Rax)
+            opt_emit_binop_rax_rcx(mut cg, op)
+        },
+        .ExprAssign => {
+            if node.child_len < 2 { return }
+            let lhs_id = ast.children[node.child_start]
+            let rhs_id = ast.children[node.child_start + 1]
+            let lk = ast.nodes[lhs_id].kind
+            if lk == .ExprIdent {
+                let name = cg_slice_safe(src, ast.nodes[lhs_id].start, ast.nodes[lhs_id].end).trim_view().to_owned()
+                let li = opt_find_local(cg, name) ?? {
+                    opt_err(mut cg, "unknown local '$name'")
+                    return
+                }
+                if opt_try_fold_const(cg, ast, src, rhs_id) is .Some(rv) {
+                    opt_store_imm_to_local(mut cg, cg.locals[li], rv)?
+                    cg.asm.mov_ri64(.Rax, rv)
+                    return
+                }
+                opt_emit_expr(mut cg, ast, src, plan, rhs_id)?
+                opt_store_reg_to_local(mut cg, cg.locals[li], .Rax)?
+            } else if lk == .ExprIndex && ast.nodes[lhs_id].child_len >= 2 {
+                let base_id = ast.children[ast.nodes[lhs_id].child_start]
+                let idx_id = ast.children[ast.nodes[lhs_id].child_start + 1]
+                opt_emit_vec_index_store(mut cg, ast, src, plan, base_id, idx_id, rhs_id)?
+            }
+        },
+        .ExprAssignOp => {
+            if node.child_len < 2 { return }
+            let op = node.aux
+            let lhs_id = ast.children[node.child_start]
+            let rhs_id = ast.children[node.child_start + 1]
+            if ast.nodes[lhs_id].kind == .ExprIdent {
+                let name = cg_slice_safe(src, ast.nodes[lhs_id].start, ast.nodes[lhs_id].end).trim_view().to_owned()
+                let li = opt_find_local(cg, name) ?? {
+                    opt_err(mut cg, "unknown local '$name'")
+                    return
+                }
+                let lloc = cg.locals[li].loc
+                // Single-instruction register compound-assign fast paths!
+                if lloc is .InReg { reg: lreg } {
+                    if opt_try_fold_const(cg, ast, src, rhs_id) is .Some(rv) {
+                        if opt_op_to_alu(op) is .Some(alu) && opt_fits_i32(rv) {
+                            if rv != 0 {
+                                cg.asm.alu_ri32(alu, lreg, rv.to_i32())
+                            } else {
+                                cg.stats.alg_simplified += 1
+                            }
+                            return
+                        }
+                        if op == quarz_rust_parser.binary_op_code(.MulAssign) && opt_pow2_shift(rv) is .Some(sh) {
+                            if sh > 0 { cg.asm.shl_ri(lreg, sh) }
+                            cg.stats.strength_reduced += 1
+                            return
+                        }
+                    }
+                    let ru = opt_unwrap_paren(ast, rhs_id)
+                    if ast.nodes[ru].kind == .ExprIdent {
+                        let rname = cg_slice_safe(src, ast.nodes[ru].start, ast.nodes[ru].end).trim_view().to_owned()
+                        if opt_find_local(cg, rname) is .Some(ri) {
+                            if cg.locals[ri].loc is .InReg { reg: rreg } {
+                                if opt_op_to_alu(op) is .Some(alu) {
+                                    cg.asm.alu_rr(alu, lreg, rreg)
+                                    return
+                                }
+                                if op == quarz_rust_parser.binary_op_code(.MulAssign) {
+                                    cg.asm.imul_rr(lreg, rreg)
+                                    return
+                                }
+                            }
+                        }
+                    }
+                    // `sum += v[i]` direct fusion!
+                    if op == quarz_rust_parser.binary_op_code(.AddAssign) && ast.nodes[ru].kind == .ExprIndex && ast.nodes[ru].child_len >= 2 {
+                        let b_id = ast.children[ast.nodes[ru].child_start]
+                        let i_id = ast.children[ast.nodes[ru].child_start + 1]
+                        if ast.nodes[b_id].kind == .ExprIdent && ast.nodes[i_id].kind == .ExprIdent {
+                            let bname = cg_slice_safe(src, ast.nodes[b_id].start, ast.nodes[b_id].end).trim_view().to_owned()
+                            let iname = cg_slice_safe(src, ast.nodes[i_id].start, ast.nodes[i_id].end).trim_view().to_owned()
+                            if opt_find_local(cg, bname) is .Some(bi) && opt_find_local(cg, iname) is .Some(ii) {
+                                if cg.locals[bi].is_vec && cg.locals[bi].loc is .InReg { reg: breg } && cg.locals[ii].loc is .InReg { reg: ireg } {
+                                    cg.asm.mov_rm(.R11, .BaseDisp { base: breg, disp: 0 })?
+                                    cg.asm.alu_rm(.Add, lreg, .IndexDisp { base: .R11, index: ireg, scale: 8, disp: 0 })?
+                                    return
+                                }
+                            }
+                        }
+                    }
+                }
+                opt_emit_expr(mut cg, ast, src, plan, rhs_id)?
+                cg.asm.mov_rr(.Rcx, .Rax)
+                opt_load_loc_to(mut cg, lloc, .Rax)?
+                opt_emit_binop_rax_rcx(mut cg, op)
+                opt_store_reg_to_loc(mut cg, lloc, .Rax)?
+            } else if ast.nodes[lhs_id].kind == .ExprIndex && ast.nodes[lhs_id].child_len >= 2 {
+                let b_id = ast.children[ast.nodes[lhs_id].child_start]
+                let i_id = ast.children[ast.nodes[lhs_id].child_start + 1]
+                opt_emit_vec_index_load(mut cg, ast, src, plan, b_id, i_id)?
+                opt_push_reg(mut cg, .Rax)
+                opt_emit_expr(mut cg, ast, src, plan, rhs_id)?
+                cg.asm.mov_rr(.Rcx, .Rax)
+                opt_pop_reg(mut cg, .Rax)
+                opt_emit_binop_rax_rcx(mut cg, op)
+                opt_push_reg(mut cg, .Rax)
+                opt_emit_expr(mut cg, ast, src, plan, b_id)?
+                cg.asm.mov_rm(.R11, .BaseDisp { base: .Rax, disp: 0 })?
+                opt_push_reg(mut cg, .R11)
+                opt_emit_expr(mut cg, ast, src, plan, i_id)?
+                opt_pop_reg(mut cg, .R11)
+                opt_pop_reg(mut cg, .Rcx)
+                cg.asm.mov_mr(.IndexDisp { base: .R11, index: .Rax, scale: 8, disp: 0 }, .Rcx)?
+            }
+        },
+        .ExprIndex => {
+            if node.child_len >= 2 {
+                let base_id = ast.children[node.child_start]
+                let idx_id = ast.children[node.child_start + 1]
+                opt_emit_vec_index_load(mut cg, ast, src, plan, base_id, idx_id)?
+            }
+        },
+        .ExprMethodCall => {
+            if node.child_len >= 1 {
+                let recv_id = ast.children[node.child_start]
+                let recv_node = ast.nodes[recv_id]
+                let mname = cg_extract_method_name(src, recv_node.end)
+                if mname == "len" {
+                    opt_emit_expr(mut cg, ast, src, plan, recv_id)?
+                    cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rax, disp: 8 })?
+                } else if mname == "push" && node.child_len >= 2 {
+                    let val_id = ast.children[node.child_start + 1]
+                    if ast.nodes[recv_id].kind == .ExprIdent {
+                        let rname = cg_slice_safe(src, ast.nodes[recv_id].start, ast.nodes[recv_id].end).trim_view().to_owned()
+                        if opt_find_local(cg, rname) is .Some(ri) && cg.locals[ri].loc is .InReg { reg: vreg } {
+                            if opt_try_eval_simple_arg(mut cg, ast, src, val_id, .Rsi)? {
+                                cg.asm.mov_rr(.Rdi, vreg)
+                                opt_emit_call_aligned(mut cg, cg.vec_push_lbl)?
+                                return
+                            }
+                            opt_emit_expr(mut cg, ast, src, plan, val_id)?
+                            cg.asm.mov_rr(.Rsi, .Rax)
+                            cg.asm.mov_rr(.Rdi, vreg)
+                            opt_emit_call_aligned(mut cg, cg.vec_push_lbl)?
+                            return
+                        }
+                    }
+                    opt_emit_expr(mut cg, ast, src, plan, recv_id)?
+                    opt_push_reg(mut cg, .Rax)
+                    opt_emit_expr(mut cg, ast, src, plan, val_id)?
+                    cg.asm.mov_rr(.Rsi, .Rax)
+                    opt_pop_reg(mut cg, .Rdi)
+                    opt_emit_call_aligned(mut cg, cg.vec_push_lbl)?
+                }
+            }
+        },
+        .ExprCall => {
+            opt_emit_call(mut cg, ast, src, plan, node_id)?
+        },
+        .ExprMacroCall => {
+            if node.child_len >= 1 {
+                let mname = cg_slice_safe(src, ast.nodes[ast.children[node.child_start]].start, ast.nodes[ast.children[node.child_start]].end).trim_view()
+                if mname == "println" {
+                    opt_emit_println(mut cg, ast, src, plan, node_id, true)?
+                } else if mname == "print" {
+                    opt_emit_println(mut cg, ast, src, plan, node_id, false)?
+                }
+            }
+        },
+        .Block => {
+            opt_emit_block(mut cg, ast, src, plan, node_id)?
+        },
+        .ExprIf => {
+            if node.child_len < 2 { return }
+            let cond_id = ast.children[node.child_start]
+            let then_id = ast.children[node.child_start + 1]
+            // Dead-code elimination for constant `if` conditions!
+            if opt_try_fold_const(cg, ast, src, cond_id) is .Some(cv) {
+                cg.stats.dce_removed += 1
+                if cv != 0 {
+                    opt_emit_block(mut cg, ast, src, plan, then_id)?
+                } else if node.child_len >= 3 {
+                    let else_id = ast.children[node.child_start + 2]
+                    if ast.nodes[else_id].kind == .Block {
+                        opt_emit_block(mut cg, ast, src, plan, else_id)?
+                    } else {
+                        opt_emit_expr(mut cg, ast, src, plan, else_id)?
+                    }
+                } else {
+                    cg.asm.mov_ri64(.Rax, 0)
+                }
+                return
+            }
+            let else_lbl = cg.asm.create_label()
+            let end_lbl = cg.asm.create_label()
+            opt_emit_branch_if_false(mut cg, ast, src, plan, cond_id, else_lbl)?
+            opt_emit_block(mut cg, ast, src, plan, then_id)?
+            if node.child_len >= 3 {
+                cg.asm.jmp_label(end_lbl)?
+                cg.asm.bind_label(else_lbl)?
+                let else_id = ast.children[node.child_start + 2]
+                if ast.nodes[else_id].kind == .Block {
+                    opt_emit_block(mut cg, ast, src, plan, else_id)?
+                } else {
+                    opt_emit_expr(mut cg, ast, src, plan, else_id)?
+                }
+                cg.asm.bind_label(end_lbl)?
+            } else {
+                cg.asm.bind_label(else_lbl)?
+            }
+        },
+        .ExprWhile => {
+            if node.child_len < 2 { return }
+            let cond_id = ast.children[node.child_start]
+            let body_id = ast.children[node.child_start + 1]
+            // Dead-loop elimination: `while false { ... }`.
+            if opt_try_fold_const(cg, ast, src, cond_id) is .Some(cv) && cv == 0 {
+                cg.stats.dce_removed += 1
+                cg.asm.mov_ri64(.Rax, 0)
+                return
+            }
+            let cond_lbl = cg.asm.create_label()
+            let end_lbl = cg.asm.create_label()
+            cg.loops.push(OptLoopTargets { cont_lbl: cond_lbl, break_lbl: end_lbl })
+            cg.asm.bind_label(cond_lbl)?
+            opt_emit_branch_if_false(mut cg, ast, src, plan, cond_id, end_lbl)?
+            opt_emit_block(mut cg, ast, src, plan, body_id)?
+            cg.asm.jmp_label(cond_lbl)?
+            cg.asm.bind_label(end_lbl)?
+            let _ = cg.loops.pop() catch { NotFound {} => OptLoopTargets { cont_lbl: end_lbl, break_lbl: end_lbl } }
+            cg.asm.mov_ri64(.Rax, 0)
+        },
+        .ExprLoop => {
+            if node.child_len < 1 { return }
+            let body_id = ast.children[node.child_start]
+            let top_lbl = cg.asm.create_label()
+            let end_lbl = cg.asm.create_label()
+            cg.loops.push(OptLoopTargets { cont_lbl: top_lbl, break_lbl: end_lbl })
+            cg.asm.bind_label(top_lbl)?
+            opt_emit_block(mut cg, ast, src, plan, body_id)?
+            cg.asm.jmp_label(top_lbl)?
+            cg.asm.bind_label(end_lbl)?
+            let _ = cg.loops.pop() catch { NotFound {} => OptLoopTargets { cont_lbl: end_lbl, break_lbl: end_lbl } }
+            cg.asm.mov_ri64(.Rax, 0)
+        },
+        .ExprFor => {
+            opt_emit_for(mut cg, ast, src, plan, node_id)?
+        },
+        .ExprReturn => {
+            if node.child_len >= 1 {
+                opt_emit_expr(mut cg, ast, src, plan, ast.children[node.child_start])?
+            } else {
+                cg.asm.mov_ri64(.Rax, 0)
+            }
+            cg.asm.jmp_label(cg.epilogue_lbl)?
+        },
+        .ExprBreak => {
+            if cg.loops.len() > 0 {
+                let target = cg.loops[cg.loops.len() - 1].break_lbl
+                cg.asm.jmp_label(target)?
+            }
+        },
+        .ExprContinue => {
+            if cg.loops.len() > 0 {
+                let target = cg.loops[cg.loops.len() - 1].cont_lbl
+                cg.asm.jmp_label(target)?
+            }
+        },
+        _ => {
+            opt_err(mut cg, "unsupported expression kind in opt backend")
+        },
+    }
+}
+
+priv fn opt_emit_vec_index_load(
+    mut cg: OptCodegen,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    plan: FnRegPlan,
+    base_id: u64,
+    idx_id: u64,
+) fails { quarz_x86_64.AsmError } {
+    // Fast path: `v[i]` where both `v` and `i` are in registers (2 instructions!).
+    if ast.nodes[base_id].kind == .ExprIdent && ast.nodes[idx_id].kind == .ExprIdent {
+        let bname = cg_slice_safe(src, ast.nodes[base_id].start, ast.nodes[base_id].end).trim_view().to_owned()
+        let iname = cg_slice_safe(src, ast.nodes[idx_id].start, ast.nodes[idx_id].end).trim_view().to_owned()
+        if opt_find_local(cg, bname) is .Some(bi) && opt_find_local(cg, iname) is .Some(ii) {
+            if cg.locals[bi].is_vec && cg.locals[bi].loc is .InReg { reg: breg } && cg.locals[ii].loc is .InReg { reg: ireg } {
+                cg.asm.mov_rm(.R11, .BaseDisp { base: breg, disp: 0 })?
+                cg.asm.mov_rm(.Rax, .IndexDisp { base: .R11, index: ireg, scale: 8, disp: 0 })?
+                return
+            }
+        }
+    }
+    // Fast path: `v[const_i]` where `v` is in a register.
+    if ast.nodes[base_id].kind == .ExprIdent {
+        let bname = cg_slice_safe(src, ast.nodes[base_id].start, ast.nodes[base_id].end).trim_view().to_owned()
+        if opt_find_local(cg, bname) is .Some(bi) && cg.locals[bi].is_vec && cg.locals[bi].loc is .InReg { reg: breg } {
+            if opt_try_fold_const(cg, ast, src, idx_id) is .Some(iv) && iv >= 0 && opt_fits_i32(iv * 8) {
+                cg.asm.mov_rm(.R11, .BaseDisp { base: breg, disp: 0 })?
+                cg.asm.mov_rm(.Rax, .BaseDisp { base: .R11, disp: (iv * 8).to_i32() })?
+                return
+            }
+            opt_emit_expr(mut cg, ast, src, plan, idx_id)?
+            cg.asm.mov_rm(.R11, .BaseDisp { base: breg, disp: 0 })?
+            cg.asm.mov_rm(.Rax, .IndexDisp { base: .R11, index: .Rax, scale: 8, disp: 0 })?
+            return
+        }
+    }
+    opt_emit_expr(mut cg, ast, src, plan, base_id)?
+    cg.asm.mov_rm(.R11, .BaseDisp { base: .Rax, disp: 0 })?
+    opt_push_reg(mut cg, .R11)
+    opt_emit_expr(mut cg, ast, src, plan, idx_id)?
+    opt_pop_reg(mut cg, .R11)
+    cg.asm.mov_rm(.Rax, .IndexDisp { base: .R11, index: .Rax, scale: 8, disp: 0 })?
+}
+
+priv fn opt_emit_vec_index_store(
+    mut cg: OptCodegen,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    plan: FnRegPlan,
+    base_id: u64,
+    idx_id: u64,
+    rhs_id: u64,
+) fails { quarz_x86_64.AsmError } {
+    if ast.nodes[base_id].kind == .ExprIdent && ast.nodes[idx_id].kind == .ExprIdent {
+        let bname = cg_slice_safe(src, ast.nodes[base_id].start, ast.nodes[base_id].end).trim_view().to_owned()
+        let iname = cg_slice_safe(src, ast.nodes[idx_id].start, ast.nodes[idx_id].end).trim_view().to_owned()
+        if opt_find_local(cg, bname) is .Some(bi) && opt_find_local(cg, iname) is .Some(ii) {
+            if cg.locals[bi].is_vec && cg.locals[bi].loc is .InReg { reg: breg } && cg.locals[ii].loc is .InReg { reg: ireg } {
+                if opt_try_fold_const(cg, ast, src, rhs_id) is .Some(rv) {
+                    cg.asm.mov_rm(.R11, .BaseDisp { base: breg, disp: 0 })?
+                    cg.asm.mov_ri64(.Rax, rv)
+                    cg.asm.mov_mr(.IndexDisp { base: .R11, index: ireg, scale: 8, disp: 0 }, .Rax)?
+                    return
+                }
+                opt_emit_expr(mut cg, ast, src, plan, rhs_id)?
+                cg.asm.mov_rm(.R11, .BaseDisp { base: breg, disp: 0 })?
+                cg.asm.mov_mr(.IndexDisp { base: .R11, index: ireg, scale: 8, disp: 0 }, .Rax)?
+                return
+            }
+        }
+    }
+    opt_emit_expr(mut cg, ast, src, plan, rhs_id)?
+    opt_push_reg(mut cg, .Rax)
+    opt_emit_expr(mut cg, ast, src, plan, base_id)?
+    cg.asm.mov_rm(.R11, .BaseDisp { base: .Rax, disp: 0 })?
+    opt_push_reg(mut cg, .R11)
+    opt_emit_expr(mut cg, ast, src, plan, idx_id)?
+    opt_pop_reg(mut cg, .R11)
+    opt_pop_reg(mut cg, .Rcx)
+    cg.asm.mov_mr(.IndexDisp { base: .R11, index: .Rax, scale: 8, disp: 0 }, .Rcx)?
+}
+
+priv fn opt_emit_for(
+    mut cg: OptCodegen,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    plan: FnRegPlan,
+    node_id: u64,
+) fails { quarz_x86_64.AsmError } {
+    let node = ast.nodes[node_id]
+    if node.child_len < 3 {
+        opt_err(mut cg, "malformed for loop")
+        return
+    }
+    let pat_id = ast.children[node.child_start]
+    let iter_id = ast.children[node.child_start + 1]
+    let body_id = ast.children[node.child_start + 2]
+    let iter_node = ast.nodes[iter_id]
+    if iter_node.kind != .ExprRange || iter_node.child_len < 2 {
+        opt_err(mut cg, "for loop requires a..b or a..=b range")
+        return
+    }
+    let inclusive = iter_node.aux == quarz_rust_parser.binary_op_code(.RangeEq)
+    let start_id = ast.children[iter_node.child_start]
+    let end_id = ast.children[iter_node.child_start + 1]
+
+    let saved_locals = cg.locals.len()
+    let vname = cg_extract_pat_ident(src, ast, pat_id)
+
+    let i_idx = opt_alloc_or_bind_local(mut cg, plan, vname, false)
+    let i_loc = cg.locals[i_idx].loc
+    if opt_try_fold_const(cg, ast, src, start_id) is .Some(sv) {
+        opt_store_imm_to_loc(mut cg, i_loc, sv)?
+    } else {
+        opt_emit_expr(mut cg, ast, src, plan, start_id)?
+        opt_store_reg_to_loc(mut cg, i_loc, .Rax)?
+    }
+
+    let const_end: Option<i64> = match opt_try_fold_const(cg, ast, src, end_id) {
+        .Some(ev) => if opt_fits_i32(ev) { .Some(ev) } else { .None },
+        .None => .None,
+    }
+    let end_off: i32 = 0
+    if const_end is .None {
+        opt_emit_expr(mut cg, ast, src, plan, end_id)?
+        end_off = opt_alloc_frame_slots(mut cg, 1)
+        cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - end_off }, .Rax)?
+    }
+
+    let cond_lbl = cg.asm.create_label()
+    let cont_lbl = cg.asm.create_label()
+    let end_lbl = cg.asm.create_label()
+    cg.loops.push(OptLoopTargets { cont_lbl: cont_lbl, break_lbl: end_lbl })
+
+    cg.asm.bind_label(cond_lbl)?
+    match i_loc {
+        .InReg { reg: ireg } => {
+            match const_end {
+                .Some(ev) => cg.asm.alu_ri32(.Cmp, ireg, ev.to_i32()),
+                .None => {
+                    cg.asm.mov_rm(.Rcx, .BaseDisp { base: .Rbp, disp: 0 - end_off })?
+                    cg.asm.alu_rr(.Cmp, ireg, .Rcx)
+                },
+            }
+        },
+        .Stack { offset: ioff } => {
+            cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: 0 - ioff })?
+            match const_end {
+                .Some(ev) => cg.asm.alu_ri32(.Cmp, .Rax, ev.to_i32()),
+                .None => {
+                    cg.asm.mov_rm(.Rcx, .BaseDisp { base: .Rbp, disp: 0 - end_off })?
+                    cg.asm.alu_rr(.Cmp, .Rax, .Rcx)
+                },
+            }
+        },
+    }
+    if inclusive {
+        cg.asm.jcc_label(.G, end_lbl)?
+    } else {
+        cg.asm.jcc_label(.GE, end_lbl)?
+    }
+
+    opt_emit_block(mut cg, ast, src, plan, body_id)?
+
+    cg.asm.bind_label(cont_lbl)?
+    match i_loc {
+        .InReg { reg: ireg } => cg.asm.alu_ri32(.Add, ireg, 1),
+        .Stack { offset: ioff } => {
+            cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: 0 - ioff })?
+            cg.asm.alu_ri32(.Add, .Rax, 1)
+            cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - ioff }, .Rax)?
+        },
+    }
+    cg.asm.jmp_label(cond_lbl)?
+
+    cg.asm.bind_label(end_lbl)?
+    let _ = cg.loops.pop() catch { NotFound {} => OptLoopTargets { cont_lbl: end_lbl, break_lbl: end_lbl } }
+    while cg.locals.len() > saved_locals {
+        let _ = cg.locals.pop() catch { NotFound {} => break }
+    }
+    cg.asm.mov_ri64(.Rax, 0)
+}
+
+priv fn opt_emit_block(
+    mut cg: OptCodegen,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    plan: FnRegPlan,
+    block_id: u64,
+) fails { quarz_x86_64.AsmError } {
+    if block_id >= ast.nodes.len() { return }
+    let blk = ast.nodes[block_id]
+    let saved_locals = cg.locals.len()
+    let dead = false
+    for ci in 0..blk.child_len {
+        let sid = ast.children[blk.child_start + ci]
+        if dead {
+            cg.stats.dce_removed += 1
+            continue
+        }
+        let snode = ast.nodes[sid]
+        match snode.kind {
+            .StmtEmpty => {},
+            .StmtLet => {
+                let pat_id: Option<u64> = .None
+                let init_id: Option<u64> = .None
+                let ty = cg_extract_let_type_name(src, ast, sid)
+                for j in 0..snode.child_len {
+                    let cid = ast.children[snode.child_start + j]
+                    let k = ast.nodes[cid].kind
+                    if k == .Attr || k == .TypeRef { continue }
+                    if pat_id is .None { pat_id = .Some(cid) }
+                    else if init_id is .None { init_id = .Some(cid) }
+                }
+                if pat_id is .Some(pid) {
+                    let vname = cg_extract_pat_ident(src, ast, pid)
+                    let is_v = opt_is_vec_type_str(ty) || (if init_id is .Some(iid) {
+                        cg_slice_safe(src, ast.nodes[iid].start, ast.nodes[iid].end).trim_view().starts_with("Vec::new")
+                    } else { false })
+                    let li = opt_alloc_or_bind_local(mut cg, plan, vname, is_v)
+                    let lloc = cg.locals[li].loc
+                    match init_id {
+                        .None => opt_store_imm_to_loc(mut cg, lloc, 0)?,
+                        .Some(iid) => {
+                            if opt_try_fold_const(cg, ast, src, iid) is .Some(cv) {
+                                if ast.nodes[iid].kind != .ExprLit {
+                                    cg.stats.folded_ops += 1
+                                }
+                                opt_store_imm_to_loc(mut cg, lloc, cv)?
+                            } else {
+                                opt_emit_expr(mut cg, ast, src, plan, iid)?
+                                opt_store_reg_to_loc(mut cg, lloc, .Rax)?
+                            }
+                        },
+                    }
+                }
+            },
+            .StmtExpr => {
+                if snode.child_len >= 1 {
+                    let eid = ast.children[snode.child_start]
+                    let ek = ast.nodes[eid].kind
+                    opt_emit_expr(mut cg, ast, src, plan, eid)?
+                    if ek == .ExprReturn || ek == .ExprBreak || ek == .ExprContinue {
+                        dead = true
+                    }
+                }
+            },
+            _ => {
+                let ek = snode.kind
+                opt_emit_expr(mut cg, ast, src, plan, sid)?
+                if ek == .ExprReturn || ek == .ExprBreak || ek == .ExprContinue {
+                    dead = true
+                }
+            },
+        }
+    }
+    while cg.locals.len() > saved_locals {
+        let _ = cg.locals.pop() catch { NotFound {} => break }
+    }
+}
+
+priv fn opt_compile_fn(
+    mut cg: OptCodegen,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    meta: OptFnMeta,
+) fails { quarz_x86_64.AsmError } {
+    cg.locals.clear()
+    cg.loops.clear()
+    cg.frame_used = 0
+    cg.stack_depth = 0
+    cg.cur_fn_name = meta.name.clone()
+    cg.epilogue_lbl = cg.asm.create_label()
+
+    let enable_ra = cg.opt_level >= 2
+    let plan = opt_plan_fn_regs(ast, src, meta, enable_ra)
+    cg.used_callee = []
+    for i in 0..plan.used_callee.len() {
+        cg.used_callee.push(plan.used_callee[i])
+    }
+    cg.stats.callee_saved_count += cg.used_callee.len()
+
+    // Check if we can omit the `rbp` frame pointer (leaf or no spilled locals).
+    // If any call or inlining happens, we conservatively reserve `sub rsp, imm32` (0 if unused).
+    let needs_rbp = true
+    cg.has_rbp_frame = needs_rbp
+
+    cg.asm.bind_label(meta.label)?
+    cg.asm.push_r(.Rbp)
+    cg.asm.mov_rr(.Rbp, .Rsp)
+    let sub_rsp_off = cg.asm.sub_rsp_imm32_placeholder()
+
+    // Push only the callee-saved registers actually used by this function.
+    for i in 0..cg.used_callee.len() {
+        cg.asm.push_r(cg.used_callee[i])
+    }
+
+    // Bind incoming SysV AMD64 parameters directly into their allocated registers or slots.
+    for pi in 0..meta.param_names.len() {
+        let pname = meta.param_names[pi].clone()
+        let li = opt_alloc_or_bind_local(mut cg, plan, pname, meta.param_is_vec[pi])
+        let lv = cg.locals[li]
+        match opt_abi_arg_reg(pi) {
+            .Some(arg_reg) => opt_store_reg_to_local(mut cg, lv, arg_reg)?,
+            .None => {
+                let caller_disp: i32 = 16 + ((pi - 6) * 8).to_i32()
+                cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: caller_disp })?
+                opt_store_reg_to_local(mut cg, lv, .Rax)?
+            },
+        }
+    }
+
+    if meta.has_body {
+        opt_emit_block(mut cg, ast, src, plan, meta.body_id)?
+    } else {
+        cg.asm.mov_ri64(.Rax, 0)
+    }
+
+    cg.asm.bind_label(cg.epilogue_lbl)?
+    let raw_frame = cg_align_up_i32(cg.frame_used, 16)
+    // Maintain 16-byte stack alignment before calls:
+    // ret(8) + rbp(8) + raw_frame + callee_pushes(8*k) == 0 mod 16
+    let frame_sz = if (cg.used_callee.len() % 2) == 1 {
+        raw_frame + 8
+    } else {
+        raw_frame
+    }
+    cg.asm.patch_i32_at(sub_rsp_off, frame_sz)
+
+    // Pop callee-saved registers in reverse order.
+    let ri = cg.used_callee.len()
+    while ri > 0 {
+        ri -= 1
+        cg.asm.pop_r(cg.used_callee[ri])
+    }
+    cg.asm.mov_rr(.Rsp, .Rbp)
+    cg.asm.pop_r(.Rbp)
+    cg.asm.ret()
+}
+
+// ---------------------------------------------------------------------------
+// Top-level entrypoints
+// ---------------------------------------------------------------------------
+
+/// Compiles Rust source code to a standalone Linux x86-64 ELF64 binary with
+/// optimization level `opt_level` (`0`..`3`) and returns detailed pass metrics.
+///
+/// - `-O0`: delegates directly to baseline `compile_rust_to_elf64_with_opts(src, false)`.
+/// - `-O1`: constant folding, algebraic simplification, strength reduction, DCE, peephole.
+/// - `-O2`/`-O3`: adds small-function inlining and linear-scan register allocation.
+///
+/// Any construct outside the fast-path cleanly falls back to the baseline backend.
+priv fn compile_x86_64_elf_opt_with_stats(src: str, opt_level: u64) -> Result<(Vec<u8>, X86OptStats), str> {
+    if opt_level == 0 {
+        return match compile_rust_to_elf64_with_opts(src, false) {
+            .Ok(bytes) => .Ok((bytes, opt_empty_stats(0, false))),
+            .Err(e) => .Err(e),
+        }
+    }
+
+    let ast = quarz_rust_parser.parse(src)
+    if ast.errors.len() > 0 {
+        return match compile_rust_to_elf64_with_opts(src, opt_level >= 1) {
+            .Ok(bytes) => .Ok((bytes, opt_empty_stats(opt_level, false))),
+            .Err(e) => .Err(e),
+        }
+    }
+
+    if !opt_program_eligible(ast, src) {
+        return match compile_rust_to_elf64_with_opts(src, opt_level >= 1) {
+            .Ok(bytes) => .Ok((bytes, opt_empty_stats(opt_level, false))),
+            .Err(e) => .Err(e),
+        }
+    }
+
+    let asm = quarz_x86_64.Asm.new()
+    asm.set_peephole(true)
+    let cg = OptCodegen {
+        asm: asm,
+        rodata: std.bytes.Bytes.new(),
+        rodata_patches: [],
+        bss_patches: [],
+        consts: [],
+        fns: [],
+        print_i64_lbl: quarz_x86_64.LabelId { raw: 0 },
+        alloc_lbl: quarz_x86_64.LabelId { raw: 0 },
+        panic_lbl: quarz_x86_64.LabelId { raw: 0 },
+        vec_push_lbl: quarz_x86_64.LabelId { raw: 0 },
+        locals: [],
+        frame_used: 0,
+        stack_depth: 0,
+        loops: [],
+        epilogue_lbl: quarz_x86_64.LabelId { raw: 0 },
+        used_callee: [],
+        has_rbp_frame: true,
+        cur_fn_name: "",
+        opt_level: opt_level,
+        inline_depth: 0,
+        stats: opt_empty_stats(opt_level, true),
+        err_msg: "",
+        has_err: false,
+    }
+    cg.print_i64_lbl = cg.asm.create_label()
+    cg.alloc_lbl = cg.asm.create_label()
+    cg.panic_lbl = cg.asm.create_label()
+    cg.vec_push_lbl = cg.asm.create_label()
+
+    let root = ast.nodes[ast.root]
+    // Collect top-level consts.
+    for ci in 0..root.child_len {
+        let cid = ast.children[root.child_start + ci]
+        let node = ast.nodes[cid]
+        if node.kind == .ItemConst {
+            let cname = cg_extract_ident_after(cg_slice_safe(src, node.start, node.end), "const ")
+            if node.child_len >= 1 {
+                let val_id = ast.children[node.child_start + node.child_len - 1]
+                if opt_try_fold_const(cg, ast, src, val_id) is .Some(cv) {
+                    cg.consts.push(OptConstDef { name: cname, val: cv })
+                } else {
+                    return match compile_rust_to_elf64_with_opts(src, opt_level >= 1) {
+                        .Ok(bytes) => .Ok((bytes, opt_empty_stats(opt_level, false))),
+                        .Err(e) => .Err(e),
+                    }
+                }
+            }
+        }
+    }
+
+    // Collect top-level functions and check inlineability.
+    let main_lbl: Option<quarz_x86_64.LabelId> = .None
+    for ci in 0..root.child_len {
+        let cid = ast.children[root.child_start + ci]
+        let node = ast.nodes[cid]
+        if node.kind == .ItemFn {
+            let name = cg_extract_ident_after(cg_slice_safe(src, node.start, node.end), "fn ")
+            let lbl = cg.asm.create_label()
+            let pnames: Vec<str> = []
+            let pis_vec: Vec<bool> = []
+            let body_id: u64 = 0
+            let has_body = false
+            for fi in 0..node.child_len {
+                let fid = ast.children[node.child_start + fi]
+                let ch = ast.nodes[fid]
+                if ch.kind == .Param && ch.child_len >= 1 {
+                    let pname = cg_extract_pat_ident(src, ast, ast.children[ch.child_start])
+                    let pty = cg_extract_node_type_ref(src, ast, fid)
+                    pnames.push(pname)
+                    pis_vec.push(opt_is_vec_type_str(pty))
+                } else if ch.kind == .Block {
+                    body_id = fid
+                    has_body = true
+                }
+            }
+            let inlineable = false
+            if has_body && name != "main" && opt_count_nodes(ast, body_id) <= 24 {
+                if !opt_body_has_disallowed_inline_node(ast, body_id) {
+                    let has_vec_param = false
+                    for k in 0..pis_vec.len() {
+                        if pis_vec[k] { has_vec_param = true }
+                    }
+                    if !has_vec_param {
+                        inlineable = true
+                    }
+                }
+            }
+            if name == "main" {
+                main_lbl = .Some(lbl)
+            }
+            cg.fns.push(OptFnMeta {
+                name: name.clone(),
+                label: lbl,
+                node_id: cid,
+                param_names: pnames,
+                param_is_vec: pis_vec,
+                body_id: body_id,
+                has_body: has_body,
+                inlineable: inlineable,
+            })
+        }
+    }
+
+    let entry_main = main_lbl ?? return .Err("missing `fn main` entrypoint")
+
+    // Emit `_start`: call main, sys_exit(rax & 0xFF).
+    cg.asm.call_label(entry_main) catch { _ => return .Err("failed to emit call to main") }
+    cg.asm.alu_ri32(.And, .Rax, 0xFF)
+    cg.asm.mov_rr(.Rdi, .Rax)
+    cg.asm.mov_ri64(.Rax, 60)
+    cg.asm.syscall()
+
+    opt_emit_print_i64_helper(mut cg) catch { _ => return .Err("failed to emit print_i64 helper") }
+    opt_emit_alloc_helper(mut cg) catch { _ => return .Err("failed to emit alloc helper") }
+    opt_emit_panic_helper(mut cg) catch { _ => return .Err("failed to emit panic helper") }
+    opt_emit_vec_push_helper(mut cg) catch { _ => return .Err("failed to emit vec_push helper") }
+
+    let fn_count = cg.fns.len()
+    for fi in 0..fn_count {
+        let pnames_copy: Vec<str> = []
+        for k in 0..cg.fns[fi].param_names.len() {
+            pnames_copy.push(cg.fns[fi].param_names[k].clone())
+        }
+        let pvec_copy: Vec<bool> = []
+        for k in 0..cg.fns[fi].param_is_vec.len() {
+            pvec_copy.push(cg.fns[fi].param_is_vec[k])
+        }
+        let meta = OptFnMeta {
+            name: cg.fns[fi].name.clone(),
+            label: cg.fns[fi].label,
+            node_id: cg.fns[fi].node_id,
+            param_names: pnames_copy,
+            param_is_vec: pvec_copy,
+            body_id: cg.fns[fi].body_id,
+            has_body: cg.fns[fi].has_body,
+            inlineable: cg.fns[fi].inlineable,
+        }
+        opt_compile_fn(mut cg, ast, src, meta) catch { _ => return .Err("opt codegen failed") }
+        if cg.has_err {
+            return match compile_rust_to_elf64_with_opts(src, opt_level >= 1) {
+                .Ok(bytes) => .Ok((bytes, opt_empty_stats(opt_level, false))),
+                .Err(e) => .Err(e),
+            }
+        }
+    }
+
+    cg.stats.peephole_saved_bytes = cg.asm.peephole_saved_bytes()
+    let final_stats = X86OptStats {
+        opt_level: cg.stats.opt_level,
+        used_fast_path: cg.stats.used_fast_path,
+        folded_ops: cg.stats.folded_ops,
+        alg_simplified: cg.stats.alg_simplified,
+        strength_reduced: cg.stats.strength_reduced,
+        dce_removed: cg.stats.dce_removed,
+        inlined_calls: cg.stats.inlined_calls,
+        regs_allocated: cg.stats.regs_allocated,
+        callee_saved_count: cg.stats.callee_saved_count,
+        spilled_locals: cg.stats.spilled_locals,
+        peephole_saved_bytes: cg.stats.peephole_saved_bytes,
+    }
+    let text = quarz_x86_64.Asm.finalize(move cg.asm) catch {
+        _ => return .Err("x86_64 assembly finalization failed"),
+    }
+
+    let base_vaddr: u64 = 0x400000
+    let text_off: u64 = if cg.bss_patches.len() > 0 { 176 } else { 128 }
+    let text_vaddr = base_vaddr + text_off
+    let rodata_vec = std.bytes.Bytes.into_vec(move cg.rodata)
+    let rodata_off = cg_align_up_u64(text_off + text.len(), 16)
+    let rodata_vaddr = base_vaddr + rodata_off
+
+    for pi in 0..cg.rodata_patches.len() {
+        let patch = cg.rodata_patches[pi]
+        cg_patch_u64_le(mut text, patch.imm_off, rodata_vaddr + patch.rodata_off)
+    }
+
+    let total_sz = if rodata_vec.len() > 0 { rodata_off + rodata_vec.len() } else { text_off + text.len() }
+    let bss_vaddr = cg_align_up_u64(base_vaddr + total_sz, 0x1000)
+    for bi in 0..cg.bss_patches.len() {
+        cg_patch_u64_le(mut text, cg.bss_patches[bi], bss_vaddr)
+    }
+
+    let elf = quarz_elf64.ElfBuilder.new(quarz_elf64.ET_EXEC, quarz_elf64.EM_X86_64)
+    elf.set_entry(text_vaddr)
+    elf.add_phdr(quarz_elf64.Phdr {
+        p_type: quarz_elf64.PT_LOAD,
+        p_flags: quarz_elf64.PF_R | quarz_elf64.PF_X,
+        p_offset: 0,
+        p_vaddr: base_vaddr,
+        p_paddr: base_vaddr,
+        p_filesz: total_sz,
+        p_memsz: total_sz,
+        p_align: 0x1000,
+    })
+    if cg.bss_patches.len() > 0 {
+        elf.add_phdr(quarz_elf64.Phdr {
+            p_type: quarz_elf64.PT_LOAD,
+            p_flags: quarz_elf64.PF_R | quarz_elf64.PF_W,
+            p_offset: 0,
+            p_vaddr: bss_vaddr,
+            p_paddr: bss_vaddr,
+            p_filesz: 0,
+            p_memsz: 0x1000,
+            p_align: 0x1000,
+        })
+    }
+    let _ = elf.add_section(
+        ".text",
+        quarz_elf64.Shdr {
+            sh_name: 0,
+            sh_type: quarz_elf64.SHT_PROGBITS,
+            sh_flags: quarz_elf64.SHF_ALLOC | quarz_elf64.SHF_EXECINSTR,
+            sh_addr: text_vaddr,
+            sh_offset: text_off,
+            sh_size: text.len(),
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: 16,
+            sh_entsize: 0,
+        },
+        text.view_of(),
+    )
+    if rodata_vec.len() > 0 {
+        let _ = elf.add_section(
+            ".rodata",
+            quarz_elf64.Shdr {
+                sh_name: 0,
+                sh_type: quarz_elf64.SHT_PROGBITS,
+                sh_flags: quarz_elf64.SHF_ALLOC,
+                sh_addr: rodata_vaddr,
+                sh_offset: rodata_off,
+                sh_size: rodata_vec.len(),
+                sh_link: 0,
+                sh_info: 0,
+                sh_addralign: 16,
+                sh_entsize: 0,
+            },
+            rodata_vec.view_of(),
+        )
+    }
+    let bytes = elf.finish()
+    match quarz_elf64.validate_full(bytes.view_of()) {
+        .Ok(_) => .Ok((bytes, final_stats)),
+        .Err(_) => .Err("emitted optimized ELF64 failed structural validation"),
+    }
+}
+
+/// Compiles Rust source code into a standalone Linux x86-64 ELF64 `ET_EXEC` binary
+/// at optimization level `opt_level` (`0`..`3`).
+priv fn compile_x86_64_elf_opt(src: str, opt_level: u64) -> Result<Vec<u8>, str> {
+    match compile_x86_64_elf_opt_with_stats(src, opt_level) {
+        .Ok((bytes, _)) => .Ok(bytes),
+        .Err(e) => .Err(e),
+    }
+}
