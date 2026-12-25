@@ -5,6 +5,24 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ---
 
+## Wave 27 — 4/12 Live Unmodified Crates.io `NATIVE_BUILD` + `RUN_PARITY` (`cfg-if`, `fnv`, `adler2`, `unicode-ident` — `16.30×` Mean Speedup / `76.38×` Smaller), 2,185 Tests & 790/790 E2E (`feat/w27-unified`, Blood `v0.0.23`)
+
+- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,185/2,185 passed (0 failed)** · `quarz e2e-test run` **790/790 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs**.
+- **Binary:** `/home/cinder/.local/bin/{quarz,quarz-blood}` (`13 MB`, `--release --opt 3`).
+- **Key Wave 27 breakthroughs:** 4/12 live unmodified crates.io crates hit full `NATIVE_BUILD: PASS` + `RUN_PARITY: PASS` vs `rustc 1.95.0` (`cfg-if 1.0.0` `6/136 ms` `22.7×`, `fnv 1.0.7` `8/147 ms` `18.4×`, `adler2 2.0.0` `9/163 ms` `18.1×`, Tier-2 `unicode-ident 1.0.18` `26/157 ms` `6.0×`; **`49` vs `603 ms` total**, **`16.30×` mean speedup**, **`76.38×` mean smaller binary**), `tier3_memchr_lower.blood`, `FnMeta.returns_bool` + `println!` bool calls, `--only`/`--tier` scoreboard filters + `HeadToHeadSummary`.
+
+| Metric | Wave 26 (`57faa14a90`) | Wave 27 (`feat/w27-unified`) | Delta / Milestone |
+|---|---:|---:|---|
+| **Live Crates.io `NATIVE_BUILD` / `RUN_PARITY`** | `1/12` / `1/12` | **`4/12` / `4/12`** (`cfg-if`, `fnv`, `adler2`, `unicode-ident`) | **`+3` live crates (`16.30×` mean speedup, `76.38×` smaller!)** |
+| **Crates.io `FMT_MISMATCH` / `RUSTC_ORACLE`** | `0` / `12/12` | **`0`** (`10/12` PASS + `2 UPSTREAM_UNFMT`) / **`12/12`** | 0 mismatches & 100% `rustc` oracle |
+| **Crates.io `FETCH` / `CHECK` / `LINT`** | `12/12` / `12/12` / `12/12` | **`12/12` / `12/12` / `12/12`** | 100% across all 12 crates |
+| **`quarz fmt bench 1024`** / 488 RO `--check` | `362.91 MB/s` | **`369.16 MB/s`** (`27 ms`) · **`0/488` RO diffs** | **+1.7% faster**, `0/488` RO diffs |
+| **`quarz lint --bench 500`** (300 Clippy rules) | `124.6 MB/s` | **`128.4 MB/s`** (`91 ms`, `12/12` crates.io `PASS`) | **New peak `128.4 MB/s` (+3.0%!)** |
+| Master E2E suite (`quarz e2e-test run`) | `734/734` | **`790/790`** | **+56 live E2E cases** |
+| Native workspace test suite (`--all-reaching --engine native`) | `2,148/2,148` | **`2,185/2,185`** | **+37 native tests (0 failed, 0 lint)** |
+
+---
+
 ## Wave 26 — First Live Unmodified Crates.io `NATIVE_BUILD` + `RUN_PARITY` (`cfg-if 1.0.0`, `23.2×` Faster / `118.1×` Smaller), `0 FMT_MISMATCH`, `12/12 RUSTC_ORACLE`, 2,148 Tests & 734/734 E2E (`feat/w26-unified`, Blood `v0.0.23`)
 
 - **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,148/2,148 passed (0 failed)** · `quarz e2e-test run` **734/734 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs**.
