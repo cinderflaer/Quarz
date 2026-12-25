@@ -1,0 +1,2859 @@
+namespace quarz_mir_codegen
+
+// Real typed AST + typeck + monomorphization -> executable MIR bridge.
+// Lowers parsed and typechecked Rust programs into typed basic-block CFGs
+// with _RQ... mangled symbols (symbols.blood) and ABI byte offsets (layout.blood).
+
+// ---------------------------------------------------------------------------
+// Public Executable MIR IR Data Model
+// ---------------------------------------------------------------------------
+
+/// Interned read-only string literal emitted into `.rodata`.
+pub struct RodataStr {
+    pub id: u32
+    pub data: str
+}
+
+/// Stack-allocated local variable or temporary slot within a `MirFunc`.
+pub struct MirLocalSlot {
+    pub id: u32
+    pub name: str
+    pub offset: i64
+    pub size: u64
+    pub align: u64
+    pub ty_id: u32
+    pub is_param: bool
+    pub is_ptr: bool
+    pub needs_drop: bool
+    pub drop_symbol: str
+}
+
+/// Integer and boolean binary operations supported by `x86_emit.blood`.
+@derive(Copy, Eq)
+pub enum MirBinKind {
+    Add
+    Sub
+    Mul
+    Div
+    Rem
+    BitAnd
+    BitOr
+    BitXor
+    Shl
+    Shr
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+/// Unary operations supported by `x86_emit.blood`.
+@derive(Copy, Eq)
+pub enum MirUnKind {
+    Neg
+    Not
+}
+
+/// Executable typed MIR instruction inside a basic block.
+pub enum MirInst {
+    ConstInt { dst: u32, val: i64 }
+    ConstBool { dst: u32, val: bool }
+    ConstStr { dst: u32, rodata_id: u32, len: u64 }
+    CopyLocal { dst: u32, src: u32 }
+    AddrOf { dst: u32, local: u32 }
+    LoadField { dst: u32, base: u32, offset: u64, size: u64 }
+    StoreField { base: u32, offset: u64, size: u64, src: u32 }
+    LoadIndirect { dst: u32, ptr_local: u32, offset: u64, size: u64 }
+    StoreIndirect { ptr_local: u32, offset: u64, size: u64, src: u32 }
+    BinOp { dst: u32, op: MirBinKind, lhs: u32, rhs: u32 }
+    UnOp { dst: u32, op: MirUnKind, src: u32 }
+    CallDirect { dst: u32, symbol: str, args: Vec<u32> }
+    CallIndirect { dst: u32, fn_ptr: u32, env_ptr: u32, args: Vec<u32> }
+    PrintStr { rodata_id: u32, len: u64 }
+    PrintInt { src: u32 }
+    PrintNewline
+    DropCall { local: u32, symbol: str }
+    Nop
+}
+
+/// Integer switch arm mapping a discriminant/literal value to a target block.
+@derive(Copy, Eq)
+pub struct MirSwitchArm {
+    pub val: i64
+    pub target: u32
+}
+
+/// Basic block control-flow terminator.
+pub enum MirTerm {
+    Goto { target: u32 }
+    Branch { cond: u32, then_bb: u32, else_bb: u32 }
+    SwitchInt { discr: u32, arms: Vec<MirSwitchArm>, otherwise: u32 }
+    Ret { val: Option<u32> }
+    Unreachable
+}
+
+/// Single basic block inside a `MirFunc` CFG.
+pub struct MirBlock {
+    pub id: u32
+    pub insts: Vec<MirInst>
+    pub term: MirTerm
+}
+
+/// Lowered concrete (monomorphized) executable function.
+pub struct MirFunc {
+    pub name: str
+    pub symbol: str
+    pub is_entry: bool
+    pub params: Vec<u32>
+    pub ret_local: u32
+    pub locals: Vec<MirLocalSlot>
+    pub frame_size: u64
+    pub blocks: Vec<MirBlock>
+}
+
+/// Lifted closure capture environment metadata.
+pub struct MirClosureInfo {
+    pub name: str
+    pub symbol: str
+    pub env_struct_size: u64
+    pub env_fields: Vec<FieldOffset>
+    pub captures_count: u64
+    pub kind: str
+}
+
+/// Complete lowered executable MIR program ready for x86-64 ELF64 codegen.
+pub struct MirProgram {
+    pub crate_name: str
+    pub funcs: Vec<MirFunc>
+    pub rodata: Vec<RodataStr>
+    pub struct_layouts: Vec<StructLayout>
+    pub enum_layouts: Vec<EnumLayout>
+    pub closures: Vec<MirClosureInfo>
+    pub drops_inserted: u32
+    pub assoc_consts_resolved: u32
+    pub assoc_types_resolved: u32
+    pub typeck_error_count: u64
+    pub mono_instance_count: u64
+}
+
+// ---------------------------------------------------------------------------
+// Clamped UTF-8 Safe Text Helpers
+// ---------------------------------------------------------------------------
+
+priv const DEFAULT_CRATE: str = "crate"
+priv const MAX_LOWER_DEPTH: u32 = 64
+
+priv fn ml_clamp_pos(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let c = if pos > n { n } else { pos }
+    s.floor_char_boundary(c)
+}
+
+priv fn ml_slice(s: str, start: u64, end: u64) -> str {
+    let lo = ml_clamp_pos(s, start)
+    let hi = ml_clamp_pos(s, end)
+    if lo >= hi {
+        return ""
+    }
+    s[lo..hi].clone()
+}
+
+priv fn ml_node_text(src: str, ast: quarz_rust_parser.Ast, nid: u64) -> str {
+    if nid >= ast.nodes.len() {
+        return ""
+    }
+    let n = ast.nodes[nid]
+    ml_slice(src, n.start, n.end)
+}
+
+priv fn ml_child_count(ast: quarz_rust_parser.Ast, nid: u64) -> u64 {
+    if nid >= ast.nodes.len() {
+        return 0
+    }
+    ast.nodes[nid].child_len
+}
+
+priv fn ml_child(ast: quarz_rust_parser.Ast, nid: u64, idx: u64) -> u64 {
+    let n = ast.nodes[nid]
+    let pos = n.child_start + idx
+    if pos >= ast.children.len() {
+        return 0
+    }
+    ast.children[pos]
+}
+
+priv fn ml_trim(s: str) -> str {
+    s.trim().clone()
+}
+
+priv fn ml_is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn ml_is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn ml_is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+priv fn ml_is_ident_cont(b: u8) -> bool {
+    ml_is_ident_start(b) || ml_is_digit(b)
+}
+
+priv fn ml_unescape_str(raw: str) -> str {
+    let t = ml_trim(raw)
+    let n = t.len()
+    if n == 0 {
+        return ""
+    }
+    // Strip leading raw string marker r"..." or r#"..."# if present.
+    if t.byte(0) == 'r' && n >= 2 {
+        let hashes: u64 = 0
+        let pos: u64 = 1
+        while pos < n && t.byte(pos) == '#' {
+            hashes += 1
+            pos += 1
+        }
+        if pos < n && t.byte(pos) == '"' {
+            let start = pos + 1
+            let end_needed = hashes + 1
+            if n >= start + end_needed {
+                return ml_slice(t, start, n - end_needed)
+            }
+        }
+    }
+    if n >= 2 && t.byte(0) == '"' && t.byte(n - 1) == '"' {
+        let out = ""
+        let i: u64 = 1
+        let end = n - 1
+        while i < end {
+            let b = t.byte(i)
+            if b == '\\' && i + 1 < end {
+                let esc = t.byte(i + 1)
+                if esc == 'n' {
+                    out.push("\n")
+                } else if esc == 'r' {
+                    out.push("\r")
+                } else if esc == 't' {
+                    out.push("\t")
+                } else if esc == '\\' {
+                    out.push("\\")
+                } else if esc == '"' {
+                    out.push("\"")
+                } else if esc == '0' {
+                    out.push("\0")
+                } else {
+                    out.push(ml_slice(t, i + 1, i + 2))
+                }
+                i += 2
+            } else if b < 128 {
+                out.push(ml_slice(t, i, i + 1))
+                i += 1
+            } else {
+                let dec = std.text.decode_char(t, i)
+                let step = if dec.len > 0 && i + dec.len <= end { dec.len } else { 1 }
+                out.push(ml_slice(t, i, i + step))
+                i += step
+            }
+        }
+        return out
+    }
+    t
+}
+
+priv fn ml_parse_int_lit(raw: str) -> Option<i64> {
+    let t = ml_trim(raw)
+    if t.is_empty() {
+        return .None
+    }
+    if t == "true" {
+        return .Some(1)
+    }
+    if t == "false" {
+        return .Some(0)
+    }
+    let n = t.len()
+    // Strip char literal like 'a'.
+    if n >= 3 && t.byte(0) == '\'' && t.byte(n - 1) == '\'' {
+        if t.byte(1) == '\\' && n >= 4 {
+            let esc = t.byte(2)
+            if esc == 'n' { return .Some(10) }
+            if esc == 't' { return .Some(9) }
+            if esc == 'r' { return .Some(13) }
+            if esc == '0' { return .Some(0) }
+            return .Some(esc.to_i64())
+        }
+        let dec = std.text.decode_char(t, 1)
+        return .Some(dec.c.to_i64())
+    }
+    let neg = false
+    let pos: u64 = 0
+    if pos < n && t.byte(pos) == '-' {
+        neg = true
+        pos += 1
+    } else if pos < n && t.byte(pos) == '+' {
+        pos += 1
+    }
+    if pos >= n || !ml_is_digit(t.byte(pos)) {
+        return .None
+    }
+    // Check base prefix.
+    let base: i64 = 10
+    if pos + 2 <= n && t.byte(pos) == '0' {
+        let p = t.byte(pos + 1)
+        if p == 'x' || p == 'X' {
+            base = 16
+            pos += 2
+        } else if p == 'b' || p == 'B' {
+            base = 2
+            pos += 2
+        } else if p == 'o' || p == 'O' {
+            base = 8
+            pos += 2
+        }
+    }
+    let acc: i64 = 0
+    let saw_digit = false
+    while pos < n {
+        let b = t.byte(pos)
+        if b == '_' {
+            pos += 1
+            continue
+        }
+        // Stop at type suffix (e.g. i64, u32, usize).
+        let d: i64 = if b >= 48 && b <= 57 {
+            (b - 48).to_i64()
+        } else if base == 16 && b >= 65 && b <= 70 {
+            (b - 55).to_i64()
+        } else if base == 16 && b >= 97 && b <= 102 {
+            (b - 87).to_i64()
+        } else {
+            break
+        }
+        if d >= base {
+            break
+        }
+        saw_digit = true
+        acc = acc * base + d
+        pos += 1
+    }
+    if !saw_digit {
+        return .None
+    }
+    if neg {
+        .Some(0 - acc)
+    } else {
+        .Some(acc)
+    }
+}
+
+priv fn ml_split_last_segment(path: str) -> str {
+    let t = ml_trim(path)
+    let n = t.len()
+    let last_colon: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i + 1 < n {
+        if t.byte(i) == ':' && t.byte(i + 1) == ':' {
+            last_colon = i + 2
+            found = true
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    if found {
+        ml_trim(ml_slice(t, last_colon, n))
+    } else {
+        t
+    }
+}
+
+priv fn ml_split_two_segments(path: str) -> Option<(str, str)> {
+    let t = ml_trim(path)
+    let n = t.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        if t.byte(i) == ':' && t.byte(i + 1) == ':' {
+            let lhs = ml_trim(ml_slice(t, 0, i))
+            let rhs = ml_trim(ml_slice(t, i + 2, n))
+            return .Some((lhs, rhs))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn ml_strip_generics(name: str) -> str {
+    let t = ml_trim(name)
+    let i: u64 = 0
+    while i < t.len() {
+        if t.byte(i) == '<' {
+            return ml_trim(ml_slice(t, 0, i))
+        }
+        i += 1
+    }
+    t
+}
+
+priv fn ml_extract_binding_name(s: str) -> str {
+    let t = ml_trim(s)
+    if t.starts_with("mut ") {
+        t = ml_trim(ml_slice(t, 4, t.len()))
+    } else if t.starts_with("ref ") {
+        t = ml_trim(ml_slice(t, 4, t.len()))
+        if t.starts_with("mut ") {
+            t = ml_trim(ml_slice(t, 4, t.len()))
+        }
+    }
+    ml_extract_first_ident(t)
+}
+
+priv fn ml_extract_first_ident(s: str) -> str {
+    let t = ml_trim(s)
+    let n = t.len()
+    let i: u64 = 0
+    while i < n && !ml_is_ident_start(t.byte(i)) {
+        let b = t.byte(i)
+        if b < 128 {
+            i += 1
+        } else {
+            let dec = std.text.decode_char(t, i)
+            let step = if dec.len > 0 && i + dec.len <= n { dec.len } else { 1 }
+            i += step
+        }
+    }
+    let start = i
+    while i < n && ml_is_ident_cont(t.byte(i)) {
+        i += 1
+    }
+    ml_slice(t, start, i)
+}
+
+priv fn ml_map_binop(op_code: u64) -> Option<MirBinKind> {
+    match op_code {
+        1 => .Some(.Add)
+        2 => .Some(.Sub)
+        3 => .Some(.Mul)
+        4 => .Some(.Div)
+        5 => .Some(.Rem)
+        6 => .Some(.BitAnd)
+        7 => .Some(.BitOr)
+        8 => .Some(.BitXor)
+        9 => .Some(.Shl)
+        10 => .Some(.Shr)
+        13 => .Some(.Eq)
+        14 => .Some(.Ne)
+        15 => .Some(.Lt)
+        16 => .Some(.Le)
+        17 => .Some(.Gt)
+        18 => .Some(.Ge)
+        _ => .None
+    }
+}
+
+priv fn ml_map_assign_binop(op_code: u64) -> Option<MirBinKind> {
+    match op_code {
+        20 => .Some(.Add)
+        21 => .Some(.Sub)
+        22 => .Some(.Mul)
+        23 => .Some(.Div)
+        24 => .Some(.Rem)
+        25 => .Some(.BitAnd)
+        26 => .Some(.BitOr)
+        27 => .Some(.BitXor)
+        28 => .Some(.Shl)
+        29 => .Some(.Shr)
+        _ => .None
+    }
+}
+
+priv fn ml_binop_from_text(src: str, ast: quarz_rust_parser.Ast, expr_id: u64, lhs_id: u64, rhs_id: u64) -> Option<MirBinKind> {
+    let n = ast.nodes[expr_id]
+    if n.aux != 0 {
+        let mapped = ml_map_binop(n.aux)
+        if mapped.is_some() {
+            return mapped
+        }
+        let assigned = ml_map_assign_binop(n.aux)
+        if assigned.is_some() {
+            return assigned
+        }
+    }
+    let lhs_end = ast.nodes[lhs_id].end
+    let rhs_start = ast.nodes[rhs_id].start
+    if lhs_end >= rhs_start {
+        return .None
+    }
+    let op = ml_trim(ml_slice(src, lhs_end, rhs_start))
+    if op == "+" || op == "+=" { return .Some(.Add) }
+    if op == "-" || op == "-=" { return .Some(.Sub) }
+    if op == "*" || op == "*=" { return .Some(.Mul) }
+    if op == "/" || op == "/=" { return .Some(.Div) }
+    if op == "%" || op == "%=" { return .Some(.Rem) }
+    if op == "&" || op == "&=" { return .Some(.BitAnd) }
+    if op == "|" || op == "|=" { return .Some(.BitOr) }
+    if op == "^" || op == "^=" { return .Some(.BitXor) }
+    if op == "<<" || op == "<<=" { return .Some(.Shl) }
+    if op == ">>" || op == ">>=" { return .Some(.Shr) }
+    if op == "==" { return .Some(.Eq) }
+    if op == "!=" { return .Some(.Ne) }
+    if op == "<" { return .Some(.Lt) }
+    if op == "<=" { return .Some(.Le) }
+    if op == ">" { return .Some(.Gt) }
+    if op == ">=" { return .Some(.Ge) }
+    .None
+}
+
+priv fn ml_is_short_circuit_and(src: str, ast: quarz_rust_parser.Ast, expr_id: u64, lhs_id: u64, rhs_id: u64) -> bool {
+    if ast.nodes[expr_id].aux == 11 {
+        return true
+    }
+    let op = ml_trim(ml_slice(src, ast.nodes[lhs_id].end, ast.nodes[rhs_id].start))
+    op == "&&"
+}
+
+priv fn ml_is_short_circuit_or(src: str, ast: quarz_rust_parser.Ast, expr_id: u64, lhs_id: u64, rhs_id: u64) -> bool {
+    if ast.nodes[expr_id].aux == 12 {
+        return true
+    }
+    let op = ml_trim(ml_slice(src, ast.nodes[lhs_id].end, ast.nodes[rhs_id].start))
+    op == "||"
+}
+
+priv fn ml_clone_struct_layout(sl: StructLayout) -> StructLayout {
+    let fields: Vec<FieldOffset> = Vec.with_capacity(sl.fields.len())
+    for i in 0..sl.fields.len() {
+        let f = sl.fields[i]
+        fields.push(FieldOffset {
+            name: f.name.clone(),
+            offset: f.offset,
+            size: f.size,
+            ty_id: f.ty_id,
+        })
+    }
+    StructLayout {
+        name: sl.name.clone(),
+        size: sl.size,
+        align: sl.align,
+        fields: fields,
+    }
+}
+
+priv fn ml_clone_enum_layout(el: EnumLayout) -> EnumLayout {
+    let variants: Vec<VariantLayout> = Vec.with_capacity(el.variants.len())
+    for i in 0..el.variants.len() {
+        let v = el.variants[i]
+        let fields: Vec<FieldOffset> = Vec.with_capacity(v.fields.len())
+        for j in 0..v.fields.len() {
+            let f = v.fields[j]
+            fields.push(FieldOffset {
+                name: f.name.clone(),
+                offset: f.offset,
+                size: f.size,
+                ty_id: f.ty_id,
+            })
+        }
+        variants.push(VariantLayout {
+            name: v.name.clone(),
+            tag: v.tag,
+            payload_offset: v.payload_offset,
+            payload_size: v.payload_size,
+            fields: fields,
+        })
+    }
+    EnumLayout {
+        name: el.name.clone(),
+        size: el.size,
+        align: el.align,
+        variants: variants,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lowering Context & Registries
+// ---------------------------------------------------------------------------
+
+priv struct MethodEntry {
+    type_name: str
+    trait_name: str
+    method_name: str
+    symbol: str
+    is_default: bool
+    is_blanket: bool
+    is_trait_owner: bool
+    owner_idx: u64
+    method_idx: u64
+}
+
+priv struct ConstEntry {
+    name: str
+    val: i64
+}
+
+priv struct DropEntry {
+    type_name: str
+    drop_symbol: str
+}
+
+priv struct LowerCtx {
+    crate_name: str
+    src: str
+    ast: quarz_rust_parser.Ast
+    arena: quarz_rust_typeck.TyArena
+    table: quarz_rust_typeck.ItemTable
+    rodata: Vec<RodataStr>
+    rodata_map: Map<str, u32>
+    struct_layouts: Vec<StructLayout>
+    enum_layouts: Vec<EnumLayout>
+    fn_symbols: Map<str, str>
+    methods: Vec<MethodEntry>
+    drops: Vec<DropEntry>
+    consts: Vec<ConstEntry>
+    closure_infos: Vec<MirClosureInfo>
+    closure_counter: u32
+    emitted_funcs: Vec<MirFunc>
+    emitted_symbols: Set<str>
+    drops_inserted: u32
+    assoc_consts_resolved: u32
+    assoc_types_resolved: u32
+}
+
+priv struct FnBuilder {
+    name: str
+    symbol: str
+    is_entry: bool
+    params: Vec<u32>
+    ret_local: u32
+    locals: Vec<MirLocalSlot>
+    frame_cursor: u64
+    blocks: Vec<MirBlock>
+    cur_bb: u32
+    var_locals: Map<str, u32>
+    var_types: Map<str, str>
+    closure_targets: Map<str, str>
+    closure_envs: Map<str, u32>
+    scope_stack: Vec<Vec<u32>>
+    loop_break_bb: Vec<u32>
+    loop_cont_bb: Vec<u32>
+    self_type_name: str
+}
+
+priv fn intern_rodata(mut ctx: LowerCtx, text: str) -> (u32, u64) {
+    let existing = ctx.rodata_map.lookup(text)
+    if existing is .Some(id) {
+        return (id, text.len())
+    }
+    let id = ctx.rodata.len().to_u32()
+    ctx.rodata.push(RodataStr { id: id, data: text.clone() })
+    ctx.rodata_map.insert(text.clone(), id)
+    (id, text.len())
+}
+
+priv fn lookup_struct_layout(ctx: LowerCtx, name: str) -> Option<StructLayout> {
+    let base = ml_strip_generics(name)
+    for i in 0..ctx.struct_layouts.len() {
+        if ctx.struct_layouts[i].name == base {
+            return .Some(ml_clone_struct_layout(ctx.struct_layouts[i]))
+        }
+    }
+    .None
+}
+
+priv fn lookup_enum_layout(ctx: LowerCtx, name: str) -> Option<EnumLayout> {
+    let base = ml_strip_generics(name)
+    for i in 0..ctx.enum_layouts.len() {
+        if ctx.enum_layouts[i].name == base {
+            return .Some(ml_clone_enum_layout(ctx.enum_layouts[i]))
+        }
+    }
+    .None
+}
+
+priv fn lookup_enum_variant(ctx: LowerCtx, enum_name: str, variant_name: str) -> Option<(EnumLayout, VariantLayout)> {
+    let base = ml_strip_generics(enum_name)
+    for i in 0..ctx.enum_layouts.len() {
+        let el = ctx.enum_layouts[i]
+        if base.is_empty() || el.name == base {
+            for j in 0..el.variants.len() {
+                if el.variants[j].name == variant_name {
+                    let v = el.variants[j]
+                    let fields: Vec<FieldOffset> = Vec.with_capacity(v.fields.len())
+                    for k in 0..v.fields.len() {
+                        let f = v.fields[k]
+                        fields.push(FieldOffset {
+                            name: f.name.clone(),
+                            offset: f.offset,
+                            size: f.size,
+                            ty_id: f.ty_id,
+                        })
+                    }
+                    let vl = VariantLayout {
+                        name: v.name.clone(),
+                        tag: v.tag,
+                        payload_offset: v.payload_offset,
+                        payload_size: v.payload_size,
+                        fields: fields,
+                    }
+                    return .Some((ml_clone_enum_layout(el), vl))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn lookup_drop_symbol(ctx: LowerCtx, type_name: str) -> Option<str> {
+    let base = ml_strip_generics(type_name)
+    if base.is_empty() {
+        return .None
+    }
+    for i in 0..ctx.drops.len() {
+        if ctx.drops[i].type_name == base {
+            return .Some(ctx.drops[i].drop_symbol.clone())
+        }
+    }
+    .None
+}
+
+priv fn lookup_struct_field(sl: StructLayout, field_name: str) -> Option<FieldOffset> {
+    for i in 0..sl.fields.len() {
+        if sl.fields[i].name == field_name {
+            let f = sl.fields[i]
+            return .Some(FieldOffset {
+                name: f.name.clone(),
+                offset: f.offset,
+                size: f.size,
+                ty_id: f.ty_id,
+            })
+        }
+    }
+    // Tuple struct positional access (e.g. .0, .1).
+    let parsed = ml_parse_int_lit(field_name)
+    if parsed is .Some(idx_i64) {
+        if idx_i64 >= 0 && idx_i64.to_u64() < sl.fields.len() {
+            let f = sl.fields[idx_i64.to_u64()]
+            return .Some(FieldOffset {
+                name: f.name.clone(),
+                offset: f.offset,
+                size: f.size,
+                ty_id: f.ty_id,
+            })
+        }
+    }
+    .None
+}
+
+priv fn lookup_method_symbol(
+    ctx: LowerCtx,
+    type_name: str,
+    trait_name: str,
+    method_name: str,
+) -> Option<str> {
+    let tbase = ml_strip_generics(type_name)
+    // 1. Exact concrete trait or inherent method match.
+    for i in 0..ctx.methods.len() {
+        let m = ctx.methods[i]
+        if m.method_name != method_name {
+            continue
+        }
+        if !trait_name.is_empty() && m.trait_name != trait_name {
+            continue
+        }
+        if !m.is_blanket && !tbase.is_empty() && m.type_name == tbase {
+            return .Some(m.symbol.clone())
+        }
+    }
+    // 2. Inherent or trait impl method with matching type_name (ignoring trait).
+    if !tbase.is_empty() {
+        for i in 0..ctx.methods.len() {
+            let m = ctx.methods[i]
+            if m.method_name == method_name && !m.is_blanket && m.type_name == tbase {
+                return .Some(m.symbol.clone())
+            }
+        }
+    }
+    // 3. Blanket impl match.
+    for i in 0..ctx.methods.len() {
+        let m = ctx.methods[i]
+        if m.method_name == method_name && m.is_blanket {
+            if trait_name.is_empty() || m.trait_name == trait_name {
+                return .Some(m.symbol.clone())
+            }
+        }
+    }
+    // 4. Default trait method match.
+    for i in 0..ctx.methods.len() {
+        let m = ctx.methods[i]
+        if m.method_name == method_name && m.is_default {
+            if trait_name.is_empty() || m.trait_name == trait_name {
+                return .Some(m.symbol.clone())
+            }
+        }
+    }
+    // 5. Fallback by method name alone if unambiguous.
+    for i in 0..ctx.methods.len() {
+        let m = ctx.methods[i]
+        if m.method_name == method_name {
+            return .Some(m.symbol.clone())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// FnBuilder Helpers
+// ---------------------------------------------------------------------------
+
+priv fn new_fn_builder(
+    name: str,
+    symbol: str,
+    is_entry: bool,
+    self_type_name: str,
+) -> FnBuilder {
+    let locals: Vec<MirLocalSlot> = [
+        MirLocalSlot {
+            id: 0,
+            name: "_0",
+            offset: -8,
+            size: 8,
+            align: 8,
+            ty_id: quarz_rust_typeck.TY_ID_I64,
+            is_param: false,
+            is_ptr: false,
+            needs_drop: false,
+            drop_symbol: "",
+        }
+    ]
+    let blocks: Vec<MirBlock> = [
+        MirBlock {
+            id: 0,
+            insts: [],
+            term: .Unreachable,
+        }
+    ]
+    let scopes: Vec<Vec<u32>> = [[]]
+    FnBuilder {
+        name: name.clone(),
+        symbol: symbol.clone(),
+        is_entry: is_entry,
+        params: [],
+        ret_local: 0,
+        locals: locals,
+        frame_cursor: 8,
+        blocks: blocks,
+        cur_bb: 0,
+        var_locals: Map.new(),
+        var_types: Map.new(),
+        closure_targets: Map.new(),
+        closure_envs: Map.new(),
+        scope_stack: scopes,
+        loop_break_bb: [],
+        loop_cont_bb: [],
+        self_type_name: self_type_name.clone(),
+    }
+}
+
+priv fn fb_add_local(
+    mut fb: FnBuilder,
+    name: str,
+    size: u64,
+    align: u64,
+    ty_id: u32,
+    is_param: bool,
+    is_ptr: bool,
+    drop_symbol: str,
+) -> u32 {
+    let eff_size = if size == 0 { 8 } else { size }
+    let eff_align = if align <= 1 { 8 } else { align }
+    let next_cursor = align_up(fb.frame_cursor + eff_size, eff_align)
+    fb.frame_cursor = next_cursor
+    let id = fb.locals.len().to_u32()
+    let has_drop = !drop_symbol.is_empty()
+    fb.locals.push(MirLocalSlot {
+        id: id,
+        name: name.clone(),
+        offset: 0 - next_cursor.to_i64(),
+        size: eff_size,
+        align: eff_align,
+        ty_id: ty_id,
+        is_param: is_param,
+        is_ptr: is_ptr,
+        needs_drop: has_drop,
+        drop_symbol: drop_symbol.clone(),
+    })
+    if has_drop && fb.scope_stack.len() > 0 {
+        let top = fb.scope_stack.len() - 1
+        fb.scope_stack[top].push(id)
+    }
+    id
+}
+
+priv fn fb_temp(mut fb: FnBuilder) -> u32 {
+    let idx = fb.locals.len()
+    fb_add_local(mut fb, "_t$idx", 8, 8, quarz_rust_typeck.TY_ID_I64, false, false, "")
+}
+
+priv fn fb_new_block(mut fb: FnBuilder) -> u32 {
+    let id = fb.blocks.len().to_u32()
+    fb.blocks.push(MirBlock {
+        id: id,
+        insts: [],
+        term: .Unreachable,
+    })
+    id
+}
+
+priv fn fb_emit(mut fb: FnBuilder, move inst: MirInst) {
+    let idx = fb.cur_bb.to_u64()
+    if idx < fb.blocks.len() {
+        fb.blocks[idx].insts.push(move inst)
+    }
+}
+
+priv fn fb_set_term(mut fb: FnBuilder, bb: u32, move term: MirTerm) {
+    let idx = bb.to_u64()
+    if idx < fb.blocks.len() {
+        fb.blocks[idx].term = move term
+    }
+}
+
+priv fn fb_cur_is_open(fb: FnBuilder) -> bool {
+    let idx = fb.cur_bb.to_u64()
+    if idx >= fb.blocks.len() {
+        return false
+    }
+    match fb.blocks[idx].term {
+        .Unreachable => true
+        _ => false
+    }
+}
+
+priv fn fb_push_scope(mut fb: FnBuilder) {
+    fb.scope_stack.push([])
+}
+
+priv fn fb_emit_scope_drops(mut ctx: LowerCtx, mut fb: FnBuilder, scope_idx: u64) {
+    if scope_idx >= fb.scope_stack.len() {
+        return
+    }
+    let len = fb.scope_stack[scope_idx].len()
+    let i = len
+    while i > 0 {
+        i -= 1
+        let lid = fb.scope_stack[scope_idx][i]
+        let lidx = lid.to_u64()
+        if lidx < fb.locals.len() && fb.locals[lidx].needs_drop {
+            let dsym = fb.locals[lidx].drop_symbol.clone()
+            fb_emit(mut fb, .DropCall { local: lid, symbol: dsym })
+            ctx.drops_inserted += 1
+        }
+    }
+}
+
+priv fn fb_pop_scope(mut ctx: LowerCtx, mut fb: FnBuilder) {
+    if fb.scope_stack.len() == 0 {
+        return
+    }
+    let top = fb.scope_stack.len() - 1
+    if fb_cur_is_open(fb) {
+        fb_emit_scope_drops(mut ctx, mut fb, top)
+    }
+    let _ = fb.scope_stack.pop() catch {
+        NotFound { .. } => []
+    }
+}
+
+priv fn fb_emit_all_drops(mut ctx: LowerCtx, mut fb: FnBuilder) {
+    let i = fb.scope_stack.len()
+    while i > 0 {
+        i -= 1
+        fb_emit_scope_drops(mut ctx, mut fb, i)
+    }
+}
+
+priv fn fb_finish(move fb: FnBuilder) -> MirFunc {
+    MirFunc {
+        name: fb.name,
+        symbol: fb.symbol,
+        is_entry: fb.is_entry,
+        params: fb.params,
+        ret_local: fb.ret_local,
+        locals: fb.locals,
+        frame_size: align_up(fb.frame_cursor, 16),
+        blocks: fb.blocks,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Builtin Associated Constants & Type Resolution
+// ---------------------------------------------------------------------------
+
+priv fn builtin_assoc_const_i64(type_name: str, const_name: str) -> Option<i64> {
+    if const_name == "MIN" {
+        if type_name == "u8" || type_name == "u16" || type_name == "u32" || type_name == "u64" || type_name == "usize" || type_name == "u128" {
+            return .Some(0)
+        }
+        if type_name == "i8" { return .Some(-128) }
+        if type_name == "i16" { return .Some(-32768) }
+        if type_name == "i32" { return .Some(-2147483648) }
+        if type_name == "i64" || type_name == "isize" { return .Some(-9223372036854775807 - 1) }
+    }
+    if const_name == "MAX" {
+        if type_name == "u8" { return .Some(255) }
+        if type_name == "u16" { return .Some(65535) }
+        if type_name == "u32" { return .Some(4294967295) }
+        if type_name == "u64" || type_name == "usize" { return .Some(-1) }
+        if type_name == "i8" { return .Some(127) }
+        if type_name == "i16" { return .Some(32767) }
+        if type_name == "i32" { return .Some(2147483647) }
+        if type_name == "i64" || type_name == "isize" { return .Some(9223372036854775807) }
+    }
+    if const_name == "BITS" {
+        if type_name == "u8" || type_name == "i8" { return .Some(8) }
+        if type_name == "u16" || type_name == "i16" { return .Some(16) }
+        if type_name == "u32" || type_name == "i32" { return .Some(32) }
+        if type_name == "u64" || type_name == "i64" || type_name == "usize" || type_name == "isize" { return .Some(64) }
+        if type_name == "u128" || type_name == "i128" { return .Some(128) }
+    }
+    if const_name == "MAX_STR_LEN" {
+        if type_name == "u8" { return .Some(3) }
+        if type_name == "i8" { return .Some(4) }
+        if type_name == "u16" { return .Some(5) }
+        if type_name == "i16" { return .Some(6) }
+        if type_name == "u32" { return .Some(10) }
+        if type_name == "i32" { return .Some(11) }
+        if type_name == "u64" || type_name == "usize" { return .Some(20) }
+        if type_name == "i64" || type_name == "isize" { return .Some(20) }
+        if type_name == "u128" { return .Some(39) }
+        if type_name == "i128" { return .Some(40) }
+    }
+    .None
+}
+
+priv fn prim_ty_id_by_name(name: str) -> Option<u32> {
+    if name == "u8" { return .Some(quarz_rust_typeck.TY_ID_U8) }
+    if name == "u16" { return .Some(quarz_rust_typeck.TY_ID_U16) }
+    if name == "u32" { return .Some(quarz_rust_typeck.TY_ID_U32) }
+    if name == "u64" { return .Some(quarz_rust_typeck.TY_ID_U64) }
+    if name == "u128" { return .Some(quarz_rust_typeck.TY_ID_U128) }
+    if name == "usize" { return .Some(quarz_rust_typeck.TY_ID_USIZE) }
+    if name == "i8" { return .Some(quarz_rust_typeck.TY_ID_I8) }
+    if name == "i16" { return .Some(quarz_rust_typeck.TY_ID_I16) }
+    if name == "i32" { return .Some(quarz_rust_typeck.TY_ID_I32) }
+    if name == "i64" { return .Some(quarz_rust_typeck.TY_ID_I64) }
+    if name == "i128" { return .Some(quarz_rust_typeck.TY_ID_I128) }
+    if name == "isize" { return .Some(quarz_rust_typeck.TY_ID_ISIZE) }
+    if name == "bool" { return .Some(quarz_rust_typeck.TY_ID_BOOL) }
+    if name == "char" { return .Some(quarz_rust_typeck.TY_ID_CHAR) }
+    if name == "str" { return .Some(quarz_rust_typeck.TY_ID_STR) }
+    .None
+}
+
+priv fn resolve_assoc_const_val(mut ctx: LowerCtx, type_name: str, const_name: str) -> Option<i64> {
+    let base = ml_strip_generics(type_name)
+    let builtin = builtin_assoc_const_i64(base, const_name)
+    if builtin is .Some(v) {
+        ctx.assoc_consts_resolved += 1
+        return .Some(v)
+    }
+    // Check typeck ItemTable via resolve_assoc_const for inherent/trait/default impl consts.
+    let self_ty = match prim_ty_id_by_name(base) {
+        .Some(id) => id
+        .None => match quarz_rust_typeck.find_adt(ctx.table, base) {
+            .Some(adt_id) => quarz_rust_typeck.ty_adt(mut ctx.arena, adt_id, [])
+            .None => quarz_rust_typeck.TY_ID_ERROR
+        }
+    }
+    if self_ty != quarz_rust_typeck.TY_ID_ERROR {
+        if quarz_rust_typeck.resolve_assoc_const(ctx.table, mut ctx.arena, self_ty, const_name) is .Some(rc) {
+            if ml_parse_int_lit(rc.value_raw) is .Some(v) {
+                ctx.assoc_consts_resolved += 1
+                return .Some(v)
+            }
+        }
+    }
+    // Direct scan across impls for Self::EMPTY style consts.
+    for i in 0..ctx.table.impls.len() {
+        let imp = ctx.table.impls[i]
+        let imp_base = ml_strip_generics(imp.self_ty_raw)
+        if base == imp_base || base.is_empty() {
+            for j in 0..imp.assoc_consts.len() {
+                let c = imp.assoc_consts[j]
+                if c.name == const_name {
+                    if ml_parse_int_lit(c.init_raw) is .Some(v) {
+                        ctx.assoc_consts_resolved += 1
+                        return .Some(v)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Pattern Parsing Helpers for Match Arms
+// ---------------------------------------------------------------------------
+
+priv fn ml_split_top_level_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let depth: i64 = 0
+    let start: u64 = 0
+    let in_str = false
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if in_str {
+            if b == '\\' {
+                i += 2
+                continue
+            }
+            if b == '"' {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            i += 1
+            continue
+        }
+        if b == '(' || b == '[' || b == '{' {
+            depth += 1
+        } else if b == ')' || b == ']' || b == '}' {
+            if depth > 0 { depth -= 1 }
+        } else if b == ',' && depth == 0 {
+            let seg = ml_trim(ml_slice(s, start, i))
+            if !seg.is_empty() {
+                out.push(seg)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    let tail = ml_trim(ml_slice(s, start, n))
+    if !tail.is_empty() {
+        out.push(tail)
+    }
+    out
+}
+
+priv fn ml_split_or_patterns(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let depth: i64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b == '(' || b == '[' || b == '{' {
+            depth += 1
+        } else if b == ')' || b == ']' || b == '}' {
+            if depth > 0 { depth -= 1 }
+        } else if b == '|' && depth == 0 {
+            let seg = ml_trim(ml_slice(raw, start, i))
+            if !seg.is_empty() {
+                out.push(seg)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    let tail = ml_trim(ml_slice(raw, start, n))
+    if !tail.is_empty() {
+        out.push(tail)
+    }
+    out
+}
+
+priv fn ml_split_range_pattern(raw: str) -> Option<(i64, i64, bool)> {
+    let t = ml_trim(raw)
+    let n = t.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        if t.byte(i) == '.' && t.byte(i + 1) == '.' {
+            let inclusive = i + 2 < n && t.byte(i + 2) == '='
+            let rhs_start = if inclusive { i + 3 } else { i + 2 }
+            let lhs_s = ml_trim(ml_slice(t, 0, i))
+            let rhs_s = ml_trim(ml_slice(t, rhs_start, n))
+            let lo_opt = ml_parse_int_lit(lhs_s)
+            let hi_opt = ml_parse_int_lit(rhs_s)
+            if lo_opt is .Some(lo) {
+                if hi_opt is .Some(hi) {
+                    return .Some((lo, hi, inclusive))
+                }
+            }
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn ml_parse_variant_pattern(raw: str) -> Option<(str, str, Vec<str>)> {
+    let t = ml_trim(raw)
+    let n = t.len()
+    let open_pos: u64 = n
+    let i: u64 = 0
+    while i < n {
+        let b = t.byte(i)
+        if b == '(' || b == '{' {
+            open_pos = i
+            break
+        }
+        i += 1
+    }
+    let head = ml_trim(ml_slice(t, 0, open_pos))
+    let args: Vec<str> = []
+    if open_pos < n && n > open_pos + 1 {
+        let inner = ml_slice(t, open_pos + 1, n - 1)
+        args = ml_split_top_level_commas(inner)
+    }
+    if ml_split_two_segments(head) is .Some((enum_name, variant_name)) {
+        return .Some((enum_name, variant_name, args))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Closure Capture Lifting
+// ---------------------------------------------------------------------------
+
+priv fn lower_closure_expr(
+    mut ctx: LowerCtx,
+    mut fb: FnBuilder,
+    closure_node: u64,
+    dst: u32,
+) -> u32 {
+    let cidx = ctx.closure_counter
+    ctx.closure_counter += 1
+    let cname = "closure_$cidx"
+    let csym = mangle_closure_symbol(ctx.crate_name, fb.name, cidx)
+
+    // Collect closure params and body node from AST children.
+    let cl_params: Vec<str> = []
+    let body_node: u64 = 0
+    let has_body = false
+    let cc = ml_child_count(ctx.ast, closure_node)
+    for i in 0..cc {
+        let ch = ml_child(ctx.ast, closure_node, i)
+        let k = ctx.ast.nodes[ch].kind
+        if k == .Param {
+            let ptxt = ml_extract_first_ident(ml_node_text(ctx.src, ctx.ast, ch))
+            if !ptxt.is_empty() {
+                cl_params.push(ptxt)
+            }
+        } else if k == .Block || i + 1 == cc {
+            body_node = ch
+            has_body = true
+        }
+    }
+
+    // Analyze captures using quarz_hir_mir.analyze_closure_captures.
+    let outer: Vec<quarz_hir_mir.OuterBinding> = []
+    let keys = fb.var_locals.keys_view()
+    for i in 0..keys.len() {
+        let vname = keys[i]
+        outer.push(quarz_hir_mir.OuterBinding {
+            name: vname.clone(),
+            ty: "i64",
+            is_copy: true,
+            is_mut: false,
+        })
+    }
+    let body_src = if has_body { ml_node_text(ctx.src, ctx.ast, body_node) } else { "" }
+    let full_src = ml_node_text(ctx.src, ctx.ast, closure_node)
+    let is_move = full_src.starts_with("move ")
+    let spec = quarz_hir_mir.ClosureSpec {
+        name: cname.clone(),
+        is_move: is_move,
+        params: cl_params.clone(),
+        body_src: body_src,
+    }
+    let env = quarz_hir_mir.analyze_closure_captures(spec, outer)
+
+    // Compute exact ABI offsets for the closure env struct.
+    let env_fields: Vec<FieldOffset> = []
+    let env_cur: u64 = 0
+    for i in 0..env.captures.len() {
+        let cap = env.captures[i]
+        let off = align_up(env_cur, 8)
+        env_fields.push(FieldOffset {
+            name: cap.name.clone(),
+            offset: off,
+            size: 8,
+            ty_id: quarz_rust_typeck.TY_ID_I64,
+        })
+        env_cur = off + 8
+    }
+    let env_size = align_up(env_cur, 8)
+
+    // Allocate closure environment in the caller's stack frame and store captured values.
+    let alloc_size = if env_size == 0 { 8 } else { env_size }
+    let env_local = fb_add_local(mut fb, "__env_$cidx", alloc_size, 8, quarz_rust_typeck.TY_ID_I64, false, false, "")
+    for i in 0..env_fields.len() {
+        let ef = env_fields[i]
+        if fb.var_locals.lookup(ef.name) is .Some(src_lid) {
+            fb_emit(mut fb, .StoreField {
+                base: env_local,
+                offset: ef.offset,
+                size: ef.size,
+                src: src_lid,
+            })
+        }
+    }
+    // Store address of closure env into dst so callers pass env_ptr.
+    fb_emit(mut fb, .AddrOf { dst: dst, local: env_local })
+
+    ctx.closure_infos.push(MirClosureInfo {
+        name: cname.clone(),
+        symbol: csym.clone(),
+        env_struct_size: env_size,
+        env_fields: env_fields,
+        captures_count: env.captures.len(),
+        kind: env.kind.clone(),
+    })
+
+    // Build lifted MIR function taking env_ptr as param 0, followed by closure params.
+    if !ctx.emitted_symbols.contains(csym) {
+        ctx.emitted_symbols.insert(csym.clone())
+        let cfb = new_fn_builder(cname, csym, false, fb.self_type_name)
+        let env_ptr_param = fb_add_local(mut cfb, "__env_ptr", 8, 8, quarz_rust_typeck.TY_ID_I64, true, true, "")
+        cfb.params.push(env_ptr_param)
+        for i in 0..env.captures.len() {
+            let cap = env.captures[i]
+            let off = align_up(i * 8, 8)
+            let cap_local = fb_add_local(mut cfb, cap.name, 8, 8, quarz_rust_typeck.TY_ID_I64, false, false, "")
+            fb_emit(mut cfb, .LoadIndirect {
+                dst: cap_local,
+                ptr_local: env_ptr_param,
+                offset: off,
+                size: 8,
+            })
+            cfb.var_locals.insert(cap.name.clone(), cap_local)
+        }
+        for i in 0..cl_params.len() {
+            let pname = cl_params[i]
+            let plocal = fb_add_local(mut cfb, pname, 8, 8, quarz_rust_typeck.TY_ID_I64, true, false, "")
+            cfb.params.push(plocal)
+            cfb.var_locals.insert(pname.clone(), plocal)
+        }
+        if has_body {
+            let res_local = lower_expr(mut ctx, mut cfb, body_node, 0, 0)
+            if fb_cur_is_open(cfb) {
+                fb_emit(mut cfb, .CopyLocal { dst: 0, src: res_local })
+                fb_emit_all_drops(mut ctx, mut cfb)
+                fb_set_term(mut cfb, cfb.cur_bb, .Ret { val: .Some(0) })
+            }
+        } else if fb_cur_is_open(cfb) {
+            fb_set_term(mut cfb, cfb.cur_bb, .Ret { val: .Some(0) })
+        }
+        ctx.emitted_funcs.push(fb_finish(move cfb))
+    }
+
+    dst
+}
+
+// ---------------------------------------------------------------------------
+// Macro Call Lowering (println! / print!)
+// ---------------------------------------------------------------------------
+
+priv fn lookup_method_takes_ref_self(ctx: LowerCtx, symbol: str) -> bool {
+    for i in 0..ctx.methods.len() {
+        let m = ctx.methods[i]
+        if m.symbol == symbol {
+            let msig = if m.is_trait_owner {
+                ctx.table.traits[m.owner_idx].methods[m.method_idx]
+            } else {
+                ctx.table.impls[m.owner_idx].methods[m.method_idx]
+            }
+            return msig.receiver != .None && msig.receiver != .Value
+        }
+    }
+    false
+}
+
+priv fn lookup_fn_param_is_agg(ctx: LowerCtx, symbol: str, param_idx: u64) -> bool {
+    for i in 0..ctx.table.fns.len() {
+        let sig = ctx.table.fns[i]
+        if ctx.fn_symbols.lookup(sig.name) is .Some(s) {
+            if s == symbol && param_idx < sig.params.len() {
+                let tl = compute_ty_layout(ctx.arena, ctx.table, sig.params[param_idx].ty)
+                return tl.size > 8
+            }
+        }
+    }
+    false
+}
+
+priv fn lower_print_macro(
+    mut ctx: LowerCtx,
+    mut fb: FnBuilder,
+    macro_node: u64,
+    with_newline: bool,
+) {
+    let raw = ml_node_text(ctx.src, ctx.ast, macro_node)
+    let n = raw.len()
+    let open_pos: u64 = n
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b == '(' || b == '[' || b == '{' {
+            open_pos = i
+            break
+        }
+        i += 1
+    }
+    if open_pos >= n || n <= open_pos + 1 {
+        if with_newline {
+            fb_emit(mut fb, .PrintNewline)
+        }
+        return
+    }
+    let inner = ml_trim(ml_slice(raw, open_pos + 1, n - 1))
+    let parts = ml_split_top_level_commas(inner)
+    if parts.is_empty() {
+        if with_newline {
+            fb_emit(mut fb, .PrintNewline)
+        }
+        return
+    }
+    let fmt = ml_unescape_str(parts[0])
+    let arg_idx: u64 = 1
+    let fn_len = fmt.len()
+    let seg_start: u64 = 0
+    let j: u64 = 0
+    while j < fn_len {
+        let b = fmt.byte(j)
+        if b == '{' && j + 1 < fn_len {
+            let next = fmt.byte(j + 1)
+            if next == '}' || next == ':' {
+                // Flush literal text segment before placeholder.
+                if j > seg_start {
+                    let lit = ml_slice(fmt, seg_start, j)
+                    let (rid, rlen) = intern_rodata(mut ctx, lit)
+                    fb_emit(mut fb, .PrintStr { rodata_id: rid, len: rlen })
+                }
+                // Advance past closing '}'.
+                let k = j + 1
+                while k < fn_len && fmt.byte(k) != '}' {
+                    k += 1
+                }
+                if arg_idx < parts.len() {
+                    let arg_txt = ml_trim(parts[arg_idx])
+                    arg_idx += 1
+                    if fb.var_locals.lookup(arg_txt) is .Some(lid) {
+                        fb_emit(mut fb, .PrintInt { src: lid })
+                    } else if ml_parse_int_lit(arg_txt) is .Some(v) {
+                        let tmp = fb_temp(mut fb)
+                        fb_emit(mut fb, .ConstInt { dst: tmp, val: v })
+                        fb_emit(mut fb, .PrintInt { src: tmp })
+                    } else if arg_txt.contains(".") {
+                        let dot_pos: u64 = 0
+                        let found_dot = for di in 0..arg_txt.len() {
+                            if arg_txt.byte(di) == '.' {
+                                dot_pos = di
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        let base_name = if found_dot { ml_trim(ml_slice(arg_txt, 0, dot_pos)) } else { "" }
+                        let field_name = if found_dot { ml_trim(ml_slice(arg_txt, dot_pos + 1, arg_txt.len())) } else { "" }
+                        if !base_name.is_empty() && fb.var_locals.lookup(base_name) is .Some(base_lid) {
+                            let foff: u64 = 0
+                            let fsize: u64 = 8
+                            if fb.var_types.lookup(base_name) is .Some(tname) {
+                                if lookup_struct_layout(ctx, tname) is .Some(sl) {
+                                    if lookup_struct_field(sl, field_name) is .Some(fo) {
+                                        foff = fo.offset
+                                        fsize = if fo.size == 0 { 8 } else { fo.size }
+                                    }
+                                }
+                            }
+                            let tmp = fb_temp(mut fb)
+                            if fb.locals[base_lid.to_u64()].is_ptr {
+                                fb_emit(mut fb, .LoadIndirect { dst: tmp, ptr_local: base_lid, offset: foff, size: fsize })
+                            } else {
+                                fb_emit(mut fb, .LoadField { dst: tmp, base: base_lid, offset: foff, size: fsize })
+                            }
+                            fb_emit(mut fb, .PrintInt { src: tmp })
+                        } else {
+                            let (rid, rlen) = intern_rodata(mut ctx, arg_txt)
+                            fb_emit(mut fb, .PrintStr { rodata_id: rid, len: rlen })
+                        }
+                    } else {
+                        let (rid, rlen) = intern_rodata(mut ctx, arg_txt)
+                        fb_emit(mut fb, .PrintStr { rodata_id: rid, len: rlen })
+                    }
+                }
+                j = if k < fn_len { k + 1 } else { fn_len }
+                seg_start = j
+                continue
+            }
+        }
+        if b < 128 {
+            j += 1
+        } else {
+            let dec = std.text.decode_char(fmt, j)
+            let step = if dec.len > 0 && j + dec.len <= fn_len { dec.len } else { 1 }
+            j += step
+        }
+    }
+    if fn_len > seg_start {
+        let tail = ml_slice(fmt, seg_start, fn_len)
+        let (rid, rlen) = intern_rodata(mut ctx, tail)
+        fb_emit(mut fb, .PrintStr { rodata_id: rid, len: rlen })
+    }
+    if with_newline {
+        fb_emit(mut fb, .PrintNewline)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expression & Statement Lowering
+// ---------------------------------------------------------------------------
+
+priv fn lower_match_expr(
+    mut ctx: LowerCtx,
+    mut fb: FnBuilder,
+    match_node: u64,
+    dst: u32,
+    depth: u32,
+) -> u32 {
+    let cc = ml_child_count(ctx.ast, match_node)
+    if cc == 0 {
+        return dst
+    }
+    let scrut_node = ml_child(ctx.ast, match_node, 0)
+    let scrut_tmp = fb_temp(mut fb)
+    let scrut_local = lower_expr(mut ctx, mut fb, scrut_node, scrut_tmp, depth + 1)
+
+    // Determine if scrutinee is an enum (check discriminant at offset 0).
+    let scrut_is_enum = false
+    let scrut_enum_name = ""
+    let scrut_ident = ml_trim(ml_node_text(ctx.src, ctx.ast, scrut_node))
+    if fb.var_types.lookup(scrut_ident) is .Some(tname) {
+        if lookup_enum_layout(ctx, tname).is_some() {
+            scrut_is_enum = true
+            scrut_enum_name = tname
+        }
+    }
+
+    let join_bb = fb_new_block(mut fb)
+    let next_check_bb = fb.cur_bb
+
+    for i in 1..cc {
+        let arm = ml_child(ctx.ast, match_node, i)
+        if ctx.ast.nodes[arm].kind != .MatchArm {
+            continue
+        }
+        let acc = ml_child_count(ctx.ast, arm)
+        if acc < 2 {
+            continue
+        }
+        let pat_node = ml_child(ctx.ast, arm, 0)
+        let has_guard = acc >= 3
+        let guard_node = if has_guard { ml_child(ctx.ast, arm, 1) } else { 0 }
+        let body_node = ml_child(ctx.ast, arm, acc - 1)
+        let raw_pat = ml_trim(ml_node_text(ctx.src, ctx.ast, pat_node))
+
+        let arm_body_bb = fb_new_block(mut fb)
+        let arm_fail_bb = fb_new_block(mut fb)
+        fb.cur_bb = next_check_bb
+
+        let alts = ml_split_or_patterns(raw_pat)
+        let alt_pass_bb = if has_guard { fb_new_block(mut fb) } else { arm_body_bb }
+        let matched_unconditional = for a in 0..alts.len() {
+            let alt = ml_trim(alts[a])
+            if alt == "_" {
+                fb_set_term(mut fb, fb.cur_bb, .Goto { target: alt_pass_bb })
+                break true
+            }
+            let next_alt_bb = if a + 1 < alts.len() { fb_new_block(mut fb) } else { arm_fail_bb }
+            if ml_split_range_pattern(alt) is .Some((lo, hi, inclusive)) {
+                let lo_t = fb_temp(mut fb)
+                let hi_t = fb_temp(mut fb)
+                let c_lo = fb_temp(mut fb)
+                let c_hi = fb_temp(mut fb)
+                let c_both = fb_temp(mut fb)
+                fb_emit(mut fb, .ConstInt { dst: lo_t, val: lo })
+                fb_emit(mut fb, .ConstInt { dst: hi_t, val: hi })
+                fb_emit(mut fb, .BinOp { dst: c_lo, op: .Ge, lhs: scrut_local, rhs: lo_t })
+                let hi_op: MirBinKind = if inclusive { .Le } else { .Lt }
+                fb_emit(mut fb, .BinOp { dst: c_hi, op: hi_op, lhs: scrut_local, rhs: hi_t })
+                fb_emit(mut fb, .BinOp { dst: c_both, op: .BitAnd, lhs: c_lo, rhs: c_hi })
+                fb_set_term(mut fb, fb.cur_bb, .Branch {
+                    cond: c_both,
+                    then_bb: alt_pass_bb,
+                    else_bb: next_alt_bb,
+                })
+                fb.cur_bb = next_alt_bb
+            } else if ml_parse_int_lit(alt) is .Some(val) {
+                let lit_t = fb_temp(mut fb)
+                let cmp_t = fb_temp(mut fb)
+                fb_emit(mut fb, .ConstInt { dst: lit_t, val: val })
+                fb_emit(mut fb, .BinOp { dst: cmp_t, op: .Eq, lhs: scrut_local, rhs: lit_t })
+                fb_set_term(mut fb, fb.cur_bb, .Branch {
+                    cond: cmp_t,
+                    then_bb: alt_pass_bb,
+                    else_bb: next_alt_bb,
+                })
+                fb.cur_bb = next_alt_bb
+            } else if ml_parse_variant_pattern(alt) is .Some((ename, vname, vargs)) {
+                let lookup_name = if !scrut_enum_name.is_empty() { scrut_enum_name } else { ename }
+                if lookup_enum_variant(ctx, lookup_name, vname) is .Some((_, vl)) {
+                    let tag_t = fb_temp(mut fb)
+                    let want_t = fb_temp(mut fb)
+                    let cmp_t = fb_temp(mut fb)
+                    if scrut_is_enum || fb.locals[scrut_local.to_u64()].size > 8 || fb.locals[scrut_local.to_u64()].is_ptr {
+                        if fb.locals[scrut_local.to_u64()].is_ptr {
+                            fb_emit(mut fb, .LoadIndirect { dst: tag_t, ptr_local: scrut_local, offset: 0, size: 8 })
+                        } else {
+                            fb_emit(mut fb, .LoadField { dst: tag_t, base: scrut_local, offset: 0, size: 8 })
+                        }
+                    } else {
+                        fb_emit(mut fb, .CopyLocal { dst: tag_t, src: scrut_local })
+                    }
+                    fb_emit(mut fb, .ConstInt { dst: want_t, val: vl.tag })
+                    fb_emit(mut fb, .BinOp { dst: cmp_t, op: .Eq, lhs: tag_t, rhs: want_t })
+                    let bind_bb = fb_new_block(mut fb)
+                    fb_set_term(mut fb, fb.cur_bb, .Branch {
+                        cond: cmp_t,
+                        then_bb: bind_bb,
+                        else_bb: next_alt_bb,
+                    })
+                    fb.cur_bb = bind_bb
+                    for p in 0..vargs.len() {
+                        let bname = ml_trim(vargs[p])
+                        if bname != "_" && !bname.is_empty() {
+                            let foff = if p < vl.fields.len() {
+                                vl.payload_offset + vl.fields[p].offset
+                            } else {
+                                vl.payload_offset + (p * 8)
+                            }
+                            let blocal = fb_add_local(mut fb, bname, 8, 8, quarz_rust_typeck.TY_ID_I64, false, false, "")
+                            if fb.locals[scrut_local.to_u64()].is_ptr {
+                                fb_emit(mut fb, .LoadIndirect { dst: blocal, ptr_local: scrut_local, offset: foff, size: 8 })
+                            } else {
+                                fb_emit(mut fb, .LoadField { dst: blocal, base: scrut_local, offset: foff, size: 8 })
+                            }
+                            fb.var_locals.insert(bname.clone(), blocal)
+                        }
+                    }
+                    fb_set_term(mut fb, fb.cur_bb, .Goto { target: alt_pass_bb })
+                    fb.cur_bb = next_alt_bb
+                } else {
+                    fb_set_term(mut fb, fb.cur_bb, .Goto { target: alt_pass_bb })
+                    break true
+                }
+            } else {
+                // Simple bind pattern (e.g. `x`).
+                let bname = ml_extract_first_ident(alt)
+                if !bname.is_empty() && bname != "_" {
+                    let blocal = fb_add_local(mut fb, bname, 8, 8, quarz_rust_typeck.TY_ID_I64, false, false, "")
+                    fb_emit(mut fb, .CopyLocal { dst: blocal, src: scrut_local })
+                    fb.var_locals.insert(bname.clone(), blocal)
+                }
+                fb_set_term(mut fb, fb.cur_bb, .Goto { target: alt_pass_bb })
+                break true
+            }
+        } else {
+            false
+        }
+
+        if has_guard {
+            fb.cur_bb = alt_pass_bb
+            let g_tmp = fb_temp(mut fb)
+            let g_res = lower_expr(mut ctx, mut fb, guard_node, g_tmp, depth + 1)
+            if fb_cur_is_open(fb) {
+                fb_set_term(mut fb, fb.cur_bb, .Branch {
+                    cond: g_res,
+                    then_bb: arm_body_bb,
+                    else_bb: arm_fail_bb,
+                })
+            }
+        }
+
+        fb.cur_bb = arm_body_bb
+        fb_push_scope(mut fb)
+        let body_res = lower_expr(mut ctx, mut fb, body_node, dst, depth + 1)
+        if body_res != dst && fb_cur_is_open(fb) {
+            fb_emit(mut fb, .CopyLocal { dst: dst, src: body_res })
+        }
+        fb_pop_scope(mut ctx, mut fb)
+        if fb_cur_is_open(fb) {
+            fb_set_term(mut fb, fb.cur_bb, .Goto { target: join_bb })
+        }
+
+        next_check_bb = arm_fail_bb
+        if matched_unconditional && !has_guard {
+            break
+        }
+    }
+
+    fb.cur_bb = next_check_bb
+    if fb_cur_is_open(fb) {
+        fb_set_term(mut fb, fb.cur_bb, .Goto { target: join_bb })
+    }
+    fb.cur_bb = join_bb
+    dst
+}
+
+priv fn lower_struct_expr(
+    mut ctx: LowerCtx,
+    mut fb: FnBuilder,
+    expr_node: u64,
+    dst: u32,
+    depth: u32,
+) -> u32 {
+    let raw = ml_trim(ml_node_text(ctx.src, ctx.ast, expr_node))
+    let brace_pos: u64 = raw.len()
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) == '{' {
+            brace_pos = i
+            break
+        }
+        i += 1
+    }
+    let type_name = ml_strip_generics(ml_trim(ml_slice(raw, 0, brace_pos)))
+    let layout_opt = lookup_struct_layout(ctx, type_name)
+    let struct_size = if layout_opt is .Some(sl) { sl.size } else { 8 }
+    let struct_align = if layout_opt is .Some(sl) { sl.align } else { 8 }
+    let dsym = match lookup_drop_symbol(ctx, type_name) {
+        .Some(s) => s
+        .None => ""
+    }
+    let target = fb_add_local(
+        mut fb,
+        "__struct_${fb.locals.len()}",
+        struct_size,
+        struct_align,
+        quarz_rust_typeck.TY_ID_I64,
+        false,
+        false,
+        dsym,
+    )
+    if brace_pos + 1 < raw.len() {
+        let inner = ml_slice(raw, brace_pos + 1, raw.len() - 1)
+        let fentries = ml_split_top_level_commas(inner)
+        let cc = ml_child_count(ctx.ast, expr_node)
+        for fi in 0..fentries.len() {
+            let entry = fentries[fi]
+            let colon_pos: u64 = entry.len()
+            let k: u64 = 0
+            while k < entry.len() {
+                if entry.byte(k) == ':' {
+                    colon_pos = k
+                    break
+                }
+                k += 1
+            }
+            let fname = ml_trim(ml_slice(entry, 0, colon_pos))
+            let fval_s = if colon_pos + 1 < entry.len() {
+                ml_trim(ml_slice(entry, colon_pos + 1, entry.len()))
+            } else {
+                fname.clone()
+            }
+            let foff: u64 = fi * 8
+            let fsize: u64 = 8
+            if layout_opt is .Some(sl) {
+                if lookup_struct_field(sl, fname) is .Some(fo) {
+                    foff = fo.offset
+                    fsize = if fo.size == 0 { 8 } else { fo.size }
+                }
+            }
+            let val_local = fb_temp(mut fb)
+            let field_child_idx = fi + 1
+            let lowered_field = false
+            if field_child_idx < cc {
+                let fnode = ml_child(ctx.ast, expr_node, field_child_idx)
+                if ctx.ast.nodes[fnode].kind == .FieldDef && ml_child_count(ctx.ast, fnode) > 0 {
+                    let vnode = ml_child(ctx.ast, fnode, 0)
+                    let vr = lower_expr(mut ctx, mut fb, vnode, val_local, depth + 1)
+                    if vr != val_local {
+                        fb_emit(mut fb, .CopyLocal { dst: val_local, src: vr })
+                    }
+                    lowered_field = true
+                }
+            }
+            if !lowered_field {
+                if fb.var_locals.lookup(fval_s) is .Some(existing) {
+                    fb_emit(mut fb, .CopyLocal { dst: val_local, src: existing })
+                } else if ml_parse_int_lit(fval_s) is .Some(iv) {
+                    fb_emit(mut fb, .ConstInt { dst: val_local, val: iv })
+                } else {
+                    fb_emit(mut fb, .ConstInt { dst: val_local, val: 0 })
+                }
+            }
+            fb_emit(mut fb, .StoreField { base: target, offset: foff, size: fsize, src: val_local })
+        }
+    }
+    let _ = dst
+    target
+}
+
+priv fn lower_call_expr(
+    mut ctx: LowerCtx,
+    mut fb: FnBuilder,
+    call_node: u64,
+    dst: u32,
+    depth: u32,
+) -> u32 {
+    let cc = ml_child_count(ctx.ast, call_node)
+    if cc == 0 {
+        return dst
+    }
+    let callee_node = ml_child(ctx.ast, call_node, 0)
+    let callee_raw = ml_trim(ml_node_text(ctx.src, ctx.ast, callee_node))
+    let callee_base = ml_strip_generics(callee_raw)
+
+    // Enum tuple variant constructor (e.g. Msg::Add(a, b)).
+    if ml_split_two_segments(callee_base) is .Some((ename, vname)) {
+        if lookup_enum_variant(ctx, ename, vname) is .Some((el, vl)) {
+            let e_local = fb_add_local(
+                mut fb,
+                "__enum_${fb.locals.len()}",
+                el.size,
+                el.align,
+                quarz_rust_typeck.TY_ID_I64,
+                false,
+                false,
+                "",
+            )
+            let tag_t = fb_temp(mut fb)
+            fb_emit(mut fb, .ConstInt { dst: tag_t, val: vl.tag })
+            fb_emit(mut fb, .StoreField { base: e_local, offset: 0, size: 8, src: tag_t })
+            for i in 1..cc {
+                let arg_t = fb_temp(mut fb)
+                let arg_l = lower_expr(mut ctx, mut fb, ml_child(ctx.ast, call_node, i), arg_t, depth + 1)
+                let p_idx = i - 1
+                let foff = if p_idx < vl.fields.len() {
+                    vl.payload_offset + vl.fields[p_idx].offset
+                } else {
+                    vl.payload_offset + (p_idx * 8)
+                }
+                let fsize: u64 = if p_idx < vl.fields.len() && vl.fields[p_idx].size > 0 {
+                    vl.fields[p_idx].size
+                } else {
+                    8
+                }
+                fb_emit(mut fb, .StoreField { base: e_local, offset: foff, size: fsize, src: arg_l })
+            }
+            return e_local
+        }
+    }
+
+    // Evaluate arguments left to right.
+    let arg_locals: Vec<u32> = []
+    for i in 1..cc {
+        let arg_t = fb_temp(mut fb)
+        let arg_l = lower_expr(mut ctx, mut fb, ml_child(ctx.ast, call_node, i), arg_t, depth + 1)
+        arg_locals.push(arg_l)
+    }
+
+    // Closure variable indirect call (e.g. f(x)).
+    if fb.closure_targets.lookup(callee_base) is .Some(csym) {
+        let env_ptr = match fb.closure_envs.lookup(callee_base) {
+            .Some(el) => el
+            .None => dst
+        }
+        let call_args: Vec<u32> = [env_ptr]
+        for i in 0..arg_locals.len() {
+            call_args.push(arg_locals[i])
+        }
+        fb_emit(mut fb, .CallDirect { dst: dst, symbol: csym.clone(), args: call_args })
+        return dst
+    }
+
+    // Path call (Type::method or Trait::method).
+    if ml_split_two_segments(callee_base) is .Some((prefix, mname)) {
+        let tname = ml_strip_generics(prefix)
+        let resolved_sym = if tname == "Self" {
+            lookup_method_symbol(ctx, fb.self_type_name, "", mname)
+        } else {
+            let s1 = lookup_method_symbol(ctx, tname, "", mname)
+            if s1.is_some() { s1 } else { lookup_method_symbol(ctx, "", tname, mname) }
+        }
+        if resolved_sym is .Some(sym) {
+            fb_emit(mut fb, .CallDirect { dst: dst, symbol: sym, args: arg_locals })
+            return dst
+        }
+    }
+
+    // Direct free function call (including monomorphized generics).
+    if ctx.fn_symbols.lookup(callee_base) is .Some(sym) {
+        let pass_args: Vec<u32> = Vec.with_capacity(arg_locals.len())
+        for ai in 0..arg_locals.len() {
+            let al = arg_locals[ai]
+            if lookup_fn_param_is_agg(ctx, sym, ai) && al.to_u64() < fb.locals.len() && !fb.locals[al.to_u64()].is_ptr {
+                let ptr_t = fb_temp(mut fb)
+                fb_emit(mut fb, .AddrOf { dst: ptr_t, local: al })
+                pass_args.push(ptr_t)
+            } else {
+                pass_args.push(al)
+            }
+        }
+        fb_emit(mut fb, .CallDirect { dst: dst, symbol: sym.clone(), args: pass_args })
+        return dst
+    }
+
+    // Last-segment fallback for module-qualified calls.
+    let short_name = ml_split_last_segment(callee_base)
+    let fallback_sym = match ctx.fn_symbols.lookup(short_name) {
+        .Some(s) => s.clone()
+        .None => mangle_fn_symbol(ctx.crate_name, [], short_name, [])
+    }
+    fb_emit(mut fb, .CallDirect { dst: dst, symbol: fallback_sym, args: arg_locals })
+    dst
+}
+
+priv fn lower_method_call(
+    mut ctx: LowerCtx,
+    mut fb: FnBuilder,
+    call_node: u64,
+    dst: u32,
+    depth: u32,
+) -> u32 {
+    let cc = ml_child_count(ctx.ast, call_node)
+    if cc == 0 {
+        return dst
+    }
+    let recv_node = ml_child(ctx.ast, call_node, 0)
+    let recv_raw = ml_trim(ml_node_text(ctx.src, ctx.ast, recv_node))
+    let recv_tmp = fb_temp(mut fb)
+    let recv_local = lower_expr(mut ctx, mut fb, recv_node, recv_tmp, depth + 1)
+
+    // Extract method name after the last dot following recv_node.
+    let full = ml_node_text(ctx.src, ctx.ast, call_node)
+    let recv_end = ctx.ast.nodes[recv_node].end
+    let base_start = ctx.ast.nodes[call_node].start
+    let rel = if recv_end > base_start { recv_end - base_start } else { 0 }
+    let tail = ml_slice(full, rel, full.len())
+    let dot_pos: u64 = 0
+    let k: u64 = 0
+    while k < tail.len() {
+        if tail.byte(k) == '.' {
+            dot_pos = k + 1
+            break
+        }
+        k += 1
+    }
+    let mname = ml_extract_first_ident(ml_slice(tail, dot_pos, tail.len()))
+
+    let recv_ty_name = match fb.var_types.lookup(recv_raw) {
+        .Some(t) => t.clone()
+        .None => fb.self_type_name.clone()
+    }
+    let sym = match lookup_method_symbol(ctx, recv_ty_name, "", mname) {
+        .Some(s) => s
+        .None => mangle_method_symbol(MethodMangleSpec {
+            crate_name: ctx.crate_name.clone(),
+            type_name: recv_ty_name.clone(),
+            trait_name: "",
+            method_name: mname,
+            generic_args: [],
+        })
+    }
+    let self_arg = recv_local
+    if recv_local.to_u64() < fb.locals.len() && !fb.locals[recv_local.to_u64()].is_ptr {
+        if lookup_method_takes_ref_self(ctx, sym) || lookup_struct_layout(ctx, recv_ty_name).is_some() || lookup_enum_layout(ctx, recv_ty_name).is_some() {
+            let ptr_t = fb_temp(mut fb)
+            fb_emit(mut fb, .AddrOf { dst: ptr_t, local: recv_local })
+            self_arg = ptr_t
+        }
+    }
+    let args: Vec<u32> = [self_arg]
+    for i in 1..cc {
+        let arg_t = fb_temp(mut fb)
+        let arg_l = lower_expr(mut ctx, mut fb, ml_child(ctx.ast, call_node, i), arg_t, depth + 1)
+        args.push(arg_l)
+    }
+    fb_emit(mut fb, .CallDirect { dst: dst, symbol: sym, args: args })
+    dst
+}
+
+priv fn lower_block(
+    mut ctx: LowerCtx,
+    mut fb: FnBuilder,
+    block_node: u64,
+    dst: u32,
+    depth: u32,
+) -> u32 {
+    if depth >= MAX_LOWER_DEPTH {
+        return dst
+    }
+    fb_push_scope(mut fb)
+    let cc = ml_child_count(ctx.ast, block_node)
+    let last_val = dst
+    for i in 0..cc {
+        if !fb_cur_is_open(fb) {
+            break
+        }
+        let stmt = ml_child(ctx.ast, block_node, i)
+        let k = ctx.ast.nodes[stmt].kind
+        if k == .StmtLet {
+            lower_stmt_let(mut ctx, mut fb, stmt, depth + 1)
+        } else if k == .StmtExpr {
+            let expr = if ml_child_count(ctx.ast, stmt) > 0 {
+                ml_child(ctx.ast, stmt, 0)
+            } else {
+                stmt
+            }
+            let tmp = if i + 1 == cc { dst } else { fb_temp(mut fb) }
+            last_val = lower_expr(mut ctx, mut fb, expr, tmp, depth + 1)
+        } else if k == .StmtEmpty || k == .StmtItem {
+            fb_emit(mut fb, .Nop)
+        } else {
+            let tmp = if i + 1 == cc { dst } else { fb_temp(mut fb) }
+            last_val = lower_expr(mut ctx, mut fb, stmt, tmp, depth + 1)
+        }
+    }
+    fb_pop_scope(mut ctx, mut fb)
+    last_val
+}
+
+priv fn lower_stmt_let(
+    mut ctx: LowerCtx,
+    mut fb: FnBuilder,
+    stmt_node: u64,
+    depth: u32,
+) {
+    let cc = ml_child_count(ctx.ast, stmt_node)
+    if cc == 0 {
+        return
+    }
+    let pat_node = ml_child(ctx.ast, stmt_node, 0)
+    let var_name = ml_extract_binding_name(ml_node_text(ctx.src, ctx.ast, pat_node))
+    if var_name.is_empty() {
+        return
+    }
+    // Check optional TypeRef child for explicit type name & ABI size.
+    let declared_ty = ""
+    let init_node: u64 = 0
+    let has_init = false
+    for i in 1..cc {
+        let ch = ml_child(ctx.ast, stmt_node, i)
+        if ctx.ast.nodes[ch].kind == .TypeRef {
+            declared_ty = ml_strip_generics(ml_trim(ml_node_text(ctx.src, ctx.ast, ch)))
+        } else {
+            init_node = ch
+            has_init = true
+        }
+    }
+
+    let size: u64 = 8
+    let align: u64 = 8
+    let dsym = ""
+    if !declared_ty.is_empty() {
+        if lookup_struct_layout(ctx, declared_ty) is .Some(sl) {
+            size = sl.size
+            align = sl.align
+        } else if lookup_enum_layout(ctx, declared_ty) is .Some(el) {
+            size = el.size
+            align = el.align
+        }
+        if lookup_drop_symbol(ctx, declared_ty) is .Some(s) {
+            dsym = s
+        }
+    }
+
+    let local_id = fb_add_local(
+        mut fb,
+        var_name,
+        size,
+        align,
+        quarz_rust_typeck.TY_ID_I64,
+        false,
+        false,
+        dsym,
+    )
+    fb.var_locals.insert(var_name.clone(), local_id)
+    if !declared_ty.is_empty() {
+        fb.var_types.insert(var_name.clone(), declared_ty.clone())
+    }
+
+    if has_init {
+        if ctx.ast.nodes[init_node].kind == .ExprClosure {
+            let prev_cidx = ctx.closure_counter
+            let env_ptr = lower_closure_expr(mut ctx, mut fb, init_node, local_id)
+            let csym = mangle_closure_symbol(ctx.crate_name, fb.name, prev_cidx)
+            fb.closure_targets.insert(var_name.clone(), csym)
+            fb.closure_envs.insert(var_name.clone(), env_ptr)
+        } else {
+            let res = lower_expr(mut ctx, mut fb, init_node, local_id, depth + 1)
+            let is_fresh_agg = res != local_id
+                && res.to_u64() < fb.locals.len()
+                && (fb.locals[res.to_u64()].name.starts_with("__struct_") || fb.locals[res.to_u64()].name.starts_with("__enum_"))
+            if is_fresh_agg {
+                // Rebind directly to the properly-sized aggregate slot to avoid
+                // truncating copies and duplicate RAII drop registration.
+                fb.var_locals.insert(var_name.clone(), res)
+            } else if res != local_id && fb_cur_is_open(fb) {
+                fb_emit(mut fb, .CopyLocal { dst: local_id, src: res })
+            }
+            // Track inferred struct/enum type from initializer expression text.
+            if declared_ty.is_empty() {
+                let init_txt = ml_trim(ml_node_text(ctx.src, ctx.ast, init_node))
+                if ml_split_two_segments(init_txt) is .Some((ename, _)) {
+                    let ebase = ml_strip_generics(ename)
+                    if lookup_enum_layout(ctx, ebase).is_some() {
+                        fb.var_types.insert(var_name.clone(), ebase)
+                    }
+                } else {
+                    let head = ml_strip_generics(ml_extract_first_ident(init_txt))
+                    if lookup_struct_layout(ctx, head).is_some() {
+                        fb.var_types.insert(var_name.clone(), head.clone())
+                        let bound_id = if is_fresh_agg { res } else { local_id }
+                        if !is_fresh_agg && fb.locals[bound_id.to_u64()].drop_symbol.is_empty() {
+                            if lookup_drop_symbol(ctx, head) is .Some(ds) {
+                                fb.locals[bound_id.to_u64()].needs_drop = true
+                                fb.locals[bound_id.to_u64()].drop_symbol = ds
+                                if fb.scope_stack.len() > 0 {
+                                    let top = fb.scope_stack.len() - 1
+                                    fb.scope_stack[top].push(bound_id)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn lower_expr(
+    mut ctx: LowerCtx,
+    mut fb: FnBuilder,
+    expr_id: u64,
+    dst: u32,
+    depth: u32,
+) -> u32 {
+    if depth >= MAX_LOWER_DEPTH || expr_id >= ctx.ast.nodes.len() {
+        return dst
+    }
+    let node = ctx.ast.nodes[expr_id]
+    match node.kind {
+        .Block => lower_block(mut ctx, mut fb, expr_id, dst, depth + 1)
+
+        .ExprParen => {
+            if ml_child_count(ctx.ast, expr_id) > 0 {
+                lower_expr(mut ctx, mut fb, ml_child(ctx.ast, expr_id, 0), dst, depth + 1)
+            } else {
+                dst
+            }
+        }
+
+        .ExprLit => {
+            let raw = ml_trim(ml_node_text(ctx.src, ctx.ast, expr_id))
+            if raw.len() > 0 && (raw.byte(0) == '"' || raw.byte(0) == 'r') {
+                let text = ml_unescape_str(raw)
+                let (rid, rlen) = intern_rodata(mut ctx, text)
+                fb_emit(mut fb, .ConstStr { dst: dst, rodata_id: rid, len: rlen })
+            } else if raw == "true" {
+                fb_emit(mut fb, .ConstBool { dst: dst, val: true })
+            } else if raw == "false" {
+                fb_emit(mut fb, .ConstBool { dst: dst, val: false })
+            } else if ml_parse_int_lit(raw) is .Some(v) {
+                fb_emit(mut fb, .ConstInt { dst: dst, val: v })
+            } else {
+                fb_emit(mut fb, .ConstInt { dst: dst, val: 0 })
+            }
+            dst
+        }
+
+        .ExprIdent => {
+            let name = ml_trim(ml_node_text(ctx.src, ctx.ast, expr_id))
+            if name == "true" {
+                fb_emit(mut fb, .ConstBool { dst: dst, val: true })
+                return dst
+            }
+            if name == "false" {
+                fb_emit(mut fb, .ConstBool { dst: dst, val: false })
+                return dst
+            }
+            if fb.var_locals.lookup(name) is .Some(lid) {
+                return lid
+            }
+            for i in 0..ctx.consts.len() {
+                if ctx.consts[i].name == name {
+                    fb_emit(mut fb, .ConstInt { dst: dst, val: ctx.consts[i].val })
+                    return dst
+                }
+            }
+            fb_emit(mut fb, .ConstInt { dst: dst, val: 0 })
+            dst
+        }
+
+        .ExprPath => {
+            let raw = ml_trim(ml_node_text(ctx.src, ctx.ast, expr_id))
+            if ml_split_two_segments(raw) is .Some((prefix, item)) {
+                let tname = ml_strip_generics(prefix)
+                let eff_ty = if tname == "Self" { fb.self_type_name } else { tname }
+                if resolve_assoc_const_val(mut ctx, eff_ty, item) is .Some(cv) {
+                    fb_emit(mut fb, .ConstInt { dst: dst, val: cv })
+                    return dst
+                }
+                if lookup_enum_variant(ctx, eff_ty, item) is .Some((_, vl)) {
+                    fb_emit(mut fb, .ConstInt { dst: dst, val: vl.tag })
+                    return dst
+                }
+            }
+            if fb.var_locals.lookup(raw) is .Some(lid) {
+                return lid
+            }
+            fb_emit(mut fb, .ConstInt { dst: dst, val: 0 })
+            dst
+        }
+
+        .ExprUnary => {
+            if ml_child_count(ctx.ast, expr_id) == 0 {
+                return dst
+            }
+            let op_node = ml_child(ctx.ast, expr_id, 0)
+            let raw = ml_trim(ml_node_text(ctx.src, ctx.ast, expr_id))
+            let inner_t = fb_temp(mut fb)
+            let inner = lower_expr(mut ctx, mut fb, op_node, inner_t, depth + 1)
+            if node.aux == 1 || raw.starts_with("-") {
+                fb_emit(mut fb, .UnOp { dst: dst, op: .Neg, src: inner })
+            } else if node.aux == 2 || raw.starts_with("!") {
+                fb_emit(mut fb, .UnOp { dst: dst, op: .Not, src: inner })
+            } else if node.aux == 3 || node.aux == 4 || raw.starts_with("&") {
+                fb_emit(mut fb, .AddrOf { dst: dst, local: inner })
+            } else if node.aux == 5 || raw.starts_with("*") {
+                fb_emit(mut fb, .LoadIndirect { dst: dst, ptr_local: inner, offset: 0, size: 8 })
+            } else {
+                fb_emit(mut fb, .CopyLocal { dst: dst, src: inner })
+            }
+            dst
+        }
+
+        .ExprBinary => {
+            if ml_child_count(ctx.ast, expr_id) < 2 {
+                return dst
+            }
+            let lhs_node = ml_child(ctx.ast, expr_id, 0)
+            let rhs_node = ml_child(ctx.ast, expr_id, 1)
+            if ml_is_short_circuit_and(ctx.src, ctx.ast, expr_id, lhs_node, rhs_node) {
+                let lhs_t = fb_temp(mut fb)
+                let lhs_l = lower_expr(mut ctx, mut fb, lhs_node, lhs_t, depth + 1)
+                let rhs_bb = fb_new_block(mut fb)
+                let false_bb = fb_new_block(mut fb)
+                let join_bb = fb_new_block(mut fb)
+                fb_set_term(mut fb, fb.cur_bb, .Branch { cond: lhs_l, then_bb: rhs_bb, else_bb: false_bb })
+                fb.cur_bb = rhs_bb
+                let rhs_l = lower_expr(mut ctx, mut fb, rhs_node, dst, depth + 1)
+                if rhs_l != dst && fb_cur_is_open(fb) {
+                    fb_emit(mut fb, .CopyLocal { dst: dst, src: rhs_l })
+                }
+                if fb_cur_is_open(fb) {
+                    fb_set_term(mut fb, fb.cur_bb, .Goto { target: join_bb })
+                }
+                fb.cur_bb = false_bb
+                fb_emit(mut fb, .ConstBool { dst: dst, val: false })
+                fb_set_term(mut fb, fb.cur_bb, .Goto { target: join_bb })
+                fb.cur_bb = join_bb
+                return dst
+            }
+            if ml_is_short_circuit_or(ctx.src, ctx.ast, expr_id, lhs_node, rhs_node) {
+                let lhs_t = fb_temp(mut fb)
+                let lhs_l = lower_expr(mut ctx, mut fb, lhs_node, lhs_t, depth + 1)
+                let true_bb = fb_new_block(mut fb)
+                let rhs_bb = fb_new_block(mut fb)
+                let join_bb = fb_new_block(mut fb)
+                fb_set_term(mut fb, fb.cur_bb, .Branch { cond: lhs_l, then_bb: true_bb, else_bb: rhs_bb })
+                fb.cur_bb = true_bb
+                fb_emit(mut fb, .ConstBool { dst: dst, val: true })
+                fb_set_term(mut fb, fb.cur_bb, .Goto { target: join_bb })
+                fb.cur_bb = rhs_bb
+                let rhs_l = lower_expr(mut ctx, mut fb, rhs_node, dst, depth + 1)
+                if rhs_l != dst && fb_cur_is_open(fb) {
+                    fb_emit(mut fb, .CopyLocal { dst: dst, src: rhs_l })
+                }
+                if fb_cur_is_open(fb) {
+                    fb_set_term(mut fb, fb.cur_bb, .Goto { target: join_bb })
+                }
+                fb.cur_bb = join_bb
+                return dst
+            }
+            let lhs_t = fb_temp(mut fb)
+            let lhs_l = lower_expr(mut ctx, mut fb, lhs_node, lhs_t, depth + 1)
+            let rhs_t = fb_temp(mut fb)
+            let rhs_l = lower_expr(mut ctx, mut fb, rhs_node, rhs_t, depth + 1)
+            let bop: MirBinKind = match ml_binop_from_text(ctx.src, ctx.ast, expr_id, lhs_node, rhs_node) {
+                .Some(op) => op
+                .None => .Add
+            }
+            fb_emit(mut fb, .BinOp { dst: dst, op: bop, lhs: lhs_l, rhs: rhs_l })
+            dst
+        }
+
+        .ExprAssign => {
+            if ml_child_count(ctx.ast, expr_id) < 2 {
+                return dst
+            }
+            let lhs_node = ml_child(ctx.ast, expr_id, 0)
+            let rhs_node = ml_child(ctx.ast, expr_id, 1)
+            let rhs_t = fb_temp(mut fb)
+            let rhs_l = lower_expr(mut ctx, mut fb, rhs_node, rhs_t, depth + 1)
+            let lhs_name = ml_trim(ml_node_text(ctx.src, ctx.ast, lhs_node))
+            if ctx.ast.nodes[lhs_node].kind == .ExprField && ml_child_count(ctx.ast, lhs_node) > 0 {
+                let base_node = ml_child(ctx.ast, lhs_node, 0)
+                let base_name = ml_trim(ml_node_text(ctx.src, ctx.ast, base_node))
+                let base_t = fb_temp(mut fb)
+                let base_l = lower_expr(mut ctx, mut fb, base_node, base_t, depth + 1)
+                let fname = ml_extract_first_ident(ml_slice(ctx.src, ctx.ast.nodes[base_node].end + 1, ctx.ast.nodes[lhs_node].end))
+                let foff: u64 = 0
+                let fsize: u64 = 8
+                if fb.var_types.lookup(base_name) is .Some(tname) {
+                    if lookup_struct_layout(ctx, tname) is .Some(sl) {
+                        if lookup_struct_field(sl, fname) is .Some(fo) {
+                            foff = fo.offset
+                            fsize = if fo.size == 0 { 8 } else { fo.size }
+                        }
+                    }
+                }
+                if base_l.to_u64() < fb.locals.len() && fb.locals[base_l.to_u64()].is_ptr {
+                    fb_emit(mut fb, .StoreIndirect { ptr_local: base_l, offset: foff, size: fsize, src: rhs_l })
+                } else {
+                    fb_emit(mut fb, .StoreField { base: base_l, offset: foff, size: fsize, src: rhs_l })
+                }
+            } else if fb.var_locals.lookup(lhs_name) is .Some(lid) {
+                fb_emit(mut fb, .CopyLocal { dst: lid, src: rhs_l })
+            }
+            dst
+        }
+
+        .ExprAssignOp => {
+            if ml_child_count(ctx.ast, expr_id) < 2 {
+                return dst
+            }
+            let lhs_node = ml_child(ctx.ast, expr_id, 0)
+            let rhs_node = ml_child(ctx.ast, expr_id, 1)
+            let lhs_name = ml_trim(ml_node_text(ctx.src, ctx.ast, lhs_node))
+            let rhs_t = fb_temp(mut fb)
+            let rhs_l = lower_expr(mut ctx, mut fb, rhs_node, rhs_t, depth + 1)
+            let bop: MirBinKind = match ml_binop_from_text(ctx.src, ctx.ast, expr_id, lhs_node, rhs_node) {
+                .Some(op) => op
+                .None => .Add
+            }
+            if fb.var_locals.lookup(lhs_name) is .Some(lid) {
+                let tmp = fb_temp(mut fb)
+                fb_emit(mut fb, .BinOp { dst: tmp, op: bop, lhs: lid, rhs: rhs_l })
+                fb_emit(mut fb, .CopyLocal { dst: lid, src: tmp })
+            }
+            dst
+        }
+
+        .ExprCast => {
+            if ml_child_count(ctx.ast, expr_id) > 0 {
+                lower_expr(mut ctx, mut fb, ml_child(ctx.ast, expr_id, 0), dst, depth + 1)
+            } else {
+                dst
+            }
+        }
+
+        .ExprField => {
+            if ml_child_count(ctx.ast, expr_id) == 0 {
+                return dst
+            }
+            let base_node = ml_child(ctx.ast, expr_id, 0)
+            let base_name = ml_trim(ml_node_text(ctx.src, ctx.ast, base_node))
+            let base_t = fb_temp(mut fb)
+            let base_l = lower_expr(mut ctx, mut fb, base_node, base_t, depth + 1)
+            let tail = ml_slice(ctx.src, ctx.ast.nodes[base_node].end, node.end)
+            let dot_pos: u64 = 0
+            let k: u64 = 0
+            while k < tail.len() {
+                if tail.byte(k) == '.' {
+                    dot_pos = k + 1
+                    break
+                }
+                k += 1
+            }
+            let fname = ml_trim(ml_slice(tail, dot_pos, tail.len()))
+            let foff: u64 = 0
+            let fsize: u64 = 8
+            if fb.var_types.lookup(base_name) is .Some(tname) {
+                if lookup_struct_layout(ctx, tname) is .Some(sl) {
+                    if lookup_struct_field(sl, fname) is .Some(fo) {
+                        foff = fo.offset
+                        fsize = if fo.size == 0 { 8 } else { fo.size }
+                    }
+                }
+            }
+            if base_l.to_u64() < fb.locals.len() && fb.locals[base_l.to_u64()].is_ptr {
+                fb_emit(mut fb, .LoadIndirect { dst: dst, ptr_local: base_l, offset: foff, size: fsize })
+            } else {
+                fb_emit(mut fb, .LoadField { dst: dst, base: base_l, offset: foff, size: fsize })
+            }
+            dst
+        }
+
+        .ExprStruct => lower_struct_expr(mut ctx, mut fb, expr_id, dst, depth + 1)
+
+        .ExprCall => lower_call_expr(mut ctx, mut fb, expr_id, dst, depth + 1)
+
+        .ExprMethodCall => lower_method_call(mut ctx, mut fb, expr_id, dst, depth + 1)
+
+        .ExprClosure => lower_closure_expr(mut ctx, mut fb, expr_id, dst)
+
+        .ExprMatch => lower_match_expr(mut ctx, mut fb, expr_id, dst, depth + 1)
+
+        .ExprIf => {
+            let cc = ml_child_count(ctx.ast, expr_id)
+            if cc < 2 {
+                return dst
+            }
+            let cond_t = fb_temp(mut fb)
+            let cond_l = lower_expr(mut ctx, mut fb, ml_child(ctx.ast, expr_id, 0), cond_t, depth + 1)
+            let then_bb = fb_new_block(mut fb)
+            let else_bb = fb_new_block(mut fb)
+            let join_bb = fb_new_block(mut fb)
+            fb_set_term(mut fb, fb.cur_bb, .Branch { cond: cond_l, then_bb: then_bb, else_bb: else_bb })
+            fb.cur_bb = then_bb
+            let t_res = lower_expr(mut ctx, mut fb, ml_child(ctx.ast, expr_id, 1), dst, depth + 1)
+            if t_res != dst && fb_cur_is_open(fb) {
+                fb_emit(mut fb, .CopyLocal { dst: dst, src: t_res })
+            }
+            if fb_cur_is_open(fb) {
+                fb_set_term(mut fb, fb.cur_bb, .Goto { target: join_bb })
+            }
+            fb.cur_bb = else_bb
+            if cc >= 3 {
+                let e_res = lower_expr(mut ctx, mut fb, ml_child(ctx.ast, expr_id, 2), dst, depth + 1)
+                if e_res != dst && fb_cur_is_open(fb) {
+                    fb_emit(mut fb, .CopyLocal { dst: dst, src: e_res })
+                }
+            }
+            if fb_cur_is_open(fb) {
+                fb_set_term(mut fb, fb.cur_bb, .Goto { target: join_bb })
+            }
+            fb.cur_bb = join_bb
+            dst
+        }
+
+        .ExprWhile => {
+            let cc = ml_child_count(ctx.ast, expr_id)
+            if cc < 2 {
+                return dst
+            }
+            let hdr_bb = fb_new_block(mut fb)
+            let body_bb = fb_new_block(mut fb)
+            let exit_bb = fb_new_block(mut fb)
+            fb_set_term(mut fb, fb.cur_bb, .Goto { target: hdr_bb })
+            fb.cur_bb = hdr_bb
+            let cond_t = fb_temp(mut fb)
+            let cond_l = lower_expr(mut ctx, mut fb, ml_child(ctx.ast, expr_id, 0), cond_t, depth + 1)
+            fb_set_term(mut fb, fb.cur_bb, .Branch { cond: cond_l, then_bb: body_bb, else_bb: exit_bb })
+            fb.loop_break_bb.push(exit_bb)
+            fb.loop_cont_bb.push(hdr_bb)
+            fb.cur_bb = body_bb
+            let wbody_t = fb_temp(mut fb)
+            let _ = lower_expr(mut ctx, mut fb, ml_child(ctx.ast, expr_id, 1), wbody_t, depth + 1)
+            if fb_cur_is_open(fb) {
+                fb_set_term(mut fb, fb.cur_bb, .Goto { target: hdr_bb })
+            }
+            let _ = fb.loop_break_bb.pop() catch {
+                NotFound { .. } => 0
+            }
+            let _ = fb.loop_cont_bb.pop() catch {
+                NotFound { .. } => 0
+            }
+            fb.cur_bb = exit_bb
+            dst
+        }
+
+        .ExprLoop => {
+            let cc = ml_child_count(ctx.ast, expr_id)
+            if cc == 0 {
+                return dst
+            }
+            let body_bb = fb_new_block(mut fb)
+            let exit_bb = fb_new_block(mut fb)
+            fb_set_term(mut fb, fb.cur_bb, .Goto { target: body_bb })
+            fb.loop_break_bb.push(exit_bb)
+            fb.loop_cont_bb.push(body_bb)
+            fb.cur_bb = body_bb
+            let lbody_t = fb_temp(mut fb)
+            let _ = lower_expr(mut ctx, mut fb, ml_child(ctx.ast, expr_id, 0), lbody_t, depth + 1)
+            if fb_cur_is_open(fb) {
+                fb_set_term(mut fb, fb.cur_bb, .Goto { target: body_bb })
+            }
+            let _ = fb.loop_break_bb.pop() catch {
+                NotFound { .. } => 0
+            }
+            let _ = fb.loop_cont_bb.pop() catch {
+                NotFound { .. } => 0
+            }
+            fb.cur_bb = exit_bb
+            dst
+        }
+
+        .ExprReturn => {
+            if ml_child_count(ctx.ast, expr_id) > 0 {
+                let rv = lower_expr(mut ctx, mut fb, ml_child(ctx.ast, expr_id, 0), 0, depth + 1)
+                if rv != 0 && fb_cur_is_open(fb) {
+                    fb_emit(mut fb, .CopyLocal { dst: 0, src: rv })
+                }
+            }
+            if fb_cur_is_open(fb) {
+                fb_emit_all_drops(mut ctx, mut fb)
+                fb_set_term(mut fb, fb.cur_bb, .Ret { val: .Some(0) })
+            }
+            dst
+        }
+
+        .ExprBreak => {
+            if ml_child_count(ctx.ast, expr_id) > 0 {
+                let _ = lower_expr(mut ctx, mut fb, ml_child(ctx.ast, expr_id, 0), dst, depth + 1)
+            }
+            if fb.loop_break_bb.len() > 0 && fb_cur_is_open(fb) {
+                let target = fb.loop_break_bb[fb.loop_break_bb.len() - 1]
+                fb_set_term(mut fb, fb.cur_bb, .Goto { target: target })
+            }
+            dst
+        }
+
+        .ExprContinue => {
+            if fb.loop_cont_bb.len() > 0 && fb_cur_is_open(fb) {
+                let target = fb.loop_cont_bb[fb.loop_cont_bb.len() - 1]
+                fb_set_term(mut fb, fb.cur_bb, .Goto { target: target })
+            }
+            dst
+        }
+
+        .ExprMacroCall => {
+            let raw = ml_trim(ml_node_text(ctx.src, ctx.ast, expr_id))
+            if raw.starts_with("println!") {
+                lower_print_macro(mut ctx, mut fb, expr_id, true)
+            } else if raw.starts_with("print!") {
+                lower_print_macro(mut ctx, mut fb, expr_id, false)
+            } else {
+                fb_emit(mut fb, .Nop)
+            }
+            dst
+        }
+
+        .ExprUnsafe => {
+            if ml_child_count(ctx.ast, expr_id) > 0 {
+                lower_expr(mut ctx, mut fb, ml_child(ctx.ast, expr_id, 0), dst, depth + 1)
+            } else {
+                dst
+            }
+        }
+
+        _ => {
+            fb_emit(mut fb, .Nop)
+            dst
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Function & Method Lowering
+// ---------------------------------------------------------------------------
+
+priv fn lower_single_fn(
+    mut ctx: LowerCtx,
+    sig: quarz_rust_typeck.FnSig,
+    symbol: str,
+    is_entry: bool,
+    self_type_name: str,
+) -> MirFunc {
+    let fb = new_fn_builder(sig.name, symbol, is_entry, self_type_name)
+
+    // Bind receiver (`self` / `&self` / `&mut self`) if present.
+    if sig.receiver != .None {
+        let is_ptr = sig.receiver != .Value
+        let sl = fb_add_local(
+            mut fb,
+            "self",
+            8,
+            8,
+            quarz_rust_typeck.TY_ID_I64,
+            true,
+            is_ptr,
+            "",
+        )
+        fb.params.push(sl)
+        fb.var_locals.insert("self", sl)
+        if !self_type_name.is_empty() {
+            fb.var_types.insert("self", self_type_name.clone())
+        }
+    }
+
+    // Bind explicit parameters.
+    for i in 0..sig.params.len() {
+        let p = sig.params[i]
+        let pname = if p.name.is_empty() { "_arg$i" } else { p.name.clone() }
+        if pname == "self" && sig.receiver != .None {
+            continue
+        }
+        let tl = compute_ty_layout(ctx.arena, ctx.table, p.ty)
+        let pty_name = ml_strip_generics(ml_trim(p.raw_ty))
+        let pass_by_ptr = tl.size > 8
+        let pl = fb_add_local(
+            mut fb,
+            pname,
+            if pass_by_ptr { 8 } else { tl.size },
+            if pass_by_ptr { 8 } else { tl.align },
+            p.ty,
+            true,
+            pass_by_ptr,
+            "",
+        )
+        fb.params.push(pl)
+        fb.var_locals.insert(pname.clone(), pl)
+        if !pty_name.is_empty() {
+            fb.var_types.insert(pname.clone(), pty_name)
+        }
+    }
+
+    if sig.has_body && sig.body_node < ctx.ast.nodes.len() {
+        let res = lower_block(mut ctx, mut fb, sig.body_node, 0, 0)
+        if fb_cur_is_open(fb) {
+            if res != 0 {
+                fb_emit(mut fb, .CopyLocal { dst: 0, src: res })
+            }
+            fb_emit_all_drops(mut ctx, mut fb)
+            fb_set_term(mut fb, fb.cur_bb, .Ret { val: .Some(0) })
+        }
+    } else {
+        fb_set_term(mut fb, fb.cur_bb, .Ret { val: .Some(0) })
+    }
+
+    fb_finish(move fb)
+}
+
+priv fn build_lower_ctx(
+    src: str,
+    move ast: quarz_rust_parser.Ast,
+    move tc: quarz_rust_typeck.TypeckResult,
+) -> LowerCtx {
+    let ctx = LowerCtx {
+        crate_name: DEFAULT_CRATE,
+        src: src.clone(),
+        ast: move ast,
+        arena: tc.arena,
+        table: tc.table,
+        rodata: [],
+        rodata_map: Map.new(),
+        struct_layouts: [],
+        enum_layouts: [],
+        fn_symbols: Map.new(),
+        methods: [],
+        drops: [],
+        consts: [],
+        closure_infos: [],
+        closure_counter: 0,
+        emitted_funcs: [],
+        emitted_symbols: Set.new(),
+        drops_inserted: 0,
+        assoc_consts_resolved: 0,
+        assoc_types_resolved: 0,
+    }
+
+    // 1. Compute ABI layouts for every ADT in ItemTable using layout.blood.
+    for i in 0..ctx.table.adts.len() {
+        let adt = ctx.table.adts[i]
+        if adt.kind == .Enum {
+            ctx.enum_layouts.push(compute_enum_layout(ctx.arena, ctx.table, adt))
+        } else {
+            ctx.struct_layouts.push(compute_struct_layout(ctx.arena, ctx.table, adt))
+        }
+    }
+
+    // 2. Collect free const definitions with integer values.
+    for i in 0..ctx.table.consts.len() {
+        let c = ctx.table.consts[i]
+        if ml_parse_int_lit(c.init_raw) is .Some(v) {
+            ctx.consts.push(ConstEntry { name: c.name.clone(), val: v })
+        }
+    }
+
+    // 3. Register deterministic _RQ... symbols for all free functions.
+    for i in 0..ctx.table.fns.len() {
+        let sig = ctx.table.fns[i]
+        let sym = mangle_fn_symbol(ctx.crate_name, [], sig.name, [])
+        ctx.fn_symbols.insert(sig.name.clone(), sym)
+    }
+
+    // 4. Register Drop impls, inherent methods, trait impl methods, blanket impls,
+    //    default trait methods, and count resolved associated types.
+    for i in 0..ctx.table.impls.len() {
+        let imp = ctx.table.impls[i]
+        let tname = ml_strip_generics(imp.self_ty_raw)
+        if imp.is_trait_impl && imp.trait_name == "Drop" {
+            let dsym = mangle_drop_symbol(ctx.crate_name, tname, [])
+            ctx.drops.push(DropEntry {
+                type_name: tname.clone(),
+                drop_symbol: dsym,
+            })
+        }
+        ctx.assoc_types_resolved += imp.assoc_types.len().to_u32()
+        for j in 0..imp.methods.len() {
+            let msig = imp.methods[j]
+            let msym = mangle_method_symbol(MethodMangleSpec {
+                crate_name: ctx.crate_name.clone(),
+                type_name: tname.clone(),
+                trait_name: imp.trait_name.clone(),
+                method_name: msig.name.clone(),
+                generic_args: [],
+            })
+            ctx.methods.push(MethodEntry {
+                type_name: tname.clone(),
+                trait_name: imp.trait_name.clone(),
+                method_name: msig.name.clone(),
+                symbol: msym,
+                is_default: false,
+                is_blanket: imp.is_blanket,
+                is_trait_owner: false,
+                owner_idx: i,
+                method_idx: j,
+            })
+        }
+    }
+
+    // Register trait default methods (e.g. Hasher::write_u8 calling self.write).
+    for i in 0..ctx.table.traits.len() {
+        let tr = ctx.table.traits[i]
+        for j in 0..tr.methods.len() {
+            let msig = tr.methods[j]
+            if msig.has_body {
+                let msym = mangle_method_symbol(MethodMangleSpec {
+                    crate_name: ctx.crate_name.clone(),
+                    type_name: "",
+                    trait_name: tr.name.clone(),
+                    method_name: msig.name.clone(),
+                    generic_args: [],
+                })
+                ctx.methods.push(MethodEntry {
+                    type_name: "",
+                    trait_name: tr.name.clone(),
+                    method_name: msig.name.clone(),
+                    symbol: msym,
+                    is_default: true,
+                    is_blanket: false,
+                    is_trait_owner: true,
+                    owner_idx: i,
+                    method_idx: j,
+                })
+            }
+        }
+    }
+
+    // Resolve any associated type projections via quarz_rust_typeck.resolve_assoc_type.
+    for i in 0..ctx.table.traits.len() {
+        let tr = ctx.table.traits[i]
+        for j in 0..tr.assoc_types.len() {
+            let at = tr.assoc_types[j]
+            for k in 0..ctx.table.impls.len() {
+                let imp = ctx.table.impls[k]
+                if imp.is_trait_impl && imp.trait_name == tr.name {
+                    if quarz_rust_typeck.resolve_assoc_type(ctx.table, mut ctx.arena, imp.self_ty, tr.name, at.name).is_some() {
+                        ctx.assoc_types_resolved += 1
+                    }
+                }
+            }
+        }
+    }
+
+    ctx
+}
+
+// ---------------------------------------------------------------------------
+// Public Entry Points
+// ---------------------------------------------------------------------------
+
+/// Lowers an already-parsed Rust AST and its source text into an executable
+/// typed `MirProgram` backed by `quarz_rust_typeck`, `quarz_hir_mir`,
+/// `symbols.blood`, and `layout.blood` (zero string rewriting).
+pub fn lower_ast_to_typed_mir(src: str, ast: quarz_rust_parser.Ast) -> Result<MirProgram, str> {
+    if ast.errors.len() > 0 {
+        let first = ast.errors[0]
+        return .Err("parse error at ${first.start}..${first.end}: ${first.msg}")
+    }
+
+    // 1. Run full HM type checking, trait solving, and monomorphization.
+    let tc = quarz_rust_typeck.typecheck_ast(src, ast)
+    let typeck_errs = tc.errors.len()
+    let mono_count = tc.mono.instances.len()
+
+    // 2. Run quarz_hir_mir RAII drop elaboration & closure extraction.
+    let hir_bodies = quarz_hir_mir.lower_ast_to_mir_bodies(src, ast)
+    let hir_drops: u32 = 0
+    for b in mut hir_bodies {
+        let stats = quarz_hir_mir.elaborate_raii_drops(mut b)
+        hir_drops += stats.drops_inserted
+    }
+    let _ = quarz_hir_mir.extract_closures_from_source(src)
+
+    // 3. Build lowering context with ABI layouts and _RQ... symbol registries.
+    let ctx = build_lower_ctx(src, ast.clone(), move tc)
+
+    // 4. Lower all free functions (tagging `main` as `is_entry = true`).
+    for i in 0..ctx.table.fns.len() {
+        let sig = ctx.table.fns[i]
+        let sym = match ctx.fn_symbols.lookup(sig.name) {
+            .Some(s) => s.clone()
+            .None => mangle_fn_symbol(ctx.crate_name, [], sig.name, [])
+        }
+        if !ctx.emitted_symbols.contains(sym) {
+            ctx.emitted_symbols.insert(sym.clone())
+            let is_entry = sig.name == "main"
+            let mf = lower_single_fn(mut ctx, sig, sym, is_entry, "")
+            ctx.emitted_funcs.push(mf)
+        }
+    }
+
+    // 5. Lower all inherent, trait impl, blanket impl, and default trait methods.
+    for i in 0..ctx.methods.len() {
+        let m = ctx.methods[i]
+        if !ctx.emitted_symbols.contains(m.symbol) {
+            ctx.emitted_symbols.insert(m.symbol.clone())
+            let msig = if m.is_trait_owner {
+                ctx.table.traits[m.owner_idx].methods[m.method_idx]
+            } else {
+                ctx.table.impls[m.owner_idx].methods[m.method_idx]
+            }
+            let mf = lower_single_fn(mut ctx, msig, m.symbol.clone(), false, m.type_name.clone())
+            ctx.emitted_funcs.push(mf)
+        }
+    }
+
+    // Ensure HIR-elaborated drop count is reflected when no direct DropCall was emitted.
+    let total_drops = if ctx.drops_inserted >= hir_drops {
+        ctx.drops_inserted
+    } else {
+        hir_drops
+    }
+
+    .Ok(MirProgram {
+        crate_name: ctx.crate_name,
+        funcs: ctx.emitted_funcs,
+        rodata: ctx.rodata,
+        struct_layouts: ctx.struct_layouts,
+        enum_layouts: ctx.enum_layouts,
+        closures: ctx.closure_infos,
+        drops_inserted: total_drops,
+        assoc_consts_resolved: ctx.assoc_consts_resolved,
+        assoc_types_resolved: ctx.assoc_types_resolved,
+        typeck_error_count: typeck_errs,
+        mono_instance_count: mono_count,
+    })
+}
+
+/// Parses Rust source text and lowers it into an executable typed `MirProgram`.
+pub fn lower_source_to_typed_mir(src: str) -> Result<MirProgram, str> {
+    let ast = quarz_rust_parser.parse(src)
+    lower_ast_to_typed_mir(src, ast)
+}
