@@ -232,13 +232,31 @@ priv fn ml_validate_path_attr_value(raw_path: str) -> Result<str, str> {
             return .Err("backslash not allowed in #[path = \"...\"]")
         }
     }
-    let norm_parts = raw_path.split("/")
-    for p in norm_parts {
-        if p == ".." {
-            return .Err("path traversal '..' not allowed in #[path = \"$raw_path\"]")
-        }
-    }
     .Ok(raw_path.clone())
+}
+
+priv fn ml_path_within_root(norm_path: str, root_norm: str) -> bool {
+    if root_norm == "/" {
+        return norm_path.starts_with("/")
+    }
+    if root_norm == "." {
+        return norm_path != ".." && !norm_path.starts_with("../")
+    }
+    norm_path == root_norm || norm_path.starts_with("$root_norm/")
+}
+
+priv fn ml_resolve_path_attr(cur_base_dir: str, root_norm: str, raw_attr_path: str) -> Result<str, str> {
+    let is_abs = raw_attr_path.starts_with("/")
+    let joined = if is_abs {
+        raw_attr_path.clone()
+    } else {
+        std.path.join(cur_base_dir, raw_attr_path)
+    }
+    let norm = std.path.normalize(joined)
+    if !is_abs && !ml_path_within_root(norm, root_norm) {
+        return .Err("path traversal '..' escapes crate root in #[path = \"$raw_attr_path\"]")
+    }
+    .Ok(norm)
 }
 
 priv fn ml_parse_path_attr_line(raw_line: str) -> Result<(Option<str>, str), str> {
@@ -389,6 +407,32 @@ priv fn ml_flush_pending_attrs(mut out: str, first: bool, mut lines: Vec<str>) -
     f
 }
 
+priv fn ml_skip_char_lit(line: str, pos: u64) -> u64 {
+    let n = line.len()
+    if pos + 2 < n && line.byte(pos + 1) == '\\' {
+        let j = pos + 2
+        if j < n && line.byte(j) == 'u' && j + 1 < n && line.byte(j + 1) == '{' {
+            let k = j + 2
+            while k < n && line.byte(k) != '}' {
+                k += 1
+            }
+            if k + 1 < n && line.byte(k + 1) == '\'' {
+                return k + 2
+            }
+        } else if j < n && line.byte(j) == 'x' && j + 3 < n && line.byte(j + 3) == '\'' {
+            return j + 4
+        } else if j + 1 < n && line.byte(j + 1) == '\'' {
+            return j + 2
+        }
+    } else if pos + 1 < n {
+        let clen = utf8_char_len(line.byte(pos + 1))
+        if pos + 1 + clen < n && line.byte(pos + 1 + clen) == '\'' {
+            return pos + 2 + clen
+        }
+    }
+    pos + 1
+}
+
 priv fn ml_count_braces_delta(line: str, init_depth: i64, init_in_block: bool) -> (i64, bool) {
     let depth = init_depth
     let in_block_comment = init_in_block
@@ -423,6 +467,10 @@ priv fn ml_count_braces_delta(line: str, init_depth: i64, init_in_block: bool) -
             i = ml_skip_string(line, i)
             continue
         }
+        if b == '\'' {
+            i = ml_skip_char_lit(line, i)
+            continue
+        }
         if b == '{' {
             depth += 1
             i += 1
@@ -438,7 +486,7 @@ priv fn ml_count_braces_delta(line: str, init_depth: i64, init_in_block: bool) -
     (depth, in_block_comment)
 }
 
-priv fn ml_line_opens_inline_mod(raw_line: str) -> bool {
+priv fn ml_parse_inline_mod_open(raw_line: str) -> Option<str> {
     let t = raw_line.trim()
     let after_vis = if t.starts_with("pub(crate) ") {
         t[11..].trim()
@@ -450,18 +498,26 @@ priv fn ml_line_opens_inline_mod(raw_line: str) -> bool {
         t.clone()
     }
     if !after_vis.starts_with("mod ") {
-        return false
+        return .None
     }
     let rest = after_vis[4..].trim()
     if rest.is_empty() || !is_mod_ident_start(rest.byte(0)) {
-        return false
+        return .None
     }
     let end = for i in 0..rest.len() {
         if !is_mod_ident_char(rest.byte(i)) { break i }
     } else {
         rest.len()
     }
-    rest[end..].trim().starts_with("{")
+    if rest[end..].trim().starts_with("{") {
+        .Some(rest[0..end].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn ml_line_opens_inline_mod(raw_line: str) -> bool {
+    ml_parse_inline_mod_open(raw_line) is .Some(_)
 }
 
 priv fn is_mod_ident_start(b: u8) -> bool {
@@ -660,6 +716,7 @@ priv fn strip_loaded_mod_prefixes(src: str, mod_names: Vec<str>) -> str {
 priv fn expand_mod_decls_inner(
     src: str,
     base_dir: str,
+    root_norm: str,
     depth: u64,
     mut stack: Vec<str>,
     mut loaded_names: Vec<str>,
@@ -667,6 +724,10 @@ priv fn expand_mod_decls_inner(
     let cfg_ctx = default_cfg_context()
     let out = ""
     let first = true
+    let cur_base_dir = base_dir.clone()
+    let cur_brace_depth: i64 = 0
+    let inline_saved_dirs: Vec<str> = []
+    let inline_restore_depths: Vec<i64> = []
     let pending_path_attr: Option<str> = .None
     let pending_cfg_dead = false
     let pending_attr_lines: Vec<str> = []
@@ -684,8 +745,15 @@ priv fn expand_mod_decls_inner(
             continue
         }
         if in_block_comment {
-            let (_, nc) = ml_count_braces_delta(raw_line, 0, true)
+            let (nd, nc) = ml_count_braces_delta(raw_line, cur_brace_depth, true)
+            cur_brace_depth = nd
             in_block_comment = nc
+            while !inline_restore_depths.is_empty() && cur_brace_depth <= inline_restore_depths[inline_restore_depths.len() - 1] {
+                let last_idx = inline_restore_depths.len() - 1
+                cur_base_dir = inline_saved_dirs[last_idx].clone()
+                inline_saved_dirs.items.truncate(last_idx)
+                inline_restore_depths.items.truncate(last_idx)
+            }
             if !first {
                 out.push("\n")
             }
@@ -713,8 +781,6 @@ priv fn expand_mod_decls_inner(
                     continue
                 }
                 // Fall through with remainder of closing line.
-                let (_, nc_m) = ml_count_braces_delta(mt, 0, false)
-                in_block_comment = nc_m
                 if pending_cfg_dead {
                     if ml_line_opens_inline_mod(mt) {
                         let (nd, nc) = ml_count_braces_delta(mt, 0, false)
@@ -731,6 +797,27 @@ priv fn expand_mod_decls_inner(
                         pending_attr_lines.clear()
                         continue
                     }
+                }
+                if ml_parse_inline_mod_open(mt) is .Some(inline_name) {
+                    let child_dir = match pending_path_attr {
+                        .Some(raw_attr_path) => match ml_resolve_path_attr(cur_base_dir, root_norm, raw_attr_path) {
+                            .Ok(p) => p,
+                            .Err(e) => return .Err(e),
+                        },
+                        .None => std.path.join(cur_base_dir, inline_name),
+                    }
+                    inline_saved_dirs.push(cur_base_dir.clone())
+                    inline_restore_depths.push(cur_brace_depth)
+                    cur_base_dir = child_dir
+                }
+                let (nd_m, nc_m) = ml_count_braces_delta(mt, cur_brace_depth, false)
+                cur_brace_depth = nd_m
+                in_block_comment = nc_m
+                while !inline_restore_depths.is_empty() && cur_brace_depth <= inline_restore_depths[inline_restore_depths.len() - 1] {
+                    let last_idx = inline_restore_depths.len() - 1
+                    cur_base_dir = inline_saved_dirs[last_idx].clone()
+                    inline_saved_dirs.items.truncate(last_idx)
+                    inline_restore_depths.items.truncate(last_idx)
                 }
                 first = ml_flush_pending_attrs(mut out, first, mut pending_attr_lines)
                 pending_cfg_dead = false
@@ -820,8 +907,15 @@ priv fn expand_mod_decls_inner(
             first = ml_flush_pending_attrs(mut out, first, mut pending_attr_lines)
             pending_cfg_dead = false
             pending_path_attr = .None
-            let (_, nc_n) = ml_count_braces_delta(raw_line, 0, false)
+            let (nd_n, nc_n) = ml_count_braces_delta(eff, cur_brace_depth, false)
+            cur_brace_depth = nd_n
             in_block_comment = nc_n
+            while !inline_restore_depths.is_empty() && cur_brace_depth <= inline_restore_depths[inline_restore_depths.len() - 1] {
+                let last_idx = inline_restore_depths.len() - 1
+                cur_base_dir = inline_saved_dirs[last_idx].clone()
+                inline_saved_dirs.items.truncate(last_idx)
+                inline_restore_depths.items.truncate(last_idx)
+            }
             if !consumed_attr {
                 if !first {
                     out.push("\n")
@@ -831,10 +925,30 @@ priv fn expand_mod_decls_inner(
             }
             continue
         }
-        let (_, nc_cur) = ml_count_braces_delta(eff, 0, false)
-        in_block_comment = nc_cur
         match parse_mod_decl_line(eff) {
             .None => {
+                if ml_parse_inline_mod_open(eff) is .Some(inline_name) {
+                    let child_dir = match pending_path_attr {
+                        .Some(raw_attr_path) => match ml_resolve_path_attr(cur_base_dir, root_norm, raw_attr_path) {
+                            .Ok(p) => p,
+                            .Err(e) => return .Err(e),
+                        },
+                        .None => std.path.join(cur_base_dir, inline_name),
+                    }
+                    pending_path_attr = .None
+                    inline_saved_dirs.push(cur_base_dir.clone())
+                    inline_restore_depths.push(cur_brace_depth)
+                    cur_base_dir = child_dir
+                }
+                let (nd_cur, nc_cur) = ml_count_braces_delta(eff, cur_brace_depth, false)
+                cur_brace_depth = nd_cur
+                in_block_comment = nc_cur
+                while !inline_restore_depths.is_empty() && cur_brace_depth <= inline_restore_depths[inline_restore_depths.len() - 1] {
+                    let last_idx = inline_restore_depths.len() - 1
+                    cur_base_dir = inline_saved_dirs[last_idx].clone()
+                    inline_saved_dirs.items.truncate(last_idx)
+                    inline_restore_depths.items.truncate(last_idx)
+                }
                 if !pending_attr_lines.is_empty() {
                     first = ml_flush_pending_attrs(mut out, first, mut pending_attr_lines)
                     pending_path_attr = .None
@@ -862,10 +976,9 @@ priv fn expand_mod_decls_inner(
                 pending_attr_lines.clear()
                 let (mod_path, child_dir) = match path_override {
                     .Some(raw_attr_path) => {
-                        let resolved = if raw_attr_path.starts_with("/") {
-                            raw_attr_path.clone()
-                        } else {
-                            std.path.join(base_dir, raw_attr_path)
+                        let resolved = match ml_resolve_path_attr(cur_base_dir, root_norm, raw_attr_path) {
+                            .Ok(p) => p,
+                            .Err(e) => return .Err(e),
                         }
                         let exists = try {
                             std.sys.Fs.exists(resolved)?
@@ -878,11 +991,11 @@ priv fn expand_mod_decls_inner(
                         (resolved, parent_dir(resolved))
                     },
                     .None => {
-                        let resolved = match resolve_mod_file(mod_name, base_dir) {
+                        let resolved = match resolve_mod_file(mod_name, cur_base_dir) {
                             .Ok(p) => p,
                             .Err(e) => return .Err(e),
                         }
-                        (resolved, std.path.join(base_dir, mod_name))
+                        (resolved, std.path.join(cur_base_dir, mod_name))
                     },
                 }
                 let norm = std.path.normalize(mod_path)
@@ -903,7 +1016,7 @@ priv fn expand_mod_decls_inner(
                 }
                 let saved_len = stack.len()
                 stack.push(norm.clone())
-                let expanded = match expand_mod_decls_inner(mod_src, child_dir, depth + 1, mut stack, mut loaded_names) {
+                let expanded = match expand_mod_decls_inner(mod_src, child_dir, root_norm, depth + 1, mut stack, mut loaded_names) {
                     .Ok(s) => s,
                     .Err(e) => {
                         stack.items.truncate(saved_len)
@@ -936,7 +1049,8 @@ priv fn expand_mod_decls_inner(
 pub fn expand_mod_decls(src: str, base_dir: str) -> Result<str, str> needs { std.sys.Fs } {
     let stack: Vec<str> = []
     let loaded_names: Vec<str> = []
-    let expanded = match expand_mod_decls_inner(src, base_dir, 0, mut stack, mut loaded_names) {
+    let root_norm = std.path.normalize(base_dir)
+    let expanded = match expand_mod_decls_inner(src, base_dir, root_norm, 0, mut stack, mut loaded_names) {
         .Ok(s) => s,
         .Err(e) => return .Err(e),
     }
