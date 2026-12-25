@@ -46,30 +46,29 @@ Compile and run a Rust source file:
 
 | Area | Details |
 |---|---|
-| Unified driver | `quarz-blood` (`quarz 0.1.0 (pure blood v0.0.23)`, `11 MB`) chaining **66** workspace dependencies via `deps:` across **137** workspace packages (`682` `.blood` files, **1,870/1,870** native tests, **0** lint findings) |
-| Rust compiler pipeline | `rust_lex` -> `quarz_rust_parser` -> `quarz_rust_resolve` -> `quarz_rust_types`/`quarz_rust_unify` -> `quarz_rust_borrow` -> `quarz_rust_const` -> `quarz_rust_mir` -> `quarz_rust_ssa` -> `quarz_rust_opt` -> `quarz_x86_64` / `quarz_aarch64` / `quarz_pe64` / `quarz_wasm_emit` (**4** native targets incl. `EM_AARCH64` **`8.53 ms`** / **`4,324 B`**, native `f64` SSE2/WASM, `#[cfg]`/`--features`/`#[test]`, **312** live `-O0`/`-O3`/WASM parity checks, **3-file INI crate** **`9.70 ms`** / **`8,312 B`** / **`1.65×`** faster run than `rustc -O`, **`mini_wc`/`mini_grep` 36.6–41.6× cold / 2.41–2.60× warm `cargo`**, virtual workspace `build`/`run`) |
-| Linking & object formats | `quarz_elf64`, `quarz_macho64`, `quarz_pe64` (`--emit pe64` Windows x86-64 PE32+), `quarz_rust_rt`, and pure-Blood `quarz_elf_link` (`--link-mode multi-obj`) |
+| Unified driver | `quarz-blood` (`quarz 0.1.0 (pure blood v0.0.23)`, `12 MB`) chaining **69** workspace dependencies via `deps:` across **140** workspace packages (`720` `.blood` files, **1,987/1,987** native tests, **0** lint findings) |
+| Rust compiler pipeline | `rust_lex` -> `quarz_rust_parser` -> `quarz_resolve`/`quarz_rust_resolve` -> `quarz_rust_types`/`quarz_rust_unify` -> `quarz_rust_borrow` -> `quarz_rust_const` -> `quarz_build_script` (`build.rs` + `$OUT_DIR`) -> `quarz_rust_mir` -> `quarz_rust_ssa` -> `quarz_rust_opt` -> `quarz_x86_64` / `quarz_aarch64` / `quarz_pe64` / `quarz_wasm_emit` (**4** native targets incl. `EM_AARCH64` **`8.53 ms`** / **`4,324 B`**, pure-Blood dynamic ELF64 `libc`/`libm` beating `rustc -O` **1.12× run / 8.9× compile / 7.3× less RAM / 67.6× smaller**, native `f64` SSE2/WASM, `#[cfg]`/`--features`/`#[test]`, **312** live `-O0`/`-O3`/WASM parity checks, **3-file INI crate** **`9.70 ms`** / **`8,312 B`** / **`1.65×`** faster run than `rustc -O`, virtual workspace `build`/`run`) |
+| Linking & object formats | `quarz_elf64` (static + pure-Blood dynamic ELF64 `libc`/`libm` via `-l`/`-L`/`#[link]`/`extern "C"`), `quarz_macho64`, `quarz_pe64` (`--emit pe64` Windows x86-64 PE32+), `quarz_rust_rt`, and pure-Blood `quarz_elf_link` (`--link-mode multi-obj`) |
 | LSP 3.17 server | `quarz-blood lsp serve` — **62** routed JSON-RPC methods (+4 in W23 + `rust-analyzer/ssr`), 12-thread cold workspace scan, incremental UTF-16 sync, **`10.09 MB`** `VmRSS` on `ripgrep`, `comp` **`21.18 µs`** (`ripgrep`), `def` **`820 ns`** (`Alagaësia: World`) |
 | Resident daemon & CAS | `QRZD` v1 Unix-socket daemon (`quarz-blood daemon start --persist-dir`) with LZ4+BLAKE3 persistent warm workspace cache, **`1.6 µs` p50** pipelined RPC (`daemon bench-pipe`), `daemon stats --json` (`persisted_reloads` metric), transparent auto-connect in `quarz check`, and daemon-connected `inotify` watching (`quarz watch --cmd check\|lint\|fmt\|test`) |
-| Quality, E2E & ecosystem tools | **300**-rule Clippy-class linter (`quarz lint` / `quarz clippy` + `clippy.toml`, **`124.3 MB/s`** `bench 500`), 0-diff formatter (`quarz fmt` + `rustfmt.toml` + `reorder_imports`, **`359.37 MB/s`** `bench 1024`), multi-file doc generator + doctests (`quarz doc`, `quarz test --doc`), coverage-guided fuzzer & bench harness (`quarz fuzz --target all --runs 5000`, `quarz bench-toolchain`, `quarz bench-cmp`), master E2E suite (`quarz e2e-test`, **606/606** in W23), **37+** ecosystem tools (`miri`, `expand`, `udeps`, `nextest`, `cov`, `bench-cmp`, `deny`, `outdated`, `toolchain`, `loc`, `asm`, `fix`, `semver`, `profile`, `msrv`, `license`, `release`, `task`/`xtask`/`just`, `package`, `publish`, RustSec `audit` **`4.35 ms`**, `deadcode`, `sbom`, `ws`, plus W23 `complexity`, `hack`, `info`), registry client (`fetch`, `update --backtrack`, `search`, `vendor`, `add`, `remove`, `tree`, `extern-crates`), and Cargo ops (`audit`, `bloat`, `metadata`, `plan`) |
+| Quality, E2E & ecosystem tools | **300**-rule Clippy-class linter (`quarz lint` / `quarz clippy` + `clippy.toml`, **`124.3 MB/s`** `bench 500`), 0-diff formatter (`quarz fmt` + `rustfmt.toml` + `reorder_imports`, **`359.37 MB/s`** `bench 1024`), multi-file doc generator + doctests (`quarz doc`, `quarz test --doc`), coverage-guided fuzzer & bench harness (`quarz fuzz --target all --runs 5000`, `quarz bench-toolchain`, `quarz bench-cmp`), master E2E suite (`quarz e2e-test`, **626/626** in W24; **670+** target in W25), live 12-crate unmodified scoreboard (`quarz scoreboard` / `crates-scoreboard`; v2 adds `UPSTREAM_UNFMT` vs `FMT_MISMATCH` + Rust oracle `RUN_PARITY` in W25), **38+** ecosystem tools (`miri`, `expand`, `udeps`, `nextest`, `cov`, `bench-cmp`, `deny`, `outdated`, `toolchain`, `loc`, `asm`, `fix`, `semver`, `profile`, `msrv`, `license`, `release`, `task`/`xtask`/`just`, `package`, `publish`, RustSec `audit` **`4.35 ms`**, `deadcode`, `sbom`, `ws`, `complexity`, `hack`, `info`), registry client (`fetch`, `update --backtrack`, `search`, `vendor`, `add`, `remove`, `tree`, `extern-crates`), and Cargo ops (`audit`, `bloat`, `metadata`, `plan`) |
 | Code-in-a-Database | [`/blood/libs/quarz_codedb/`](/blood/libs/quarz_codedb/) — BLAKE3 content-addressed semantic Rust store with LZ4 snapshots, `git-import`/`git-diff`, `db symbols`, `db blame`, `db stats --json` (**`4.24 MB`** RSS), streaming `db grep` (**`21.28 ms`**, **`4.90 MB`** RSS on `Alagaësia`), and W23 streaming `db log` (**`19.6 ms`**) |
 | C-ABI staticlibs | `quarz_ffi` (`libquarz_ffi.a`, 3 symbols) and `quarz_staticlib_bundle` (`libquarz_blood.a`, 15 `@export("quarz_blood_*")` symbols) |
 
-## Verified Wave 23 Quiet-Host Head-to-Head Benchmarks
+## Verified Wave 24 Quiet-Host Head-to-Head Benchmarks
 
-Measured on Linux 7.3.10 x86_64 (AMD Ryzen 5 7600, 12 logical CPUs) with `--release --opt 3` pure-Blood binary (`quarz 0.1.0 (pure blood v0.0.23)`, `11 MB`, commit `bf6a51f7f0`) vs `rustc 1.95.0` and `cargo 1.95.0`. See [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md), [`/docs/ROADMAP_TO_100_PERCENT.md`](/docs/ROADMAP_TO_100_PERCENT.md), [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md), [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md), [`/docs/MEMORY_BUDGET.md`](/docs/MEMORY_BUDGET.md), and [`/blood/BENCHMARKS.md`](/blood/BENCHMARKS.md) for full tables.
+Measured on Linux 7.3.10 x86_64 (AMD Ryzen 5 7600, 12 logical CPUs) with `--release --opt 3` pure-Blood binary (`quarz 0.1.0 (pure blood v0.0.23)`, `12 MB`, commit `c2f1877295`) vs `rustc 1.95.0` and `cargo 1.95.0`. See [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md), [`/docs/ROADMAP_TO_100_PERCENT.md`](/docs/ROADMAP_TO_100_PERCENT.md), [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md), [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md), [`/docs/MEMORY_BUDGET.md`](/docs/MEMORY_BUDGET.md), and [`/blood/BENCHMARKS.md`](/blood/BENCHMARKS.md) for full tables.
 
-| Workload | `quarz` (Wave 23) | Rust Toolchain (`1.95.0`) | Delta |
+| Workload | `quarz` (Wave 24) | Rust Toolchain (`1.95.0`) | Delta |
 |---|---|---|---|
-| **3-File Rust INI Crate** (`main.rs`+`lexer.rs`+`parser.rs`, 1k entries) | **`9.70 ms` compile**, **`8.20 MB` RSS**, **`8,312 B`** bin, **`0.360 ms` run** | `cargo -r`: **`375.75 ms` cold** / **`21.13 ms` warm** (`183.2 MB`, `560.2 KB`); `rustc -O`: `410.81 ms`, `0.594 ms` run | **1.65× faster run**, **38.7× cold `cargo`**, **2.18× warm `cargo`**, **67.4× smaller bin** |
-| **`fmt bench 1024`** & 488 RO `--check` | **`359.37 MB/s`** (`27 ms`) · `8.40–16.22 ms` (**0/488 RO diffs**) | — | **New all-time peak (`359.4 MB/s`)** |
-| **`lint` (300 Clippy rules)** | `bench 500`: **`124.3 MB/s`** (`94 ms`); RO: `11.23–24.38 ms` | — | **300-rule milestone**, faster than W22 |
-| `complexity` / `hack` / `fuzz 5000` / `db log` | `complexity`: **`10.2–12.7 ms`**; `hack`: **`6.7–10.3 ms`**; `fuzz --target all --runs 5000`: **`63.5 ms`** (`202` features, **`0` crashes**); `db log`: **`19.6 ms`** | — | Coverage-guided pure-Blood fuzzer + W23 CLI |
-| `lsp bench` (**62 methods** + SSR, 12T) | `ripgrep` cold **`13.6 ms`**, `comp` **`21.18 µs`**, `didChange` **`116.62 µs`**, **`10.09 MB` RSS**; `Alagaësia` cold **`22.4 ms`**, `def` **`820 ns`**, **`10.80 MB` RSS** | — | +4 LSP methods (`58 -> 62`) + `rust-analyzer/ssr` |
-| `daemon bench-pipe 2000 16` + `stats --json` | **pipe p50 `1.6 µs`**, **p99 `3.4 µs`**, `persisted_reloads` metric live | — | Persistent warm reload telemetry |
-| `e2e-test run` (`quarz_e2e_suite`) & parity checks | **`606/606 passed`**, **`312` live parity checks** (`-O0`/`-O3`/WASM) | — | Zero wall-clock assertions |
+| **Dynamic ELF64 `libm.so.6`** (`sin`/`cos`/`pow` × 10k, bit-exact `149.925989`, zero `gcc`/`clang`/`ld`) | **`14.86 ms` compile**, **`19.9 MB` RSS**, **`8,464 B` bin**, **`0.836 ms` med run** | `rustc -O`: `131.86 ms` compile, `145.4 MB` RSS, `571.9 KB` bin, `0.936 ms` med run | **1.12× faster run**, **8.9× faster compile**, **7.3× less RAM**, **67.6× smaller bin** |
+| **Unmodified Crates.io Scoreboard** (12 live crates, `quarz scoreboard`) | **FETCH `12/12`**, **LINT `12/12`**, **FMT `6/12`**, **CHECK `1/12`** (`cfg-if`), **NATIVE_BUILD `0/12`** | — | W25 v2 adds `UPSTREAM_UNFMT` vs `FMT_MISMATCH` & real API oracle parity |
+| **3-File Rust INI Crate** (W23, `main.rs`+`lexer.rs`+`parser.rs`, 1k entries) | **`9.70 ms` compile**, **`8.20 MB` RSS**, **`8,312 B`** bin, **`0.360 ms` run** | `cargo -r`: **`375.75 ms` cold** / **`21.13 ms` warm** (`183.2 MB`, `560.2 KB`); `rustc -O`: `410.81 ms`, `0.594 ms` run | **1.65× faster run**, **38.7× cold `cargo`**, **2.18× warm `cargo`**, **67.4× smaller bin** |
+| **`fmt bench 1024`** & **`lint` (300 rules)** | `fmt`: **`359.37 MB/s`** (**0/488 RO diffs**); `lint bench 500`: **`124.3 MB/s`** (`94 ms`) | — | W23 peaks preserved |
+| `lsp bench` (**62 methods** + SSR, 12T) & `daemon bench-pipe` | `ripgrep` cold **`13.6 ms`**, `comp` **`21.18 µs`**, **`10.09 MB` RSS**; pipe p50 **`1.6 µs`** | — | Sub-11MB RSS, sub-2µs pipe RPC |
+| `e2e-test run` (`quarz_e2e_suite`) & parity checks | **`626/626 passed`** (W24; **670+** target in W25), **`1,987/1,987`** native tests, **`312`** live parity checks | — | Zero wall-clock assertions |
 
-Prior Wave 22 highlights (`mini_wc`/`mini_grep` **36.6–41.6× cold / 2.41–2.60× warm `cargo`**, `deadcode`, `sbom`, `ws`, `EM_AARCH64` `8.53 ms` / `4,324 B`) are preserved in [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md).
+Prior Wave 22–23 highlights (`mini_wc`/`mini_grep` **36.6–41.6× cold / 2.41–2.60× warm `cargo`**, `complexity`, `hack`, `fuzz 5000`, `db log`, `deadcode`, `sbom`, `ws`, `EM_AARCH64` `8.53 ms` / `4,324 B`) are preserved in [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md).
 
 ## Unified CLI Overview
 
@@ -84,7 +83,7 @@ quarz-blood <command> [args...]
 | Quality & docs | `fmt`, `lint`, `clippy`, `doc`, `rules`, `e2e-test`, `cov`, `miri`, `loc` |
 | Registry & Cargo ops | `fetch`, `update`, `vendor`, `search`, `add`, `remove`, `tree`, `extern-crates`, `expand`, `udeps`, `deny`, `outdated`, `toolchain`, `audit`, `bloat`, `metadata`, `plan` |
 | CodeDB & store | `db`, `store`, `gc`, `new`, `init`, `clean`, `doctor`, `mem-profile` |
-| Analysis & meta | `asm`, `fix`, `semver`, `profile`, `msrv`, `license`, `release`, `task` (`xtask`/`just`), `package`, `publish`, `deadcode`, `sbom`, `ws`, `complexity`, `hack`, `info`, `fuzz`, `bench-toolchain`, `bench-cmp`, `bench`, `find`, `diff`, `version`, `help` |
+| Analysis & meta | `asm`, `fix`, `semver`, `profile`, `msrv`, `license`, `release`, `task` (`xtask`/`just`), `package`, `publish`, `deadcode`, `sbom`, `ws`, `complexity`, `hack`, `info`, `fuzz`, `scoreboard` (`crates-scoreboard`), `bench-toolchain`, `bench-cmp`, `bench`, `find`, `diff`, `version`, `help` |
 
 Full flags and examples are documented in [`/docs/CLI.md`](/docs/CLI.md).
 
@@ -100,7 +99,7 @@ Copy-paste configurations for Neovim/LazyVim, VS Code, Helix, and Zed live in [`
 
 ## Documentation
 
-- [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md) — Rust ecosystem tool replacement matrix (**37+** tools, **4** native targets) with Wave 23 benchmarks
+- [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md) — Rust ecosystem tool replacement matrix (**38+** tools, **4** native targets) with Wave 24 benchmarks
 - [`/docs/ROADMAP_TO_100_PERCENT.md`](/docs/ROADMAP_TO_100_PERCENT.md) — Honest status (100% replaced vs in-progress) and 6 milestones to Tier 1/2/3 crates.io, `ripgrep`, and `Alagaësia: World`
 - [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) — Live 12-crate unmodified crates.io compilation scoreboard (`quarz_crates_scoreboard`)
 - [`/docs/ARCHITECTURE.md`](/docs/ARCHITECTURE.md) — System architecture, compiler dataflow, daemon, CAS, CodeDB, and package graph
@@ -113,11 +112,11 @@ Copy-paste configurations for Neovim/LazyVim, VS Code, Helix, and Zed live in [`
 Subsystem READMEs:
 
 - [`/blood/README.md`](/blood/README.md) — Workspace overview and quickstart
-- [`/blood/compiler/README.md`](/blood/compiler/README.md) — Compiler packages (**22**)
-- [`/blood/libs/README.md`](/blood/libs/README.md) — Companion libraries (**32**, including `quarz_codedb`)
-- [`/blood/tools/README.md`](/blood/tools/README.md) — Core developer & server tools (**50**, including W19–W23 submodules)
-- [`/blood/utils/README.md`](/blood/utils/README.md) — Standalone utilities (**12**)
-- [`/blood/pkg/README.md`](/blood/pkg/README.md) — Ecosystem packages (**18**)
+- [`/blood/compiler/README.md`](/blood/compiler/README.md) — Compiler packages (**23**, incl. `quarz_resolve`, `quarz_build_script`)
+- [`/blood/libs/README.md`](/blood/libs/README.md) — Companion libraries (**31**, including `quarz_codedb`)
+- [`/blood/tools/README.md`](/blood/tools/README.md) — Core developer & server tools (**50**, including `quarz_crates_scoreboard`)
+- [`/blood/utils/README.md`](/blood/utils/README.md) — Standalone utilities (**11**)
+- [`/blood/pkg/README.md`](/blood/pkg/README.md) — Ecosystem packages (**17**)
 
 ## Repository Files
 
