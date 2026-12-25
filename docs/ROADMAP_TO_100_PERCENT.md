@@ -1,34 +1,34 @@
 # Roadmap to 100% Pure-Blood Rust Toolchain Replacement
 
-Honest status and concrete engineering milestones from **Wave 25** (commit `8014fe29d5`, `quarz 0.1.0 (pure blood v0.0.23)`, `12 MB`, **140** packages, **733** `.blood` files, **2,074/2,074** native tests, **678/678** E2E, **312** live parity checks, **0** lint findings) to compiling unmodified Tier 1/2/3 crates.io crates, `ripgrep`, and `Alagaësia: World` (Bevy 0.19).
+Honest status and concrete engineering milestones from **Wave 26** (commit `57faa14a90`, `quarz 0.1.0 (pure blood v0.0.23)`, `13 MB`, **140** packages, **752** `.blood` files, **2,148/2,148** native tests, **734/734** E2E, **312** live parity checks, **0** lint findings) to compiling unmodified Tier 1/2/3 crates.io crates, `ripgrep`, and `Alagaësia: World` (Bevy 0.19).
 
 No hype: where a tool already replaces the Rust counterpart on real corpora, we say so. Where a tool handles controlled or single/multi-file subsets but still fails on arbitrary unmodified crates.io code, we mark it **In Progress** and list the gap.
 
 Live unmodified crate results are tracked in [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) via [`/blood/tools/quarz_crates_scoreboard/`](/blood/tools/quarz_crates_scoreboard/). For per-tool flags and benchmark history, see [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md) and [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md).
 
-## Current Honest Status at Wave 25 (`8014fe29d5`)
+## Current Honest Status at Wave 26 (`57faa14a90`)
 
 ### 100% Replaced for Covered Workflows (Verified on Real Workspaces)
 
 These commands run standalone in Pure Blood with no Rust toolchain invocation and pass on real corpora (`ripgrep`, `serde`, `Alagaësia: World`):
 
-| Area | Quarz Command(s) | Evidence at `8014fe29d5` |
+| Area | Quarz Command(s) | Evidence at `57faa14a90` |
 |---|---|---|
-| Formatting (`rustfmt`) | `quarz fmt` | **`379.15 MB/s`** `bench 1024` (`26 ms`, +5.5% vs W24), **0/488 RO diffs** across `ripgrep`, `serde`, `Alagaësia: World`, **`10/12`** unmodified crates.io `FMT` (`+1 UPSTREAM_UNFMT`, `1 FMT_MISMATCH`) |
+| Formatting (`rustfmt`) | `quarz fmt` | **`379.15 MB/s`** `bench 1024` (`26 ms`), **0/488 RO diffs** across `ripgrep`, `serde`, `Alagaësia: World`, **`10/12`** unmodified crates.io `FMT` (**`0 FMT_MISMATCH`**, `2 UPSTREAM_UNFMT`) |
 | Line / language counting (`tokei`/`scc`) | `quarz loc` | Streaming `.gitignore`-aware counter (`8.03 ms` `ripgrep`, `13.82 ms` `Alagaësia: World`) |
 | Doc generation (`rustdoc` HTML/MD) | `quarz doc` | Multi-file `//!`/`///` extraction, HTML + `search-index.json` (`21 ms` `ripgrep`, `27 ms` `Alagaësia: World`) |
 | Security & policy (`cargo-audit`, `cargo-deny`, `cargo-license`, `sbom`) | `quarz audit`, `quarz deny`, `quarz license`, `quarz sbom` | RustSec DB (`4.35 ms` on 576 pkgs), CycloneDX 1.5 / SPDX 2.3 (`<7 ms`) |
 | Dependency hygiene (`cargo-udeps`, `cargo-deadcode`, `cargo-tree`) | `quarz udeps`, `quarz deadcode`, `quarz tree` | RO workspace scans in `5.75–14.97 ms` (`<5.2 MB` RSS) |
 | Workspace & task tooling (`ws`, `just`/`xtask`, `watch`, `daemon`) | `quarz ws`, `quarz task`, `quarz watch`, `quarz daemon` | Linux `inotify` + `QRZD` v1 daemon (`1.6 µs` p50 pipe RPC), `Quarz.toml`/`justfile` |
-| Static metrics, fuzzing & scoreboard (`complexity`, `hack`, `info`, `fuzz`, `e2e-test`, `scoreboard`) | `quarz complexity`, `quarz hack`, `quarz info`, `quarz fuzz`, `quarz e2e-test`, `quarz scoreboard` | `fuzz --runs 5000` (`63.5 ms`, `202` features, `0` crashes), **678/678** E2E (**730+** target in W26), live 12-crate `quarz_crates_scoreboard` (`CHECK 12/12`, `FMT 10/12`) |
+| Static metrics, fuzzing & scoreboard (`complexity`, `hack`, `info`, `fuzz`, `e2e-test`, `scoreboard`) | `quarz complexity`, `quarz hack`, `quarz info`, `quarz fuzz`, `quarz e2e-test`, `quarz scoreboard` | `fuzz --runs 5000` (`63.5 ms`, `202` features, `0` crashes), **734/734** E2E (**785+** target in W27), live 12-crate `quarz_crates_scoreboard` (`CHECK 12/12`, `FMT 10/12`, `0 FMT_MISMATCH`, **`RUSTC_ORACLE 12/12`**, **`NATIVE_BUILD 1/12`**) |
 | Binary/perf inspection (`bloat`, `asm`, `profile`, `bench-cmp`) | `quarz bloat`, `quarz asm`, `quarz profile`, `quarz bench-cmp` | Section-level ELF64 audit, disassembly, folded-stack SVG flamegraphs |
 | CodeDB & packaging (`db`, `package`, `msrv`, `release`) | `quarz db`, `quarz package`, `quarz msrv`, `quarz release` | BLAKE3+LZ4 store (`db grep` `21.28 ms`, `db log` `19.6 ms`), reproducible `.crate` packager |
 
 ### In Progress (Working Subsets, Not Yet Full Drop-In for Arbitrary Crates.io)
 
-| Rust Tool | What Works Today (`8014fe29d5`) | Honest Gap to 100% Replacement |
+| Rust Tool | What Works Today (`57faa14a90`) | Honest Gap to 100% Replacement |
 |---|---|---|
-| `rustc` | **4 native targets** (`x86-64`, `AArch64`, `PE64`, `WASM`), pure-Blood dynamic ELF64 (`libc`/`libm` via `-l`/`-L`/`#[link]`/`extern "C"`, zero `gcc`/`clang`/`ld`; `libm` beats `rustc -O` **1.12× run / 8.9× compile / 7.3× less RAM / 67.6× smaller**), **312** live parity checks, 3-file INI crate (`9.70 ms`, `8,312 B`, `1.65×` faster run than `rustc -O`), `quarz_resolve` multi-file module resolver | Arbitrary unmodified crates.io surface: `#[path = ...]` resolution in `quarz build` (`NATIVE_BUILD 0/12` in W25), parser/type/macro errors across Tier 1–3 (`expected item`, `expected type`, `bitflags` derive delimiter, `serde` `forward_to_deserialize_any!`), full trait solver & lifetimes/HRTBs |
+| `rustc` | **4 native targets** (`x86-64`, `AArch64`, `PE64`, `WASM`), pure-Blood dynamic ELF64 (`libc`/`libm` via `-l`/`-L`/`#[link]`/`extern "C"`, zero `gcc`/`clang`/`ld`; `libm` beats `rustc -O` **1.12× run / 8.9× compile / 7.3× less RAM / 67.6× smaller**), **first unmodified crates.io native ELF64: `cfg-if 1.0.0`** (**`23.2×` faster build** `6` vs `139 ms`, **`118.1×` smaller** `4,616` vs `545,200 B` than `rustc 1.95.0`), **312** live parity checks, 3-file INI crate (`9.70 ms`, `8,312 B`, `1.65×` faster run than `rustc -O`), `quarz_resolve` multi-file module resolver | Remaining **11/12** unmodified crates.io `NATIVE_BUILD` failures (`fnv` `write_u8`, `itoa` macro delimiter, `fastrand`/`hex`/`ryu`/`once_cell`/`memchr` parse errors, `adler2` expr kind, `unicode-ident` const init, `bitflags` repeating metavariable, `serde` `seq_impl!`), full trait solver & lifetimes/HRTBs |
 | `cargo` (build/run/test/check) | Virtual workspace `build`/`run`/`check`, **`12/12` unmodified crates.io `CHECK`** (`+11` vs W24), auto `build.rs` crate detection + `$OUT_DIR` (`quarz_build_script`), `--features`/`--all-features`/`--no-default-features`, RFC 2789 sparse registry (`fetch`/`update --backtrack`/`vendor`/`add`/`remove`/`search`), `metadata`, `plan` | Compiling multi-crate external dependency graphs end-to-end (honoring `Cargo.toml` `[dependencies]` in `quarz build`), `quarz check` target filtering vs whole-dir walk, proc-macro host execution |
 | `clippy` | **300** built-in rules (`RULE_COUNT = 300`, **`121.5 MB/s`** `bench 500`, `12/12` unmodified crates.io `PASS`, `0` workspace findings), `clippy.toml` | Type-directed semantic lints (requiring full HIR/typeck across external crates) vs AST/token-level rules |
 | `rust-analyzer` | **62** routed LSP 3.17 methods + `rust-analyzer/ssr`, 12-thread cold scan (`13.6 ms` `ripgrep`, `10.09 MB` RSS), `comp` `21.18 µs`, `def` `820 ns` | Full cross-crate trait-based type inference, procedural macro expansion inside IDE queries, full semantic inlay hints on complex generic crates |
@@ -37,13 +37,14 @@ These commands run standalone in Pure Blood with no Rust toolchain invocation an
 
 ## 6 Engineering Milestones to 100%
 
-### Milestone 1: Unmodified Crates.io Scoreboard & Honest Baseline (**v2 Landed in W25; Oracle `12/12` & H2H Columns in W26**)
+### Milestone 1: Unmodified Crates.io Scoreboard & Honest Baseline (**Oracle `12/12` & `cfg-if` Native ELF64 Landed in W26; Filters & H2H Summary in W27**)
 
 - **Goal:** Establish a reproducible, non-cheating measurement harness against **12 real unmodified crates.io crates** fetched and SHA-256-verified via `quarz_registry` into `/tmp/quarz-crates-scoreboard` (never `/home`).
 - **Pipeline:** `FETCH` -> `CHECK` -> `LINT` -> `FMT` -> `NATIVE_BUILD` -> `RUN_PARITY`, recording the exact `first_error` diagnostic for every non-passing stage.
 - **Wave 24 Baseline (`c2f1877295`):** `FETCH 12/12`, `LINT 12/12`, `FMT 6/12`, `CHECK 1/12` (`cfg-if`), `NATIVE_BUILD 0/12`, `RUN_PARITY 0/12`.
-- **Wave 25 Verified (`8014fe29d5`):** [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) records `FETCH 12/12`, **`CHECK 12/12`** (`+11`), `LINT 12/12`, **`FMT 10/12`** (`+4`, `+1 UPSTREAM_UNFMT` on `fnv`, `1 FMT_MISMATCH` on `unicode-ident`), `NATIVE_BUILD 0/12`, `RUN_PARITY 0/12` (`SKIP`), **2,074/2,074** native tests, **678/678** E2E, and **`379.15 MB/s`** `fmt`.
-- **Wave 26 Targets (`feat/w26-oracle-12-of-12-and-e2e730`, in progress):** Upgrade [`/blood/tools/quarz_crates_scoreboard/`](/blood/tools/quarz_crates_scoreboard/) so **`RUSTC_ORACLE` reaches `12/12`** (real unmodified crate + consumer harness compiled and executed by `rustc`), add head-to-head **`Quarz vs rustc`** speed/size columns (`quarz_build_ms` vs `rustc_build_ms`, `quarz_bin_bytes` vs `rustc_bin_bytes`, `quarz_run_ms` vs `rustc_run_ms`, `run_parity`) in Markdown and RFC 8259 `--json`, and expand `quarz_e2e_suite` from `678` to **`730+`** live scenarios.
+- **Wave 25 (`8014fe29d5`):** `FETCH 12/12`, `CHECK 12/12`, `LINT 12/12`, `FMT 10/12` (`1 UPSTREAM_UNFMT`, `1 FMT_MISMATCH`), `NATIVE_BUILD 0/12`, `RUN_PARITY 0/12`, `2,074` native tests, `678` E2E.
+- **Wave 26 Verified (`57faa14a90`):** [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) records `FETCH 12/12`, **`CHECK 12/12`** (`188/188` `.rs` files), `LINT 12/12`, **`FMT 10/12`** (**`0 FMT_MISMATCH`**, `2 UPSTREAM_UNFMT`), **`RUSTC_ORACLE 12/12`** (`rustc 1.95.0`), **`NATIVE_BUILD 1/12`** & **`RUN_PARITY 1/12`** (`cfg-if 1.0.0`: **`23.2×` faster build** `6` vs `139 ms`, **`118.1×` smaller** `4,616` vs `545,200 B`), **2,148/2,148** native tests, and **734/734** live E2E.
+- **Wave 27 Targets (`feat/w27-scoreboard-filters-and-e2e785`):** Add `--only`/`--tier` filtering and an aggregate **`Head-to-Head Summary`** (Markdown & RFC 8259 `--json` `head_to_head`) to [`/blood/tools/quarz_crates_scoreboard/`](/blood/tools/quarz_crates_scoreboard/), and expand `quarz_e2e_suite` from `734` to **`785+`** live scenarios.
 
 ### Milestone 2: Multi-File Module Resolver & Crate Graph Linking (**`quarz_resolve` Landed in W24**)
 
@@ -78,8 +79,8 @@ These commands run standalone in Pure Blood with no Rust toolchain invocation an
 
 ## Related Documents
 
-- [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) — Live 12-crate unmodified crates.io progression (`CHECK 12/12`, `FMT 10/12`) & `first_error` diagnostics
-- [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md) — Per-tool status matrix and Wave 25 benchmarks
+- [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) — Live 12-crate unmodified crates.io progression (`CHECK 12/12`, `0 FMT_MISMATCH`, `RUSTC_ORACLE 12/12`, `NATIVE_BUILD 1/12`) & `first_error` diagnostics
+- [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md) — Per-tool status matrix and Wave 26 verified metrics
 - [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md) — Wave 15–23 benchmark tables and methodology
 - [`/docs/MEMORY_BUDGET.md`](/docs/MEMORY_BUDGET.md) — Binary footprint and per-command `VmHWM` audit
 - [`/docs/CLI.md`](/docs/CLI.md) — Complete `quarz-blood` CLI reference
