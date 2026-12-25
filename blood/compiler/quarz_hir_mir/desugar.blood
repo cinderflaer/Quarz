@@ -1,0 +1,1603 @@
+namespace quarz_hir_mir
+
+// AST-to-MIR control-flow desugaring and lowering pass.
+// Lowers quarz_rust_parser.Ast function items into verified MirBody CFGs.
+
+// ---------------------------------------------------------------------------
+// Internal lowering context
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct DsLoopCtx {
+    break_block: u32
+    continue_block: u32
+    result_local: u32
+    has_result: bool
+    scope_depth: u64
+}
+
+priv struct DsScope {
+    locals: Vec<u32>
+}
+
+priv struct DsBinding {
+    name: str
+    local: u32
+}
+
+priv struct DsCtx {
+    body: MirBody
+    cur_block: u32
+    terminated: bool
+    temp_count: u32
+    scopes: Vec<DsScope>
+    bindings: Vec<DsBinding>
+    loops: Vec<DsLoopCtx>
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 safe slicing and text helpers
+// ---------------------------------------------------------------------------
+
+priv fn ds_clamp_pos(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    let p = if pos > n { n } else { pos }
+    src.floor_char_boundary(p)
+}
+
+priv fn ds_slice(src: str, start: u64, end: u64) -> str {
+    let s = ds_clamp_pos(src, start)
+    let e = ds_clamp_pos(src, end)
+    if e <= s {
+        return ""
+    }
+    src[s..e].clone()
+}
+
+priv fn ds_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn ds_is_ident_start(b: u8) -> bool {
+    let lc = b | 32
+    (lc >= 'a' && lc <= 'z') || b == '_' || b >= 128
+}
+
+priv fn ds_is_ident_cont(b: u8) -> bool {
+    ds_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn ds_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn ds_trim_slice(src: str, start: u64, end: u64) -> str {
+    let s = start
+    let e = if end > src.len() { src.len() } else { end }
+    while (s < e && ds_is_ws(src.byte(s))) {
+        s += 1
+    }
+    while (e > s && ds_is_ws(src.byte(e - 1))) {
+        e -= 1
+    }
+    ds_slice(src, s, e)
+}
+
+priv fn ds_node_text(src: str, ast: quarz_rust_parser.Ast, node_id: u64) -> str {
+    if node_id >= ast.nodes.len() {
+        return ""
+    }
+    let n = ast.nodes[node_id]
+    ds_trim_slice(src, n.start, n.end)
+}
+
+priv fn ds_child_count(ast: quarz_rust_parser.Ast, node_id: u64) -> u64 {
+    if node_id >= ast.nodes.len() {
+        return 0
+    }
+    ast.nodes[node_id].child_len
+}
+
+priv fn ds_child_at(ast: quarz_rust_parser.Ast, node_id: u64, idx: u64) -> u64 {
+    if node_id >= ast.nodes.len() {
+        return 0
+    }
+    let n = ast.nodes[node_id]
+    let pos = n.child_start + idx
+    if pos >= ast.children.len() {
+        return 0
+    }
+    ast.children[pos]
+}
+
+priv fn ds_extract_fn_name(src: str, ast: quarz_rust_parser.Ast, fn_node: u64) -> str {
+    if fn_node >= ast.nodes.len() {
+        return "anonymous"
+    }
+    let n = ast.nodes[fn_node]
+    let s = n.start
+    let e = if n.end > src.len() { src.len() } else { n.end }
+    let i = s
+    while (i + 2 < e) {
+        if src.byte(i) == 'f' && src.byte(i + 1) == 'n' {
+            let prev_ok = i == s || !ds_is_ident_cont(src.byte(i - 1))
+            let next_ok = ds_is_ws(src.byte(i + 2))
+            if prev_ok && next_ok {
+                let j = i + 2
+                while (j < e && ds_is_ws(src.byte(j))) {
+                    j += 1
+                }
+                let name_start = j
+                while (j < e && ds_is_ident_cont(src.byte(j))) {
+                    j += 1
+                }
+                if j > name_start {
+                    return ds_slice(src, name_start, j)
+                }
+            }
+        }
+        i += 1
+    }
+    "anonymous"
+}
+
+priv fn ds_extract_method_name(src: str, ast: quarz_rust_parser.Ast, call_node: u64, recv_node: u64) -> str {
+    if call_node >= ast.nodes.len() || recv_node >= ast.nodes.len() {
+        return "method"
+    }
+    let i = ast.nodes[recv_node].end
+    let e = ast.nodes[call_node].end
+    if e > src.len() {
+        e = src.len()
+    }
+    while (i < e && (ds_is_ws(src.byte(i)) || src.byte(i) == '.')) {
+        i += 1
+    }
+    let name_start = i
+    while (i < e && ds_is_ident_cont(src.byte(i))) {
+        i += 1
+    }
+    if i > name_start {
+        return ds_slice(src, name_start, i)
+    }
+    "method"
+}
+
+priv fn ds_extract_pat_ident(src: str, ast: quarz_rust_parser.Ast, pat_id: u64) -> str {
+    if pat_id >= ast.nodes.len() {
+        return "_"
+    }
+    let n = ast.nodes[pat_id]
+    if n.kind == .Pattern {
+        if (n.aux == 1 || n.aux == 2 || n.aux == 0) && n.child_len >= 1 {
+            return ds_extract_pat_ident(src, ast, ds_child_at(ast, pat_id, 0))
+        }
+        if n.aux == 7 && n.child_len >= 1 {
+            return ds_extract_pat_ident(src, ast, ds_child_at(ast, pat_id, 0))
+        }
+        if n.aux == 8 {
+            let inner = ds_extract_tuple_pat_inner(src, ast, pat_id)
+            if !inner.is_empty() {
+                return inner
+            }
+        }
+    }
+    let txt = ds_node_text(src, ast, pat_id)
+    if txt.starts_with("mut ") {
+        return ds_trim_slice(txt, 4, txt.len())
+    }
+    if txt.starts_with("ref ") {
+        return ds_trim_slice(txt, 4, txt.len())
+    }
+    if txt.is_empty() {
+        return "_"
+    }
+    txt
+}
+
+priv fn ds_extract_tuple_pat_inner(src: str, ast: quarz_rust_parser.Ast, pat_id: u64) -> str {
+    let n = ast.nodes[pat_id]
+    let start = if n.child_len >= 1 {
+        let path_id = ds_child_at(ast, pat_id, 0)
+        if path_id < ast.nodes.len() { ast.nodes[path_id].end } else { n.start }
+    } else {
+        n.start
+    }
+    let e = if n.end > src.len() { src.len() } else { n.end }
+    let i = start
+    while (i < e && src.byte(i) != '(') {
+        i += 1
+    }
+    if i >= e {
+        return ""
+    }
+    let inner_start = i + 1
+    let j = e
+    while (j > inner_start && src.byte(j - 1) != ')') {
+        j -= 1
+    }
+    if j <= inner_start {
+        return ""
+    }
+    let inner = ds_trim_slice(src, inner_start, j - 1)
+    if inner.starts_with("mut ") {
+        return ds_trim_slice(inner, 4, inner.len())
+    }
+    if inner.starts_with("ref ") {
+        return ds_trim_slice(inner, 4, inner.len())
+    }
+    inner
+}
+
+priv fn ds_extract_variant_name(src: str, ast: quarz_rust_parser.Ast, pat_id: u64) -> str {
+    if pat_id >= ast.nodes.len() {
+        return ""
+    }
+    let n = ast.nodes[pat_id]
+    if n.kind == .Pattern && n.child_len >= 1 && (n.aux == 8 || n.aux == 9 || n.aux == 0) {
+        return ds_node_text(src, ast, ds_child_at(ast, pat_id, 0))
+    }
+    ds_node_text(src, ast, pat_id)
+}
+
+priv fn ds_is_wildcard_pat(src: str, ast: quarz_rust_parser.Ast, pat_id: u64) -> bool {
+    let txt = ds_node_text(src, ast, pat_id)
+    txt == "_" || txt == ".."
+}
+
+priv fn ds_variant_discriminant(variant: str) -> i64 {
+    if variant == "None" || variant.ends_with("::None") {
+        return 0
+    }
+    if variant == "Some" || variant.ends_with("::Some") {
+        return 1
+    }
+    if variant == "Ok" || variant.ends_with("::Ok") {
+        return 0
+    }
+    if variant == "Err" || variant.ends_with("::Err") {
+        return 1
+    }
+    1
+}
+
+priv fn ds_parse_i64_lit(text: str) -> i64 {
+    let s = 0
+    let e = text.len()
+    let neg = false
+    if s < e && text.byte(s) == '-' {
+        neg = true
+        s += 1
+    }
+    let val: i64 = 0
+    let base: i64 = 10
+    if s + 2 <= e && text.byte(s) == '0' {
+        let p = text.byte(s + 1)
+        if p == 'x' || p == 'X' {
+            base = 16
+            s += 2
+        } else if p == 'b' || p == 'B' {
+            base = 2
+            s += 2
+        } else if p == 'o' || p == 'O' {
+            base = 8
+            s += 2
+        }
+    }
+    while (s < e) {
+        let b = text.byte(s)
+        if b == '_' {
+            s += 1
+            continue
+        }
+        let digit: i64 = -1
+        if ds_is_digit(b) {
+            digit = (b - '0').to_i64()
+        } else if base == 16 && (b >= 'a' && b <= 'f') {
+            digit = (b - 'a').to_i64() + 10
+        } else if base == 16 && (b >= 'A' && b <= 'F') {
+            digit = (b - 'A').to_i64() + 10
+        } else {
+            break
+        }
+        val = val * base + digit
+        s += 1
+    }
+    if neg { -val } else { val }
+}
+
+priv fn ds_parse_lit_const(text: str) -> MirConst {
+    if text == "true" {
+        return .Bool { val: true }
+    }
+    if text == "false" {
+        return .Bool { val: false }
+    }
+    if text == "()" {
+        return .Unit
+    }
+    if text.len() >= 2 && text.byte(0) == '"' {
+        let inner = ds_slice(text, 1, text.len() - 1)
+        return .Str { val: inner }
+    }
+    if text.len() >= 3 && text.byte(0) == '\'' {
+        let inner = ds_slice(text, 1, text.len() - 1)
+        if inner.len() > 0 {
+            let decoded = std.text.decode_char(inner, 0)
+            return .Char { code: decoded.c }
+        }
+        return .Char { code: 0u32 }
+    }
+    if text.len() >= 4 && text.byte(0) == 'b' && text.byte(1) == '\'' {
+        return .Int { val: text.byte(2).to_i64() }
+    }
+    if text.len() > 0 && (ds_is_digit(text.byte(0)) || text.byte(0) == '-') {
+        return .Int { val: ds_parse_i64_lit(text) }
+    }
+    .Str { val: text.clone() }
+}
+
+priv fn ds_map_binop(code: u64) -> MirBinOp {
+    match code {
+        1 => .Add,
+        2 => .Sub,
+        3 => .Mul,
+        4 => .Div,
+        5 => .Rem,
+        6 => .BitAnd,
+        7 => .BitOr,
+        8 => .BitXor,
+        9 => .Shl,
+        10 => .Shr,
+        13 => .Eq,
+        14 => .Ne,
+        15 => .Lt,
+        16 => .Le,
+        17 => .Gt,
+        18 => .Ge,
+        20 => .Add,
+        21 => .Sub,
+        22 => .Mul,
+        23 => .Div,
+        24 => .Rem,
+        25 => .BitAnd,
+        26 => .BitOr,
+        27 => .BitXor,
+        28 => .Shl,
+        29 => .Shr,
+        _ => .Add,
+    }
+}
+
+priv fn ds_is_copy_ty(ty: str) -> bool {
+    ty == "bool"
+        || ty == "char"
+        || ty == "()"
+        || ty == "i8"
+        || ty == "i16"
+        || ty == "i32"
+        || ty == "i64"
+        || ty == "i128"
+        || ty == "isize"
+        || ty == "u8"
+        || ty == "u16"
+        || ty == "u32"
+        || ty == "u64"
+        || ty == "u128"
+        || ty == "usize"
+        || ty == "f32"
+        || ty == "f64"
+}
+
+// ---------------------------------------------------------------------------
+// Context builder helpers (StorageLive / StorageDead aware)
+// ---------------------------------------------------------------------------
+
+priv fn ds_new_ctx(name: str, arg_count: u32, return_ty: str) -> DsCtx {
+    let body = new_mir_body(name, arg_count, return_ty)
+    let entry = mir_new_block(mut body)
+    DsCtx {
+        body: body
+        cur_block: entry
+        terminated: false
+        temp_count: 0u32
+        scopes: [DsScope { locals: [] }]
+        bindings: []
+        loops: []
+    }
+}
+
+priv fn ds_new_block(mut ctx: DsCtx) -> u32 {
+    mir_new_block(mut ctx.body)
+}
+
+priv fn ds_switch_block(mut ctx: DsCtx, block_id: u32) {
+    ctx.cur_block = block_id
+    ctx.terminated = false
+}
+
+priv fn ds_push_stmt(mut ctx: DsCtx, move stmt: MirStmt) {
+    if !ctx.terminated {
+        mir_push_stmt(mut ctx.body, ctx.cur_block, move stmt)
+    }
+}
+
+priv fn ds_set_term(mut ctx: DsCtx, move term: MirTerminator) {
+    if !ctx.terminated {
+        mir_set_term(mut ctx.body, ctx.cur_block, move term)
+        ctx.terminated = true
+    }
+}
+
+priv fn ds_alloc_temp(mut ctx: DsCtx, ty: str) -> u32 {
+    let idx = ctx.temp_count
+    ctx.temp_count += 1u32
+    let flags = LocalFlags { is_mut: true, is_copy: ds_is_copy_ty(ty), is_arg: false }
+    mir_add_local(mut ctx.body, "_t${idx.to_u64()}", flags, ty)
+}
+
+priv fn ds_push_scope(mut ctx: DsCtx) {
+    ctx.scopes.push(DsScope { locals: [] })
+}
+
+priv fn ds_emit_scope_dead(mut ctx: DsCtx, scope_idx: u64) {
+    if ctx.terminated || scope_idx >= ctx.scopes.len() {
+        return
+    }
+    let count = ctx.scopes[scope_idx].locals.len()
+    let i = count
+    while (i > 0) {
+        i -= 1
+        let loc = ctx.scopes[scope_idx].locals[i]
+        ds_push_stmt(mut ctx, .StorageDead { local: loc })
+    }
+}
+
+priv fn ds_emit_dead_from(mut ctx: DsCtx, min_depth: u64) {
+    if ctx.terminated {
+        return
+    }
+    let d = ctx.scopes.len()
+    while (d > min_depth) {
+        d -= 1
+        ds_emit_scope_dead(mut ctx, d)
+    }
+}
+
+priv fn ds_pop_scope(mut ctx: DsCtx, emit_dead: bool) {
+    if ctx.scopes.len() == 0 {
+        return
+    }
+    let last = ctx.scopes.len() - 1
+    if emit_dead && !ctx.terminated {
+        ds_emit_scope_dead(mut ctx, last)
+    }
+    let removed_count = ctx.scopes[last].locals.len()
+    ctx.scopes.truncate(last)
+    let keep: u64 = if ctx.bindings.len() >= removed_count {
+        ctx.bindings.len() - removed_count
+    } else {
+        0
+    }
+    if ctx.bindings.len() > keep {
+        ctx.bindings.truncate(keep)
+    }
+}
+
+priv fn ds_bind_local(mut ctx: DsCtx, name: str, ty: str, is_mut: bool) -> u32 {
+    let flags = LocalFlags { is_mut: is_mut, is_copy: ds_is_copy_ty(ty), is_arg: false }
+    let id = mir_add_local(mut ctx.body, name, flags, ty)
+    ds_push_stmt(mut ctx, .StorageLive { local: id })
+    if ctx.scopes.len() > 0 {
+        let top = ctx.scopes.len() - 1
+        ctx.scopes[top].locals.push(id)
+    }
+    ctx.bindings.push(DsBinding { name: name.clone(), local: id })
+    id
+}
+
+priv fn ds_lookup_binding(ctx: DsCtx, name: str) -> Option<u32> {
+    let i = ctx.bindings.len()
+    while (i > 0) {
+        i -= 1
+        if ctx.bindings[i].name == name {
+            return .Some(ctx.bindings[i].local)
+        }
+    }
+    .None
+}
+
+priv fn ds_emit_assign_local(mut ctx: DsCtx, local: u32, move rv: MirRvalue) {
+    ds_push_stmt(mut ctx, .Assign { place: mir_place_local(local), rvalue: move rv })
+}
+
+priv fn ds_emit_assign_unit(mut ctx: DsCtx, local: u32) {
+    ds_emit_assign_local(mut ctx, local, .Use { op: .Const { val: .Unit } })
+}
+
+priv fn ds_emit_return_with(mut ctx: DsCtx, move op: MirOperand) {
+    if ctx.terminated {
+        return
+    }
+    ds_emit_assign_local(mut ctx, 0u32, .Use { op: move op })
+    ds_emit_dead_from(mut ctx, 0)
+    ds_set_term(mut ctx, .Return)
+}
+
+priv fn ds_unit_op() -> MirOperand {
+    .Const { val: .Unit }
+}
+
+priv fn ds_place_operand(ctx: DsCtx, local: u32) -> MirOperand {
+    let li = local.to_u64()
+    if li < ctx.body.locals.len() && ctx.body.locals[li].is_copy {
+        return .Copy { place: mir_place_local(local) }
+    }
+    .Copy { place: mir_place_local(local) }
+}
+
+// ---------------------------------------------------------------------------
+// Place lowering (for assignments, refs, field/index/deref)
+// ---------------------------------------------------------------------------
+
+priv fn ds_lower_place(mut ctx: DsCtx, src: str, ast: quarz_rust_parser.Ast, node_id: u64) -> Option<MirPlace> {
+    if node_id >= ast.nodes.len() {
+        return .None
+    }
+    let n = ast.nodes[node_id]
+    match n.kind {
+        .ExprIdent => {
+            let name = ds_node_text(src, ast, node_id)
+            if ds_lookup_binding(ctx, name) is .Some(loc) {
+                return .Some(mir_place_local(loc))
+            }
+            .None
+        },
+        .ExprParen => {
+            if n.child_len >= 1 {
+                return ds_lower_place(mut ctx, src, ast, ds_child_at(ast, node_id, 0))
+            }
+            .None
+        },
+        .ExprField => {
+            if n.child_len >= 2 {
+                let base_id = ds_child_at(ast, node_id, 0)
+                let field_id = ds_child_at(ast, node_id, 1)
+                let field_name = ds_node_text(src, ast, field_id)
+                if ds_lower_place(mut ctx, src, ast, base_id) is .Some(base_place) {
+                    base_place.projs.push(.Field { idx: 0u32, name: field_name })
+                    return .Some(base_place)
+                }
+            }
+            .None
+        },
+        .ExprIndex => {
+            if n.child_len >= 2 {
+                let base_id = ds_child_at(ast, node_id, 0)
+                let idx_id = ds_child_at(ast, node_id, 1)
+                if ds_lower_place(mut ctx, src, ast, base_id) is .Some(base_place) {
+                    let idx_op = ds_lower_expr(mut ctx, src, ast, idx_id)
+                    let idx_local = ds_alloc_temp(mut ctx, "usize")
+                    ds_emit_assign_local(mut ctx, idx_local, .Use { op: idx_op })
+                    base_place.projs.push(.Index { local: idx_local })
+                    return .Some(base_place)
+                }
+            }
+            .None
+        },
+        .ExprUnary => {
+            // UnaryOp.Deref == 5
+            if n.aux == 5 && n.child_len >= 1 {
+                let inner_id = ds_child_at(ast, node_id, 0)
+                if ds_lower_place(mut ctx, src, ast, inner_id) is .Some(base_place) {
+                    base_place.projs.push(.Deref)
+                    return .Some(base_place)
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Condition lowering (supports normal bool exprs and `let Pat = expr` chains)
+// ---------------------------------------------------------------------------
+
+priv fn ds_lower_cond_branch(
+    mut ctx: DsCtx,
+    src: str,
+    ast: quarz_rust_parser.Ast,
+    cond_ids: Vec<u64>,
+    then_bb: u32,
+    else_bb: u32
+) {
+    if ctx.terminated {
+        return
+    }
+    if cond_ids.len() == 0 {
+        ds_set_term(mut ctx, .Goto { target: then_bb })
+        return
+    }
+    for ci in 0..cond_ids.len() {
+        let is_last = (ci + 1 == cond_ids.len())
+        let next_bb = if is_last { then_bb } else { ds_new_block(mut ctx) }
+        let cid = cond_ids[ci]
+        if cid < ast.nodes.len() && ast.nodes[cid].kind == .ExprLet && ds_child_count(ast, cid) >= 2 {
+            let pat_id = ds_child_at(ast, cid, 0)
+            let rhs_id = ds_child_at(ast, cid, 1)
+            let rhs_op = ds_lower_expr(mut ctx, src, ast, rhs_id)
+            if ctx.terminated {
+                return
+            }
+            let scrut_local = ds_alloc_temp(mut ctx, "auto")
+            ds_emit_assign_local(mut ctx, scrut_local, .Use { op: rhs_op })
+
+            let discr_local = ds_alloc_temp(mut ctx, "isize")
+            ds_emit_assign_local(mut ctx, discr_local, .Discriminant { place: mir_place_local(scrut_local) })
+
+            let variant = ds_extract_variant_name(src, ast, pat_id)
+            let tag_val = ds_variant_discriminant(variant)
+            let match_bb = ds_new_block(mut ctx)
+            ds_set_term(mut ctx, .SwitchInt {
+                discr: .Copy { place: mir_place_local(discr_local) }
+                targets: [SwitchTarget { val: tag_val, target: match_bb }]
+                otherwise: else_bb
+            })
+
+            ds_switch_block(mut ctx, match_bb)
+            let bind_name = ds_extract_pat_ident(src, ast, pat_id)
+            if !bind_name.is_empty() && bind_name != "_" && bind_name != variant {
+                let b_loc = ds_bind_local(mut ctx, bind_name, "auto", false)
+                let field_place = MirPlace {
+                    local: scrut_local
+                    projs: [.Downcast { variant: variant }, .Field { idx: 0u32, name: "" }]
+                }
+                ds_emit_assign_local(mut ctx, b_loc, .Use { op: .Copy { place: field_place } })
+            }
+            ds_set_term(mut ctx, .Goto { target: next_bb })
+            if !is_last {
+                ds_switch_block(mut ctx, next_bb)
+            }
+        } else {
+            let c_op = ds_lower_expr(mut ctx, src, ast, cid)
+            if ctx.terminated {
+                return
+            }
+            ds_set_term(mut ctx, .SwitchInt {
+                discr: c_op
+                targets: [SwitchTarget { val: 1, target: next_bb }]
+                otherwise: else_bb
+            })
+            if !is_last {
+                ds_switch_block(mut ctx, next_bb)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Control-flow expression lowering
+// ---------------------------------------------------------------------------
+
+priv fn ds_lower_if_expr(mut ctx: DsCtx, src: str, ast: quarz_rust_parser.Ast, node_id: u64) -> MirOperand {
+    let clen = ds_child_count(ast, node_id)
+    if clen < 2 {
+        return ds_unit_op()
+    }
+    // Locate the first Block child; children before it form the condition (or let-chain).
+    let cond_end: u64 = 0
+    while (cond_end < clen && ast.nodes[ds_child_at(ast, node_id, cond_end)].kind != .Block) {
+        cond_end += 1
+    }
+    if cond_end >= clen {
+        return ds_unit_op()
+    }
+    let cond_ids: Vec<u64> = []
+    for ci in 0..cond_end {
+        cond_ids.push(ds_child_at(ast, node_id, ci))
+    }
+    let then_node = ds_child_at(ast, node_id, cond_end)
+    let has_else = (cond_end + 1 < clen)
+    let else_node: u64 = if has_else { ds_child_at(ast, node_id, cond_end + 1) } else { 0 }
+
+    let res_local = ds_alloc_temp(mut ctx, "auto")
+    let then_bb = ds_new_block(mut ctx)
+    let else_bb = ds_new_block(mut ctx)
+    let join_bb = ds_new_block(mut ctx)
+
+    ds_push_scope(mut ctx)
+    let scope_depth = ctx.scopes.len()
+    let cond_else_bb = if has_else { ds_new_block(mut ctx) } else { else_bb }
+    ds_lower_cond_branch(mut ctx, src, ast, cond_ids, then_bb, cond_else_bb)
+
+    // Lower `then` branch with condition let-bindings in scope.
+    ds_switch_block(mut ctx, then_bb)
+    let then_op = ds_lower_block(mut ctx, src, ast, then_node)
+    let then_live = !ctx.terminated
+    if then_live {
+        ds_emit_assign_local(mut ctx, res_local, .Use { op: then_op })
+    }
+    ds_pop_scope(mut ctx, then_live)
+    if then_live {
+        ds_set_term(mut ctx, .Goto { target: join_bb })
+    }
+
+    // Emit StorageDead for any condition let-bindings on the false branch if `else` exists.
+    if has_else {
+        ds_switch_block(mut ctx, cond_else_bb)
+        ds_emit_dead_from(mut ctx, scope_depth - 1)
+        ds_set_term(mut ctx, .Goto { target: else_bb })
+    }
+
+    // Lower `else` branch.
+    ds_switch_block(mut ctx, else_bb)
+    if has_else {
+        let else_op = if ast.nodes[else_node].kind == .ExprIf {
+            ds_lower_if_expr(mut ctx, src, ast, else_node)
+        } else {
+            ds_lower_block(mut ctx, src, ast, else_node)
+        }
+        let else_live = !ctx.terminated
+        if else_live {
+            ds_emit_assign_local(mut ctx, res_local, .Use { op: else_op })
+            ds_set_term(mut ctx, .Goto { target: join_bb })
+        }
+        if then_live || else_live {
+            ds_switch_block(mut ctx, join_bb)
+        }
+        return ds_place_operand(ctx, res_local)
+    }
+
+    ds_emit_assign_unit(mut ctx, res_local)
+    ds_set_term(mut ctx, .Goto { target: join_bb })
+    ds_switch_block(mut ctx, join_bb)
+    ds_place_operand(ctx, res_local)
+}
+
+priv fn ds_lower_loop_expr(mut ctx: DsCtx, src: str, ast: quarz_rust_parser.Ast, node_id: u64) -> MirOperand {
+    if ds_child_count(ast, node_id) < 1 {
+        return ds_unit_op()
+    }
+    let body_node = ds_child_at(ast, node_id, 0)
+    let res_local = ds_alloc_temp(mut ctx, "auto")
+    let header_bb = ds_new_block(mut ctx)
+    let exit_bb = ds_new_block(mut ctx)
+
+    ds_set_term(mut ctx, .Goto { target: header_bb })
+    ds_switch_block(mut ctx, header_bb)
+
+    let scope_depth = ctx.scopes.len()
+    ctx.loops.push(DsLoopCtx {
+        break_block: exit_bb
+        continue_block: header_bb
+        result_local: res_local
+        has_result: true
+        scope_depth: scope_depth
+    })
+
+    let _ = ds_lower_block(mut ctx, src, ast, body_node)
+    if !ctx.terminated {
+        ds_set_term(mut ctx, .Goto { target: header_bb })
+    }
+    if ctx.loops.len() > 0 {
+        ctx.loops.truncate(ctx.loops.len() - 1)
+    }
+
+    ds_switch_block(mut ctx, exit_bb)
+    ds_place_operand(ctx, res_local)
+}
+
+priv fn ds_lower_while_expr(mut ctx: DsCtx, src: str, ast: quarz_rust_parser.Ast, node_id: u64) -> MirOperand {
+    let clen = ds_child_count(ast, node_id)
+    if clen < 2 {
+        return ds_unit_op()
+    }
+    let cond_end: u64 = 0
+    while (cond_end < clen && ast.nodes[ds_child_at(ast, node_id, cond_end)].kind != .Block) {
+        cond_end += 1
+    }
+    if cond_end >= clen {
+        return ds_unit_op()
+    }
+    let cond_ids: Vec<u64> = []
+    for ci in 0..cond_end {
+        cond_ids.push(ds_child_at(ast, node_id, ci))
+    }
+    let body_node = ds_child_at(ast, node_id, cond_end)
+
+    let header_bb = ds_new_block(mut ctx)
+    let body_bb = ds_new_block(mut ctx)
+    let exit_bb = ds_new_block(mut ctx)
+
+    ds_set_term(mut ctx, .Goto { target: header_bb })
+    ds_switch_block(mut ctx, header_bb)
+
+    let outer_depth = ctx.scopes.len()
+    ds_push_scope(mut ctx)
+    let fail_bb = ds_new_block(mut ctx)
+    ds_lower_cond_branch(mut ctx, src, ast, cond_ids, body_bb, fail_bb)
+
+    ds_switch_block(mut ctx, body_bb)
+    ctx.loops.push(DsLoopCtx {
+        break_block: exit_bb
+        continue_block: header_bb
+        result_local: 0u32
+        has_result: false
+        scope_depth: outer_depth
+    })
+    let _ = ds_lower_block(mut ctx, src, ast, body_node)
+    if ctx.loops.len() > 0 {
+        ctx.loops.truncate(ctx.loops.len() - 1)
+    }
+    let body_live = !ctx.terminated
+    ds_pop_scope(mut ctx, body_live)
+    if body_live {
+        ds_set_term(mut ctx, .Goto { target: header_bb })
+    }
+
+    ds_switch_block(mut ctx, fail_bb)
+    ds_set_term(mut ctx, .Goto { target: exit_bb })
+    ds_switch_block(mut ctx, exit_bb)
+    ds_unit_op()
+}
+
+priv fn ds_lower_for_expr(mut ctx: DsCtx, src: str, ast: quarz_rust_parser.Ast, node_id: u64) -> MirOperand {
+    if ds_child_count(ast, node_id) < 3 {
+        return ds_unit_op()
+    }
+    let pat_id = ds_child_at(ast, node_id, 0)
+    let iter_expr = ds_child_at(ast, node_id, 1)
+    let body_node = ds_child_at(ast, node_id, 2)
+
+    let iter_op = ds_lower_expr(mut ctx, src, ast, iter_expr)
+    if ctx.terminated {
+        return ds_unit_op()
+    }
+
+    let outer_depth = ctx.scopes.len()
+    ds_push_scope(mut ctx)
+    let iter_local = ds_bind_local(mut ctx, "_iter", "Iterator", true)
+
+    let header_bb = ds_new_block(mut ctx)
+    let some_bb = ds_new_block(mut ctx)
+    let body_bb = ds_new_block(mut ctx)
+    let exit_bb = ds_new_block(mut ctx)
+
+    // Desugar: `let mut _iter = IntoIterator::into_iter(iter);`
+    ds_set_term(mut ctx, .Call {
+        func: "IntoIterator::into_iter"
+        args: [iter_op]
+        dest: mir_place_local(iter_local)
+        target: header_bb
+    })
+
+    // Desugar: `loop { match Iterator::next(&mut _iter) { Some(x) => body, None => break } }`
+    ds_switch_block(mut ctx, header_bb)
+    let next_local = ds_alloc_temp(mut ctx, "Option")
+    let check_bb = ds_new_block(mut ctx)
+    let iter_ref_local = ds_alloc_temp(mut ctx, "&mut Iterator")
+    ds_emit_assign_local(mut ctx, iter_ref_local, .Ref { is_mut: true, place: mir_place_local(iter_local) })
+    ds_set_term(mut ctx, .Call {
+        func: "Iterator::next"
+        args: [.Copy { place: mir_place_local(iter_ref_local) }]
+        dest: mir_place_local(next_local)
+        target: check_bb
+    })
+
+    ds_switch_block(mut ctx, check_bb)
+    let discr_local = ds_alloc_temp(mut ctx, "isize")
+    ds_emit_assign_local(mut ctx, discr_local, .Discriminant { place: mir_place_local(next_local) })
+    ds_set_term(mut ctx, .SwitchInt {
+        discr: .Copy { place: mir_place_local(discr_local) }
+        targets: [SwitchTarget { val: 1, target: some_bb }]
+        otherwise: exit_bb
+    })
+
+    ds_switch_block(mut ctx, some_bb)
+    ds_push_scope(mut ctx)
+    let bind_name = ds_extract_pat_ident(src, ast, pat_id)
+    let item_local = ds_bind_local(mut ctx, bind_name, "auto", false)
+    let some_field = MirPlace {
+        local: next_local
+        projs: [.Downcast { variant: "Some" }, .Field { idx: 0u32, name: "" }]
+    }
+    ds_emit_assign_local(mut ctx, item_local, .Use { op: .Copy { place: some_field } })
+    ds_set_term(mut ctx, .Goto { target: body_bb })
+
+    ds_switch_block(mut ctx, body_bb)
+    ctx.loops.push(DsLoopCtx {
+        break_block: exit_bb
+        continue_block: header_bb
+        result_local: 0u32
+        has_result: false
+        scope_depth: outer_depth + 1
+    })
+    let _ = ds_lower_block(mut ctx, src, ast, body_node)
+    if ctx.loops.len() > 0 {
+        ctx.loops.truncate(ctx.loops.len() - 1)
+    }
+    let body_live = !ctx.terminated
+    ds_pop_scope(mut ctx, body_live)
+    if body_live {
+        ds_set_term(mut ctx, .Goto { target: header_bb })
+    }
+
+    ds_switch_block(mut ctx, exit_bb)
+    ds_pop_scope(mut ctx, true)
+    ds_unit_op()
+}
+
+priv fn ds_lower_try_expr(mut ctx: DsCtx, src: str, ast: quarz_rust_parser.Ast, node_id: u64) -> MirOperand {
+    if ds_child_count(ast, node_id) < 1 {
+        return ds_unit_op()
+    }
+    let inner_id = ds_child_at(ast, node_id, 0)
+    let inner_op = ds_lower_expr(mut ctx, src, ast, inner_id)
+    if ctx.terminated {
+        return ds_unit_op()
+    }
+    let tmp_res = ds_alloc_temp(mut ctx, "auto")
+    ds_emit_assign_local(mut ctx, tmp_res, .Use { op: inner_op })
+
+    let discr_local = ds_alloc_temp(mut ctx, "isize")
+    ds_emit_assign_local(mut ctx, discr_local, .Discriminant { place: mir_place_local(tmp_res) })
+
+    let ok_bb = ds_new_block(mut ctx)
+    let err_bb = ds_new_block(mut ctx)
+    ds_set_term(mut ctx, .SwitchInt {
+        discr: .Copy { place: mir_place_local(discr_local) }
+        targets: [SwitchTarget { val: 0, target: ok_bb }]
+        otherwise: err_bb
+    })
+
+    // Early-return Err/None path.
+    ds_switch_block(mut ctx, err_bb)
+    let err_val = ds_alloc_temp(mut ctx, "auto")
+    let err_proj = MirPlace {
+        local: tmp_res
+        projs: [.Downcast { variant: "Err" }, .Field { idx: 0u32, name: "" }]
+    }
+    ds_emit_assign_local(mut ctx, err_val, .Use { op: .Copy { place: err_proj } })
+    let ret_agg = MirRvalue.Aggregate {
+        kind: .Enum { name: "Result", variant: "Err" }
+        fields: [.Copy { place: mir_place_local(err_val) }]
+    }
+    ds_emit_assign_local(mut ctx, 0u32, move ret_agg)
+    ds_emit_dead_from(mut ctx, 0)
+    ds_set_term(mut ctx, .Return)
+
+    // Happy Ok/Some path.
+    ds_switch_block(mut ctx, ok_bb)
+    let ok_local = ds_alloc_temp(mut ctx, "auto")
+    let ok_proj = MirPlace {
+        local: tmp_res
+        projs: [.Downcast { variant: "Ok" }, .Field { idx: 0u32, name: "" }]
+    }
+    ds_emit_assign_local(mut ctx, ok_local, .Use { op: .Copy { place: ok_proj } })
+    ds_place_operand(ctx, ok_local)
+}
+
+priv fn ds_lower_short_circuit(
+    mut ctx: DsCtx,
+    src: str,
+    ast: quarz_rust_parser.Ast,
+    lhs_id: u64,
+    rhs_id: u64,
+    is_and: bool
+) -> MirOperand {
+    let lhs_op = ds_lower_expr(mut ctx, src, ast, lhs_id)
+    if ctx.terminated {
+        return ds_unit_op()
+    }
+    let res_local = ds_alloc_temp(mut ctx, "bool")
+    let rhs_bb = ds_new_block(mut ctx)
+    let short_bb = ds_new_block(mut ctx)
+    let join_bb = ds_new_block(mut ctx)
+
+    if is_and {
+        ds_set_term(mut ctx, .SwitchInt {
+            discr: lhs_op
+            targets: [SwitchTarget { val: 1, target: rhs_bb }]
+            otherwise: short_bb
+        })
+    } else {
+        ds_set_term(mut ctx, .SwitchInt {
+            discr: lhs_op
+            targets: [SwitchTarget { val: 1, target: short_bb }]
+            otherwise: rhs_bb
+        })
+    }
+
+    ds_switch_block(mut ctx, short_bb)
+    let short_val = if is_and { false } else { true }
+    ds_emit_assign_local(mut ctx, res_local, .Use { op: .Const { val: .Bool { val: short_val } } })
+    ds_set_term(mut ctx, .Goto { target: join_bb })
+
+    ds_switch_block(mut ctx, rhs_bb)
+    let rhs_op = ds_lower_expr(mut ctx, src, ast, rhs_id)
+    if !ctx.terminated {
+        ds_emit_assign_local(mut ctx, res_local, .Use { op: rhs_op })
+        ds_set_term(mut ctx, .Goto { target: join_bb })
+    }
+
+    ds_switch_block(mut ctx, join_bb)
+    ds_place_operand(ctx, res_local)
+}
+
+priv fn ds_lower_match_expr(mut ctx: DsCtx, src: str, ast: quarz_rust_parser.Ast, node_id: u64) -> MirOperand {
+    let clen = ds_child_count(ast, node_id)
+    if clen < 1 {
+        return ds_unit_op()
+    }
+    let scrut_op = ds_lower_expr(mut ctx, src, ast, ds_child_at(ast, node_id, 0))
+    if ctx.terminated {
+        return ds_unit_op()
+    }
+    let scrut_local = ds_alloc_temp(mut ctx, "auto")
+    ds_emit_assign_local(mut ctx, scrut_local, .Use { op: scrut_op })
+    let res_local = ds_alloc_temp(mut ctx, "auto")
+    let join_bb = ds_new_block(mut ctx)
+
+    let any_live = false
+    for ai in 1..clen {
+        let arm_id = ds_child_at(ast, node_id, ai)
+        let alen = ds_child_count(ast, arm_id)
+        if alen < 2 {
+            continue
+        }
+        let pat_id = ds_child_at(ast, arm_id, 0)
+        let body_id = ds_child_at(ast, arm_id, alen - 1)
+        let is_wild = ds_is_wildcard_pat(src, ast, pat_id)
+
+        let arm_bb = ds_new_block(mut ctx)
+        let next_bb = ds_new_block(mut ctx)
+
+        if is_wild && alen == 2 {
+            ds_set_term(mut ctx, .Goto { target: arm_bb })
+        } else {
+            let discr_local = ds_alloc_temp(mut ctx, "isize")
+            ds_emit_assign_local(mut ctx, discr_local, .Discriminant { place: mir_place_local(scrut_local) })
+            let variant = ds_extract_variant_name(src, ast, pat_id)
+            let tag_val = ds_variant_discriminant(variant)
+            ds_set_term(mut ctx, .SwitchInt {
+                discr: .Copy { place: mir_place_local(discr_local) }
+                targets: [SwitchTarget { val: tag_val, target: arm_bb }]
+                otherwise: next_bb
+            })
+        }
+
+        ds_switch_block(mut ctx, arm_bb)
+        ds_push_scope(mut ctx)
+        let arm_op = ds_lower_expr(mut ctx, src, ast, body_id)
+        let arm_live = !ctx.terminated
+        if arm_live {
+            any_live = true
+            ds_emit_assign_local(mut ctx, res_local, .Use { op: arm_op })
+        }
+        ds_pop_scope(mut ctx, arm_live)
+        if arm_live {
+            ds_set_term(mut ctx, .Goto { target: join_bb })
+        }
+
+        ds_switch_block(mut ctx, next_bb)
+    }
+
+    if !ctx.terminated {
+        ds_emit_assign_unit(mut ctx, res_local)
+        ds_set_term(mut ctx, .Goto { target: join_bb })
+        any_live = true
+    }
+
+    if any_live {
+        ds_switch_block(mut ctx, join_bb)
+    }
+    ds_place_operand(ctx, res_local)
+}
+
+// ---------------------------------------------------------------------------
+// General expression lowering
+// ---------------------------------------------------------------------------
+
+priv fn ds_lower_expr(mut ctx: DsCtx, src: str, ast: quarz_rust_parser.Ast, node_id: u64) -> MirOperand {
+    if ctx.terminated || node_id >= ast.nodes.len() {
+        return ds_unit_op()
+    }
+    let n = ast.nodes[node_id]
+    match n.kind {
+        .ExprLit => {
+            let txt = ds_node_text(src, ast, node_id)
+            .Const { val: ds_parse_lit_const(txt) }
+        },
+        .ExprIdent => {
+            let name = ds_node_text(src, ast, node_id)
+            if ds_lookup_binding(ctx, name) is .Some(loc) {
+                return ds_place_operand(ctx, loc)
+            }
+            .Const { val: .Str { val: name } }
+        },
+        .ExprPath => {
+            let path = ds_node_text(src, ast, node_id)
+            .Const { val: .Str { val: path } }
+        },
+        .ExprParen => {
+            if n.child_len >= 1 {
+                return ds_lower_expr(mut ctx, src, ast, ds_child_at(ast, node_id, 0))
+            }
+            ds_unit_op()
+        },
+        .Block | .ExprUnsafe | .ExprAsync | .ExprGen | .ExprTryBlock => {
+            ds_lower_block(mut ctx, src, ast, node_id)
+        },
+        .ExprBinary => {
+            if n.child_len < 2 {
+                return ds_unit_op()
+            }
+            let lhs_id = ds_child_at(ast, node_id, 0)
+            let rhs_id = ds_child_at(ast, node_id, 1)
+            // BinaryOp.And == 11, BinaryOp.Or == 12
+            if n.aux == 11 {
+                return ds_lower_short_circuit(mut ctx, src, ast, lhs_id, rhs_id, true)
+            }
+            if n.aux == 12 {
+                return ds_lower_short_circuit(mut ctx, src, ast, lhs_id, rhs_id, false)
+            }
+            let lhs_op = ds_lower_expr(mut ctx, src, ast, lhs_id)
+            let rhs_op = ds_lower_expr(mut ctx, src, ast, rhs_id)
+            let tmp = ds_alloc_temp(mut ctx, "auto")
+            ds_emit_assign_local(mut ctx, tmp, .BinaryOp { op: ds_map_binop(n.aux), lhs: lhs_op, rhs: rhs_op })
+            ds_place_operand(ctx, tmp)
+        },
+        .ExprUnary => {
+            if n.child_len < 1 {
+                return ds_unit_op()
+            }
+            let inner_id = ds_child_at(ast, node_id, 0)
+            // Ref == 3, RefMut == 4
+            if n.aux == 3 || n.aux == 4 {
+                let is_mut = (n.aux == 4)
+                let place = if ds_lower_place(mut ctx, src, ast, inner_id) is .Some(p) {
+                    p
+                } else {
+                    let op = ds_lower_expr(mut ctx, src, ast, inner_id)
+                    let slot = ds_alloc_temp(mut ctx, "auto")
+                    ds_emit_assign_local(mut ctx, slot, .Use { op: op })
+                    mir_place_local(slot)
+                }
+                let tmp = ds_alloc_temp(mut ctx, "ref")
+                ds_emit_assign_local(mut ctx, tmp, .Ref { is_mut: is_mut, place: place })
+                return ds_place_operand(ctx, tmp)
+            }
+            // Deref == 5
+            if n.aux == 5 {
+                let base_op = ds_lower_expr(mut ctx, src, ast, inner_id)
+                let ptr_local = ds_alloc_temp(mut ctx, "ptr")
+                ds_emit_assign_local(mut ctx, ptr_local, .Use { op: base_op })
+                let deref_place = MirPlace { local: ptr_local, projs: [.Deref] }
+                let tmp = ds_alloc_temp(mut ctx, "auto")
+                ds_emit_assign_local(mut ctx, tmp, .Use { op: .Copy { place: deref_place } })
+                return ds_place_operand(ctx, tmp)
+            }
+            let inner_op = ds_lower_expr(mut ctx, src, ast, inner_id)
+            let unop: MirUnOp = if n.aux == 1 { .Neg } else { .Not }
+            let tmp = ds_alloc_temp(mut ctx, "auto")
+            ds_emit_assign_local(mut ctx, tmp, .UnaryOp { op: unop, opnd: inner_op })
+            ds_place_operand(ctx, tmp)
+        },
+        .ExprAssign => {
+            if n.child_len >= 2 {
+                let lhs_id = ds_child_at(ast, node_id, 0)
+                let rhs_id = ds_child_at(ast, node_id, 1)
+                let rhs_op = ds_lower_expr(mut ctx, src, ast, rhs_id)
+                if ds_lower_place(mut ctx, src, ast, lhs_id) is .Some(dst) {
+                    ds_push_stmt(mut ctx, .Assign { place: dst, rvalue: .Use { op: rhs_op } })
+                }
+            }
+            ds_unit_op()
+        },
+        .ExprAssignOp => {
+            if n.child_len >= 2 {
+                let lhs_id = ds_child_at(ast, node_id, 0)
+                let rhs_id = ds_child_at(ast, node_id, 1)
+                let rhs_op = ds_lower_expr(mut ctx, src, ast, rhs_id)
+                if ds_lower_place(mut ctx, src, ast, lhs_id) is .Some(dst) {
+                    let copy_projs: Vec<PlaceElem> = []
+                    for pe in dst.projs {
+                        copy_projs.push(pe.clone())
+                    }
+                    let lhs_copy = MirOperand.Copy { place: MirPlace { local: dst.local, projs: copy_projs } }
+                    ds_push_stmt(mut ctx, .Assign {
+                        place: dst
+                        rvalue: .BinaryOp { op: ds_map_binop(n.aux), lhs: lhs_copy, rhs: rhs_op }
+                    })
+                }
+            }
+            ds_unit_op()
+        },
+        .ExprCast => {
+            if n.child_len >= 1 {
+                let op = ds_lower_expr(mut ctx, src, ast, ds_child_at(ast, node_id, 0))
+                let ty = if n.child_len >= 2 { ds_node_text(src, ast, ds_child_at(ast, node_id, 1)) } else { "auto" }
+                let tmp = ds_alloc_temp(mut ctx, ty)
+                ds_emit_assign_local(mut ctx, tmp, .Cast { opnd: op, ty: ty })
+                return ds_place_operand(ctx, tmp)
+            }
+            ds_unit_op()
+        },
+        .ExprCall => {
+            if n.child_len < 1 {
+                return ds_unit_op()
+            }
+            let callee_id = ds_child_at(ast, node_id, 0)
+            let callee_name = ds_node_text(src, ast, callee_id)
+            let args: Vec<MirOperand> = []
+            for ai in 1..n.child_len {
+                args.push(ds_lower_expr(mut ctx, src, ast, ds_child_at(ast, node_id, ai)))
+            }
+            let dest = ds_alloc_temp(mut ctx, "auto")
+            let next_bb = ds_new_block(mut ctx)
+            ds_set_term(mut ctx, .Call {
+                func: callee_name
+                args: args
+                dest: mir_place_local(dest)
+                target: next_bb
+            })
+            ds_switch_block(mut ctx, next_bb)
+            ds_place_operand(ctx, dest)
+        },
+        .ExprMethodCall => {
+            if n.child_len < 1 {
+                return ds_unit_op()
+            }
+            let recv_id = ds_child_at(ast, node_id, 0)
+            let method_name = ds_extract_method_name(src, ast, node_id, recv_id)
+            let args: Vec<MirOperand> = []
+            args.push(ds_lower_expr(mut ctx, src, ast, recv_id))
+            for ai in 1..n.child_len {
+                args.push(ds_lower_expr(mut ctx, src, ast, ds_child_at(ast, node_id, ai)))
+            }
+            let dest = ds_alloc_temp(mut ctx, "auto")
+            let next_bb = ds_new_block(mut ctx)
+            ds_set_term(mut ctx, .Call {
+                func: method_name
+                args: args
+                dest: mir_place_local(dest)
+                target: next_bb
+            })
+            ds_switch_block(mut ctx, next_bb)
+            ds_place_operand(ctx, dest)
+        },
+        .ExprField => {
+            if n.child_len >= 2 {
+                let base_op = ds_lower_expr(mut ctx, src, ast, ds_child_at(ast, node_id, 0))
+                let field_name = ds_node_text(src, ast, ds_child_at(ast, node_id, 1))
+                let base_local = ds_alloc_temp(mut ctx, "auto")
+                ds_emit_assign_local(mut ctx, base_local, .Use { op: base_op })
+                let f_place = MirPlace {
+                    local: base_local
+                    projs: [.Field { idx: 0u32, name: field_name }]
+                }
+                let tmp = ds_alloc_temp(mut ctx, "auto")
+                ds_emit_assign_local(mut ctx, tmp, .Use { op: .Copy { place: f_place } })
+                return ds_place_operand(ctx, tmp)
+            }
+            ds_unit_op()
+        },
+        .ExprIndex => {
+            if n.child_len >= 2 {
+                let base_op = ds_lower_expr(mut ctx, src, ast, ds_child_at(ast, node_id, 0))
+                let idx_op = ds_lower_expr(mut ctx, src, ast, ds_child_at(ast, node_id, 1))
+                let base_local = ds_alloc_temp(mut ctx, "auto")
+                ds_emit_assign_local(mut ctx, base_local, .Use { op: base_op })
+                let idx_local = ds_alloc_temp(mut ctx, "usize")
+                ds_emit_assign_local(mut ctx, idx_local, .Use { op: idx_op })
+                let i_place = MirPlace {
+                    local: base_local
+                    projs: [.Index { local: idx_local }]
+                }
+                let tmp = ds_alloc_temp(mut ctx, "auto")
+                ds_emit_assign_local(mut ctx, tmp, .Use { op: .Copy { place: i_place } })
+                return ds_place_operand(ctx, tmp)
+            }
+            ds_unit_op()
+        },
+        .ExprTuple => {
+            if n.child_len == 0 {
+                return ds_unit_op()
+            }
+            let fields: Vec<MirOperand> = []
+            for fi in 0..n.child_len {
+                fields.push(ds_lower_expr(mut ctx, src, ast, ds_child_at(ast, node_id, fi)))
+            }
+            let tmp = ds_alloc_temp(mut ctx, "tuple")
+            ds_emit_assign_local(mut ctx, tmp, .Aggregate { kind: .Tuple, fields: fields })
+            ds_place_operand(ctx, tmp)
+        },
+        .ExprArray => {
+            let fields: Vec<MirOperand> = []
+            for fi in 0..n.child_len {
+                fields.push(ds_lower_expr(mut ctx, src, ast, ds_child_at(ast, node_id, fi)))
+            }
+            let tmp = ds_alloc_temp(mut ctx, "array")
+            ds_emit_assign_local(mut ctx, tmp, .Aggregate { kind: .Array, fields: fields })
+            ds_place_operand(ctx, tmp)
+        },
+        .ExprStruct => {
+            let struct_name = if n.child_len >= 1 {
+                ds_node_text(src, ast, ds_child_at(ast, node_id, 0))
+            } else {
+                "Struct"
+            }
+            let fields: Vec<MirOperand> = []
+            for fi in 1..n.child_len {
+                let f_id = ds_child_at(ast, node_id, fi)
+                if f_id < ast.nodes.len() && ast.nodes[f_id].kind == .FieldDef {
+                    if ds_child_count(ast, f_id) >= 1 {
+                        fields.push(ds_lower_expr(mut ctx, src, ast, ds_child_at(ast, f_id, 0)))
+                    } else {
+                        let fname = ds_node_text(src, ast, f_id)
+                        if ds_lookup_binding(ctx, fname) is .Some(loc) {
+                            fields.push(ds_place_operand(ctx, loc))
+                        } else {
+                            fields.push(.Const { val: .Str { val: fname } })
+                        }
+                    }
+                } else {
+                    fields.push(ds_lower_expr(mut ctx, src, ast, f_id))
+                }
+            }
+            let tmp = ds_alloc_temp(mut ctx, struct_name)
+            ds_emit_assign_local(mut ctx, tmp, .Aggregate { kind: .Struct { name: struct_name }, fields: fields })
+            ds_place_operand(ctx, tmp)
+        },
+        .ExprRange => {
+            let fields: Vec<MirOperand> = []
+            for ri in 0..n.child_len {
+                fields.push(ds_lower_expr(mut ctx, src, ast, ds_child_at(ast, node_id, ri)))
+            }
+            let range_name = if n.aux == 31 { "RangeInclusive" } else { "Range" }
+            let tmp = ds_alloc_temp(mut ctx, range_name)
+            ds_emit_assign_local(mut ctx, tmp, .Aggregate { kind: .Struct { name: range_name }, fields: fields })
+            ds_place_operand(ctx, tmp)
+        },
+        .ExprIf => ds_lower_if_expr(mut ctx, src, ast, node_id),
+        .ExprLoop => ds_lower_loop_expr(mut ctx, src, ast, node_id),
+        .ExprWhile => ds_lower_while_expr(mut ctx, src, ast, node_id),
+        .ExprFor => ds_lower_for_expr(mut ctx, src, ast, node_id),
+        .ExprTry => ds_lower_try_expr(mut ctx, src, ast, node_id),
+        .ExprMatch => ds_lower_match_expr(mut ctx, src, ast, node_id),
+        .ExprClosure => {
+            let tmp = ds_alloc_temp(mut ctx, "closure")
+            ds_emit_assign_local(mut ctx, tmp, .Aggregate { kind: .Closure { name: "closure" }, fields: [] })
+            ds_place_operand(ctx, tmp)
+        },
+        .ExprReturn => {
+            let ret_op = if n.child_len >= 1 {
+                ds_lower_expr(mut ctx, src, ast, ds_child_at(ast, node_id, 0))
+            } else {
+                ds_unit_op()
+            }
+            ds_emit_return_with(mut ctx, move ret_op)
+            ds_unit_op()
+        },
+        .ExprBreak => {
+            let has_val = n.child_len >= 1
+            let val_op = if has_val {
+                ds_lower_expr(mut ctx, src, ast, ds_child_at(ast, node_id, 0))
+            } else {
+                ds_unit_op()
+            }
+            if ctx.loops.len() > 0 && !ctx.terminated {
+                let top = ctx.loops.len() - 1
+                let loop_ctx = ctx.loops[top]
+                if loop_ctx.has_result {
+                    ds_emit_assign_local(mut ctx, loop_ctx.result_local, .Use { op: val_op })
+                }
+                ds_emit_dead_from(mut ctx, loop_ctx.scope_depth)
+                ds_set_term(mut ctx, .Goto { target: loop_ctx.break_block })
+            }
+            ds_unit_op()
+        },
+        .ExprContinue => {
+            if ctx.loops.len() > 0 && !ctx.terminated {
+                let top = ctx.loops.len() - 1
+                let loop_ctx = ctx.loops[top]
+                ds_emit_dead_from(mut ctx, loop_ctx.scope_depth)
+                ds_set_term(mut ctx, .Goto { target: loop_ctx.continue_block })
+            }
+            ds_unit_op()
+        },
+        .ExprAwait => {
+            if n.child_len >= 1 {
+                let fut_op = ds_lower_expr(mut ctx, src, ast, ds_child_at(ast, node_id, 0))
+                let dest = ds_alloc_temp(mut ctx, "auto")
+                let next_bb = ds_new_block(mut ctx)
+                ds_set_term(mut ctx, .Call {
+                    func: "Future::poll"
+                    args: [fut_op]
+                    dest: mir_place_local(dest)
+                    target: next_bb
+                })
+                ds_switch_block(mut ctx, next_bb)
+                return ds_place_operand(ctx, dest)
+            }
+            ds_unit_op()
+        },
+        _ => ds_unit_op(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Statement and block lowering
+// ---------------------------------------------------------------------------
+
+priv fn ds_lower_let_stmt(mut ctx: DsCtx, src: str, ast: quarz_rust_parser.Ast, stmt_id: u64) {
+    let clen = ds_child_count(ast, stmt_id)
+    if clen < 1 {
+        return
+    }
+    let pat_id = ds_child_at(ast, stmt_id, 0)
+    let ty = "auto"
+    let init_idx: u64 = 1
+    if clen >= 2 && ast.nodes[ds_child_at(ast, stmt_id, 1)].kind == .TypeRef {
+        ty = ds_node_text(src, ast, ds_child_at(ast, stmt_id, 1))
+        init_idx = 2
+    }
+    let init_op = if init_idx < clen {
+        ds_lower_expr(mut ctx, src, ast, ds_child_at(ast, stmt_id, init_idx))
+    } else {
+        ds_unit_op()
+    }
+    if ctx.terminated {
+        return
+    }
+    let pat_txt = ds_node_text(src, ast, pat_id)
+    let is_mut = pat_txt.starts_with("mut ")
+    let name = ds_extract_pat_ident(src, ast, pat_id)
+    let local_id = ds_bind_local(mut ctx, name, ty, is_mut)
+    if init_idx < clen {
+        ds_emit_assign_local(mut ctx, local_id, .Use { op: init_op })
+    }
+}
+
+priv fn ds_lower_block(mut ctx: DsCtx, src: str, ast: quarz_rust_parser.Ast, block_id: u64) -> MirOperand {
+    if ctx.terminated || block_id >= ast.nodes.len() {
+        return ds_unit_op()
+    }
+    ds_push_scope(mut ctx)
+    let last_op = ds_unit_op()
+    let clen = ds_child_count(ast, block_id)
+    for si in 0..clen {
+        if ctx.terminated {
+            break
+        }
+        let stmt_id = ds_child_at(ast, block_id, si)
+        let sn = ast.nodes[stmt_id]
+        match sn.kind {
+            .StmtLet => {
+                ds_lower_let_stmt(mut ctx, src, ast, stmt_id)
+                last_op = ds_unit_op()
+            },
+            .StmtExpr => {
+                let expr_id = ds_child_at(ast, stmt_id, sn.child_len - 1)
+                let val_op = ds_lower_expr(mut ctx, src, ast, expr_id)
+                if (sn.aux & quarz_rust_parser.FLAG_SEMI) != 0 {
+                    last_op = ds_unit_op()
+                } else {
+                    last_op = val_op
+                }
+            },
+            _ => (),
+        }
+    }
+    if !ctx.terminated {
+        let out_op = if last_op is .Const { val: _ } {
+            last_op
+        } else {
+            let saved = ds_alloc_temp(mut ctx, "auto")
+            ds_emit_assign_local(mut ctx, saved, .Use { op: last_op })
+            ds_place_operand(ctx, saved)
+        }
+        ds_pop_scope(mut ctx, true)
+        return out_op
+    }
+    ds_pop_scope(mut ctx, false)
+    ds_unit_op()
+}
+
+// ---------------------------------------------------------------------------
+// Public entry points
+// ---------------------------------------------------------------------------
+
+// Lowers a single `ItemFn` AST node into a verified `MirBody` CFG.
+pub fn lower_fn_node_to_mir(src: str, ast: quarz_rust_parser.Ast, fn_node: u64) -> MirBody {
+    if fn_node >= ast.nodes.len() {
+        let empty = new_mir_body("invalid", 0u32, "()")
+        let bb = mir_new_block(mut empty)
+        mir_set_term(mut empty, bb, .Return)
+        return empty
+    }
+    let fn_name = ds_extract_fn_name(src, ast, fn_node)
+    let clen = ds_child_count(ast, fn_node)
+
+    let param_names: Vec<str> = []
+    let param_tys: Vec<str> = []
+    let return_ty = "()"
+    let body_node: u64 = 0
+    let has_body = false
+
+    for ci in 0..clen {
+        let cid = ds_child_at(ast, fn_node, ci)
+        let cn = ast.nodes[cid]
+        match cn.kind {
+            .Param => {
+                if cn.aux == 2 {
+                    param_names.push("self")
+                    param_tys.push("Self")
+                } else if cn.aux == 0 && cn.child_len >= 1 {
+                    param_names.push(ds_extract_pat_ident(src, ast, ds_child_at(ast, cid, 0)))
+                    let pty = if cn.child_len >= 2 {
+                        ds_node_text(src, ast, ds_child_at(ast, cid, 1))
+                    } else {
+                        "auto"
+                    }
+                    param_tys.push(pty)
+                }
+            },
+            .TypeRef => {
+                return_ty = ds_node_text(src, ast, cid)
+            },
+            .Block => {
+                body_node = cid
+                has_body = true
+            },
+            _ => (),
+        }
+    }
+
+    let ctx = ds_new_ctx(fn_name, param_names.len().to_u32(), return_ty)
+    for pi in 0..param_names.len() {
+        let pty = param_tys[pi]
+        let flags = LocalFlags { is_mut: true, is_copy: ds_is_copy_ty(pty), is_arg: true }
+        let lid = mir_add_local(mut ctx.body, param_names[pi].clone(), flags, pty)
+        ctx.bindings.push(DsBinding { name: param_names[pi].clone(), local: lid })
+    }
+
+    if has_body {
+        let tail_op = ds_lower_block(mut ctx, src, ast, body_node)
+        if !ctx.terminated {
+            ds_emit_return_with(mut ctx, move tail_op)
+        }
+    } else {
+        ds_emit_return_with(mut ctx, ds_unit_op())
+    }
+
+    // Safety sweep: ensure no block is left without a terminator.
+    for bi in 0..ctx.body.blocks.len() {
+        if ctx.body.blocks[bi].term is .None {
+            ctx.body.blocks[bi].term = .Unreachable
+        }
+    }
+
+    ctx.body
+}
+
+priv fn ds_collect_fn_nodes(ast: quarz_rust_parser.Ast) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..ast.nodes.len() {
+        if ast.nodes[i].kind == .ItemFn {
+            out.push(i)
+        }
+    }
+    out
+}
+
+// Lowers every `ItemFn` in `ast` into a list of verified `MirBody` CFGs.
+pub fn lower_ast_to_mir_bodies(src: str, ast: quarz_rust_parser.Ast) -> Vec<MirBody> {
+    let fn_nodes = ds_collect_fn_nodes(ast)
+    let bodies: Vec<MirBody> = Vec.with_capacity(fn_nodes.len())
+    for fid in fn_nodes {
+        bodies.push(lower_fn_node_to_mir(src, ast, fid))
+    }
+    bodies
+}

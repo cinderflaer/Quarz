@@ -1,0 +1,1277 @@
+namespace quarz_hir_mir
+
+// Closure environment capture analysis (Fn / FnMut / FnOnce synthesis) and
+// deterministic reverse-declaration-order RAII Drop elaboration for MIR bodies.
+
+// ---------------------------------------------------------------------------
+// Public data types
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show)
+pub struct ClosureSpec {
+    pub name: str
+    pub is_move: bool
+    pub params: Vec<str>
+    pub body_src: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct OuterBinding {
+    pub name: str
+    pub ty: str
+    pub is_copy: bool
+    pub is_mut: bool
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct DropElabStats {
+    pub drops_inserted: u32
+    pub moved_skipped: u32
+    pub exit_blocks_patched: u32
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 safe byte / character scanning helpers
+// ---------------------------------------------------------------------------
+
+priv fn cd_clamp_boundary(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let clamped = if pos > n { n } else { pos }
+    s.floor_char_boundary(clamped)
+}
+
+priv fn cd_slice_owned(s: str, start: u64, end: u64) -> str {
+    let lo = cd_clamp_boundary(s, start)
+    let hi = cd_clamp_boundary(s, end)
+    if lo >= hi {
+        return ""
+    }
+    s[lo..hi].clone()
+}
+
+priv fn cd_is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn cd_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn cd_is_ident_cont(b: u8) -> bool {
+    cd_is_alpha(b) || cd_is_digit(b)
+}
+
+priv fn cd_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn cd_skip_ws(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start
+    while (i < n && cd_is_ws(s.byte(i))) {
+        i += 1
+    }
+    i
+}
+
+priv fn cd_skip_ws_back(s: str, pos: u64) -> u64 {
+    let i = pos
+    while (i > 0 && cd_is_ws(s.byte(i - 1))) {
+        i -= 1
+    }
+    i
+}
+
+// Skips line comments (`//...`) and block comments (`/*...*/`).
+// Returns the updated index if a comment started at `pos`, else `pos`.
+priv fn cd_skip_comment(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    if pos + 1 >= n || s.byte(pos) != '/' {
+        return pos
+    }
+    let next = s.byte(pos + 1)
+    if next == '/' {
+        let i = pos + 2
+        while (i < n && s.byte(i) != '\n') {
+            i += 1
+        }
+        return i
+    }
+    if next == '*' {
+        let i = pos + 2
+        let depth: u64 = 1
+        while (i < n && depth > 0) {
+            if i + 1 < n && s.byte(i) == '/' && s.byte(i + 1) == '*' {
+                depth += 1
+                i += 2
+            } else if i + 1 < n && s.byte(i) == '*' && s.byte(i + 1) == '/' {
+                depth -= 1
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        return i
+    }
+    pos
+}
+
+// Skips a standard double-quoted string literal starting at `pos`.
+priv fn cd_skip_string(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    if pos >= n || s.byte(pos) != '"' {
+        return pos
+    }
+    let i = pos + 1
+    while (i < n) {
+        let b = s.byte(i)
+        if b == '\\' {
+            i += 2
+        } else if b == '"' {
+            return i + 1
+        } else {
+            i += 1
+        }
+    }
+    n
+}
+
+// Skips a raw string literal (`r"..."`, `r#"..."#`, `br"..."`) starting at `pos`.
+priv fn cd_skip_raw_string(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos
+    if i < n && s.byte(i) == 'b' {
+        i += 1
+    }
+    if i >= n || s.byte(i) != 'r' {
+        return pos
+    }
+    i += 1
+    let hashes: u64 = 0
+    while (i < n && s.byte(i) == '#') {
+        hashes += 1
+        i += 1
+    }
+    if i >= n || s.byte(i) != '"' {
+        return pos
+    }
+    i += 1
+    while (i < n) {
+        if s.byte(i) == '"' {
+            let matched: u64 = 0
+            while (matched < hashes && i + 1 + matched < n && s.byte(i + 1 + matched) == '#') {
+                matched += 1
+            }
+            if matched == hashes {
+                return i + 1 + hashes
+            }
+        }
+        i += 1
+    }
+    n
+}
+
+// Skips a char literal (`'a'`, `'\n'`, `'0'`) without misclassifying lifetimes (`'a`).
+priv fn cd_skip_char(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos
+    if i < n && s.byte(i) == 'b' && i + 1 < n && s.byte(i + 1) == '\'' {
+        i += 1
+    }
+    if i >= n || s.byte(i) != '\'' {
+        return pos
+    }
+    if i + 2 < n && s.byte(i + 1) == '\\' {
+        let j = i + 3
+        if s.byte(i + 2) == 'x' || s.byte(i + 2) == 'u' {
+            while (j < n && s.byte(j) != '\'' && j - i < 12) {
+                j += 1
+            }
+        }
+        if j < n && s.byte(j) == '\'' {
+            return j + 1
+        }
+        return pos
+    }
+    if i + 2 < n && s.byte(i + 2) == '\'' {
+        return i + 3
+    }
+    pos
+}
+
+priv fn cd_skip_non_code(s: str, pos: u64) -> u64 {
+    let c = cd_skip_comment(s, pos)
+    if c > pos {
+        return c
+    }
+    let rs = cd_skip_raw_string(s, pos)
+    if rs > pos {
+        return rs
+    }
+    let st = cd_skip_string(s, pos)
+    if st > pos {
+        return st
+    }
+    let ch = cd_skip_char(s, pos)
+    if ch > pos {
+        return ch
+    }
+    pos
+}
+
+priv fn cd_read_ident(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    if pos >= n || !cd_is_alpha(s.byte(pos)) {
+        return pos
+    }
+    let i = pos + 1
+    while (i < n && cd_is_ident_cont(s.byte(i))) {
+        i += 1
+    }
+    i
+}
+
+priv fn cd_vec_contains_str(items: Vec<str>, target: str) -> bool {
+    for item in items {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cd_find_outer(outer: Vec<OuterBinding>, name: str) -> i64 {
+    let i: u64 = 0
+    while (i < outer.len()) {
+        if outer[i].name == name {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+// ---------------------------------------------------------------------------
+// Closure capture classification helpers
+// ---------------------------------------------------------------------------
+
+// Capture mode values: 0 = unused, 1 = shared ref (Fn), 2 = mut ref (FnMut), 3 = move (FnOnce).
+priv fn cd_capture_mode_kind(mode: u32) -> str {
+    if mode >= 3 {
+        return "FnOnce"
+    }
+    if mode == 2 {
+        return "FnMut"
+    }
+    "Fn"
+}
+
+priv fn cd_is_mutating_method(name: str) -> bool {
+    name == "push"
+        || name == "push_str"
+        || name == "push_byte"
+        || name == "pop"
+        || name == "clear"
+        || name == "insert"
+        || name == "remove"
+        || name == "shift_remove"
+        || name == "extend"
+        || name == "append"
+        || name == "swap"
+        || name == "sort"
+        || name == "sort_by"
+        || name == "truncate"
+        || name == "drain"
+        || name == "retain"
+        || name == "reverse"
+        || name == "resize"
+        || name == "split_off"
+        || name == "set"
+        || name.starts_with("set_")
+}
+
+priv fn cd_is_consuming_method(name: str) -> bool {
+    name == "into_iter"
+        || name == "into_inner"
+        || name == "into_bytes"
+        || name == "into_string"
+        || name == "into_vec"
+        || name == "into_boxed_slice"
+        || name == "into_keys"
+        || name == "into_values"
+        || name == "unwrap"
+        || name == "expect"
+}
+
+priv fn cd_is_consuming_call_before(s: str, ident_start: u64) -> bool {
+    let p = cd_skip_ws_back(s, ident_start)
+    if p == 0 || s.byte(p - 1) != '(' {
+        return false
+    }
+    let fn_end = cd_skip_ws_back(s, p - 1)
+    let fn_start = fn_end
+    while (fn_start > 0 && cd_is_ident_cont(s.byte(fn_start - 1))) {
+        fn_start -= 1
+    }
+    if fn_start == fn_end {
+        return false
+    }
+    let fn_name = cd_slice_owned(s, fn_start, fn_end)
+    fn_name == "drop"
+        || fn_name == "take"
+        || fn_name == "send"
+        || fn_name == "consume"
+        || fn_name == "spawn"
+        || fn_name.starts_with("into_")
+}
+
+priv fn cd_has_mut_borrow_before(s: str, ident_start: u64) -> bool {
+    let p = cd_skip_ws_back(s, ident_start)
+    if p < 3 {
+        return false
+    }
+    let tok = cd_slice_owned(s, p - 3, p)
+    if tok != "mut" {
+        return false
+    }
+    if p > 3 && cd_is_ident_cont(s.byte(p - 4)) {
+        return false
+    }
+    let amp = cd_skip_ws_back(s, p - 3)
+    amp > 0 && s.byte(amp - 1) == '&'
+}
+
+priv fn cd_has_shared_borrow_before(s: str, ident_start: u64) -> bool {
+    let p = cd_skip_ws_back(s, ident_start)
+    if p == 0 || s.byte(p - 1) != '&' {
+        return false
+    }
+    if p >= 2 && s.byte(p - 2) == '&' {
+        return false
+    }
+    true
+}
+
+priv fn cd_has_assignment_after(s: str, ident_end: u64) -> bool {
+    let n = s.len()
+    let p = cd_skip_ws(s, ident_end)
+    if p >= n {
+        return false
+    }
+    let b = s.byte(p)
+    if b == '=' {
+        if p + 1 < n {
+            let b2 = s.byte(p + 1)
+            if b2 == '=' || b2 == '>' {
+                return false
+            }
+        }
+        return true
+    }
+    if p + 1 < n && s.byte(p + 1) == '=' {
+        if b == '+' || b == '-' || b == '*' || b == '/'
+            || b == '%' || b == '&' || b == '|' || b == '^' {
+            return true
+        }
+    }
+    if p + 2 < n && s.byte(p + 2) == '=' {
+        let b2 = s.byte(p + 1)
+        if (b == '<' && b2 == '<') || (b == '>' && b2 == '>') {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cd_is_rhs_bare_move(s: str, ident_start: u64, ident_end: u64) -> bool {
+    let prev = cd_skip_ws_back(s, ident_start)
+    if prev == 0 || s.byte(prev - 1) != '=' {
+        return false
+    }
+    if prev >= 2 {
+        let p2 = s.byte(prev - 2)
+        if p2 == '=' || p2 == '!' || p2 == '<' || p2 == '>' {
+            return false
+        }
+    }
+    let next = cd_skip_ws(s, ident_end)
+    if next >= s.len() {
+        return true
+    }
+    let nb = s.byte(next)
+    nb == ';' || nb == ',' || nb == '}' || nb == ')'
+}
+
+priv fn cd_is_field_or_path_seg(s: str, ident_start: u64) -> bool {
+    let p = cd_skip_ws_back(s, ident_start)
+    if p == 0 {
+        return false
+    }
+    if s.byte(p - 1) == '.' {
+        return true
+    }
+    if p >= 2 && s.byte(p - 1) == ':' && s.byte(p - 2) == ':' {
+        return true
+    }
+    false
+}
+
+priv fn cd_method_call_after(s: str, ident_end: u64) -> str {
+    let n = s.len()
+    let p = cd_skip_ws(s, ident_end)
+    if p >= n || s.byte(p) != '.' {
+        return ""
+    }
+    let mstart = cd_skip_ws(s, p + 1)
+    let mend = cd_read_ident(s, mstart)
+    if mend == mstart {
+        return ""
+    }
+    cd_slice_owned(s, mstart, mend)
+}
+
+priv fn cd_collect_let_names_in_body(body: str) -> Vec<str> {
+    let locals: Vec<str> = []
+    let n = body.len()
+    let i: u64 = 0
+    while (i < n) {
+        let skipped = cd_skip_non_code(body, i)
+        if skipped > i {
+            i = skipped
+            continue
+        }
+        let end = cd_read_ident(body, i)
+        if end > i {
+            let word = cd_slice_owned(body, i, end)
+            if word == "let" {
+                let p = cd_skip_ws(body, end)
+                let pe = cd_read_ident(body, p)
+                if pe > p {
+                    let next_word = cd_slice_owned(body, p, pe)
+                    if next_word == "mut" {
+                        p = cd_skip_ws(body, pe)
+                        pe = cd_read_ident(body, p)
+                    }
+                    if pe > p {
+                        let bname = cd_slice_owned(body, p, pe)
+                        if !cd_vec_contains_str(locals, bname) {
+                            locals.push(bname)
+                        }
+                    }
+                }
+            }
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    locals
+}
+
+// Analyzes free variables in `spec.body_src` against `outer` bindings and
+// synthesizes a `MirClosureEnv` classified as `"Fn"`, `"FnMut"`, or `"FnOnce"`.
+pub fn analyze_closure_captures(spec: ClosureSpec, outer: Vec<OuterBinding>) -> MirClosureEnv {
+    let body = spec.body_src
+    let local_shadows = cd_collect_let_names_in_body(body)
+    let modes: Vec<u32> = Vec.filled(outer.len(), 0u32)
+    let order: Vec<u64> = []
+    let seen: Vec<bool> = Vec.filled(outer.len(), false)
+
+    let n = body.len()
+    let i: u64 = 0
+    while (i < n) {
+        let skipped = cd_skip_non_code(body, i)
+        if skipped > i {
+            i = skipped
+            continue
+        }
+        let end = cd_read_ident(body, i)
+        if end == i {
+            i += 1
+            continue
+        }
+        let ident = cd_slice_owned(body, i, end)
+        let is_shadow = cd_vec_contains_str(spec.params, ident)
+            || cd_vec_contains_str(local_shadows, ident)
+        if !is_shadow && !cd_is_field_or_path_seg(body, i) {
+            let oi = cd_find_outer(outer, ident)
+            if oi >= 0 {
+                let idx = oi.to_u64()
+                let b = outer[idx]
+                let use_mode: u32 = 1u32
+
+                if spec.is_move && !b.is_copy {
+                    use_mode = 3u32
+                }
+
+                let method = cd_method_call_after(body, end)
+                if cd_has_mut_borrow_before(body, i) || cd_has_assignment_after(body, end) {
+                    if use_mode < 2u32 {
+                        use_mode = 2u32
+                    }
+                } else if !method.is_empty() && cd_is_mutating_method(method) {
+                    if use_mode < 2u32 {
+                        use_mode = 2u32
+                    }
+                }
+
+                if !b.is_copy && !cd_has_shared_borrow_before(body, i) {
+                    if cd_is_consuming_call_before(body, i)
+                        || (!method.is_empty() && cd_is_consuming_method(method))
+                        || cd_is_rhs_bare_move(body, i, end) {
+                        use_mode = 3u32
+                    }
+                }
+
+                if use_mode > modes[idx] {
+                    modes[idx] = use_mode
+                }
+                if !seen[idx] {
+                    seen[idx] = true
+                    order.push(idx)
+                }
+            }
+        }
+        i = end
+    }
+
+    let max_mode: u32 = 1u32
+    let captures: Vec<MirLocal> = []
+    let cid: u32 = 0u32
+    for idx in order {
+        let m = modes[idx]
+        if m > max_mode {
+            max_mode = m
+        }
+        let b = outer[idx]
+        let cap_ty = if m >= 3u32 {
+            b.ty.clone()
+        } else if m == 2u32 {
+            "&mut ${b.ty}"
+        } else if spec.is_move && b.is_copy {
+            b.ty.clone()
+        } else {
+            "&${b.ty}"
+        }
+        let cap_mut = if m == 2u32 { true } else { b.is_mut }
+        let cap_copy = if m == 2u32 {
+            false
+        } else if m >= 3u32 {
+            b.is_copy
+        } else {
+            true
+        }
+        captures.push(MirLocal {
+            id: cid
+            name: b.name.clone()
+            ty: cap_ty
+            is_mut: cap_mut
+            is_copy: cap_copy
+            is_arg: false
+        })
+        cid += 1u32
+    }
+
+    MirClosureEnv {
+        name: spec.name.clone()
+        kind: cd_capture_mode_kind(max_mode)
+        captures: captures
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Source-level closure extractor
+// ---------------------------------------------------------------------------
+
+priv fn cd_infer_is_copy(ty: str, init_src: str) -> bool {
+    let t = ty.trim()
+    if !t.is_empty() {
+        if t.starts_with("&mut") {
+            return false
+        }
+        if t.starts_with("&") {
+            return true
+        }
+        if t == "i8" || t == "i16" || t == "i32" || t == "i64" || t == "i128" || t == "isize"
+            || t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "u128" || t == "usize"
+            || t == "f32" || t == "f64" || t == "bool" || t == "char" || t == "()" {
+            return true
+        }
+        if t.contains("String") || t.contains("Vec<") || t.contains("Box<")
+            || t.contains("HashMap") || t.contains("BTreeMap") || t.contains("HashSet")
+            || t.contains("Mutex") || t.contains("Arc<") || t.contains("Rc<") {
+            return false
+        }
+    }
+    let init = init_src.trim()
+    if init.is_empty() {
+        return false
+    }
+    if init == "true" || init == "false" || init == "()" {
+        return true
+    }
+    if init.starts_with("'") && init.ends_with("'") {
+        return true
+    }
+    if init.starts_with("String::") || init.contains(".to_string()")
+        || init.contains(".to_owned()") || init.starts_with("vec!")
+        || init.starts_with("Vec::") || init.starts_with("Box::")
+        || init.starts_with("HashMap::") {
+        return false
+    }
+    let first = init.byte(0)
+    if cd_is_digit(first) || (first == '-' && init.len() > 1 && cd_is_digit(init.byte(1))) {
+        return true
+    }
+    if first == '"' {
+        return true
+    }
+    false
+}
+
+priv fn cd_infer_ty(ty: str, init_src: str) -> str {
+    let t = ty.trim()
+    if !t.is_empty() {
+        return t
+    }
+    let init = init_src.trim()
+    if init == "true" || init == "false" {
+        return "bool"
+    }
+    if init.starts_with("'") && init.ends_with("'") {
+        return "char"
+    }
+    if init.starts_with("String::") || init.contains(".to_string()") || init.contains(".to_owned()") {
+        return "String"
+    }
+    if init.starts_with("vec!") || init.starts_with("Vec::") {
+        return "Vec<_>"
+    }
+    if init.starts_with("Box::") {
+        return "Box<_>"
+    }
+    if init.starts_with("\"") {
+        return "&str"
+    }
+    if !init.is_empty() && cd_is_digit(init.byte(0)) {
+        return "i64"
+    }
+    "unknown"
+}
+
+priv fn cd_is_closure_prefix(src: str, pipe_pos: u64) -> bool {
+    let p = cd_skip_ws_back(src, pipe_pos)
+    if p == 0 {
+        return true
+    }
+    let prev = src.byte(p - 1)
+    if prev == '=' || prev == '(' || prev == '[' || prev == '{'
+        || prev == ',' || prev == ';' || prev == ':' || prev == '?'
+        || prev == '!' || prev == '+' || prev == '-' || prev == '*'
+        || prev == '/' || prev == '<' || prev == '>' || prev == '&' {
+        return true
+    }
+    if cd_is_ident_cont(prev) {
+        let s = p
+        while (s > 0 && cd_is_ident_cont(src.byte(s - 1))) {
+            s -= 1
+        }
+        let kw = cd_slice_owned(src, s, p)
+        return kw == "move" || kw == "return" || kw == "let"
+            || kw == "match" || kw == "if" || kw == "else"
+            || kw == "while" || kw == "for"
+    }
+    false
+}
+
+priv fn cd_has_move_before(src: str, pipe_pos: u64) -> bool {
+    let p = cd_skip_ws_back(src, pipe_pos)
+    if p < 4 {
+        return false
+    }
+    if cd_slice_owned(src, p - 4, p) != "move" {
+        return false
+    }
+    if p > 4 && cd_is_ident_cont(src.byte(p - 5)) {
+        return false
+    }
+    true
+}
+
+priv fn cd_bound_name_before_closure(src: str, pipe_pos: u64) -> str {
+    let p = cd_skip_ws_back(src, pipe_pos)
+    if cd_has_move_before(src, pipe_pos) {
+        p = cd_skip_ws_back(src, p - 4)
+    }
+    if p == 0 || src.byte(p - 1) != '=' {
+        return ""
+    }
+    let lhs_end = cd_skip_ws_back(src, p - 1)
+    if lhs_end == 0 || !cd_is_ident_cont(src.byte(lhs_end - 1)) {
+        return ""
+    }
+    let lhs_start = lhs_end
+    while (lhs_start > 0 && cd_is_ident_cont(src.byte(lhs_start - 1))) {
+        lhs_start -= 1
+    }
+    cd_slice_owned(src, lhs_start, lhs_end)
+}
+
+priv fn cd_parse_closure_params(param_str: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = param_str.split(",")
+    for raw in parts {
+        let p = raw.trim()
+        if p.is_empty() {
+            continue
+        }
+        let colon = p.find(":") catch { NotFound => p.len() }
+        let pat = cd_slice_owned(p, 0, colon).trim()
+        if pat.starts_with("mut ") {
+            pat = cd_slice_owned(pat, 4, pat.len()).trim()
+        }
+        if !pat.is_empty() && pat != "_" {
+            out.push(pat)
+        }
+    }
+    out
+}
+
+priv fn cd_extract_closure_body(src: str, after_pipe: u64) -> u64 {
+    let n = src.len()
+    let p = cd_skip_ws(src, after_pipe)
+    if p >= n {
+        return p
+    }
+    if src.byte(p) == '{' {
+        let depth: u64 = 1
+        let i = p + 1
+        while (i < n && depth > 0) {
+            let skipped = cd_skip_non_code(src, i)
+            if skipped > i {
+                i = skipped
+                continue
+            }
+            let b = src.byte(i)
+            if b == '{' {
+                depth += 1
+            } else if b == '}' {
+                depth -= 1
+            }
+            i += 1
+        }
+        return i
+    }
+    let pdepth: u64 = 0
+    let bdepth: u64 = 0
+    let kdepth: u64 = 0
+    let i = p
+    while (i < n) {
+        let skipped = cd_skip_non_code(src, i)
+        if skipped > i {
+            i = skipped
+            continue
+        }
+        let b = src.byte(i)
+        if b == '(' {
+            pdepth += 1
+        } else if b == ')' {
+            if pdepth == 0 {
+                return i
+            }
+            pdepth -= 1
+        } else if b == '{' {
+            bdepth += 1
+        } else if b == '}' {
+            if bdepth == 0 {
+                return i
+            }
+            bdepth -= 1
+        } else if b == '[' {
+            kdepth += 1
+        } else if b == ']' {
+            if kdepth == 0 {
+                return i
+            }
+            kdepth -= 1
+        } else if (b == ';' || b == ',') && pdepth == 0 && bdepth == 0 && kdepth == 0 {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn cd_is_valid_param_header(param_str: str) -> bool {
+    let n = param_str.len()
+    let i: u64 = 0
+    while (i < n) {
+        let b = param_str.byte(i)
+        if b == ';' || b == '{' || b == '}' || b == '\n' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv struct ScopedBinding {
+    binding: OuterBinding
+    depth: u64
+}
+
+priv fn cd_trim_scopes(mut scopes: Vec<ScopedBinding>, new_depth: u64) {
+    while (scopes.len() > 0 && scopes[scopes.len() - 1].depth > new_depth) {
+        let _ = scopes.pop() catch { NotFound => break }
+    }
+}
+
+priv fn cd_outer_from_scopes(scopes: Vec<ScopedBinding>) -> Vec<OuterBinding> {
+    let out: Vec<OuterBinding> = []
+    for sb in scopes {
+        out.push(sb.binding.clone())
+    }
+    out
+}
+
+priv fn cd_parse_let_binding(src: str, after_let: u64, depth: u64) -> Option<ScopedBinding> {
+    let n = src.len()
+    let p = cd_skip_ws(src, after_let)
+    let is_mut = false
+    let pe = cd_read_ident(src, p)
+    if pe == p {
+        return .None
+    }
+    let first = cd_slice_owned(src, p, pe)
+    if first == "mut" {
+        is_mut = true
+        p = cd_skip_ws(src, pe)
+        pe = cd_read_ident(src, p)
+        if pe == p {
+            return .None
+        }
+        first = cd_slice_owned(src, p, pe)
+    }
+    let ty_str = ""
+    let q = cd_skip_ws(src, pe)
+    if q < n && src.byte(q) == ':' {
+        let tstart = q + 1
+        let tend = tstart
+        while (tend < n && src.byte(tend) != '=' && src.byte(tend) != ';') {
+            tend += 1
+        }
+        ty_str = cd_slice_owned(src, tstart, tend).trim()
+        q = tend
+    }
+    let init_str = ""
+    if q < n && src.byte(q) == '=' {
+        let istart = q + 1
+        let iend = istart
+        let pdepth: u64 = 0
+        let bdepth: u64 = 0
+        while (iend < n) {
+            let skipped = cd_skip_non_code(src, iend)
+            if skipped > iend {
+                iend = skipped
+                continue
+            }
+            let b = src.byte(iend)
+            if b == '(' {
+                pdepth += 1
+            } else if b == ')' && pdepth > 0 {
+                pdepth -= 1
+            } else if b == '{' {
+                bdepth += 1
+            } else if b == '}' && bdepth > 0 {
+                bdepth -= 1
+            } else if b == ';' && pdepth == 0 && bdepth == 0 {
+                break
+            }
+            iend += 1
+        }
+        init_str = cd_slice_owned(src, istart, iend).trim()
+    }
+    let resolved_ty = cd_infer_ty(ty_str, init_str)
+    let is_copy = cd_infer_is_copy(ty_str, init_str)
+    .Some(ScopedBinding {
+        binding: OuterBinding {
+            name: first
+            ty: resolved_ty
+            is_copy: is_copy
+            is_mut: is_mut
+        }
+        depth: depth
+    })
+}
+
+// Scans Rust source for `|...|` and `move |...|` closures against enclosing
+// `let` bindings and returns synthesized `MirClosureEnv` descriptors.
+pub fn extract_closures_from_source(src: str) -> Vec<MirClosureEnv> {
+    let envs: Vec<MirClosureEnv> = []
+    let scopes: Vec<ScopedBinding> = []
+    let depth: u64 = 0
+    let closure_idx: u64 = 0
+    let n = src.len()
+    let i: u64 = 0
+
+    while (i < n) {
+        let skipped = cd_skip_non_code(src, i)
+        if skipped > i {
+            i = skipped
+            continue
+        }
+        let b = src.byte(i)
+        if b == '{' {
+            depth += 1
+            i += 1
+            continue
+        }
+        if b == '}' {
+            if depth > 0 {
+                depth -= 1
+                cd_trim_scopes(mut scopes, depth)
+            }
+            i += 1
+            continue
+        }
+        if b == '|' && cd_is_closure_prefix(src, i) {
+            let is_move = cd_has_move_before(src, i)
+            let close_pipe = i + 1
+            while (close_pipe < n && src.byte(close_pipe) != '|') {
+                close_pipe += 1
+            }
+            if close_pipe < n {
+                let param_str = cd_slice_owned(src, i + 1, close_pipe)
+                if cd_is_valid_param_header(param_str) {
+                    let body_start = cd_skip_ws(src, close_pipe + 1)
+                    let body_end = cd_extract_closure_body(src, body_start)
+                    let body_src = cd_slice_owned(src, body_start, body_end)
+                    let bound = cd_bound_name_before_closure(src, i)
+                    let cname = if bound.is_empty() {
+                        "closure_${closure_idx}"
+                    } else {
+                        bound
+                    }
+                    closure_idx += 1
+                    let spec = ClosureSpec {
+                        name: cname
+                        is_move: is_move
+                        params: cd_parse_closure_params(param_str)
+                        body_src: body_src
+                    }
+                    let outer = cd_outer_from_scopes(scopes)
+                    envs.push(analyze_closure_captures(spec, outer))
+                    i = close_pipe + 1
+                    continue
+                }
+            }
+        }
+        let end = cd_read_ident(src, i)
+        if end > i {
+            let word = cd_slice_owned(src, i, end)
+            if word == "let" {
+                let maybe = cd_parse_let_binding(src, end, depth)
+                if maybe is .Some(sb) {
+                    scopes.push(sb)
+                }
+            }
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    envs
+}
+
+// ---------------------------------------------------------------------------
+// RAII Drop elaboration
+// ---------------------------------------------------------------------------
+
+priv fn cd_clone_bool_vec(src: Vec<bool>) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(src.len())
+    for v in src {
+        out.push(v)
+    }
+    out
+}
+
+priv fn cd_mark_moves_in_operand(op: MirOperand, local_count: u64, mut moved: Vec<bool>) {
+    match op {
+        .Move { place } => {
+            if place.projs.is_empty() && place.local.to_u64() < local_count {
+                moved[place.local.to_u64()] = true
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn cd_mark_moves_in_rvalue(rv: MirRvalue, local_count: u64, mut moved: Vec<bool>) {
+    match rv {
+        .Use { op } => cd_mark_moves_in_operand(op, local_count, mut moved)
+        .BinaryOp { op: _, lhs, rhs } => {
+            cd_mark_moves_in_operand(lhs, local_count, mut moved)
+            cd_mark_moves_in_operand(rhs, local_count, mut moved)
+        }
+        .UnaryOp { op: _, opnd } => cd_mark_moves_in_operand(opnd, local_count, mut moved)
+        .Cast { opnd, ty: _ } => cd_mark_moves_in_operand(opnd, local_count, mut moved)
+        .Aggregate { kind: _, fields } => {
+            for f in fields {
+                cd_mark_moves_in_operand(f, local_count, mut moved)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn cd_mark_moves_in_term(term: MirTerminator, local_count: u64, mut moved: Vec<bool>, mut assigned: Vec<bool>) {
+    match term {
+        .SwitchInt { discr, targets: _, otherwise: _ } => {
+            cd_mark_moves_in_operand(discr, local_count, mut moved)
+        }
+        .Call { func: _, args, dest, target: _ } => {
+            for a in args {
+                cd_mark_moves_in_operand(a, local_count, mut moved)
+            }
+            if dest.projs.is_empty() && dest.local.to_u64() < local_count {
+                assigned[dest.local.to_u64()] = true
+                moved[dest.local.to_u64()] = false
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn cd_term_succs(term: MirTerminator) -> Vec<u32> {
+    let out: Vec<u32> = []
+    match term {
+        .Goto { target } => out.push(target)
+        .SwitchInt { discr: _, targets, otherwise } => {
+            for t in targets {
+                out.push(t.target)
+            }
+            out.push(otherwise)
+        }
+        .Call { func: _, args: _, dest: _, target } => out.push(target)
+        _ => ()
+    }
+    out
+}
+
+priv fn cd_is_loop_exit_goto(body: MirBody, block_idx: u64) -> bool {
+    let term = body.blocks[block_idx].term
+    if term is .Goto { target } {
+        let ti = target.to_u64()
+        if ti >= body.blocks.len() || ti <= block_idx {
+            return false
+        }
+        // A Goto is treated as a loop-exit when an earlier block branches back to
+        // a header <= block_idx and target lies beyond that back-edge block.
+        let bi: u64 = block_idx
+        while (bi < body.blocks.len()) {
+            let succs = cd_term_succs(body.blocks[bi].term)
+            for s in succs {
+                if s.to_u64() <= block_idx && bi < ti {
+                    return true
+                }
+            }
+            bi += 1
+        }
+    }
+    false
+}
+
+priv struct BlockDataflow {
+    live: Vec<bool>
+    moved: Vec<bool>
+    dropped: Vec<bool>
+    assigned: Vec<bool>
+}
+
+priv fn cd_clone_flow(f: BlockDataflow) -> BlockDataflow {
+    BlockDataflow {
+        live: cd_clone_bool_vec(f.live)
+        moved: cd_clone_bool_vec(f.moved)
+        dropped: cd_clone_bool_vec(f.dropped)
+        assigned: cd_clone_bool_vec(f.assigned)
+    }
+}
+
+priv fn cd_compute_storage_tracked(body: MirBody, local_count: u64) -> Vec<bool> {
+    let tracked: Vec<bool> = Vec.filled(local_count, false)
+    for bb in body.blocks {
+        for stmt in bb.stmts {
+            match stmt {
+                .StorageLive { local } => {
+                    if local.to_u64() < local_count {
+                        tracked[local.to_u64()] = true
+                    }
+                }
+                .StorageDead { local } => {
+                    if local.to_u64() < local_count {
+                        tracked[local.to_u64()] = true
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    tracked
+}
+
+// Inserts deterministic reverse-declaration-order `MirStmt.Drop` statements
+// for non-`Copy` locals (`id > 0`) before `StorageDead`, `Return`, and
+// loop-exit `Goto` terminators, skipping already moved-out locals.
+pub fn elaborate_raii_drops(mut body: MirBody) -> DropElabStats {
+    let stats = DropElabStats {
+        drops_inserted: 0u32
+        moved_skipped: 0u32
+        exit_blocks_patched: 0u32
+    }
+    let block_count = body.blocks.len()
+    let local_count = body.locals.len()
+    if block_count == 0 || local_count <= 1 {
+        return stats
+    }
+
+    let tracked = cd_compute_storage_tracked(body, local_count)
+
+    let init_live: Vec<bool> = Vec.filled(local_count, false)
+    let init_moved: Vec<bool> = Vec.filled(local_count, false)
+    let init_dropped: Vec<bool> = Vec.filled(local_count, false)
+    let init_assigned: Vec<bool> = Vec.filled(local_count, false)
+    for li in 1..local_count {
+        if body.locals[li].is_arg {
+            init_assigned[li] = true
+        }
+    }
+
+    let visited: Vec<bool> = Vec.filled(block_count, false)
+    let entry_flows: Vec<BlockDataflow> = Vec.with_capacity(block_count)
+    for _ in 0..block_count {
+        entry_flows.push(BlockDataflow {
+            live: []
+            moved: []
+            dropped: []
+            assigned: []
+        })
+    }
+    entry_flows[0] = BlockDataflow {
+        live: init_live
+        moved: init_moved
+        dropped: init_dropped
+        assigned: init_assigned
+    }
+    visited[0] = true
+
+    let queue: Vec<u64> = [0]
+    let head: u64 = 0
+    while (head < queue.len()) {
+        let bi = queue[head]
+        head += 1
+        let flow = cd_clone_flow(entry_flows[bi])
+        let old_stmts = body.blocks[bi].stmts.clone()
+        let new_stmts: Vec<MirStmt> = []
+
+        for stmt in old_stmts {
+            match stmt {
+                .Assign { place, rvalue } => {
+                    cd_mark_moves_in_rvalue(rvalue, local_count, mut flow.moved)
+                    if place.projs.is_empty() && place.local.to_u64() < local_count {
+                        let li = place.local.to_u64()
+                        flow.assigned[li] = true
+                        flow.moved[li] = false
+                        flow.dropped[li] = false
+                    }
+                    new_stmts.push(.Assign { place: place.clone(), rvalue: rvalue.clone() })
+                }
+                .StorageLive { local } => {
+                    let li = local.to_u64()
+                    if li < local_count {
+                        flow.live[li] = true
+                        flow.moved[li] = false
+                        flow.dropped[li] = false
+                    }
+                    new_stmts.push(.StorageLive { local: local })
+                }
+                .StorageDead { local } => {
+                    let li = local.to_u64()
+                    if li > 0 && li < local_count && !body.locals[li].is_copy && !flow.dropped[li] {
+                        if flow.moved[li] {
+                            stats.moved_skipped += 1u32
+                        } else {
+                            new_stmts.push(.Drop { place: mir_place_local(local) })
+                            flow.dropped[li] = true
+                            stats.drops_inserted += 1u32
+                        }
+                    }
+                    if li < local_count {
+                        flow.live[li] = false
+                    }
+                    new_stmts.push(.StorageDead { local: local })
+                }
+                .Drop { place } => {
+                    if place.projs.is_empty() && place.local.to_u64() < local_count {
+                        flow.dropped[place.local.to_u64()] = true
+                    }
+                    new_stmts.push(.Drop { place: place.clone() })
+                }
+                .Nop => new_stmts.push(.Nop)
+            }
+        }
+
+        let term = body.blocks[bi].term
+        let is_return = term is .Return
+        let is_exit_goto = cd_is_loop_exit_goto(body, bi)
+
+        if is_return || is_exit_goto {
+            let patched = false
+            let li = local_count
+            while (li > 1) {
+                li -= 1
+                let loc = body.locals[li]
+                if loc.is_copy || flow.dropped[li] {
+                    continue
+                }
+                let needs_drop = if is_return {
+                    if tracked[li] {
+                        flow.live[li]
+                    } else {
+                        flow.assigned[li] || loc.is_arg
+                    }
+                } else {
+                    tracked[li] && flow.live[li]
+                }
+                if !needs_drop {
+                    continue
+                }
+                if flow.moved[li] {
+                    stats.moved_skipped += 1u32
+                } else {
+                    new_stmts.push(.Drop { place: mir_place_local(loc.id) })
+                    flow.dropped[li] = true
+                    stats.drops_inserted += 1u32
+                    patched = true
+                }
+            }
+            if patched {
+                stats.exit_blocks_patched += 1u32
+            }
+        }
+
+        cd_mark_moves_in_term(term, local_count, mut flow.moved, mut flow.assigned)
+        body.blocks[bi].stmts = new_stmts
+
+        let succs = cd_term_succs(term)
+        for s in succs {
+            let si = s.to_u64()
+            if si < block_count && !visited[si] {
+                visited[si] = true
+                entry_flows[si] = cd_clone_flow(flow)
+                queue.push(si)
+            }
+        }
+    }
+
+    stats
+}
