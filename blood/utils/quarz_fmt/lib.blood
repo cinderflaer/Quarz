@@ -200,10 +200,10 @@ priv fn scan_quoted_string_bytes(bytes: [u8], start: u64) -> u64 {
     }
 }
 
-/// Tokenizes raw UTF-8 Rust 2021/2024 source bytes into non-whitespace tokens plus verbatim comments.
-priv fn tokenize_bytes(bytes: [u8]) -> Vec<Token> {
+/// Tokenizes raw UTF-8 Rust 2021/2024 source bytes into `out`, clearing `out` first for buffer reuse.
+priv fn tokenize_bytes_into(bytes: [u8], mut out: Vec<Token>) {
+    out.clear()
     let n = bytes.len()
-    let out: Vec<Token> = Vec.with_capacity(n / 4 + 1)
     loop (i: u64 = 0) {
         // Skip 8-space runs in one load.
         while i + 8 <= n && std.bytes.load_u64_le(bytes, i) == SPACES_U64 {
@@ -260,14 +260,12 @@ priv fn tokenize_bytes(bytes: [u8]) -> Vec<Token> {
             out.push(Token { kind: .Str, start: i, end: end })
             continue(end)
         }
-        // Char literal or lifetime `'a` / `'\n'` / `'static` / `'\u{1234}'`.
+        // Char literal or lifetime `'a` / `'\n'` / `'\\'` / `'static` / `'\u{1234}'`.
         if b == '\'' {
             if i + 1 < n && bytes[i + 1] == '\\' {
-                let end = loop (j: u64 = i + 2) {
+                let end = loop (j: u64 = i + 3) {
                     if j >= n { break n }
-                    let c = bytes[j]
-                    if c == '\\' && j + 1 < n { continue(j + 2) }
-                    if c == '\'' { break j + 1 }
+                    if bytes[j] == '\'' { break j + 1 }
                     continue(j + 1)
                 }
                 out.push(Token { kind: .CharOrLife, start: i, end: end })
@@ -310,6 +308,12 @@ priv fn tokenize_bytes(bytes: [u8]) -> Vec<Token> {
         out.push(Token { kind: .Punct, start: i, end: i + 1 })
         continue(i + 1)
     }
+}
+
+/// Tokenizes raw UTF-8 Rust 2021/2024 source bytes into non-whitespace tokens plus verbatim comments.
+priv fn tokenize_bytes(bytes: [u8]) -> Vec<Token> {
+    let out: Vec<Token> = Vec.with_capacity(bytes.len() / 4 + 1)
+    tokenize_bytes_into(bytes, mut out)
     out
 }
 
@@ -371,11 +375,9 @@ priv fn verify_preserved_with_toks(orig: [u8], orig_toks: [Token], bytes: [u8]) 
         } else if b == '\'' {
             if i + 1 < n && bytes[i + 1] == '\\' {
                 f_kind = .CharOrLife
-                f_end = loop (j: u64 = i + 2) {
+                f_end = loop (j: u64 = i + 3) {
                     if j >= n { break n }
-                    let c = bytes[j]
-                    if c == '\\' && j + 1 < n { continue(j + 2) }
-                    if c == '\'' { break j + 1 }
+                    if bytes[j] == '\'' { break j + 1 }
                     continue(j + 1)
                 }
             } else if i + 2 < n && bytes[i + 2] == '\'' {
@@ -521,34 +523,639 @@ priv fn indent_matches(bytes: [u8], pos: u64, trimmed_start: u64, depth: u64, cf
     true
 }
 
-/// Counts leading `}` tokens and net brace delta on a single line while respecting tokens/comments.
-priv fn scan_line_braces(bytes: [u8], toks: [Token], from_idx: u64, line_end: u64) -> (u64, i64, u64) {
-    let lead_close: u64 = 0
-    let seen_non_close = false
-    let delta: i64 = 0
-    let idx = from_idx
+@derive(Copy, Eq)
+priv enum DelimKind {
+    Brace
+    Paren
+    Bracket
+    Angle
+}
+
+@derive(Copy, Eq)
+priv struct DelimFrame {
+    kind: DelimKind
+    indent: u64
+    is_macro: bool
+}
+
+priv struct FmtScratch {
+    toks: Vec<Token>
+    delims: Vec<DelimFrame>
+    saved_delims: Vec<DelimFrame>
+    out: std.bytes.Bytes
+}
+
+priv fn FmtScratch.new() -> FmtScratch {
+    FmtScratch {
+        toks: Vec.new(),
+        delims: Vec.with_capacity(64),
+        saved_delims: Vec.with_capacity(64),
+        out: std.bytes.Bytes.new(),
+    }
+}
+
+priv struct FmtState {
+    paren_depth: u64
+    bracket_depth: u64
+    angle_depth: u64
+    macro_depth: u64
+    pipe_open: bool
+    where_active: bool
+    where_indent: u64
+    cont_pending: bool
+    chain_active: bool
+    chain_indent: u64
+    prev_was_closer: bool
+    prev_ended_stmt: bool
+    last_line_indent: u64
+    blank_run: u64
+    skip_active: bool
+    skip_brace_depth: i64
+    skip_seen_brace: bool
+}
+
+priv fn FmtState.new() -> FmtState {
+    FmtState {
+        paren_depth: 0,
+        bracket_depth: 0,
+        angle_depth: 0,
+        macro_depth: 0,
+        pipe_open: false,
+        where_active: false,
+        where_indent: 0,
+        cont_pending: false,
+        chain_active: false,
+        chain_indent: 0,
+        prev_was_closer: false,
+        prev_ended_stmt: true,
+        last_line_indent: 0,
+        blank_run: 0,
+        skip_active: false,
+        skip_brace_depth: 0,
+        skip_seen_brace: false,
+    }
+}
+
+@derive(Copy)
+priv struct LinePlan {
+    target_indent: u64
+    base_indent: u64
+    preserve_indent: bool
+    next_tok_idx: u64
+    brace_delta: i64
+    has_code: bool
+    is_skip_attr: bool
+}
+
+priv fn tok_is_kw(bytes: [u8], tok: Token, kw: [u8]) -> bool {
+    if !(tok.kind is .Ident) { return false }
+    let len = tok.end - tok.start
+    if len != kw.len() { return false }
+    for i in 0..len {
+        if bytes[tok.start + i] != kw[i] { return false }
+    }
+    true
+}
+
+priv fn is_generic_prefix_kw(bytes: [u8], tok: Token) -> bool {
+    if !(tok.kind is .Ident) { return false }
+    let kw_fn: [u8] = ['f', 'n']
+    let kw_impl: [u8] = ['i', 'm', 'p', 'l']
+    let kw_struct: [u8] = ['s', 't', 'r', 'u', 'c', 't']
+    let kw_enum: [u8] = ['e', 'n', 'u', 'm']
+    let kw_trait: [u8] = ['t', 'r', 'a', 'i', 't']
+    let kw_type: [u8] = ['t', 'y', 'p', 'e']
+    let kw_union: [u8] = ['u', 'n', 'i', 'o', 'n']
+    let kw_for: [u8] = ['f', 'o', 'r']
+    tok_is_kw(bytes, tok, kw_fn)
+        || tok_is_kw(bytes, tok, kw_impl)
+        || tok_is_kw(bytes, tok, kw_struct)
+        || tok_is_kw(bytes, tok, kw_enum)
+        || tok_is_kw(bytes, tok, kw_trait)
+        || tok_is_kw(bytes, tok, kw_type)
+        || tok_is_kw(bytes, tok, kw_union)
+        || tok_is_kw(bytes, tok, kw_for)
+}
+
+priv fn delim_top_indent(delims: [DelimFrame]) -> u64 {
+    let n = delims.len()
+    if n == 0 { 0 } else { delims[n - 1].indent + 1 }
+}
+
+priv fn delim_pop_kind(mut delims: Vec<DelimFrame>, mut st: FmtState, kind: DelimKind) -> Option<u64> {
+    let n = delims.len()
+    if n == 0 { return .None }
+    let top = delims[n - 1]
+    if !(top.kind == kind) { return .None }
+    let _ = (try delims.pop()).ok()
+    match kind {
+        .Brace => {}
+        .Paren => { if st.paren_depth > 0 { st.paren_depth -= 1 } }
+        .Bracket => { if st.bracket_depth > 0 { st.bracket_depth -= 1 } }
+        .Angle => { if st.angle_depth > 0 { st.angle_depth -= 1 } }
+    }
+    if top.is_macro && st.macro_depth > 0 {
+        st.macro_depth -= 1
+    }
+    .Some(top.indent)
+}
+
+priv fn delim_push(mut delims: Vec<DelimFrame>, mut st: FmtState, kind: DelimKind, indent: u64, is_macro: bool) {
+    delims.push(DelimFrame { kind, indent, is_macro })
+    match kind {
+        .Brace => {}
+        .Paren => { st.paren_depth += 1 }
+        .Bracket => { st.bracket_depth += 1 }
+        .Angle => { st.angle_depth += 1 }
+    }
+    if is_macro {
+        st.macro_depth += 1
+    }
+}
+
+priv fn is_cont_op_bytes(b: u8) -> bool {
+    b == '=' || b == '+' || b == '-' || b == '*' || b == '/' || b == '%'
+        || b == '|' || b == '&' || b == '^' || b == '.'
+}
+
+priv fn is_leading_binop(bytes: [u8], toks: [Token], idx: u64, line_end: u64) -> bool {
+    if idx >= toks.len() { return false }
+    let tok = toks[idx]
+    if !(tok.kind is .Punct) { return false }
+    let b = bytes[tok.start]
+    if b == '.' {
+        // Method chain `.foo()` vs range `..`
+        let next_dot = idx + 1 < toks.len() && toks[idx + 1].start == tok.end
+            && toks[idx + 1].start < line_end && toks[idx + 1].kind is .Punct
+            && bytes[toks[idx + 1].start] == '.'
+        return !next_dot
+    }
+    if b == '?' || b == '+' || b == '-' || b == '=' {
+        return true
+    }
+    if b == '&' || b == '|' {
+        // `&&` or `||` or single bitwise `|` / `&`
+        return true
+    }
+    if b == '*' || b == '/' || b == '%' || b == '^' {
+        return true
+    }
+    if b == '<' || b == '>' {
+        return idx + 1 < toks.len() && toks[idx + 1].start == tok.end
+            && toks[idx + 1].start < line_end && toks[idx + 1].kind is .Punct
+            && (bytes[toks[idx + 1].start] == '=' || bytes[toks[idx + 1].start] == b)
+    }
+    if b == '!' {
+        return idx + 1 < toks.len() && toks[idx + 1].start == tok.end
+            && toks[idx + 1].start < line_end && toks[idx + 1].kind is .Punct
+            && bytes[toks[idx + 1].start] == '='
+    }
+    if b == ':' {
+        // Single `:` (type/where continuation) or `::`? Avoid treating `::path` as wrong, allow >= base.
+        return false
+    }
+    false
+}
+
+priv fn indent_is_clean_ws(bytes: [u8], pos: u64, trimmed_start: u64, hard_tabs: bool) -> bool {
+    let want: u8 = if hard_tabs { '\t' } else { ' ' }
+    let i = pos
+    if !hard_tabs {
+        while i + 8 <= trimmed_start {
+            if std.bytes.load_u64_le(bytes, i) != SPACES_U64 { return false }
+            i += 8
+        }
+    }
+    while i < trimmed_start {
+        if bytes[i] != want { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn indent_cols(bytes: [u8], pos: u64, trimmed_start: u64, cfg: FormatConfig) -> u64 {
+    let cols: u64 = 0
+    for i in pos..trimmed_start {
+        if bytes[i] == '\t' {
+            cols += cfg.tab_spaces
+        } else {
+            cols += 1
+        }
+    }
+    cols
+}
+
+/// Plans indentation for one line and advances delimiter + continuation state.
+/// Never advances `next_tok_idx` past a multi-line token whose `end > line_end`.
+priv fn is_trailing_cont_kw(bytes: [u8], tok: Token) -> bool {
+    if !(tok.kind is .Ident) { return false }
+    let kw_in: [u8] = ['i', 'n']
+    let kw_as: [u8] = ['a', 's']
+    let kw_if: [u8] = ['i', 'f']
+    let kw_else: [u8] = ['e', 'l', 's', 'e']
+    let kw_match: [u8] = ['m', 'a', 't', 'c', 'h']
+    let kw_return: [u8] = ['r', 'e', 't', 'u', 'r', 'n']
+    let kw_yield: [u8] = ['y', 'i', 'e', 'l', 'd']
+    let kw_break: [u8] = ['b', 'r', 'e', 'a', 'k']
+    let kw_let: [u8] = ['l', 'e', 't']
+    let kw_while: [u8] = ['w', 'h', 'i', 'l', 'e']
+    let kw_for: [u8] = ['f', 'o', 'r']
+    tok_is_kw(bytes, tok, kw_in)
+        || tok_is_kw(bytes, tok, kw_as)
+        || tok_is_kw(bytes, tok, kw_if)
+        || tok_is_kw(bytes, tok, kw_else)
+        || tok_is_kw(bytes, tok, kw_match)
+        || tok_is_kw(bytes, tok, kw_return)
+        || tok_is_kw(bytes, tok, kw_yield)
+        || tok_is_kw(bytes, tok, kw_break)
+        || tok_is_kw(bytes, tok, kw_let)
+        || tok_is_kw(bytes, tok, kw_while)
+        || tok_is_kw(bytes, tok, kw_for)
+}
+
+priv fn plan_line_and_advance(
+    bytes: [u8],
+    toks: [Token],
+    from_idx: u64,
+    line_start: u64,
+    line_end: u64,
+    trimmed_start: u64,
+    trimmed_end: u64,
+    mut delims: Vec<DelimFrame>,
+    mut st: FmtState,
+    cfg: FormatConfig,
+) -> LinePlan {
     let tlen = toks.len()
-    while idx < tlen && toks[idx].start < line_end {
-        let tok = toks[idx]
-        if tok.kind is .Punct {
+    let brace_delta: i64 = 0
+
+    // Find first non-comment token on the line and stop before any token spanning past line_end.
+    let scan_end = from_idx
+    let first_code_idx = tlen
+    let last_code_idx = tlen
+    let has_multi_tail = false
+    while scan_end < tlen && toks[scan_end].start < line_end {
+        let tok = toks[scan_end]
+        if tok.end > line_end {
+            has_multi_tail = true
+            break
+        }
+        if !(tok.kind is .LineComment) && !(tok.kind is .BlockComment) {
+            if first_code_idx == tlen { first_code_idx = scan_end }
+            last_code_idx = scan_end
+        }
+        scan_end += 1
+    }
+
+    let has_code = first_code_idx < tlen
+    let is_skip_attr = has_code && is_skip_attr_bytes(bytes, trimmed_start, trimmed_end)
+
+    let kw_where: [u8] = ['w', 'h', 'e', 'r', 'e']
+    let starts_with_where = has_code && tok_is_kw(bytes, toks[first_code_idx], kw_where)
+    let starts_with_dot = false
+    let starts_with_binop = false
+    let first_is_lbrace = false
+    let lead_close_any = false
+
+    if has_code {
+        let ft = toks[first_code_idx]
+        if ft.kind is .Punct {
+            let fb = bytes[ft.start]
+            if fb == '{' { first_is_lbrace = true }
+            if fb == '.' {
+                let next_dot = first_code_idx + 1 < scan_end
+                    && toks[first_code_idx + 1].start == ft.end
+                    && toks[first_code_idx + 1].kind is .Punct
+                    && bytes[toks[first_code_idx + 1].start] == '.'
+                starts_with_dot = !next_dot
+            }
+            if fb == '}' || fb == ')' || fb == ']' || (fb == '>' && st.angle_depth > 0) {
+                lead_close_any = true
+            }
+            starts_with_binop = is_leading_binop(bytes, toks, first_code_idx, line_end)
+        }
+    }
+
+    // Snapshot continuation context BEFORE popping leading closers for this line.
+    let was_in_cont = st.paren_depth > 0
+        || st.bracket_depth > 0
+        || st.angle_depth > 0
+        || st.macro_depth > 0
+        || st.pipe_open
+        || st.where_active
+        || st.chain_active
+        || st.cont_pending
+        || starts_with_dot
+        || starts_with_binop
+
+    // Compute base_indent from delimiter stack, matching leading closing delimiters.
+    let base_indent = delim_top_indent(delims.view_of())
+    let pop_cursor = first_code_idx
+    let matched_close_indent: Option<u64> = .None
+    if has_code && lead_close_any {
+        let prev_is_close = false
+        while pop_cursor < scan_end {
+            let ct = toks[pop_cursor]
+            if ct.kind is .LineComment || ct.kind is .BlockComment {
+                pop_cursor += 1
+                continue
+            }
+            if !(ct.kind is .Punct) { break }
+            let cb = bytes[ct.start]
+            if cb == '}' {
+                if delim_pop_kind(mut delims, mut st, .Brace) is .Some(ind) {
+                    matched_close_indent = .Some(ind)
+                } else {
+                    if !prev_is_close {
+                        base_indent = if base_indent > 0 { base_indent - 1 } else { 0 }
+                    }
+                }
+                brace_delta -= 1
+                prev_is_close = true
+                pop_cursor += 1
+            } else if cb == ')' {
+                if delim_pop_kind(mut delims, mut st, .Paren) is .Some(ind) {
+                    matched_close_indent = .Some(ind)
+                }
+                prev_is_close = true
+                pop_cursor += 1
+            } else if cb == ']' {
+                if delim_pop_kind(mut delims, mut st, .Bracket) is .Some(ind) {
+                    matched_close_indent = .Some(ind)
+                }
+                prev_is_close = true
+                pop_cursor += 1
+            } else if cb == '>' && st.angle_depth > 0 {
+                if delim_pop_kind(mut delims, mut st, .Angle) is .Some(ind) {
+                    matched_close_indent = .Some(ind)
+                }
+                prev_is_close = true
+                pop_cursor += 1
+            } else {
+                break
+            }
+        }
+        if matched_close_indent is .Some(ind) {
+            base_indent = ind
+        }
+    }
+
+    // Determine target_indent and whether valid deeper rustfmt continuation indent is preserved.
+    let target_indent = base_indent
+    let preserve_indent = false
+
+    if st.where_active {
+        if first_is_lbrace || (has_code && bytes[toks[first_code_idx].start] == '}') {
+            target_indent = st.where_indent
+            st.where_active = false
+        } else {
+            target_indent = st.where_indent + 1
+            preserve_indent = true
+        }
+    } else if starts_with_where {
+        target_indent = base_indent
+        preserve_indent = was_in_cont
+    } else if starts_with_dot {
+        if !st.chain_active {
+            st.chain_active = true
+            st.chain_indent = if st.prev_was_closer {
+                st.last_line_indent
+            } else if st.last_line_indent >= base_indent {
+                st.last_line_indent + 1
+            } else {
+                base_indent + 1
+            }
+        }
+        target_indent = st.chain_indent
+        preserve_indent = true
+    } else if st.cont_pending || starts_with_binop {
+        target_indent = base_indent + 1
+        preserve_indent = true
+    } else if was_in_cont {
+        preserve_indent = true
+    }
+
+    // If a line starts with a closing delimiter that didn't match anything, still respect outer indent.
+    if lead_close_any && matched_close_indent is .Some(ind) {
+        target_indent = ind
+    }
+
+    // Check if the current line begins inside a line/block comment while in continuation or mid-expression.
+    if !has_code && (was_in_cont || !st.prev_ended_stmt) {
+        preserve_indent = true
+    }
+
+    // Determine the effective indent of THIS line (for pushing new delimiters opened on this line).
+    // When valid deeper rustfmt continuation indent is preserved, push that actual level so nested
+    // delimiters never cascade +4 spaces relative to rustfmt's actual layout.
+    let line_open_indent = target_indent
+    if preserve_indent && indent_is_clean_ws(bytes, line_start, trimmed_start, cfg.hard_tabs) {
+        let actual_cols = indent_cols(bytes, line_start, trimmed_start, cfg)
+        if actual_cols >= base_indent * cfg.tab_spaces && cfg.tab_spaces > 0 {
+            line_open_indent = actual_cols / cfg.tab_spaces
+        }
+    }
+
+    // Now scan tokens from `pop_cursor..scan_end` to update delimiter stack for subsequent lines.
+    let saw_where_on_line = starts_with_where
+    let prev_code_valid = pop_cursor > first_code_idx && has_code
+    let prev_code_tok = if has_code { toks[first_code_idx] } else { Token { kind: .Punct, start: 0, end: 0 } }
+    let prev_prev_valid = false
+    let prev_prev_tok = prev_code_tok
+    let prev_is_macro_bang = false
+    let line_ends_with_lbrace = false
+    let line_ends_with_semi = false
+    let line_ends_with_cont = false
+    let saw_assign_on_line = false
+    let single_pipe_count: u64 = 0
+    let brace_opens_on_line: u64 = 0
+
+    let i = pop_cursor
+    while i < scan_end {
+        let tok = toks[i]
+        if tok.kind is .LineComment || tok.kind is .BlockComment {
+            i += 1
+            continue
+        }
+        if tok.kind is .Ident {
+            if tok_is_kw(bytes, tok, kw_where) {
+                saw_where_on_line = true
+            }
+            prev_is_macro_bang = false
+            line_ends_with_lbrace = false
+            line_ends_with_semi = false
+            line_ends_with_cont = is_trailing_cont_kw(bytes, tok)
+        } else if tok.kind is .Punct {
             let b = bytes[tok.start]
             if b == '{' {
-                delta += 1
-                seen_non_close = true
-            } else if b == '}' {
-                delta -= 1
-                if !seen_non_close {
-                    lead_close += 1
+                let brace_open_ind = if brace_opens_on_line > 0 {
+                    delim_top_indent(delims.view_of())
+                } else if ((starts_with_dot && saw_assign_on_line) || (st.pipe_open && single_pipe_count % 2 == 1)) && base_indent < line_open_indent {
+                    base_indent
+                } else {
+                    line_open_indent
                 }
+                delim_push(mut delims, mut st, .Brace, brace_open_ind, prev_is_macro_bang)
+                brace_opens_on_line += 1
+                brace_delta += 1
+                prev_is_macro_bang = false
+                line_ends_with_lbrace = true
+                line_ends_with_semi = false
+                line_ends_with_cont = false
+            } else if b == '}' {
+                let _ = delim_pop_kind(mut delims, mut st, .Brace)
+                brace_delta -= 1
+                prev_is_macro_bang = false
+                line_ends_with_lbrace = false
+                line_ends_with_semi = false
+                line_ends_with_cont = false
+            } else if b == '(' {
+                delim_push(mut delims, mut st, .Paren, line_open_indent, prev_is_macro_bang)
+                prev_is_macro_bang = false
+                line_ends_with_lbrace = false
+                line_ends_with_semi = false
+                line_ends_with_cont = false
+            } else if b == ')' {
+                let _ = delim_pop_kind(mut delims, mut st, .Paren)
+                prev_is_macro_bang = false
+                line_ends_with_lbrace = false
+                line_ends_with_semi = false
+                line_ends_with_cont = false
+            } else if b == '[' {
+                delim_push(mut delims, mut st, .Bracket, line_open_indent, prev_is_macro_bang)
+                prev_is_macro_bang = false
+                line_ends_with_lbrace = false
+                line_ends_with_semi = false
+                line_ends_with_cont = false
+            } else if b == ']' {
+                let _ = delim_pop_kind(mut delims, mut st, .Bracket)
+                prev_is_macro_bang = false
+                line_ends_with_lbrace = false
+                line_ends_with_semi = false
+                line_ends_with_cont = false
+            } else if b == '<' {
+                // Only treat as generic `<` if attached to ident/:: or after generic kw, and not `<<` or `<=`.
+                let next_is_lt_or_eq = i + 1 < scan_end && toks[i + 1].start == tok.end
+                    && toks[i + 1].kind is .Punct
+                    && (bytes[toks[i + 1].start] == '<' || bytes[toks[i + 1].start] == '=')
+                let prev_is_lt = prev_code_valid && prev_code_tok.end == tok.start
+                    && prev_code_tok.kind is .Punct && bytes[prev_code_tok.start] == '<'
+                let is_turbofish = prev_code_valid && prev_prev_valid
+                    && prev_code_tok.kind is .Punct && bytes[prev_code_tok.start] == ':'
+                    && prev_prev_tok.kind is .Punct && bytes[prev_prev_tok.start] == ':'
+                    && prev_prev_tok.end == prev_code_tok.start
+                let attached_ident = prev_code_valid && prev_code_tok.kind is .Ident && prev_code_tok.end == tok.start
+                let after_gen_kw = prev_code_valid && is_generic_prefix_kw(bytes, prev_code_tok)
+                if !next_is_lt_or_eq && !prev_is_lt && (is_turbofish || attached_ident || after_gen_kw) {
+                    delim_push(mut delims, mut st, .Angle, line_open_indent, false)
+                }
+                prev_is_macro_bang = false
+                line_ends_with_lbrace = false
+                line_ends_with_semi = false
+                line_ends_with_cont = next_is_lt_or_eq
+            } else if b == '>' {
+                let prev_is_arrow = prev_code_valid && prev_code_tok.end == tok.start
+                    && prev_code_tok.kind is .Punct
+                    && (bytes[prev_code_tok.start] == '-' || bytes[prev_code_tok.start] == '=')
+                let next_is_eq = i + 1 < scan_end && toks[i + 1].start == tok.end
+                    && toks[i + 1].kind is .Punct && bytes[toks[i + 1].start] == '='
+                if !prev_is_arrow && !next_is_eq && st.angle_depth > 0 {
+                    let _ = delim_pop_kind(mut delims, mut st, .Angle)
+                }
+                prev_is_macro_bang = false
+                line_ends_with_lbrace = false
+                line_ends_with_semi = false
+                line_ends_with_cont = prev_is_arrow || next_is_eq
+            } else if b == '!' {
+                prev_is_macro_bang = prev_code_valid && prev_code_tok.kind is .Ident && prev_code_tok.end == tok.start
+                line_ends_with_lbrace = false
+                line_ends_with_semi = false
+                line_ends_with_cont = false
+            } else if b == ';' {
+                prev_is_macro_bang = false
+                line_ends_with_lbrace = false
+                line_ends_with_semi = true
+                line_ends_with_cont = false
             } else {
-                seen_non_close = true
+                if b == '=' {
+                    let next_eq = i + 1 < scan_end && toks[i + 1].start == tok.end
+                        && toks[i + 1].kind is .Punct
+                        && (bytes[toks[i + 1].start] == '=' || bytes[toks[i + 1].start] == '>')
+                    let prev_op = prev_code_valid && prev_code_tok.end == tok.start
+                        && prev_code_tok.kind is .Punct
+                        && (bytes[prev_code_tok.start] == '=' || bytes[prev_code_tok.start] == '!'
+                            || bytes[prev_code_tok.start] == '<' || bytes[prev_code_tok.start] == '>')
+                    if !next_eq && !prev_op {
+                        saw_assign_on_line = true
+                    }
+                } else if b == '|' {
+                    let next_pipe = i + 1 < scan_end && toks[i + 1].start == tok.end
+                        && toks[i + 1].kind is .Punct && bytes[toks[i + 1].start] == '|'
+                    let prev_pipe = prev_code_valid && prev_code_tok.end == tok.start
+                        && prev_code_tok.kind is .Punct && bytes[prev_code_tok.start] == '|'
+                    if !next_pipe && !prev_pipe {
+                        single_pipe_count += 1
+                    }
+                }
+                prev_is_macro_bang = false
+                line_ends_with_lbrace = false
+                line_ends_with_semi = false
+                line_ends_with_cont = is_cont_op_bytes(b)
             }
-        } else if !(tok.kind is .LineComment) && !(tok.kind is .BlockComment) {
-            seen_non_close = true
+        } else {
+            prev_is_macro_bang = false
+            line_ends_with_lbrace = false
+            line_ends_with_semi = false
+            line_ends_with_cont = false
         }
-        idx += 1
+        prev_prev_valid = prev_code_valid
+        prev_prev_tok = prev_code_tok
+        prev_code_valid = true
+        prev_code_tok = tok
+        i += 1
     }
-    (lead_close, delta, idx)
+
+    // Update continuation state for the next line.
+    if has_code {
+        let ended_rbrace = last_code_idx < scan_end
+            && toks[last_code_idx].kind is .Punct
+            && bytes[toks[last_code_idx].start] == '}'
+        let ended_comma = last_code_idx < scan_end
+            && toks[last_code_idx].kind is .Punct
+            && bytes[toks[last_code_idx].start] == ','
+        if saw_where_on_line && !line_ends_with_lbrace && !line_ends_with_semi && !has_multi_tail {
+            st.where_active = true
+            st.where_indent = line_open_indent
+        } else if st.where_active && (line_ends_with_lbrace || line_ends_with_semi) {
+            st.where_active = false
+        }
+        if line_ends_with_semi || (lead_close_any && !starts_with_dot && !line_ends_with_cont) {
+            st.chain_active = false
+        }
+        if single_pipe_count % 2 == 1 {
+            st.pipe_open = !st.pipe_open
+        } else if line_ends_with_semi {
+            st.pipe_open = false
+        }
+        st.prev_was_closer = lead_close_any && !line_ends_with_lbrace
+        st.prev_ended_stmt = line_ends_with_semi || line_ends_with_lbrace || ended_rbrace || ended_comma
+        st.cont_pending = line_ends_with_cont
+        st.last_line_indent = line_open_indent
+    }
+
+    LinePlan {
+        target_indent,
+        base_indent,
+        preserve_indent,
+        next_tok_idx: scan_end,
+        brace_delta,
+        has_code,
+        is_skip_attr,
+    }
+}
+
+priv struct FormatCheckOutcome {
+    status: FormatStatus
+    reason: str
 }
 
 priv struct FormatBytesOutcome {
@@ -573,10 +1180,29 @@ priv fn push_indent_spare(mut w: std.bytes.SpareWriter, depth: u64, cfg: FormatC
     }
 }
 
-priv fn format_bytes(bytes: [u8], cfg: FormatConfig, need_output: bool) -> FormatBytesOutcome {
+priv fn line_indent_ok(
+    bytes: [u8],
+    pos: u64,
+    trimmed_start: u64,
+    plan: LinePlan,
+    cfg: FormatConfig,
+) -> bool {
+    if plan.preserve_indent {
+        if !indent_is_clean_ws(bytes, pos, trimmed_start, cfg.hard_tabs) {
+            return false
+        }
+        let actual_cols = indent_cols(bytes, pos, trimmed_start, cfg)
+        let min_cols = plan.base_indent * cfg.tab_spaces
+        return actual_cols >= min_cols
+    }
+    indent_matches(bytes, pos, trimmed_start, plan.target_indent, cfg)
+}
+
+priv fn format_bytes_into(bytes: [u8], cfg: FormatConfig, mut scratch: FmtScratch) -> FormatCheckOutcome {
     let n = bytes.len()
+    scratch.out.clear()
     if n == 0 {
-        return FormatBytesOutcome { status: .Unchanged, output: std.bytes.Bytes.new(), reason: "" }
+        return FormatCheckOutcome { status: .Unchanged, reason: "" }
     }
     let use_crlf = match cfg.newline {
         .Lf => false
@@ -592,23 +1218,19 @@ priv fn format_bytes(bytes: [u8], cfg: FormatConfig, need_output: bool) -> Forma
         let ts = trim_left_ws_bytes(bytes, hdr_pos, raw_end)
         let te = trim_right_ws_bytes(bytes, hdr_pos, raw_end)
         if is_inner_skip_bytes(bytes, ts, te) {
-            return FormatBytesOutcome { status: .Skipped, output: std.bytes.Bytes.new(), reason: "inner skip attribute" }
+            return FormatCheckOutcome { status: .Skipped, reason: "inner skip attribute" }
         }
         if line_end >= n { break }
         hdr_pos = line_end + 1
     }
 
-    let toks = tokenize_bytes(bytes)
-    let tlen = toks.len()
+    tokenize_bytes_into(bytes, mut scratch.toks)
+    let tlen = scratch.toks.len()
+    scratch.delims.clear()
+    let st = FmtState.new()
 
-    let out = std.bytes.Bytes.new()
     let started = false
-    let depth: u64 = 0
-    let blank_run: u64 = 0
     let tok_idx: u64 = 0
-    let skip_active = false
-    let skip_brace_depth: i64 = 0
-    let skip_seen_brace = false
     let pos: u64 = 0
 
     // Phase 1: zero-alloc unchanged-prefix scan. Returns immediately with .Unchanged if entire file matches.
@@ -619,95 +1241,102 @@ priv fn format_bytes(bytes: [u8], cfg: FormatConfig, need_output: bool) -> Forma
         let raw_end = if had_crlf { line_end - 1 } else { line_end }
         let nl_changed = has_nl && (had_crlf != use_crlf)
 
-        let starts_in_multi = tok_idx < tlen && toks[tok_idx].start < pos && toks[tok_idx].end > pos
-        let trimmed_start = trim_left_ws_bytes(bytes, pos, raw_end)
-        let trimmed_end = trim_right_ws_bytes(bytes, pos, raw_end)
-
+        let starts_in_multi = tok_idx < tlen && scratch.toks[tok_idx].start < pos && scratch.toks[tok_idx].end > pos
         if starts_in_multi {
             if nl_changed {
                 started = true
                 break
             }
-            while tok_idx < tlen && toks[tok_idx].end <= line_end {
+            if scratch.toks[tok_idx].end <= line_end {
                 tok_idx += 1
+                let ts = trim_left_ws_bytes(bytes, pos, raw_end)
+                let te = trim_right_ws_bytes(bytes, pos, raw_end)
+                let plan = plan_line_and_advance(bytes, scratch.toks.view_of(), tok_idx, pos, line_end, ts, te, mut scratch.delims, mut st, cfg)
+                tok_idx = plan.next_tok_idx
             }
             pos = if has_nl { line_end + 1 } else { n }
             continue
         }
 
-        let (lead_close, delta, next_tok_idx) = scan_line_braces(bytes, toks.view_of(), tok_idx, line_end)
+        let trimmed_start = trim_left_ws_bytes(bytes, pos, raw_end)
+        let trimmed_end = trim_right_ws_bytes(bytes, pos, raw_end)
 
-        if skip_active {
+        if st.skip_active {
             if nl_changed {
                 started = true
                 break
             }
-            skip_brace_depth += delta
-            if delta != 0 { skip_seen_brace = true }
-            if skip_seen_brace && skip_brace_depth <= 0 {
-                skip_active = false
-                skip_seen_brace = false
-                skip_brace_depth = 0
-            } else if !skip_seen_brace && trimmed_end > trimmed_start && bytes[trimmed_end - 1] == ';' {
-                skip_active = false
+            let plan = plan_line_and_advance(bytes, scratch.toks.view_of(), tok_idx, pos, line_end, trimmed_start, trimmed_end, mut scratch.delims, mut st, cfg)
+            st.skip_brace_depth += plan.brace_delta
+            if plan.brace_delta != 0 { st.skip_seen_brace = true }
+            if st.skip_seen_brace && st.skip_brace_depth <= 0 {
+                st.skip_active = false
+                st.skip_seen_brace = false
+                st.skip_brace_depth = 0
+            } else if !st.skip_seen_brace && trimmed_end > trimmed_start && bytes[trimmed_end - 1] == ';' {
+                st.skip_active = false
             }
-            let effective = if lead_close > depth { 0 } else { depth - lead_close }
-            let nd = effective.to_i64() + delta
-            depth = if nd < 0 { 0 } else { nd.to_u64() }
-            tok_idx = next_tok_idx
+            tok_idx = plan.next_tok_idx
             pos = if has_nl { line_end + 1 } else { n }
             continue
         }
 
         if trimmed_start >= trimmed_end {
-            blank_run += 1
-            let keep = blank_run == 1 && pos > 0
+            st.blank_run += 1
+            let keep = st.blank_run == 1 && pos > 0
             if !keep || !has_nl || nl_changed || raw_end > pos {
-                // Undo state change so phase 2 replays this line cleanly.
-                blank_run -= 1
+                st.blank_run -= 1
                 started = true
                 break
             }
-        } else {
-            blank_run = 0
-            let indent_depth = if lead_close > depth { 0 } else { depth - lead_close }
-            let trailing_changed = trimmed_end < raw_end
-            let eof_nl_changed = !has_nl && cfg.trailing_newline
-            if nl_changed || trailing_changed || eof_nl_changed || !indent_matches(bytes, pos, trimmed_start, indent_depth, cfg) {
-                started = true
-                break
-            }
-            if is_skip_attr_bytes(bytes, trimmed_start, trimmed_end) {
-                skip_active = true
-                skip_brace_depth = 0
-                skip_seen_brace = false
-            }
-            let next_d = depth.to_i64() + delta
-            depth = if next_d < 0 { 0 } else { next_d.to_u64() }
+            pos = if has_nl { line_end + 1 } else { n }
+            continue
         }
-        tok_idx = next_tok_idx
+
+        // Snapshot state into reused scratch buffer so phase 2 replays cleanly on mismatch.
+        let prev_st = st
+        scratch.saved_delims.clear()
+        for di in 0..scratch.delims.len() {
+            scratch.saved_delims.push(scratch.delims[di])
+        }
+
+        let plan = plan_line_and_advance(bytes, scratch.toks.view_of(), tok_idx, pos, line_end, trimmed_start, trimmed_end, mut scratch.delims, mut st, cfg)
+        let trailing_changed = trimmed_end < raw_end
+        let eof_nl_changed = !has_nl && cfg.trailing_newline
+        if nl_changed || trailing_changed || eof_nl_changed || !line_indent_ok(bytes, pos, trimmed_start, plan, cfg) {
+            st = prev_st
+            scratch.delims.clear()
+            for di in 0..scratch.saved_delims.len() {
+                scratch.delims.push(scratch.saved_delims[di])
+            }
+            started = true
+            break
+        }
+        st.blank_run = 0
+        if plan.is_skip_attr {
+            st.skip_active = true
+            st.skip_brace_depth = 0
+            st.skip_seen_brace = false
+        }
+        tok_idx = plan.next_tok_idx
         pos = if has_nl { line_end + 1 } else { n }
     }
 
     if !started {
-        // Also check trailing double `\n\n` normalization when enabled.
         if cfg.trailing_newline && n >= 2 && bytes[n - 1] == '\n' && bytes[n - 2] == '\n' {
             started = true
             pos = n
         } else {
-            return FormatBytesOutcome { status: .Unchanged, output: out, reason: "" }
+            return FormatCheckOutcome { status: .Unchanged, reason: "" }
         }
     }
 
-    // Phase 2: format remaining lines using SpareWriter (single reservation for common files).
-    let out_cap = n + (n >> 3) + 256
-    out = std.bytes.Bytes.with_capacity(out_cap)
+    // Phase 2: format remaining lines using reused scratch.out buffer + SpareWriter.
     let prefix_copied = false
-
     while pos < n {
         let reserve = if !prefix_copied { pos + (n - pos) + ((n - pos) >> 2) + 256 } else { (n - pos) + 256 }
         let need_more = false
-        let _ = out.write_spare(reserve) { mut w =>
+        let _ = scratch.out.write_spare(reserve) { mut w =>
             if !prefix_copied {
                 if pos > 0 {
                     w.push_bytes(bytes[0..pos])
@@ -718,7 +1347,7 @@ priv fn format_bytes(bytes: [u8], cfg: FormatConfig, need_output: bool) -> Forma
                 let line_end = find_nl_bytes(bytes, pos)
                 let has_nl = line_end < n
                 let raw_end = if has_nl && line_end > pos && bytes[line_end - 1] == '\r' { line_end - 1 } else { line_end }
-                let starts_in_multi = tok_idx < tlen && toks[tok_idx].start < pos && toks[tok_idx].end > pos
+                let starts_in_multi = tok_idx < tlen && scratch.toks[tok_idx].start < pos && scratch.toks[tok_idx].end > pos
 
                 if starts_in_multi {
                     let needed = (raw_end - pos) + 2
@@ -728,16 +1357,21 @@ priv fn format_bytes(bytes: [u8], cfg: FormatConfig, need_output: bool) -> Forma
                     }
                     w.push_bytes(bytes[pos..raw_end])
                     if has_nl { push_newline_spare(mut w, use_crlf) }
-                    while tok_idx < tlen && toks[tok_idx].end <= line_end {
+                    if scratch.toks[tok_idx].end <= line_end {
                         tok_idx += 1
+                        let ts = trim_left_ws_bytes(bytes, pos, raw_end)
+                        let te = trim_right_ws_bytes(bytes, pos, raw_end)
+                        let plan = plan_line_and_advance(bytes, scratch.toks.view_of(), tok_idx, pos, line_end, ts, te, mut scratch.delims, mut st, cfg)
+                        tok_idx = plan.next_tok_idx
                     }
                     pos = if has_nl { line_end + 1 } else { n }
                     continue
                 }
 
-                let (lead_close, delta, next_tok_idx) = scan_line_braces(bytes, toks.view_of(), tok_idx, line_end)
+                let trimmed_start = trim_left_ws_bytes(bytes, pos, raw_end)
+                let trimmed_end = trim_right_ws_bytes(bytes, pos, raw_end)
 
-                if skip_active {
+                if st.skip_active {
                     let needed = (raw_end - pos) + 2
                     if w.remaining() < needed {
                         need_more = true
@@ -745,171 +1379,201 @@ priv fn format_bytes(bytes: [u8], cfg: FormatConfig, need_output: bool) -> Forma
                     }
                     w.push_bytes(bytes[pos..raw_end])
                     if has_nl { push_newline_spare(mut w, use_crlf) }
-                    skip_brace_depth += delta
-                    if delta != 0 { skip_seen_brace = true }
-                    if skip_seen_brace && skip_brace_depth <= 0 {
-                        skip_active = false
-                        skip_seen_brace = false
-                        skip_brace_depth = 0
-                    } else if !skip_seen_brace {
-                        let ts = trim_left_ws_bytes(bytes, pos, raw_end)
-                        let te = trim_right_ws_bytes(bytes, pos, raw_end)
-                        if te > ts && bytes[te - 1] == ';' {
-                            skip_active = false
-                        }
+                    let plan = plan_line_and_advance(bytes, scratch.toks.view_of(), tok_idx, pos, line_end, trimmed_start, trimmed_end, mut scratch.delims, mut st, cfg)
+                    st.skip_brace_depth += plan.brace_delta
+                    if plan.brace_delta != 0 { st.skip_seen_brace = true }
+                    if st.skip_seen_brace && st.skip_brace_depth <= 0 {
+                        st.skip_active = false
+                        st.skip_seen_brace = false
+                        st.skip_brace_depth = 0
+                    } else if !st.skip_seen_brace && trimmed_end > trimmed_start && bytes[trimmed_end - 1] == ';' {
+                        st.skip_active = false
                     }
-                    let effective = if lead_close > depth { 0 } else { depth - lead_close }
-                    let nd = effective.to_i64() + delta
-                    depth = if nd < 0 { 0 } else { nd.to_u64() }
-                    tok_idx = next_tok_idx
+                    tok_idx = plan.next_tok_idx
                     pos = if has_nl { line_end + 1 } else { n }
                     continue
                 }
 
-                let trimmed_start = trim_left_ws_bytes(bytes, pos, raw_end)
-                let trimmed_end = trim_right_ws_bytes(bytes, pos, raw_end)
-
                 if trimmed_start >= trimmed_end {
-                    let keep = blank_run == 0 && w.total_len() > 0
+                    let keep = st.blank_run == 0 && w.total_len() > 0
                     if keep && w.remaining() < 2 {
                         need_more = true
                         break
                     }
-                    blank_run += 1
+                    st.blank_run += 1
                     if keep {
                         push_newline_spare(mut w, use_crlf)
                     }
-                } else {
-                    let indent_depth = if lead_close > depth { 0 } else { depth - lead_close }
-                    let indent_len = if cfg.hard_tabs { indent_depth } else { indent_depth * cfg.tab_spaces }
-                    let needed = indent_len + (trimmed_end - trimmed_start) + 2
-                    if w.remaining() < needed {
-                        need_more = true
-                        break
-                    }
-                    if is_skip_attr_bytes(bytes, trimmed_start, trimmed_end) {
-                        skip_active = true
-                        skip_brace_depth = 0
-                        skip_seen_brace = false
-                    }
-                    blank_run = 0
-                    push_indent_spare(mut w, indent_depth, cfg)
-                    w.push_bytes(bytes[trimmed_start..trimmed_end])
-                    if has_nl || cfg.trailing_newline {
-                        push_newline_spare(mut w, use_crlf)
-                    }
-                    let next_d = depth.to_i64() + delta
-                    depth = if next_d < 0 { 0 } else { next_d.to_u64() }
+                    pos = if has_nl { line_end + 1 } else { n }
+                    continue
                 }
-                tok_idx = next_tok_idx
+
+                let prev_st = st
+                scratch.saved_delims.clear()
+                for di in 0..scratch.delims.len() {
+                    scratch.saved_delims.push(scratch.delims[di])
+                }
+                let plan = plan_line_and_advance(bytes, scratch.toks.view_of(), tok_idx, pos, line_end, trimmed_start, trimmed_end, mut scratch.delims, mut st, cfg)
+                let keep_ws = plan.preserve_indent
+                    && indent_is_clean_ws(bytes, pos, trimmed_start, cfg.hard_tabs)
+                    && indent_cols(bytes, pos, trimmed_start, cfg) >= plan.base_indent * cfg.tab_spaces
+                let indent_len = if keep_ws {
+                    trimmed_start - pos
+                } else if cfg.hard_tabs {
+                    plan.target_indent
+                } else {
+                    plan.target_indent * cfg.tab_spaces
+                }
+                let needed = indent_len + (trimmed_end - trimmed_start) + 2
+                if w.remaining() < needed {
+                    st = prev_st
+                    scratch.delims.clear()
+                    for di in 0..scratch.saved_delims.len() {
+                        scratch.delims.push(scratch.saved_delims[di])
+                    }
+                    need_more = true
+                    break
+                }
+                if plan.is_skip_attr {
+                    st.skip_active = true
+                    st.skip_brace_depth = 0
+                    st.skip_seen_brace = false
+                }
+                st.blank_run = 0
+                if keep_ws {
+                    w.push_bytes(bytes[pos..trimmed_start])
+                } else {
+                    push_indent_spare(mut w, plan.target_indent, cfg)
+                }
+                w.push_bytes(bytes[trimmed_start..trimmed_end])
+                if has_nl || cfg.trailing_newline {
+                    push_newline_spare(mut w, use_crlf)
+                }
+                tok_idx = plan.next_tok_idx
                 pos = if has_nl { line_end + 1 } else { n }
             }
         }
         if need_more && pos < n {
-            // Safety fallback for a single line whose indent exceeded reserve.
+            // Single-line safety fallback when line indent exceeded initial reserve.
             let line_end = find_nl_bytes(bytes, pos)
             let has_nl = line_end < n
             let raw_end = if has_nl && line_end > pos && bytes[line_end - 1] == '\r' { line_end - 1 } else { line_end }
-            let starts_in_multi = tok_idx < tlen && toks[tok_idx].start < pos && toks[tok_idx].end > pos
+            let starts_in_multi = tok_idx < tlen && scratch.toks[tok_idx].start < pos && scratch.toks[tok_idx].end > pos
             if starts_in_multi {
                 let extra = (raw_end - pos) + 4
-                let _ = out.write_spare(extra) { mut w =>
+                let _ = scratch.out.write_spare(extra) { mut w =>
                     w.push_bytes(bytes[pos..raw_end])
                     if has_nl { push_newline_spare(mut w, use_crlf) }
                 }
-                while tok_idx < tlen && toks[tok_idx].end <= line_end {
+                if scratch.toks[tok_idx].end <= line_end {
                     tok_idx += 1
+                    let ts = trim_left_ws_bytes(bytes, pos, raw_end)
+                    let te = trim_right_ws_bytes(bytes, pos, raw_end)
+                    let plan = plan_line_and_advance(bytes, scratch.toks.view_of(), tok_idx, pos, line_end, ts, te, mut scratch.delims, mut st, cfg)
+                    tok_idx = plan.next_tok_idx
                 }
                 pos = if has_nl { line_end + 1 } else { n }
             } else {
-                let (lead_close, delta, next_tok_idx) = scan_line_braces(bytes, toks.view_of(), tok_idx, line_end)
                 let trimmed_start = trim_left_ws_bytes(bytes, pos, raw_end)
                 let trimmed_end = trim_right_ws_bytes(bytes, pos, raw_end)
-                if skip_active {
+                if st.skip_active {
                     let extra = (raw_end - pos) + 4
-                    let _ = out.write_spare(extra) { mut w =>
+                    let _ = scratch.out.write_spare(extra) { mut w =>
                         w.push_bytes(bytes[pos..raw_end])
                         if has_nl { push_newline_spare(mut w, use_crlf) }
                     }
-                    skip_brace_depth += delta
-                    if delta != 0 { skip_seen_brace = true }
-                    if skip_seen_brace && skip_brace_depth <= 0 {
-                        skip_active = false
-                        skip_seen_brace = false
-                        skip_brace_depth = 0
-                    } else if !skip_seen_brace && trimmed_end > trimmed_start && bytes[trimmed_end - 1] == ';' {
-                        skip_active = false
+                    let plan = plan_line_and_advance(bytes, scratch.toks.view_of(), tok_idx, pos, line_end, trimmed_start, trimmed_end, mut scratch.delims, mut st, cfg)
+                    st.skip_brace_depth += plan.brace_delta
+                    if plan.brace_delta != 0 { st.skip_seen_brace = true }
+                    if st.skip_seen_brace && st.skip_brace_depth <= 0 {
+                        st.skip_active = false
+                        st.skip_seen_brace = false
+                        st.skip_brace_depth = 0
+                    } else if !st.skip_seen_brace && trimmed_end > trimmed_start && bytes[trimmed_end - 1] == ';' {
+                        st.skip_active = false
                     }
-                    let effective = if lead_close > depth { 0 } else { depth - lead_close }
-                    let nd = effective.to_i64() + delta
-                    depth = if nd < 0 { 0 } else { nd.to_u64() }
-                } else {
-                    if is_skip_attr_bytes(bytes, trimmed_start, trimmed_end) {
-                        skip_active = true
-                        skip_brace_depth = 0
-                        skip_seen_brace = false
-                    }
-                    let indent_depth = if lead_close > depth { 0 } else { depth - lead_close }
-                    let indent_len = if cfg.hard_tabs { indent_depth } else { indent_depth * cfg.tab_spaces }
-                    let extra = indent_len + (trimmed_end - trimmed_start) + 4
-                    let _ = out.write_spare(extra) { mut w =>
-                        if trimmed_start >= trimmed_end {
-                            let keep = blank_run == 0 && w.total_len() > 0
-                            blank_run += 1
-                            if keep { push_newline_spare(mut w, use_crlf) }
-                        } else {
-                            blank_run = 0
-                            push_indent_spare(mut w, indent_depth, cfg)
-                            w.push_bytes(bytes[trimmed_start..trimmed_end])
-                            if has_nl || cfg.trailing_newline {
-                                push_newline_spare(mut w, use_crlf)
-                            }
-                            let next_d = depth.to_i64() + delta
-                            depth = if next_d < 0 { 0 } else { next_d.to_u64() }
+                    tok_idx = plan.next_tok_idx
+                } else if trimmed_start >= trimmed_end {
+                    let keep = st.blank_run == 0 && scratch.out.len() > 0
+                    st.blank_run += 1
+                    if keep {
+                        let _ = scratch.out.write_spare(4) { mut w =>
+                            push_newline_spare(mut w, use_crlf)
                         }
                     }
+                } else {
+                    let plan = plan_line_and_advance(bytes, scratch.toks.view_of(), tok_idx, pos, line_end, trimmed_start, trimmed_end, mut scratch.delims, mut st, cfg)
+                    if plan.is_skip_attr {
+                        st.skip_active = true
+                        st.skip_brace_depth = 0
+                        st.skip_seen_brace = false
+                    }
+                    let keep_ws = plan.preserve_indent
+                        && indent_is_clean_ws(bytes, pos, trimmed_start, cfg.hard_tabs)
+                        && indent_cols(bytes, pos, trimmed_start, cfg) >= plan.base_indent * cfg.tab_spaces
+                    let indent_len = if keep_ws {
+                        trimmed_start - pos
+                    } else if cfg.hard_tabs {
+                        plan.target_indent
+                    } else {
+                        plan.target_indent * cfg.tab_spaces
+                    }
+                    let extra = indent_len + (trimmed_end - trimmed_start) + 4
+                    let _ = scratch.out.write_spare(extra) { mut w =>
+                        st.blank_run = 0
+                        if keep_ws {
+                            w.push_bytes(bytes[pos..trimmed_start])
+                        } else {
+                            push_indent_spare(mut w, plan.target_indent, cfg)
+                        }
+                        w.push_bytes(bytes[trimmed_start..trimmed_end])
+                        if has_nl || cfg.trailing_newline {
+                            push_newline_spare(mut w, use_crlf)
+                        }
+                    }
+                    tok_idx = plan.next_tok_idx
                 }
-                tok_idx = next_tok_idx
                 pos = if has_nl { line_end + 1 } else { n }
             }
         }
     }
 
     if !prefix_copied {
-        out.push_bytes(bytes[0..pos])
+        scratch.out.push_bytes(bytes[0..pos])
     }
 
     // Normalize single trailing newline when enabled.
-    let raw_bytes = out.view_of()
+    let raw_bytes = scratch.out.view_of()
     let final_len = raw_bytes.len()
     if cfg.trailing_newline {
         while final_len >= 2 && raw_bytes[final_len - 1] == '\n' && raw_bytes[final_len - 2] == '\n' {
             final_len -= 1
         }
     }
-    if final_len < out.len() {
-        out.truncate(final_len)
+    if final_len < scratch.out.len() {
+        scratch.out.truncate(final_len)
     }
 
-    let out_view = out.view_of()
-    if !verify_preserved_with_toks(bytes, toks.view_of(), out_view) {
-        return FormatBytesOutcome {
+    let out_view = scratch.out.view_of()
+    if !verify_preserved_with_toks(bytes, scratch.toks.view_of(), out_view) {
+        return FormatCheckOutcome {
             status: .Preserved,
-            output: std.bytes.Bytes.new(),
             reason: "token preservation guard refused rewrite",
         }
     }
     if eq_bytes(out_view, 0, out_view.len(), bytes, 0, n) {
-        return FormatBytesOutcome {
-            status: .Unchanged,
-            output: if need_output { out } else { std.bytes.Bytes.new() },
-            reason: "",
-        }
+        return FormatCheckOutcome { status: .Unchanged, reason: "" }
     }
+    FormatCheckOutcome { status: .Formatted, reason: "" }
+}
+
+priv fn format_bytes(bytes: [u8], cfg: FormatConfig, need_output: bool) -> FormatBytesOutcome {
+    let scratch = FmtScratch.new()
+    let res = format_bytes_into(bytes, cfg, mut scratch)
     FormatBytesOutcome {
-        status: .Formatted,
-        output: if need_output { out } else { std.bytes.Bytes.new() },
-        reason: "",
+        status: res.status,
+        output: if need_output && res.status is .Formatted { scratch.out } else { std.bytes.Bytes.new() },
+        reason: res.reason,
     }
 }
 
@@ -1080,6 +1744,7 @@ priv fn check_files_worker(move arg: FmtFileArg) -> CheckCounts needs { std.sys.
     let changed: u64 = 0
     let preserved: u64 = 0
     let skipped: u64 = 0
+    let scratch = FmtScratch.new()
     for item in move arg.items {
         let path = item.value
         let raw = std.sys.Fs.read(path) catch {
@@ -1099,7 +1764,7 @@ priv fn check_files_worker(move arg: FmtFileArg) -> CheckCounts needs { std.sys.
                 }
             },
         }
-        let res = format_bytes(view, arg.cfg, false)
+        let res = format_bytes_into(view, arg.cfg, mut scratch)
         checked += 1
         match res.status {
             .Formatted => { changed += 1 }
@@ -1166,6 +1831,7 @@ priv fn fmt_file_worker(
     move arg: FmtFileArg,
 ) -> Vec<quarz_par.IndexedItem<FmtFileResult>> needs { std.sys.Fs } {
     let out: Vec<quarz_par.IndexedItem<FmtFileResult>> = Vec.with_capacity(arg.items.len())
+    let scratch = FmtScratch.new()
     for item in move arg.items {
         let path = item.value
         let raw = std.sys.Fs.read(path) catch {
@@ -1197,7 +1863,7 @@ priv fn fmt_file_worker(
                 continue
             },
         }
-        let res = format_bytes(view, arg.cfg, true)
+        let res = format_bytes_into(view, arg.cfg, mut scratch)
         if arg.check_only && !(res.status is .Formatted) {
             out.push(quarz_par.IndexedItem {
                 index: item.index,
@@ -1225,7 +1891,7 @@ priv fn fmt_file_worker(
             },
         }
         let out_str = if res.status is .Formatted {
-            res.output.to_str() catch {
+            std.text.from_utf8_slice(scratch.out.view_of()) catch {
                 std.Malformed => orig_str.clone(),
             }
         } else {

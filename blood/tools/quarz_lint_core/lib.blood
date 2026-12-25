@@ -297,15 +297,42 @@ priv fn push_work_children(ast: Ast, nd: Node, level_id: u32, in_fn_tail: bool, 
     }
 }
 
-/// Runs all 82 Clippy-class AST and token rules on `src`, respecting crate
-/// `#![allow/warn/deny/forbid]` and scoped item/stmt/expr `#[...]` attributes
-/// plus CLI `cfg.overrides` and `cfg.deny_warnings`.
-pub fn lint_source(file: str, src: str, cfg: Config) -> Vec<Finding> {
+/// Reusable per-worker scratch buffers for `quarz_lint_core`.
+/// Passing one `LintScratch` across multiple `lint_source_with_scratch` calls
+/// avoids per-file token, AST, level-pool, worklist, and line-index heap allocations.
+pub struct LintScratch {
+    toks: TokenStream
+    stack_idx: Vec<u32>
+    stack_kind: Vec<TokKind>
+    ast: Ast
+    parse_scratch: Vec<u32>
+    pool: Vec<LevelSet>
+    work: Vec<WorkItem>
+    li: LineIndex
+}
+
+/// Creates a reusable `LintScratch` buffer set.
+pub fn new_lint_scratch() -> LintScratch {
+    LintScratch {
+        toks: empty_token_stream(),
+        stack_idx: Vec.with_capacity(64),
+        stack_kind: Vec.with_capacity(64),
+        ast: empty_ast(),
+        parse_scratch: Vec.with_capacity(64),
+        pool: Vec.with_capacity(16),
+        work: Vec.with_capacity(64),
+        li: LineIndex { starts: Vec.with_capacity(128) },
+    }
+}
+
+/// Runs all 82 Clippy-class AST and token rules on `src`, reusing `sc` scratch
+/// buffers across files to minimize heap allocations and peak RSS.
+pub fn lint_source_with_scratch(file: str, src: str, cfg: Config, mut sc: LintScratch) -> Vec<Finding> {
     if (src.len() == 0 || src.len() >= 0xFFFFFFFFu64) {
         return []
     }
-    let toks = lex_rust(src)
-    let ast = parse_rust(src, toks)
+    lex_rust_into(src, mut sc.toks, mut sc.stack_idx, mut sc.stack_kind)
+    parse_rust_into(src, sc.toks, mut sc.ast, mut sc.parse_scratch)
 
     let root_levels = level_set_defaults()
     for i in 0..cfg.overrides.len() {
@@ -313,12 +340,14 @@ pub fn lint_source(file: str, src: str, cfg: Config) -> Vec<Finding> {
         level_set_apply_override(mut root_levels, ov.name, ov.level)
     }
 
-    let pool: Vec<LevelSet> = Vec.with_capacity(16)
+    let pool = sc.pool
+    pool.clear()
     pool.push(root_levels)
-    let root_nd = ast.nodes[ast.root.to_u64()]
-    let root_lvl_id = resolve_node_levels(src, toks, ast, mut pool, 0u32, root_nd)
+    let root_nd = sc.ast.nodes[sc.ast.root.to_u64()]
+    let root_lvl_id = resolve_node_levels(src, sc.toks, sc.ast, mut pool, 0u32, root_nd)
 
     let max_f = if (cfg.max_findings == 0) { MAX_FINDINGS_DEFAULT } else { cfg.max_findings }
+    sc.li.starts.clear()
     let ctx = LintCtx {
         file: file.clone(),
         findings: Vec.with_capacity(32),
@@ -326,22 +355,23 @@ pub fn lint_source(file: str, src: str, cfg: Config) -> Vec<Finding> {
         max_findings: max_f,
         in_fn_tail: false,
         has_li: false,
-        li: LineIndex { starts: [] },
+        li: sc.li,
     }
 
     // Token-level rules run even if the file has parse faults (only if their bit is active
     // and the lexer recorded candidate tokens).
     let r_ls = pool[root_lvl_id.to_u64()]
-    if (toks.doc_indices.len() > 0 && level_set_any(r_ls, MASK_DOC_LO, 0u64)) {
-        check_doc_comments(src, toks, mut ctx, r_ls)
+    if (sc.toks.doc_indices.len() > 0 && level_set_any(r_ls, MASK_DOC_LO, 0u64)) {
+        check_doc_comments(src, sc.toks, mut ctx, r_ls)
     }
-    if (toks.susp_eq_indices.len() > 0 && level_set_any(r_ls, MASK_TOKEN_LO, 0u64)) {
-        check_token_lints(src, toks, mut ctx, r_ls)
+    if (sc.toks.susp_eq_indices.len() > 0 && level_set_any(r_ls, MASK_TOKEN_LO, 0u64)) {
+        check_token_lints(src, sc.toks, mut ctx, r_ls)
     }
 
     // Iterative DFS worklist with copy-on-write level pool.
-    let work: Vec<WorkItem> = Vec.with_capacity(64)
-    push_work_children(ast, root_nd, root_lvl_id, false, mut work)
+    let work = sc.work
+    work.clear()
+    push_work_children(sc.ast, root_nd, root_lvl_id, false, mut work)
 
     let visited: u64 = 0
     while (work.len() > 0 && visited < MAX_WORK_NODES) {
@@ -351,30 +381,41 @@ pub fn lint_source(file: str, src: str, cfg: Config) -> Vec<Finding> {
         visited += 1
         if (item.node == NO_IDX) { continue }
 
-        let nd = ast.nodes[item.node.to_u64()]
+        let nd = sc.ast.nodes[item.node.to_u64()]
         let k = nd.kind
         // Skip leaf nodes with no active rules and no children.
         if (k == .ExprBool || k == .ExprPath || k == .Param || k == .ExprContinue) {
             continue
         }
-        let lvl_id = resolve_node_levels(src, toks, ast, mut pool, item.level_id, nd)
+        let lvl_id = resolve_node_levels(src, sc.toks, sc.ast, mut pool, item.level_id, nd)
         let ls = pool[lvl_id.to_u64()]
         if (k == .ExprLit) {
             if (level_set_active(ls, R_ZERO_PREFIXED_LITERAL)) {
-                check_lit(src, toks, mut ctx, ls, nd)
+                check_lit(src, sc.toks, mut ctx, ls, nd)
             }
             continue
         }
         ctx.in_fn_tail = item.in_fn_tail
-        check_node(src, toks, ast, mut ctx, ls, item.node)
-        push_work_children(ast, nd, lvl_id, item.in_fn_tail, mut work)
+        check_node(src, sc.toks, sc.ast, mut ctx, ls, item.node)
+        push_work_children(sc.ast, nd, lvl_id, item.in_fn_tail, mut work)
     }
 
     let out = ctx.findings
     if (out.len() > 1) {
         out.sort_by { a, b => finding_less(a, b) }
     }
+    sc.pool = pool
+    sc.work = work
+    sc.li = ctx.li
     out
+}
+
+/// Runs all 82 Clippy-class AST and token rules on `src`, respecting crate
+/// `#![allow/warn/deny/forbid]` and scoped item/stmt/expr `#[...]` attributes
+/// plus CLI `cfg.overrides` and `cfg.deny_warnings`.
+pub fn lint_source(file: str, src: str, cfg: Config) -> Vec<Finding> {
+    let sc = new_lint_scratch()
+    lint_source_with_scratch(file, src, cfg, mut sc)
 }
 
 /// Applies non-overlapping machine-applicable fixes to `src` deterministically
@@ -553,7 +594,8 @@ pub fn run_bench(iters: u64) -> str needs { std.sys.Clock } {
     let total_bytes = corpus.len() * eff_iters
 
     // Warmup
-    let warm = lint_source("bench.rs", corpus, cfg)
+    let sc = new_lint_scratch()
+    let warm = lint_source_with_scratch("bench.rs", corpus, cfg, mut sc)
     let warm_fx = apply_fixes(corpus, warm)
     let chk: u64 = warm_fx.applied.to_u64()
 
@@ -561,7 +603,7 @@ pub fn run_bench(iters: u64) -> str needs { std.sys.Clock } {
     let total_findings: u64 = 0
     let total_applied: u64 = 0
     for _i in 0..eff_iters {
-        let fs = lint_source("bench.rs", corpus, cfg)
+        let fs = lint_source_with_scratch("bench.rs", corpus, cfg, mut sc)
         total_findings += fs.len()
         let fx = apply_fixes(corpus, fs)
         total_applied += fx.applied.to_u64()
