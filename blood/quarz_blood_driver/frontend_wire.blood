@@ -588,8 +588,12 @@ priv fn fw_expand_macros(src: str) -> Result<str, str> {
     let reg = quarz_rust_macros.new_macro_registry()
     let stripped = fw_extract_and_register_macros(src, mut reg)?
 
-    // Protect println! so backend native println! lowering stays intact.
+    // Protect backend-handled / later-expanded macros so quarz_rust_macros leaves them intact.
     let protected = fw_rename_macro_calls(stripped, "println!", "__quarz_keep_println!")
+    protected = fw_rename_macro_calls(protected, "print!", "__quarz_keep_print!")
+    protected = fw_rename_macro_calls(protected, "eprintln!", "__quarz_keep_eprintln!")
+    protected = fw_rename_macro_calls(protected, "panic!", "__quarz_keep_panic!")
+    protected = fw_rename_macro_calls(protected, "vec!", "__quarz_keep_vec!")
 
     // Validate assert/assert_eq/assert_ne using the real macro expander, then lower to
     // backend-executable `if (...) { return 1; }` checks.
@@ -618,12 +622,405 @@ priv fn fw_expand_macros(src: str) -> Result<str, str> {
     }
     let rendered = quarz_rust_macros.render_tokens(toks.view_of())
     let restored = fw_rename_macro_calls(rendered, "__quarz_keep_println!", "println!")
+    restored = fw_rename_macro_calls(restored, "__quarz_keep_print!", "print!")
+    restored = fw_rename_macro_calls(restored, "__quarz_keep_eprintln!", "eprintln!")
+    restored = fw_rename_macro_calls(restored, "__quarz_keep_panic!", "panic!")
+    restored = fw_rename_macro_calls(restored, "__quarz_keep_vec!", "vec!")
     .Ok(restored)
 }
 
 // ============================================================================
-// Stage 3: Generic function monomorphization (`fn id<T>(x: T) -> T`, etc.)
+// Stage 2b: vec![...] expansion
 // ============================================================================
+
+priv fn fw_expand_vec_macros(src: str) -> Result<str, str> {
+    if !src.contains("vec!") {
+        return .Ok(src.clone())
+    }
+    let n = src.len()
+    let out = ""
+    let pos: u64 = 0
+    while pos < n {
+        let b = src.byte(pos)
+        if b == '"' || b == '\'' {
+            let next = fw_skip_string(src, pos)
+            out.push(fw_slice_str(src, pos, next))
+            pos = next
+            continue
+        }
+        if b == '/' && pos + 1 < n && src.byte(pos + 1) == '/' {
+            let j = pos + 2
+            while j < n && src.byte(j) != '\n' {
+                j += 1
+            }
+            out.push(fw_slice_str(src, pos, j))
+            pos = j
+            continue
+        }
+        let prev_ok = pos == 0 || !fw_is_ident_char(src.byte(pos - 1))
+        if prev_ok && fw_starts_at(src, pos, "vec!") {
+            let p_open = fw_skip_ws(src, pos + 4)
+            if p_open < n {
+                let open_ch = src.byte(p_open)
+                let close_ch: u8 = if open_ch == '[' { ']' } else if open_ch == '(' { ')' } else if open_ch == '{' { '}' } else { 0 }
+                if close_ch != 0 {
+                    let close_pos = match fw_find_matching(src, p_open, open_ch, close_ch) {
+                        .Some(idx) => idx,
+                        .None => return .Err("unclosed vec! macro invocation"),
+                    }
+                    let inner = fw_slice_str(src, p_open + 1, close_pos)
+                    let trimmed = fw_trim(inner)
+                    if trimmed.is_empty() {
+                        out.push("{ let mut __v = Vec::new(); __v }")
+                    } else {
+                        let repeat_parts = fw_split_top_level(inner, ';')
+                        if repeat_parts.len() == 2 {
+                            let elem = fw_expand_vec_macros(fw_trim(repeat_parts[0]))?
+                            let count = fw_expand_vec_macros(fw_trim(repeat_parts[1]))?
+                            out.push("{ let mut __v = Vec::new(); let mut __vi = 0; while __vi < ($count) { __v.push($elem); __vi += 1; } __v }")
+                        } else {
+                            let items = fw_split_top_level(inner, ',')
+                            out.push("{ let mut __v = Vec::new(); ")
+                            for i in 0..items.len() {
+                                let item = fw_trim(items[i])
+                                if item.is_empty() { continue }
+                                let expanded_item = fw_expand_vec_macros(item)?
+                                out.push("__v.push($expanded_item); ")
+                            }
+                            out.push("__v }")
+                        }
+                    }
+                    pos = close_pos + 1
+                    continue
+                }
+            }
+        }
+        out.push(fw_slice_str(src, pos, pos + 1))
+        pos += 1
+    }
+    .Ok(out)
+}
+
+// ============================================================================
+// Stage 2c: trait + impl Trait for Type lowering
+// ============================================================================
+
+struct TraitDefaultMethod {
+    name: str
+    src: str
+}
+
+priv fn fw_strip_generic_suffix(s: str) -> str {
+    let t = fw_trim(s)
+    let (name, _) = fw_read_ident(t, 0)
+    if name.is_empty() { t } else { name }
+}
+
+priv fn fw_parse_trait_default_methods(body: str) -> Vec<TraitDefaultMethod> {
+    let out: Vec<TraitDefaultMethod> = []
+    let n = body.len()
+    let pos: u64 = 0
+    let brace_depth: u64 = 0
+    while pos < n {
+        let b = body.byte(pos)
+        if b == '"' || b == '\'' {
+            pos = fw_skip_string(body, pos)
+            continue
+        }
+        if b == '/' && pos + 1 < n && body.byte(pos + 1) == '/' {
+            let j = pos + 2
+            while j < n && body.byte(j) != '\n' {
+                j += 1
+            }
+            pos = j
+            continue
+        }
+        if b == '{' { brace_depth += 1; pos += 1; continue }
+        if b == '}' && brace_depth > 0 { brace_depth -= 1; pos += 1; continue }
+        if brace_depth == 0 {
+            let item_start = pos
+            let cur = pos
+            let prev_ok = item_start == 0 || !fw_is_ident_char(body.byte(item_start - 1))
+            if prev_ok && fw_starts_at(body, cur, "pub") && cur + 3 < n && fw_is_ws(body.byte(cur + 3)) {
+                cur = fw_skip_ws(body, cur + 3)
+            }
+            let fn_prev_ok = cur == 0 || !fw_is_ident_char(body.byte(cur - 1))
+            if prev_ok && fn_prev_ok && fw_starts_at(body, cur, "fn") && cur + 2 < n && fw_is_ws(body.byte(cur + 2)) {
+                let p_name = fw_skip_ws(body, cur + 2)
+                let (mname, p_after_name) = fw_read_ident(body, p_name)
+                if !mname.is_empty() {
+                    let scan = fw_skip_ws(body, p_after_name)
+                    let p_depth: u64 = 0
+                    let a_depth: u64 = 0
+                    let found_end: u64 = n
+                    let has_body = false
+                    while scan < n {
+                        let sb = body.byte(scan)
+                        if sb == '"' || sb == '\'' {
+                            scan = fw_skip_string(body, scan)
+                            continue
+                        }
+                        if sb == '/' && scan + 1 < n && body.byte(scan + 1) == '/' {
+                            let j = scan + 2
+                            while j < n && body.byte(j) != '\n' {
+                                j += 1
+                            }
+                            scan = j
+                            continue
+                        }
+                        if sb == '(' { p_depth += 1 }
+                        else if sb == ')' && p_depth > 0 { p_depth -= 1 }
+                        else if sb == '<' && (scan + 1 >= n || body.byte(scan + 1) != '=') { a_depth += 1 }
+                        else if sb == '>' && a_depth > 0 && (scan == 0 || body.byte(scan - 1) != '-') { a_depth -= 1 }
+                        else if p_depth == 0 && a_depth == 0 && sb == ';' {
+                            found_end = scan + 1
+                            break
+                        } else if p_depth == 0 && a_depth == 0 && sb == '{' {
+                            if fw_find_matching(body, scan, '{', '}') is .Some(bclose) {
+                                found_end = bclose + 1
+                                has_body = true
+                                break
+                            }
+                            found_end = n
+                            break
+                        }
+                        scan += 1
+                    }
+                    if has_body {
+                        out.push(TraitDefaultMethod {
+                            name: mname,
+                            src: fw_trim(fw_slice_str(body, item_start, found_end)),
+                        })
+                    }
+                    pos = found_end
+                    continue
+                }
+            }
+        }
+        pos += 1
+    }
+    out
+}
+
+priv fn fw_collect_impl_method_names(body: str) -> Set<str> {
+    let names: Set<str> = Set.new()
+    let n = body.len()
+    let pos: u64 = 0
+    let brace_depth: u64 = 0
+    while pos < n {
+        let b = body.byte(pos)
+        if b == '"' || b == '\'' {
+            pos = fw_skip_string(body, pos)
+            continue
+        }
+        if b == '/' && pos + 1 < n && body.byte(pos + 1) == '/' {
+            let j = pos + 2
+            while j < n && body.byte(j) != '\n' {
+                j += 1
+            }
+            pos = j
+            continue
+        }
+        if b == '{' { brace_depth += 1; pos += 1; continue }
+        if b == '}' && brace_depth > 0 { brace_depth -= 1; pos += 1; continue }
+        if brace_depth == 0 {
+            let prev_ok = pos == 0 || !fw_is_ident_char(body.byte(pos - 1))
+            if prev_ok && fw_starts_at(body, pos, "fn") && pos + 2 < n && fw_is_ws(body.byte(pos + 2)) {
+                let p_name = fw_skip_ws(body, pos + 2)
+                let (mname, p_after) = fw_read_ident(body, p_name)
+                if !mname.is_empty() {
+                    let _ = names.insert(mname)
+                    pos = p_after
+                    continue
+                }
+            }
+        }
+        pos += 1
+    }
+    names
+}
+
+priv fn fw_find_top_level_kw(s: str, kw: str) -> Option<u64> {
+    let n = s.len()
+    let klen = kw.len()
+    let pos: u64 = 0
+    let p_depth: u64 = 0
+    let b_depth: u64 = 0
+    let a_depth: u64 = 0
+    while pos < n {
+        let b = s.byte(pos)
+        if b == '"' || b == '\'' {
+            pos = fw_skip_string(s, pos)
+            continue
+        }
+        if b == '(' { p_depth += 1 }
+        else if b == ')' && p_depth > 0 { p_depth -= 1 }
+        else if b == '[' { b_depth += 1 }
+        else if b == ']' && b_depth > 0 { b_depth -= 1 }
+        else if b == '<' && (pos + 1 >= n || s.byte(pos + 1) != '=') { a_depth += 1 }
+        else if b == '>' && a_depth > 0 && (pos == 0 || s.byte(pos - 1) != '-') { a_depth -= 1 }
+        else if p_depth == 0 && b_depth == 0 && a_depth == 0 {
+            let prev_ok = pos == 0 || !fw_is_ident_char(s.byte(pos - 1))
+            let next_ok = pos + klen >= n || !fw_is_ident_char(s.byte(pos + klen))
+            if prev_ok && next_ok && fw_starts_at(s, pos, kw) {
+                return .Some(pos)
+            }
+        }
+        pos += 1
+    }
+    .None
+}
+
+priv fn fw_lower_traits(src: str) -> str {
+    if !src.contains("trait ") && !src.contains("impl ") && !src.contains("impl<") {
+        return src.clone()
+    }
+    let trait_defaults: Map<str, Vec<TraitDefaultMethod>> = Map.new()
+    let n = src.len()
+    let pass1 = ""
+    let pos: u64 = 0
+    let brace_depth: u64 = 0
+
+    // Pass 1: record default methods from top-level `trait` declarations and strip them.
+    while pos < n {
+        let b = src.byte(pos)
+        if b == '"' || b == '\'' {
+            let next = fw_skip_string(src, pos)
+            pass1.push(fw_slice_str(src, pos, next))
+            pos = next
+            continue
+        }
+        if b == '/' && pos + 1 < n && src.byte(pos + 1) == '/' {
+            let j = pos + 2
+            while j < n && src.byte(j) != '\n' {
+                j += 1
+            }
+            pass1.push(fw_slice_str(src, pos, j))
+            pos = j
+            continue
+        }
+        if b == '{' { brace_depth += 1; pass1.push("{"); pos += 1; continue }
+        if b == '}' && brace_depth > 0 { brace_depth -= 1; pass1.push("}"); pos += 1; continue }
+        if brace_depth == 0 {
+            let item_start = pos
+            let cur = pos
+            let prev_ok = item_start == 0 || !fw_is_ident_char(src.byte(item_start - 1))
+            if prev_ok && fw_starts_at(src, cur, "pub") && cur + 3 < n && fw_is_ws(src.byte(cur + 3)) {
+                cur = fw_skip_ws(src, cur + 3)
+            }
+            if prev_ok && fw_starts_at(src, cur, "trait") && cur + 5 < n && fw_is_ws(src.byte(cur + 5)) {
+                let p_name = fw_skip_ws(src, cur + 5)
+                let (tname, p_after_name) = fw_read_ident(src, p_name)
+                if !tname.is_empty() {
+                    let scan = fw_skip_ws(src, p_after_name)
+                    while scan < n && src.byte(scan) != '{' {
+                        if src.byte(scan) == '"' || src.byte(scan) == '\'' {
+                            scan = fw_skip_string(src, scan)
+                        } else {
+                            scan += 1
+                        }
+                    }
+                    if scan < n && src.byte(scan) == '{' {
+                        if fw_find_matching(src, scan, '{', '}') is .Some(bclose) {
+                            let tbody = fw_slice_str(src, scan + 1, bclose)
+                            let defs = fw_parse_trait_default_methods(tbody)
+                            trait_defaults.insert(tname, defs)
+                            pos = bclose + 1
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        pass1.push(fw_slice_str(src, pos, pos + 1))
+        pos += 1
+    }
+
+    // Pass 2: rewrite `impl Trait for Type { ... }` into `impl Type { ... }`
+    // and inject unoverridden default methods from `Trait`.
+    let m = pass1.len()
+    let out = ""
+    pos = 0
+    brace_depth = 0
+    while pos < m {
+        let b = pass1.byte(pos)
+        if b == '"' || b == '\'' {
+            let next = fw_skip_string(pass1, pos)
+            out.push(fw_slice_str(pass1, pos, next))
+            pos = next
+            continue
+        }
+        if b == '/' && pos + 1 < m && pass1.byte(pos + 1) == '/' {
+            let j = pos + 2
+            while j < m && pass1.byte(j) != '\n' {
+                j += 1
+            }
+            out.push(fw_slice_str(pass1, pos, j))
+            pos = j
+            continue
+        }
+        if b == '{' { brace_depth += 1; out.push("{"); pos += 1; continue }
+        if b == '}' && brace_depth > 0 { brace_depth -= 1; out.push("}"); pos += 1; continue }
+        if brace_depth == 0 {
+            let prev_ok = pos == 0 || !fw_is_ident_char(pass1.byte(pos - 1))
+            if prev_ok && fw_starts_at(pass1, pos, "impl") && pos + 4 < m && (fw_is_ws(pass1.byte(pos + 4)) || pass1.byte(pos + 4) == '<') {
+                let p_after_impl = pos + 4
+                let scan = p_after_impl
+                while scan < m && pass1.byte(scan) != '{' {
+                    if pass1.byte(scan) == '"' || pass1.byte(scan) == '\'' {
+                        scan = fw_skip_string(pass1, scan)
+                    } else {
+                        scan += 1
+                    }
+                }
+                if scan < m && pass1.byte(scan) == '{' {
+                    if fw_find_matching(pass1, scan, '{', '}') is .Some(bclose) {
+                        let header = fw_slice_str(pass1, p_after_impl, scan)
+                        if fw_find_top_level_kw(header, "for") is .Some(for_idx) {
+                            let before_for = fw_trim(fw_slice_str(header, 0, for_idx))
+                            let after_for = fw_trim(fw_slice_str(header, for_idx + 3, header.len()))
+                            let impl_gen = ""
+                            let trait_part = before_for.clone()
+                            if before_for.starts_with("<") {
+                                if fw_find_matching(before_for, 0, '<', '>') is .Some(gclose) {
+                                    impl_gen = fw_slice_str(before_for, 0, gclose + 1)
+                                    trait_part = fw_trim(fw_slice_str(before_for, gclose + 1, before_for.len()))
+                                }
+                            }
+                            let trait_name = fw_strip_generic_suffix(trait_part)
+                            let target_ty = after_for.clone()
+                            if fw_find_top_level_kw(after_for, "where") is .Some(widx) {
+                                target_ty = fw_trim(fw_slice_str(after_for, 0, widx))
+                            }
+                            let impl_body = fw_slice_str(pass1, scan + 1, bclose)
+                            let defined = fw_collect_impl_method_names(impl_body)
+                            let injected = ""
+                            if trait_defaults.lookup(trait_name) is .Some(defs) {
+                                for di in 0..defs.len() {
+                                    if !defined.contains(defs[di].name) {
+                                        let msrc = fw_replace_ident(defs[di].src, "Self", target_ty)
+                                        injected.push("\n    ")
+                                        injected.push(msrc)
+                                        injected.push("\n")
+                                    }
+                                }
+                            }
+                            out.push("impl$impl_gen $target_ty {")
+                            out.push(impl_body)
+                            out.push(injected)
+                            out.push("}")
+                            pos = bclose + 1
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        out.push(fw_slice_str(pass1, pos, pos + 1))
+        pos += 1
+    }
+    out
+}
 
 struct GenericFnTpl {
     name: str
@@ -936,6 +1333,760 @@ priv fn fw_monomorphize_generics(src: str) -> str {
     }
     out.push(rewritten)
     out
+}
+
+// ============================================================================
+// Stage 3b: Generic struct monomorphization (`struct Pair<T>` + `impl<T> Pair<T>`)
+// ============================================================================
+
+struct GenericStructTpl {
+    name: str
+    type_params: Vec<str>
+    fields_raw: str
+    is_pub: bool
+}
+
+struct GenericImplTpl {
+    struct_name: str
+    type_params: Vec<str>
+    body_raw: str
+}
+
+priv fn fw_mangle_struct_name(name: str, ty_args: Vec<str>) -> str {
+    let out = "${name}__"
+    for i in 0..ty_args.len() {
+        if i > 0 { out.push("_") }
+        out.push(fw_sanitize_ty_mangle(ty_args[i]))
+    }
+    out
+}
+
+priv fn fw_find_struct_tpl(tpls: Vec<GenericStructTpl>, name: str) -> Option<u64> {
+    for i in 0..tpls.len() {
+        if tpls[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn fw_collect_generic_structs_and_impls(src: str) -> (Vec<GenericStructTpl>, Vec<GenericImplTpl>, str) {
+    let stpls: Vec<GenericStructTpl> = []
+    let itpls: Vec<GenericImplTpl> = []
+    let out = ""
+    let n = src.len()
+    let pos: u64 = 0
+    let brace_depth: u64 = 0
+    while pos < n {
+        let b = src.byte(pos)
+        if b == '"' || b == '\'' {
+            let next = fw_skip_string(src, pos)
+            out.push(fw_slice_str(src, pos, next))
+            pos = next
+            continue
+        }
+        if b == '/' && pos + 1 < n && src.byte(pos + 1) == '/' {
+            let j = pos + 2
+            while j < n && src.byte(j) != '\n' {
+                j += 1
+            }
+            out.push(fw_slice_str(src, pos, j))
+            pos = j
+            continue
+        }
+        if b == '{' { brace_depth += 1; out.push("{"); pos += 1; continue }
+        if b == '}' && brace_depth > 0 { brace_depth -= 1; out.push("}"); pos += 1; continue }
+        if brace_depth == 0 {
+            let item_start = pos
+            let is_pub = false
+            let cur = pos
+            let prev_ok = item_start == 0 || !fw_is_ident_char(src.byte(item_start - 1))
+            if prev_ok && fw_starts_at(src, cur, "pub") && cur + 3 < n && fw_is_ws(src.byte(cur + 3)) {
+                is_pub = true
+                cur = fw_skip_ws(src, cur + 3)
+            }
+            if prev_ok && fw_starts_at(src, cur, "struct") && cur + 6 < n && fw_is_ws(src.byte(cur + 6)) {
+                let p_name = fw_skip_ws(src, cur + 6)
+                let (sname, p_after_name) = fw_read_ident(src, p_name)
+                let p_gen = fw_skip_ws(src, p_after_name)
+                if !sname.is_empty() && p_gen < n && src.byte(p_gen) == '<' {
+                    if fw_find_matching(src, p_gen, '<', '>') is .Some(gclose) {
+                        let type_params = fw_parse_type_params(fw_slice_str(src, p_gen + 1, gclose))
+                        let p_brace = fw_skip_ws(src, gclose + 1)
+                        if !type_params.is_empty() && p_brace < n && src.byte(p_brace) == '{' {
+                            if fw_find_matching(src, p_brace, '{', '}') is .Some(bclose) {
+                                let fields_raw = fw_slice_str(src, p_brace + 1, bclose)
+                                stpls.push(GenericStructTpl {
+                                    name: sname,
+                                    type_params,
+                                    fields_raw,
+                                    is_pub,
+                                })
+                                pos = bclose + 1
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+            if prev_ok && fw_starts_at(src, cur, "impl") && cur + 4 < n && src.byte(cur + 4) == '<' {
+                if fw_find_matching(src, cur + 4, '<', '>') is .Some(gclose) {
+                    let type_params = fw_parse_type_params(fw_slice_str(src, cur + 5, gclose))
+                    let p_name = fw_skip_ws(src, gclose + 1)
+                    let (sname, p_after_name) = fw_read_ident(src, p_name)
+                    let p_sg = fw_skip_ws(src, p_after_name)
+                    if !type_params.is_empty() && !sname.is_empty() && p_sg < n && src.byte(p_sg) == '<' {
+                        if fw_find_matching(src, p_sg, '<', '>') is .Some(sg_close) {
+                            let p_brace = fw_skip_ws(src, sg_close + 1)
+                            if p_brace < n && src.byte(p_brace) == '{' {
+                                if fw_find_matching(src, p_brace, '{', '}') is .Some(bclose) {
+                                    let body_raw = fw_slice_str(src, p_brace + 1, bclose)
+                                    itpls.push(GenericImplTpl {
+                                        struct_name: sname,
+                                        type_params,
+                                        body_raw,
+                                    })
+                                    pos = bclose + 1
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push(fw_slice_str(src, pos, pos + 1))
+        pos += 1
+    }
+    (stpls, itpls, out)
+}
+
+priv fn fw_replace_struct_generic_form(src: str, sname: str, mangled: str) -> str {
+    let n = src.len()
+    let slen = sname.len()
+    let out = ""
+    let pos: u64 = 0
+    while pos < n {
+        let b = src.byte(pos)
+        if b == '"' || b == '\'' {
+            let next = fw_skip_string(src, pos)
+            out.push(fw_slice_str(src, pos, next))
+            pos = next
+            continue
+        }
+        if b == '/' && pos + 1 < n && src.byte(pos + 1) == '/' {
+            let j = pos + 2
+            while j < n && src.byte(j) != '\n' {
+                j += 1
+            }
+            out.push(fw_slice_str(src, pos, j))
+            pos = j
+            continue
+        }
+        let prev_ok = pos == 0 || !fw_is_ident_char(src.byte(pos - 1))
+        if prev_ok && fw_starts_at(src, pos, sname) {
+            let after_name = pos + slen
+            let next_ok = after_name >= n || !fw_is_ident_char(src.byte(after_name))
+            if next_ok {
+                let p_ws = fw_skip_ws(src, after_name)
+                if fw_starts_at(src, p_ws, "::<") {
+                    if fw_find_matching(src, p_ws + 2, '<', '>') is .Some(gclose) {
+                        out.push(mangled)
+                        pos = gclose + 1
+                        continue
+                    }
+                }
+                if p_ws < n && src.byte(p_ws) == '<' {
+                    if fw_find_matching(src, p_ws, '<', '>') is .Some(gclose) {
+                        out.push(mangled)
+                        pos = gclose + 1
+                        continue
+                    }
+                }
+            }
+        }
+        out.push(fw_slice_str(src, pos, pos + 1))
+        pos += 1
+    }
+    out
+}
+
+priv fn fw_instantiate_generic_struct(
+    stpl: GenericStructTpl,
+    itpls: Vec<GenericImplTpl>,
+    ty_args: Vec<str>,
+    mangled: str,
+) -> str {
+    let fields = stpl.fields_raw.clone()
+    for i in 0..stpl.type_params.len() {
+        let tp = stpl.type_params[i]
+        let concrete = if i < ty_args.len() { ty_args[i] } else { "i64" }
+        fields = fw_replace_ident(fields, tp, concrete)
+    }
+    let pub_kw = if stpl.is_pub { "pub " } else { "" }
+    let out = "${pub_kw}struct $mangled {$fields}\n"
+    for ii in 0..itpls.len() {
+        let itpl = itpls[ii]
+        if itpl.struct_name != stpl.name { continue }
+        let body = fw_replace_struct_generic_form(itpl.body_raw, stpl.name, mangled)
+        for i in 0..itpl.type_params.len() {
+            let tp = itpl.type_params[i]
+            let concrete = if i < ty_args.len() { ty_args[i] } else { "i64" }
+            body = fw_replace_ident(body, tp, concrete)
+        }
+        body = fw_replace_ident(body, "Self", mangled)
+        body = fw_replace_ident(body, stpl.name, mangled)
+        out.push("impl $mangled {$body}\n")
+    }
+    out
+}
+
+priv fn fw_rewrite_generic_struct_uses(
+    src: str,
+    stpls: Vec<GenericStructTpl>,
+    itpls: Vec<GenericImplTpl>,
+    mut emitted_names: Set<str>,
+    mut emitted_defs: Vec<str>,
+) -> str {
+    let n = src.len()
+    let out = ""
+    let pos: u64 = 0
+    while pos < n {
+        let b = src.byte(pos)
+        if b == '"' || b == '\'' {
+            let next = fw_skip_string(src, pos)
+            out.push(fw_slice_str(src, pos, next))
+            pos = next
+            continue
+        }
+        if b == '/' && pos + 1 < n && src.byte(pos + 1) == '/' {
+            let j = pos + 2
+            while j < n && src.byte(j) != '\n' {
+                j += 1
+            }
+            out.push(fw_slice_str(src, pos, j))
+            pos = j
+            continue
+        }
+        if fw_is_ident_start(b) {
+            let prev_ok = pos == 0 || (!fw_is_ident_char(src.byte(pos - 1)) && src.byte(pos - 1) != '.')
+            let (ident, after_id) = fw_read_ident(src, pos)
+            if prev_ok {
+                if fw_find_struct_tpl(stpls, ident) is .Some(sidx) {
+                    let stpl = stpls[sidx]
+                    let p_next = fw_skip_ws(src, after_id)
+                    let ty_args: Vec<str> = []
+                    let end_pos = after_id
+                    let matched = false
+                    if fw_starts_at(src, p_next, "::<") {
+                        if fw_find_matching(src, p_next + 2, '<', '>') is .Some(gclose) {
+                            let g_raw = fw_slice_str(src, p_next + 3, gclose)
+                            for tp in fw_split_top_level(g_raw, ',') {
+                                let t = fw_trim(tp)
+                                if !t.is_empty() { ty_args.push(t) }
+                            }
+                            end_pos = gclose + 1
+                            matched = true
+                        }
+                    } else if p_next < n && src.byte(p_next) == '<' {
+                        if fw_find_matching(src, p_next, '<', '>') is .Some(gclose) {
+                            let g_raw = fw_slice_str(src, p_next + 1, gclose)
+                            for tp in fw_split_top_level(g_raw, ',') {
+                                let t = fw_trim(tp)
+                                if !t.is_empty() { ty_args.push(t) }
+                            }
+                            end_pos = gclose + 1
+                            matched = true
+                        }
+                    } else if p_next < n && src.byte(p_next) == '{' {
+                        // Infer type args from plain struct literal `Pair { a: 1, b: 2 }`.
+                        if fw_find_matching(src, p_next, '{', '}') is .Some(bclose) {
+                            let lit_body = fw_slice_str(src, p_next + 1, bclose)
+                            let inferred = "i64"
+                            for part in fw_split_top_level(lit_body, ',') {
+                                if (try part.find(":")) is .Ok(cpos) {
+                                    inferred = fw_infer_arg_ty(fw_slice_str(part, cpos + 1, part.len()))
+                                    break
+                                }
+                            }
+                            for _ in 0..stpl.type_params.len() {
+                                ty_args.push(inferred.clone())
+                            }
+                            matched = true
+                        }
+                    }
+                    if matched && !ty_args.is_empty() {
+                        let mangled = fw_mangle_struct_name(ident, ty_args)
+                        if !emitted_names.contains(mangled) {
+                            let _ = emitted_names.insert(mangled.clone())
+                            let inst = fw_instantiate_generic_struct(stpl, itpls, ty_args, mangled)
+                            emitted_defs.push(inst)
+                        }
+                        out.push(mangled)
+                        pos = end_pos
+                        continue
+                    }
+                }
+            }
+            out.push(ident)
+            pos = after_id
+            continue
+        }
+        out.push(fw_slice_str(src, pos, pos + 1))
+        pos += 1
+    }
+    out
+}
+
+priv fn fw_monomorphize_generic_structs(src: str) -> str {
+    if !src.contains("struct ") || !src.contains("<") {
+        return src.clone()
+    }
+    let (stpls, itpls, base_src) = fw_collect_generic_structs_and_impls(src)
+    if stpls.is_empty() {
+        return src.clone()
+    }
+    let emitted_names: Set<str> = Set.new()
+    let emitted_defs: Vec<str> = []
+    let rewritten = fw_rewrite_generic_struct_uses(base_src, stpls, itpls, mut emitted_names, mut emitted_defs)
+    let done_count: u64 = 0
+    let round: u64 = 0
+    while done_count < emitted_defs.len() && round < 8 {
+        let cur_len = emitted_defs.len()
+        for i in done_count..cur_len {
+            let def = emitted_defs[i].clone()
+            emitted_defs[i] = fw_rewrite_generic_struct_uses(def, stpls, itpls, mut emitted_names, mut emitted_defs)
+        }
+        done_count = cur_len
+        round += 1
+    }
+    let out = ""
+    for i in 0..emitted_defs.len() {
+        out.push(emitted_defs[i])
+    }
+    out.push(rewritten)
+    out
+}
+
+// ============================================================================
+// Stage 3c: Capturing closure lambda-lifting
+// ============================================================================
+
+struct ClosureParam {
+    name: str
+    ty: str
+}
+
+priv fn fw_is_rust_keyword(s: str) -> bool {
+    s == "let" || s == "mut" || s == "fn" || s == "return" || s == "if" || s == "else"
+        || s == "while" || s == "for" || s == "in" || s == "loop" || s == "break" || s == "continue"
+        || s == "match" || s == "true" || s == "false" || s == "move" || s == "as" || s == "struct"
+        || s == "enum" || s == "impl" || s == "trait" || s == "const" || s == "pub" || s == "self"
+        || s == "Self" || s == "where" || s == "type" || s == "use" || s == "mod"
+}
+
+priv fn fw_parse_fn_params(params_raw: str) -> Vec<ClosureParam> {
+    let out: Vec<ClosureParam> = []
+    for part in fw_split_top_level(params_raw, ',') {
+        let p = fw_trim(part)
+        if p.is_empty() || p.contains("self") { continue }
+        if p.starts_with("mut ") {
+            p = fw_trim(fw_slice_str(p, 4, p.len()))
+        }
+        if (try p.find(":")) is .Ok(cpos) {
+            let (name, _) = fw_read_ident(p, 0)
+            let ty = fw_trim(fw_slice_str(p, cpos + 1, p.len()))
+            if !name.is_empty() {
+                out.push(ClosureParam { name, ty: if ty.is_empty() { "i64" } else { ty } })
+            }
+        }
+    }
+    out
+}
+
+priv fn fw_parse_closure_params(params_raw: str) -> Vec<ClosureParam> {
+    let out: Vec<ClosureParam> = []
+    for part in fw_split_top_level(params_raw, ',') {
+        let p = fw_trim(part)
+        if p.is_empty() { continue }
+        if p.starts_with("mut ") {
+            p = fw_trim(fw_slice_str(p, 4, p.len()))
+        }
+        let (name, after) = fw_read_ident(p, 0)
+        if name.is_empty() { continue }
+        let rest = fw_trim(fw_slice_str(p, after, p.len()))
+        let ty = "i64"
+        if rest.starts_with(":") {
+            let t = fw_trim(fw_slice_str(rest, 1, rest.len()))
+            if !t.is_empty() { ty = t }
+        }
+        out.push(ClosureParam { name, ty })
+    }
+    out
+}
+
+priv fn fw_find_captured_locals(
+    body: str,
+    scope_vars: Map<str, str>,
+    cl_params: Vec<ClosureParam>,
+) -> Vec<ClosureParam> {
+    let param_set: Set<str> = Set.new()
+    for i in 0..cl_params.len() {
+        let _ = param_set.insert(cl_params[i].name.clone())
+    }
+    let seen: Set<str> = Set.new()
+    let caps: Vec<ClosureParam> = []
+    let n = body.len()
+    let pos: u64 = 0
+    while pos < n {
+        let b = body.byte(pos)
+        if b == '"' || b == '\'' {
+            pos = fw_skip_string(body, pos)
+            continue
+        }
+        if b == '/' && pos + 1 < n && body.byte(pos + 1) == '/' {
+            let j = pos + 2
+            while j < n && body.byte(j) != '\n' {
+                j += 1
+            }
+            pos = j
+            continue
+        }
+        if fw_is_ident_start(b) {
+            let prev_is_dot = pos > 0 && body.byte(pos - 1) == '.'
+            let prev_is_colon = pos > 1 && body.byte(pos - 1) == ':' && body.byte(pos - 2) == ':'
+            let prev_ok = pos == 0 || !fw_is_ident_char(body.byte(pos - 1))
+            let (ident, after_id) = fw_read_ident(body, pos)
+            if prev_ok && !prev_is_dot && !prev_is_colon && !fw_is_rust_keyword(ident) && !param_set.contains(ident) {
+                let p_next = fw_skip_ws(body, after_id)
+                let is_call = p_next < n && body.byte(p_next) == '('
+                if !is_call && !seen.contains(ident) {
+                    if scope_vars.lookup(ident) is .Some(vty) {
+                        let _ = seen.insert(ident.clone())
+                        caps.push(ClosureParam { name: ident, ty: vty })
+                    }
+                }
+            }
+            pos = after_id
+            continue
+        }
+        pos += 1
+    }
+    caps
+}
+
+priv fn fw_rewrite_closure_calls(src: str, var_name: str, helper_name: str, caps: Vec<ClosureParam>) -> str {
+    let n = src.len()
+    let vlen = var_name.len()
+    let out = ""
+    let pos: u64 = 0
+    let cap_prefix = ""
+    for i in 0..caps.len() {
+        if i > 0 { cap_prefix.push(", ") }
+        cap_prefix.push(caps[i].name)
+    }
+    while pos < n {
+        let b = src.byte(pos)
+        if b == '"' || b == '\'' {
+            let next = fw_skip_string(src, pos)
+            out.push(fw_slice_str(src, pos, next))
+            pos = next
+            continue
+        }
+        if b == '/' && pos + 1 < n && src.byte(pos + 1) == '/' {
+            let j = pos + 2
+            while j < n && src.byte(j) != '\n' {
+                j += 1
+            }
+            out.push(fw_slice_str(src, pos, j))
+            pos = j
+            continue
+        }
+        let prev_ok = pos == 0 || (!fw_is_ident_char(src.byte(pos - 1)) && src.byte(pos - 1) != '.')
+        let next_ok = pos + vlen >= n || !fw_is_ident_char(src.byte(pos + vlen))
+        if prev_ok && next_ok && fw_starts_at(src, pos, var_name) {
+            let p_ws = fw_skip_ws(src, pos + vlen)
+            if p_ws < n && src.byte(p_ws) == '(' {
+                if fw_find_matching(src, p_ws, '(', ')') is .Some(rp) {
+                    let args_raw = fw_slice_str(src, p_ws + 1, rp)
+                    let rewritten_args = fw_rewrite_closure_calls(args_raw, var_name, helper_name, caps)
+                    let trimmed_args = fw_trim(rewritten_args)
+                    if trimmed_args.is_empty() {
+                        out.push("$helper_name($cap_prefix)")
+                    } else {
+                        out.push("$helper_name($cap_prefix, $trimmed_args)")
+                    }
+                    pos = rp + 1
+                    continue
+                }
+            }
+        }
+        out.push(fw_slice_str(src, pos, pos + 1))
+        pos += 1
+    }
+    out
+}
+
+priv fn fw_infer_let_ty(raw_rhs: str, annotated_ty: str) -> str {
+    let at = fw_trim(annotated_ty)
+    if !at.is_empty() { return at }
+    let r = fw_trim(raw_rhs)
+    if r == "true" || r == "false" { return "bool" }
+    if r.starts_with("\"") { return "&str" }
+    "i64"
+}
+
+priv fn fw_lift_closures_in_body(
+    body: str,
+    initial_scope: Map<str, str>,
+    mut helpers: Vec<str>,
+    next_id: u64,
+) -> (str, u64) {
+    let cur = body.clone()
+    let id_counter = next_id
+    let changed = true
+    let guard: u64 = 0
+    while changed && guard < 64 {
+        changed = false
+        guard += 1
+        let scope: Map<str, str> = Map.new()
+        initial_scope.for_each { k, v =>
+            scope.insert(k.clone(), v.clone())
+        }
+        let n = cur.len()
+        let pos: u64 = 0
+        let brace_depth: u64 = 0
+        while pos < n {
+            let b = cur.byte(pos)
+            if b == '"' || b == '\'' {
+                pos = fw_skip_string(cur, pos)
+                continue
+            }
+            if b == '/' && pos + 1 < n && cur.byte(pos + 1) == '/' {
+                let j = pos + 2
+                while j < n && cur.byte(j) != '\n' {
+                    j += 1
+                }
+                pos = j
+                continue
+            }
+            if b == '{' { brace_depth += 1; pos += 1; continue }
+            if b == '}' && brace_depth > 0 { brace_depth -= 1; pos += 1; continue }
+            let prev_ok = pos == 0 || !fw_is_ident_char(cur.byte(pos - 1))
+            if prev_ok && fw_starts_at(cur, pos, "let") && pos + 3 < n && fw_is_ws(cur.byte(pos + 3)) {
+                let stmt_start = pos
+                let p1 = fw_skip_ws(cur, pos + 3)
+                if fw_starts_at(cur, p1, "mut") && p1 + 3 < n && fw_is_ws(cur.byte(p1 + 3)) {
+                    p1 = fw_skip_ws(cur, p1 + 3)
+                }
+                let (vname, p2) = fw_read_ident(cur, p1)
+                if !vname.is_empty() {
+                    let p3 = fw_skip_ws(cur, p2)
+                    let ann_ty = ""
+                    if p3 < n && cur.byte(p3) == ':' {
+                        let tstart = fw_skip_ws(cur, p3 + 1)
+                        let tend = tstart
+                        while tend < n && cur.byte(tend) != '=' && cur.byte(tend) != ';' {
+                            tend += 1
+                        }
+                        ann_ty = fw_trim(fw_slice_str(cur, tstart, tend))
+                        p3 = tend
+                    }
+                    if p3 < n && cur.byte(p3) == '=' {
+                        let p_rhs = fw_skip_ws(cur, p3 + 1)
+                        let p_bar = p_rhs
+                        if fw_starts_at(cur, p_bar, "move") && p_bar + 4 < n && (fw_is_ws(cur.byte(p_bar + 4)) || cur.byte(p_bar + 4) == '|') {
+                            p_bar = fw_skip_ws(cur, p_bar + 4)
+                        }
+                        if p_bar < n && cur.byte(p_bar) == '|' {
+                            let close_bar = loop (bi: u64 = p_bar + 1) {
+                                if bi >= n { break n }
+                                if cur.byte(bi) == '|' { break bi }
+                                continue(bi + 1)
+                            }
+                            if close_bar < n {
+                                let params_raw = fw_slice_str(cur, p_bar + 1, close_bar)
+                                let p_after_bar = fw_skip_ws(cur, close_bar + 1)
+                                let ret_ty = "i64"
+                                if fw_starts_at(cur, p_after_bar, "->") {
+                                    let rs = fw_skip_ws(cur, p_after_bar + 2)
+                                    let re = rs
+                                    while re < n && cur.byte(re) != '{' && cur.byte(re) != ';' {
+                                        re += 1
+                                    }
+                                    let rt = fw_trim(fw_slice_str(cur, rs, re))
+                                    if !rt.is_empty() { ret_ty = rt }
+                                    p_after_bar = re
+                                }
+                                let cl_body = ""
+                                let stmt_end = n
+                                if p_after_bar < n && cur.byte(p_after_bar) == '{' {
+                                    if fw_find_matching(cur, p_after_bar, '{', '}') is .Some(bclose) {
+                                        cl_body = fw_slice_str(cur, p_after_bar + 1, bclose)
+                                        stmt_end = fw_skip_ws(cur, bclose + 1)
+                                        if stmt_end < n && cur.byte(stmt_end) == ';' {
+                                            stmt_end += 1
+                                        }
+                                    }
+                                } else {
+                                    let pd: u64 = 0
+                                    let bd: u64 = 0
+                                    let cd: u64 = 0
+                                    let scan = p_after_bar
+                                    while scan < n {
+                                        let sb = cur.byte(scan)
+                                        if sb == '"' || sb == '\'' {
+                                            scan = fw_skip_string(cur, scan)
+                                            continue
+                                        }
+                                        if sb == '(' { pd += 1 }
+                                        else if sb == ')' && pd > 0 { pd -= 1 }
+                                        else if sb == '[' { bd += 1 }
+                                        else if sb == ']' && bd > 0 { bd -= 1 }
+                                        else if sb == '{' { cd += 1 }
+                                        else if sb == '}' && cd > 0 { cd -= 1 }
+                                        else if sb == ';' && pd == 0 && bd == 0 && cd == 0 {
+                                            cl_body = fw_slice_str(cur, p_after_bar, scan)
+                                            stmt_end = scan + 1
+                                            break
+                                        }
+                                        scan += 1
+                                    }
+                                }
+                                if stmt_end <= n && !cl_body.is_empty() {
+                                    let cl_params = fw_parse_closure_params(params_raw)
+                                    let caps = fw_find_captured_locals(cl_body, scope, cl_params)
+                                    if !caps.is_empty() {
+                                        let helper_name = "__qclosure_${id_counter}"
+                                        id_counter += 1
+                                        let hparams = ""
+                                        let first = true
+                                        for ci in 0..caps.len() {
+                                            if !first { hparams.push(", ") }
+                                            hparams.push("${caps[ci].name}: ${caps[ci].ty}")
+                                            first = false
+                                        }
+                                        for pi in 0..cl_params.len() {
+                                            if !first { hparams.push(", ") }
+                                            hparams.push("${cl_params[pi].name}: ${cl_params[pi].ty}")
+                                            first = false
+                                        }
+                                        let hdef = "fn $helper_name($hparams) -> $ret_ty { $cl_body }\n"
+                                        helpers.push(hdef)
+                                        let prefix = fw_slice_str(cur, 0, stmt_start)
+                                        let rest = fw_slice_str(cur, stmt_end, n)
+                                        // Rewrite calls only inside the enclosing block where `let vname` was defined.
+                                        let scope_end = rest.len()
+                                        let rd: u64 = 0
+                                        for ri in 0..rest.len() {
+                                            let rb = rest.byte(ri)
+                                            if rb == '{' { rd += 1 }
+                                            else if rb == '}' {
+                                                if rd == 0 { scope_end = ri; break }
+                                                rd -= 1
+                                            }
+                                        }
+                                        let in_scope = fw_slice_str(rest, 0, scope_end)
+                                        let after_scope = fw_slice_str(rest, scope_end, rest.len())
+                                        let rewritten_scope = fw_rewrite_closure_calls(in_scope, vname, helper_name, caps)
+                                        cur = "$prefix$rewritten_scope$after_scope"
+                                        changed = true
+                                        break
+                                    }
+                                }
+                            }
+                        } else {
+                            // Record regular local variable binding for capture detection.
+                            let rhs_end = p_rhs
+                            while rhs_end < n && cur.byte(rhs_end) != ';' && cur.byte(rhs_end) != '\n' {
+                                rhs_end += 1
+                            }
+                            let rhs_raw = fw_slice_str(cur, p_rhs, rhs_end)
+                            let vty = fw_infer_let_ty(rhs_raw, ann_ty)
+                            scope.insert(vname, vty)
+                        }
+                    }
+                }
+            }
+            pos += 1
+        }
+    }
+    (cur, id_counter)
+}
+
+priv fn fw_lower_capturing_closures(src: str) -> str {
+    if !src.contains("|") {
+        return src.clone()
+    }
+    let helpers: Vec<str> = []
+    let next_id: u64 = 0
+    let out = ""
+    let n = src.len()
+    let pos: u64 = 0
+    let brace_depth: u64 = 0
+    while pos < n {
+        let b = src.byte(pos)
+        if b == '"' || b == '\'' {
+            let next = fw_skip_string(src, pos)
+            out.push(fw_slice_str(src, pos, next))
+            pos = next
+            continue
+        }
+        if b == '/' && pos + 1 < n && src.byte(pos + 1) == '/' {
+            let j = pos + 2
+            while j < n && src.byte(j) != '\n' {
+                j += 1
+            }
+            out.push(fw_slice_str(src, pos, j))
+            pos = j
+            continue
+        }
+        if b == '{' { brace_depth += 1; out.push("{"); pos += 1; continue }
+        if b == '}' && brace_depth > 0 { brace_depth -= 1; out.push("}"); pos += 1; continue }
+        let prev_ok = pos == 0 || !fw_is_ident_char(src.byte(pos - 1))
+        if prev_ok && fw_starts_at(src, pos, "fn") && pos + 2 < n && fw_is_ws(src.byte(pos + 2)) {
+            let p_name = fw_skip_ws(src, pos + 2)
+            let (fname, p_after_name) = fw_read_ident(src, p_name)
+            let p_lp = fw_skip_ws(src, p_after_name)
+            if !fname.is_empty() && p_lp < n && src.byte(p_lp) == '(' {
+                if fw_find_matching(src, p_lp, '(', ')') is .Some(rp) {
+                    let params_raw = fw_slice_str(src, p_lp + 1, rp)
+                    let p_body = fw_skip_ws(src, rp + 1)
+                    while p_body < n && src.byte(p_body) != '{' && src.byte(p_body) != ';' {
+                        p_body += 1
+                    }
+                    if p_body < n && src.byte(p_body) == '{' {
+                        if fw_find_matching(src, p_body, '{', '}') is .Some(bclose) {
+                            let scope: Map<str, str> = Map.new()
+                            let fparams = fw_parse_fn_params(params_raw)
+                            for pi in 0..fparams.len() {
+                                scope.insert(fparams[pi].name.clone(), fparams[pi].ty.clone())
+                            }
+                            let body_raw = fw_slice_str(src, p_body + 1, bclose)
+                            let (new_body, updated_id) = fw_lift_closures_in_body(body_raw, scope, mut helpers, next_id)
+                            next_id = updated_id
+                            out.push(fw_slice_str(src, pos, p_body + 1))
+                            out.push(new_body)
+                            out.push("}")
+                            pos = bclose + 1
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        out.push(fw_slice_str(src, pos, pos + 1))
+        pos += 1
+    }
+    if helpers.is_empty() {
+        return out
+    }
+    let result = ""
+    for i in 0..helpers.len() {
+        result.push(helpers[i])
+    }
+    result.push(out)
+    result
 }
 
 // ============================================================================
@@ -1362,11 +2513,16 @@ pub fn check_ast_borrows(src: str, ast: quarz_rust_parser.Ast) -> Vec<quarz_rust
 
 /// Expands `#[derive(...)]`, `macro_rules!`, built-in macros (`matches!`, `assert*!`,
 /// `concat!`, `stringify!`, `line!`, `column!`, `file!`, `module_path!`, `cfg!`, etc.),
-/// and monomorphizes generic functions before parsing/codegen.
+/// `vec![...]`, lowers `trait` + `impl Trait for Type`, monomorphizes generic functions
+/// and generic structs, and lambda-lifts capturing closures before parsing/codegen.
 pub fn preprocess_rust_source(src: str) -> Result<str, str> {
     let after_pm = expand_proc_macro_derives_if_present(src)
     let after_derive = fw_expand_derives(after_pm)?
     let after_macros = fw_expand_macros(after_derive)?
-    let after_mono = fw_monomorphize_generics(after_macros)
-    .Ok(after_mono)
+    let after_vec = fw_expand_vec_macros(after_macros)?
+    let after_traits = fw_lower_traits(after_vec)
+    let after_mono = fw_monomorphize_generics(after_traits)
+    let after_struct_mono = fw_monomorphize_generic_structs(after_mono)
+    let after_closures = fw_lower_capturing_closures(after_struct_mono)
+    .Ok(after_closures)
 }

@@ -60,6 +60,8 @@ priv struct LocalVar {
     /// For enums: tag at `[rbp - offset]`, payload at `[rbp - offset + 8]`.
     /// For `&str`: ptr at `[rbp - offset]`, len at `[rbp - offset + 8]`.
     /// For `&self` / `&mut T` / `&mut [T; N]` pointers: pointer address is at `[rbp - offset]`.
+    /// For `Vec<T>` / `String`: pointer to heap `{ ptr, len, cap }` header is at `[rbp - offset]`.
+    /// For `Box<T>`: heap pointer is at `[rbp - offset]`.
     offset: i32
     struct_name: str
     is_array: bool
@@ -69,6 +71,9 @@ priv struct LocalVar {
     is_enum: bool
     is_str: bool
     tuple_len: u64
+    is_vec: bool
+    is_string: bool
+    is_box: bool
 }
 
 @derive(Copy)
@@ -81,11 +86,17 @@ priv struct Codegen {
     asm: quarz_x86_64.Asm
     rodata: std.bytes.Bytes
     rodata_patches: Vec<RodataPatch>
+    bss_patches: Vec<u64>
     structs: Vec<StructDef>
     consts: Vec<ConstDef>
     enums: Vec<EnumDef>
     fns: Vec<FnMeta>
     print_i64_lbl: quarz_x86_64.LabelId
+    print_i64_fd_lbl: quarz_x86_64.LabelId
+    alloc_lbl: quarz_x86_64.LabelId
+    panic_lbl: quarz_x86_64.LabelId
+    vec_push_lbl: quarz_x86_64.LabelId
+    string_push_str_lbl: quarz_x86_64.LabelId
     locals: Vec<LocalVar>
     frame_used: i32
     stack_depth: u64
@@ -311,14 +322,49 @@ priv fn cg_add_rodata(mut cg: Codegen, s: str) -> (u64, u64) {
     (off, len)
 }
 
-priv fn cg_emit_write_rodata(mut cg: Codegen, rodata_off: u64, len: u64) {
+priv fn cg_emit_write_rodata_fd(mut cg: Codegen, rodata_off: u64, len: u64, fd: i64) {
     if len == 0 { return }
     cg.asm.mov_ri64(.Rax, 1) // sys_write
-    cg.asm.mov_ri64(.Rdi, 1) // stdout
+    cg.asm.mov_ri64(.Rdi, fd)
     let imm_off = cg.asm.mov_ri64_placeholder(.Rsi)
     cg.rodata_patches.push(RodataPatch { imm_off: imm_off, rodata_off: rodata_off })
     cg.asm.mov_ri64(.Rdx, len.to_i64())
     cg.asm.syscall()
+}
+
+priv fn cg_emit_write_rodata(mut cg: Codegen, rodata_off: u64, len: u64) {
+    cg_emit_write_rodata_fd(mut cg, rodata_off, len, 1)
+}
+
+priv fn cg_emit_panic_msg(mut cg: Codegen, msg: str) fails { quarz_x86_64.AsmError } {
+    let (off, len) = cg_add_rodata(mut cg, msg)
+    let imm_off = cg.asm.mov_ri64_placeholder(.Rdi)
+    cg.rodata_patches.push(RodataPatch { imm_off: imm_off, rodata_off: off })
+    cg.asm.mov_ri64(.Rsi, len.to_i64())
+    cg_emit_call_label_aligned(mut cg, cg.panic_lbl, 0)?
+}
+
+priv fn cg_strip_generics(ty: view str) -> str {
+    let t = ty.trim_view()
+    let lt = t.find("<") catch { NotFound {} => return t.to_owned() }
+    t[0..lt].trim_view().to_owned()
+}
+
+priv fn cg_is_vec_type(ty: view str) -> bool {
+    cg_strip_generics(ty) == "Vec"
+}
+
+priv fn cg_is_string_type(ty: view str) -> bool {
+    ty.trim_view() == "String"
+}
+
+priv fn cg_is_box_type(ty: view str) -> bool {
+    cg_strip_generics(ty) == "Box"
+}
+
+priv fn cg_is_option_or_result_type(ty: view str) -> bool {
+    let base = cg_strip_generics(ty)
+    base == "Option" || base == "Result"
 }
 
 priv fn cg_alloc_local(mut cg: Codegen, name: str, slots: u64, struct_name: str, is_array: bool, array_len: u64, is_aggregate: bool) -> i32 {
@@ -342,6 +388,25 @@ priv fn cg_alloc_local_ext(
     is_str: bool,
     tuple_len: u64,
 ) -> i32 {
+    cg_alloc_local_rt(mut cg, name, slots, struct_name, is_array, array_len, is_aggregate, is_ptr, is_enum, is_str, tuple_len, false, false, false)
+}
+
+priv fn cg_alloc_local_rt(
+    mut cg: Codegen,
+    name: str,
+    slots: u64,
+    struct_name: str,
+    is_array: bool,
+    array_len: u64,
+    is_aggregate: bool,
+    is_ptr: bool,
+    is_enum: bool,
+    is_str: bool,
+    tuple_len: u64,
+    is_vec: bool,
+    is_string: bool,
+    is_box: bool,
+) -> i32 {
     let sz: i32 = (slots * 8).to_i32()
     cg.frame_used += sz
     let off = cg.frame_used
@@ -356,6 +421,9 @@ priv fn cg_alloc_local_ext(
         is_enum: is_enum,
         is_str: is_str,
         tuple_len: tuple_len,
+        is_vec: is_vec,
+        is_string: is_string,
+        is_box: is_box,
     })
     off
 }
@@ -454,8 +522,9 @@ priv fn cg_find_const(cg: Codegen, name: str) -> Option<i64> {
 }
 
 priv fn cg_find_enum(cg: Codegen, name: str) -> Option<u64> {
+    let base = cg_strip_generics(name)
     for i in 0..cg.enums.len() {
-        if cg.enums[i].name == name {
+        if cg.enums[i].name == base {
             return .Some(i)
         }
     }
@@ -463,9 +532,14 @@ priv fn cg_find_enum(cg: Codegen, name: str) -> Option<u64> {
 }
 
 priv fn cg_find_enum_variant(cg: Codegen, path: view str) -> Option<(i64, bool)> {
-    let sep = path.find("::") catch { NotFound {} => return .None }
-    let ename = path[0..sep].trim_view()
-    let vname = path[(sep + 2)..].trim_view()
+    let t = path.trim_view()
+    if t == "None" { return .Some((0, false)) }
+    if t == "Some" { return .Some((1, true)) }
+    if t == "Err" { return .Some((0, true)) }
+    if t == "Ok" { return .Some((1, true)) }
+    let sep = t.find("::") catch { NotFound {} => return .None }
+    let ename = cg_strip_generics(t[0..sep].trim_view())
+    let vname = t[(sep + 2)..].trim_view()
     for i in 0..cg.enums.len() {
         if cg.enums[i].name == ename {
             let e = cg.enums[i]
@@ -599,10 +673,16 @@ priv fn cg_param_reg(idx: u64) -> quarz_x86_64.Reg {
 }
 
 priv fn cg_emit_print_i64_helper(mut cg: Codegen) fails { quarz_x86_64.AsmError } {
+    // print_i64(val: rdi) -> calls print_i64_fd(val: rdi, fd: 1)
     cg.asm.bind_label(cg.print_i64_lbl)?
+    cg.asm.mov_ri64(.Rsi, 1)
+
+    // print_i64_fd(val: rdi, fd: rsi)
+    cg.asm.bind_label(cg.print_i64_fd_lbl)?
     cg.asm.push_r(.Rbp)
     cg.asm.mov_rr(.Rbp, .Rsp)
     cg.asm.alu_ri32(.Sub, .Rsp, 48)
+    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: -48 }, .Rsi)? // save fd
     cg.asm.mov_rr(.Rax, .Rdi)
     cg.asm.lea(.R8, .BaseDisp { base: .Rbp, disp: 0 })?
     cg.asm.mov_rr(.R9, .R8)
@@ -619,7 +699,6 @@ priv fn cg_emit_print_i64_helper(mut cg: Codegen) fails { quarz_x86_64.AsmError 
     cg.asm.neg_r(.Rax)
     cg.asm.bind_label(non_neg)?
 
-    // Write newline? No, print_i64 prints only the decimal integer.
     let zero_case = cg.asm.create_label()
     cg.asm.test_rr(.Rax, .Rax)
     cg.asm.jcc_label(.NE, digit_loop)?
@@ -648,7 +727,7 @@ priv fn cg_emit_print_i64_helper(mut cg: Codegen) fails { quarz_x86_64.AsmError 
 
     cg.asm.bind_label(do_write)?
     cg.asm.mov_ri64(.Rax, 1) // sys_write
-    cg.asm.mov_ri64(.Rdi, 1) // stdout
+    cg.asm.mov_rm(.Rdi, .BaseDisp { base: .Rbp, disp: -48 })? // fd
     cg.asm.mov_rr(.Rsi, .R8)
     cg.asm.mov_rr(.Rdx, .R9)
     cg.asm.alu_rr(.Sub, .Rdx, .R8)
@@ -657,6 +736,263 @@ priv fn cg_emit_print_i64_helper(mut cg: Codegen) fails { quarz_x86_64.AsmError 
     cg.asm.mov_ri64(.Rax, 0)
     cg.asm.mov_rr(.Rsp, .Rbp)
     cg.asm.pop_r(.Rbp)
+    cg.asm.ret()
+}
+
+priv fn cg_emit_alloc_helper(mut cg: Codegen) fails { quarz_x86_64.AsmError } {
+    // qrust_alloc(size: rdi) -> rax (8-byte aligned bump/slab allocator backed by Linux mmap)
+    // `.bss` heap_state (24 bytes): [0] slab_base, [8] slab_cursor, [16] slab_end
+    cg.asm.bind_label(cg.alloc_lbl)?
+    cg.asm.push_r(.Rbp)
+    cg.asm.mov_rr(.Rbp, .Rsp)
+    cg.asm.alu_ri32(.Sub, .Rsp, 32)
+
+    let non_zero = cg.asm.create_label()
+    cg.asm.test_rr(.Rdi, .Rdi)
+    cg.asm.jcc_label(.NE, non_zero)?
+    cg.asm.mov_ri64(.Rdi, 8)
+    cg.asm.bind_label(non_zero)?
+    // Align size up to 8 bytes: (size + 7) & ~7
+    cg.asm.alu_ri32(.Add, .Rdi, 7)
+    cg.asm.alu_ri32(.And, .Rdi, -8)
+    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: -8 }, .Rdi)? // save size
+
+    let imm_off = cg.asm.mov_ri64_placeholder(.R8)
+    cg.bss_patches.push(imm_off)
+    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: -16 }, .R8)? // save state ptr
+
+    let need_mmap = cg.asm.create_label()
+    cg.asm.mov_rm(.Rax, .BaseDisp { base: .R8, disp: 8 })?  // cursor
+    cg.asm.test_rr(.Rax, .Rax)
+    cg.asm.jcc_label(.E, need_mmap)?
+    cg.asm.mov_rr(.Rcx, .Rax)
+    cg.asm.alu_rr(.Add, .Rcx, .Rdi)                          // new_cursor
+    cg.asm.mov_rm(.Rdx, .BaseDisp { base: .R8, disp: 16 })? // end
+    cg.asm.alu_rr(.Cmp, .Rcx, .Rdx)
+    cg.asm.jcc_label(.G, need_mmap)?
+    cg.asm.mov_mr(.BaseDisp { base: .R8, disp: 8 }, .Rcx)?  // commit cursor
+    cg.asm.mov_rr(.Rsp, .Rbp)
+    cg.asm.pop_r(.Rbp)
+    cg.asm.ret()
+
+    // Slow path: mmap a new anonymous slab (>= 65536 bytes, page-aligned)
+    cg.asm.bind_label(need_mmap)?
+    cg.asm.mov_rm(.Rsi, .BaseDisp { base: .Rbp, disp: -8 })?
+    cg.asm.mov_ri64(.Rcx, 65536)
+    let use_req = cg.asm.create_label()
+    cg.asm.alu_rr(.Cmp, .Rsi, .Rcx)
+    cg.asm.jcc_label(.G, use_req)?
+    cg.asm.mov_rr(.Rsi, .Rcx)
+    cg.asm.bind_label(use_req)?
+    cg.asm.alu_ri32(.Add, .Rsi, 4095)
+    cg.asm.alu_ri32(.And, .Rsi, -4096)
+    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: -24 }, .Rsi)? // save map_len
+
+    cg.asm.mov_ri64(.Rdi, 0)       // addr = NULL
+    cg.asm.mov_ri64(.Rdx, 3)       // PROT_READ | PROT_WRITE
+    cg.asm.mov_ri64(.R10, 0x22)    // MAP_PRIVATE | MAP_ANONYMOUS
+    cg.asm.mov_ri64(.R8, -1)       // fd = -1
+    cg.asm.mov_ri64(.R9, 0)        // offset = 0
+    cg.asm.mov_ri64(.Rax, 9)       // sys_mmap
+    cg.asm.syscall()
+
+    let mmap_ok = cg.asm.create_label()
+    cg.asm.test_rr(.Rax, .Rax)
+    cg.asm.jcc_label(.NS, mmap_ok)?
+    cg.asm.mov_ri64(.Rdi, 101)     // OOM exit
+    cg.asm.mov_ri64(.Rax, 60)      // sys_exit
+    cg.asm.syscall()
+
+    cg.asm.bind_label(mmap_ok)?
+    cg.asm.mov_rm(.R8, .BaseDisp { base: .Rbp, disp: -16 })?  // state ptr
+    cg.asm.mov_rm(.Rdi, .BaseDisp { base: .Rbp, disp: -8 })?  // size
+    cg.asm.mov_rm(.Rsi, .BaseDisp { base: .Rbp, disp: -24 })? // map_len
+    cg.asm.mov_mr(.BaseDisp { base: .R8, disp: 0 }, .Rax)?    // slab_base
+    cg.asm.mov_rr(.Rcx, .Rax)
+    cg.asm.alu_rr(.Add, .Rcx, .Rdi)
+    cg.asm.mov_mr(.BaseDisp { base: .R8, disp: 8 }, .Rcx)?    // slab_cursor
+    cg.asm.mov_rr(.Rdx, .Rax)
+    cg.asm.alu_rr(.Add, .Rdx, .Rsi)
+    cg.asm.mov_mr(.BaseDisp { base: .R8, disp: 16 }, .Rdx)?   // slab_end
+
+    cg.asm.mov_rr(.Rsp, .Rbp)
+    cg.asm.pop_r(.Rbp)
+    cg.asm.ret()
+}
+
+priv fn cg_emit_panic_helper(mut cg: Codegen) fails { quarz_x86_64.AsmError } {
+    // qrust_panic(msg_ptr: rdi, msg_len: rsi) -> writes to fd 2 and exits 101
+    cg.asm.bind_label(cg.panic_lbl)?
+    let skip_write = cg.asm.create_label()
+    cg.asm.test_rr(.Rsi, .Rsi)
+    cg.asm.jcc_label(.E, skip_write)?
+    cg.asm.mov_rr(.Rdx, .Rsi)
+    cg.asm.mov_rr(.Rsi, .Rdi)
+    cg.asm.mov_ri64(.Rdi, 2)  // stderr
+    cg.asm.mov_ri64(.Rax, 1)  // sys_write
+    cg.asm.syscall()
+    cg.asm.bind_label(skip_write)?
+    cg.asm.mov_ri64(.Rdi, 101)
+    cg.asm.mov_ri64(.Rax, 60) // sys_exit
+    cg.asm.syscall()
+}
+
+priv fn cg_emit_vec_push_helper(mut cg: Codegen) fails { quarz_x86_64.AsmError } {
+    // qrust_vec_push(vec_ptr: rdi, val: rsi) -> rax (0)
+    // Header at vec_ptr: [0] ptr, [8] len, [16] cap
+    cg.asm.bind_label(cg.vec_push_lbl)?
+    cg.asm.push_r(.Rbp)
+    cg.asm.mov_rr(.Rbp, .Rsp)
+    cg.asm.alu_ri32(.Sub, .Rsp, 32)
+    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: -8 }, .Rdi)?
+    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: -16 }, .Rsi)?
+
+    cg.asm.mov_rm(.Rcx, .BaseDisp { base: .Rdi, disp: 8 })?  // len
+    cg.asm.mov_rm(.Rdx, .BaseDisp { base: .Rdi, disp: 16 })? // cap
+    let do_store = cg.asm.create_label()
+    cg.asm.alu_rr(.Cmp, .Rcx, .Rdx)
+    cg.asm.jcc_label(.L, do_store)?
+
+    // Grow: new_cap = if cap == 0 { 4 } else { cap * 2 }
+    let has_cap = cg.asm.create_label()
+    cg.asm.test_rr(.Rdx, .Rdx)
+    cg.asm.jcc_label(.NE, has_cap)?
+    cg.asm.mov_ri64(.Rdx, 4)
+    let after_cap = cg.asm.create_label()
+    cg.asm.jmp_label(after_cap)?
+    cg.asm.bind_label(has_cap)?
+    cg.asm.shl_ri(.Rdx, 1)
+    cg.asm.bind_label(after_cap)?
+    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: -24 }, .Rdx)? // save new_cap
+
+    cg.asm.mov_rr(.Rdi, .Rdx)
+    cg.asm.shl_ri(.Rdi, 3) // new_cap * 8 bytes
+    cg.asm.call_label(cg.alloc_lbl)?
+    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: -32 }, .Rax)? // save new_ptr
+
+    cg.asm.mov_rm(.R8, .BaseDisp { base: .Rbp, disp: -8 })?   // vec_ptr
+    cg.asm.mov_rm(.Rsi, .BaseDisp { base: .R8, disp: 0 })?    // old_ptr
+    cg.asm.mov_rm(.Rcx, .BaseDisp { base: .R8, disp: 8 })?    // len
+    cg.asm.mov_ri64(.R9, 0)                                   // i = 0
+    let copy_loop = cg.asm.create_label()
+    let copy_done = cg.asm.create_label()
+    cg.asm.bind_label(copy_loop)?
+    cg.asm.alu_rr(.Cmp, .R9, .Rcx)
+    cg.asm.jcc_label(.GE, copy_done)?
+    cg.asm.mov_rm(.R10, .IndexDisp { base: .Rsi, index: .R9, scale: 8, disp: 0 })?
+    cg.asm.mov_mr(.IndexDisp { base: .Rax, index: .R9, scale: 8, disp: 0 }, .R10)?
+    cg.asm.alu_ri32(.Add, .R9, 1)
+    cg.asm.jmp_label(copy_loop)?
+    cg.asm.bind_label(copy_done)?
+
+    cg.asm.mov_rm(.Rdx, .BaseDisp { base: .Rbp, disp: -24 })? // new_cap
+    cg.asm.mov_mr(.BaseDisp { base: .R8, disp: 0 }, .Rax)?    // ptr = new_ptr
+    cg.asm.mov_mr(.BaseDisp { base: .R8, disp: 16 }, .Rdx)?   // cap = new_cap
+
+    cg.asm.bind_label(do_store)?
+    cg.asm.mov_rm(.R8, .BaseDisp { base: .Rbp, disp: -8 })?   // vec_ptr
+    cg.asm.mov_rm(.R9, .BaseDisp { base: .Rbp, disp: -16 })?  // val
+    cg.asm.mov_rm(.Rax, .BaseDisp { base: .R8, disp: 0 })?    // ptr
+    cg.asm.mov_rm(.Rcx, .BaseDisp { base: .R8, disp: 8 })?    // len
+    cg.asm.mov_mr(.IndexDisp { base: .Rax, index: .Rcx, scale: 8, disp: 0 }, .R9)?
+    cg.asm.alu_ri32(.Add, .Rcx, 1)
+    cg.asm.mov_mr(.BaseDisp { base: .R8, disp: 8 }, .Rcx)?    // len += 1
+
+    cg.asm.mov_ri64(.Rax, 0)
+    cg.asm.mov_rr(.Rsp, .Rbp)
+    cg.asm.pop_r(.Rbp)
+    cg.asm.ret()
+}
+
+priv fn cg_emit_string_push_str_helper(mut cg: Codegen) fails { quarz_x86_64.AsmError } {
+    // qrust_string_push_str(str_ptr: rdi, add_ptr: rsi, add_len: rdx) -> rax (0)
+    // Header at str_ptr: [0] ptr, [8] len, [16] cap
+    cg.asm.bind_label(cg.string_push_str_lbl)?
+    let done_lbl = cg.asm.create_label()
+    cg.asm.test_rr(.Rdx, .Rdx)
+    cg.asm.jcc_label(.E, done_lbl)?
+
+    cg.asm.push_r(.Rbp)
+    cg.asm.mov_rr(.Rbp, .Rsp)
+    cg.asm.alu_ri32(.Sub, .Rsp, 48)
+    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: -8 }, .Rdi)?
+    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: -16 }, .Rsi)?
+    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: -24 }, .Rdx)?
+
+    cg.asm.mov_rm(.Rcx, .BaseDisp { base: .Rdi, disp: 8 })?  // old_len
+    cg.asm.mov_rm(.R8, .BaseDisp { base: .Rdi, disp: 16 })?  // cap
+    cg.asm.mov_rr(.R9, .Rcx)
+    cg.asm.alu_rr(.Add, .R9, .Rdx)                           // new_len
+
+    let do_copy_add = cg.asm.create_label()
+    cg.asm.alu_rr(.Cmp, .R9, .R8)
+    cg.asm.jcc_label(.LE, do_copy_add)?
+
+    // Grow: new_cap = max(16, cap * 2) doubled until >= new_len
+    let cap_nonzero = cg.asm.create_label()
+    cg.asm.test_rr(.R8, .R8)
+    cg.asm.jcc_label(.NE, cap_nonzero)?
+    cg.asm.mov_ri64(.R8, 16)
+    cg.asm.bind_label(cap_nonzero)?
+    let grow_loop = cg.asm.create_label()
+    let grow_done = cg.asm.create_label()
+    cg.asm.bind_label(grow_loop)?
+    cg.asm.alu_rr(.Cmp, .R8, .R9)
+    cg.asm.jcc_label(.GE, grow_done)?
+    cg.asm.shl_ri(.R8, 1)
+    cg.asm.jmp_label(grow_loop)?
+    cg.asm.bind_label(grow_done)?
+    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: -32 }, .R8)? // save new_cap
+
+    cg.asm.mov_rr(.Rdi, .R8)
+    cg.asm.call_label(cg.alloc_lbl)?
+    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: -40 }, .Rax)? // save new_ptr
+
+    cg.asm.mov_rm(.Rdi, .BaseDisp { base: .Rbp, disp: -8 })?  // str_ptr
+    cg.asm.mov_rm(.Rsi, .BaseDisp { base: .Rdi, disp: 0 })?   // old_ptr
+    cg.asm.mov_rm(.Rcx, .BaseDisp { base: .Rdi, disp: 8 })?   // old_len
+    cg.asm.mov_ri64(.R9, 0)
+    let old_copy_loop = cg.asm.create_label()
+    let old_copy_done = cg.asm.create_label()
+    cg.asm.bind_label(old_copy_loop)?
+    cg.asm.alu_rr(.Cmp, .R9, .Rcx)
+    cg.asm.jcc_label(.GE, old_copy_done)?
+    cg.asm.movzx_rm_b(.R10, .IndexDisp { base: .Rsi, index: .R9, scale: 1, disp: 0 })?
+    cg.asm.mov_mr_b(.IndexDisp { base: .Rax, index: .R9, scale: 1, disp: 0 }, .R10)?
+    cg.asm.alu_ri32(.Add, .R9, 1)
+    cg.asm.jmp_label(old_copy_loop)?
+    cg.asm.bind_label(old_copy_done)?
+
+    cg.asm.mov_rm(.R8, .BaseDisp { base: .Rbp, disp: -32 })?  // new_cap
+    cg.asm.mov_mr(.BaseDisp { base: .Rdi, disp: 0 }, .Rax)?   // ptr = new_ptr
+    cg.asm.mov_mr(.BaseDisp { base: .Rdi, disp: 16 }, .R8)?   // cap = new_cap
+
+    cg.asm.bind_label(do_copy_add)?
+    cg.asm.mov_rm(.Rdi, .BaseDisp { base: .Rbp, disp: -8 })?  // str_ptr
+    cg.asm.mov_rm(.Rsi, .BaseDisp { base: .Rbp, disp: -16 })? // add_ptr
+    cg.asm.mov_rm(.Rdx, .BaseDisp { base: .Rbp, disp: -24 })? // add_len
+    cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rdi, disp: 0 })?   // dst_base = ptr
+    cg.asm.mov_rm(.Rcx, .BaseDisp { base: .Rdi, disp: 8 })?   // old_len
+    cg.asm.alu_rr(.Add, .Rax, .Rcx)                           // dst = ptr + old_len
+    cg.asm.mov_ri64(.R9, 0)
+    let add_copy_loop = cg.asm.create_label()
+    let add_copy_done = cg.asm.create_label()
+    cg.asm.bind_label(add_copy_loop)?
+    cg.asm.alu_rr(.Cmp, .R9, .Rdx)
+    cg.asm.jcc_label(.GE, add_copy_done)?
+    cg.asm.movzx_rm_b(.R10, .IndexDisp { base: .Rsi, index: .R9, scale: 1, disp: 0 })?
+    cg.asm.mov_mr_b(.IndexDisp { base: .Rax, index: .R9, scale: 1, disp: 0 }, .R10)?
+    cg.asm.alu_ri32(.Add, .R9, 1)
+    cg.asm.jmp_label(add_copy_loop)?
+    cg.asm.bind_label(add_copy_done)?
+
+    cg.asm.alu_rr(.Add, .Rcx, .Rdx)
+    cg.asm.mov_mr(.BaseDisp { base: .Rdi, disp: 8 }, .Rcx)?   // len = old_len + add_len
+
+    cg.asm.mov_rr(.Rsp, .Rbp)
+    cg.asm.pop_r(.Rbp)
+    cg.asm.bind_label(done_lbl)?
+    cg.asm.mov_ri64(.Rax, 0)
     cg.asm.ret()
 }
 
@@ -780,13 +1116,13 @@ priv fn cg_parse_macro_args(args_src: view str) -> (Option<str>, Vec<str>) {
     (fmt, exprs)
 }
 
-priv fn cg_emit_println(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, node_id: u64, with_newline: bool) fails { quarz_x86_64.AsmError } {
+priv fn cg_emit_println(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, node_id: u64, with_newline: bool, fd: i64) fails { quarz_x86_64.AsmError } {
     let node = ast.nodes[node_id]
     let full = cg_slice_safe(src, node.start, node.end)
     let bang = full.find("!") catch { NotFound {} => {
         if with_newline {
             let (off, len) = cg_add_rodata(mut cg, "\n")
-            cg_emit_write_rodata(mut cg, off, len)
+            cg_emit_write_rodata_fd(mut cg, off, len, fd)
         }
         return
     } }
@@ -800,13 +1136,11 @@ priv fn cg_emit_println(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, n
     match fmt_opt {
         .None => {
             if arg_exprs.len() > 0 {
-                cg_emit_inline_arg_expr(mut cg, arg_exprs[0])?
-                cg.asm.mov_rr(.Rdi, .Rax)
-                cg_emit_call_label_aligned(mut cg, cg.print_i64_lbl, 0)?
+                cg_emit_fmt_arg(mut cg, arg_exprs[0], fd)?
             }
             if with_newline {
                 let (off, len) = cg_add_rodata(mut cg, "\n")
-                cg_emit_write_rodata(mut cg, off, len)
+                cg_emit_write_rodata_fd(mut cg, off, len, fd)
             }
         },
         .Some(fmt) => {
@@ -818,13 +1152,11 @@ priv fn cg_emit_println(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, n
                     if !chunk.is_empty() {
                         let s = chunk.to_str() catch { std.Malformed { .. } => { cg_err(mut cg, "invalid utf8 in println! literal"); return } }
                         let (off, len) = cg_add_rodata(mut cg, s)
-                        cg_emit_write_rodata(mut cg, off, len)
+                        cg_emit_write_rodata_fd(mut cg, off, len, fd)
                         chunk.clear()
                     }
                     if arg_idx < arg_exprs.len() {
-                        cg_emit_inline_arg_expr(mut cg, arg_exprs[arg_idx])?
-                        cg.asm.mov_rr(.Rdi, .Rax)
-                        cg_emit_call_label_aligned(mut cg, cg.print_i64_lbl, 0)?
+                        cg_emit_fmt_arg(mut cg, arg_exprs[arg_idx], fd)?
                         arg_idx += 1
                     }
                     i += 2
@@ -839,11 +1171,47 @@ priv fn cg_emit_println(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, n
             if !chunk.is_empty() {
                 let s = chunk.to_str() catch { std.Malformed { .. } => { cg_err(mut cg, "invalid utf8 in println! literal"); return } }
                 let (off, len) = cg_add_rodata(mut cg, s)
-                cg_emit_write_rodata(mut cg, off, len)
+                cg_emit_write_rodata_fd(mut cg, off, len, fd)
             }
         },
     }
     cg.asm.mov_ri64(.Rax, 0)
+}
+
+priv fn cg_emit_fmt_arg(mut cg: Codegen, expr_src: str, fd: i64) fails { quarz_x86_64.AsmError } {
+    let trimmed = expr_src.trim_view()
+    // Fast-path: check if argument is a local String or &str or string literal
+    if cg_is_str_lit(trimmed) {
+        let inner = trimmed[1..(trimmed.len() - 1)]
+        let unescaped = cg_unescape_rust_str(inner)
+        let (off, len) = cg_add_rodata(mut cg, unescaped)
+        cg_emit_write_rodata_fd(mut cg, off, len, fd)
+        return
+    }
+    if cg_find_local(cg, trimmed.to_owned()) is .Some(li) {
+        let lv = cg.locals[li]
+        if lv.is_string {
+            cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: 0 - lv.offset })?
+            cg.asm.mov_rm(.Rsi, .BaseDisp { base: .Rax, disp: 0 })? // ptr
+            cg.asm.mov_rm(.Rdx, .BaseDisp { base: .Rax, disp: 8 })? // len
+            cg.asm.mov_ri64(.Rdi, fd)
+            cg.asm.mov_ri64(.Rax, 1) // sys_write
+            cg.asm.syscall()
+            return
+        }
+        if lv.is_str {
+            cg.asm.mov_rm(.Rsi, .BaseDisp { base: .Rbp, disp: 0 - lv.offset })?
+            cg.asm.mov_rm(.Rdx, .BaseDisp { base: .Rbp, disp: (0 - lv.offset) + 8 })?
+            cg.asm.mov_ri64(.Rdi, fd)
+            cg.asm.mov_ri64(.Rax, 1) // sys_write
+            cg.asm.syscall()
+            return
+        }
+    }
+    cg_emit_inline_arg_expr(mut cg, expr_src)?
+    cg.asm.mov_rr(.Rdi, .Rax)
+    cg.asm.mov_ri64(.Rsi, fd)
+    cg_emit_call_label_aligned(mut cg, cg.print_i64_fd_lbl, 0)?
 }
 
 priv fn cg_emit_inline_arg_expr(mut cg: Codegen, expr_src: str) fails { quarz_x86_64.AsmError } {
@@ -982,9 +1350,13 @@ priv fn cg_eval_lvalue_addr(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: st
             }
             let lv_off = cg.locals[li].offset
             let lv_ptr = cg.locals[li].is_ptr
+            let lv_vec = cg.locals[li].is_vec
             cg_emit_expr(mut cg, ast, src, idx_id)?
             cg.asm.mov_rr(.Rcx, .Rax)
-            if lv_ptr {
+            if lv_vec {
+                cg.asm.mov_rm(.Rdx, .BaseDisp { base: .Rbp, disp: 0 - lv_off })?
+                cg.asm.mov_rm(.Rdx, .BaseDisp { base: .Rdx, disp: 0 })? // data ptr
+            } else if lv_ptr {
                 cg.asm.mov_rm(.Rdx, .BaseDisp { base: .Rbp, disp: 0 - lv_off })?
             } else {
                 cg.asm.lea(.Rdx, .BaseDisp { base: .Rbp, disp: 0 - lv_off })?
@@ -1437,6 +1809,51 @@ priv fn cg_infer_is_str(cg: Codegen, ast: quarz_rust_parser.Ast, src: str, expr_
     }
 }
 
+priv fn cg_infer_is_vec(cg: Codegen, ast: quarz_rust_parser.Ast, src: str, expr_id: u64) -> bool {
+    let n = ast.nodes[expr_id]
+    if n.kind == .ExprCall && n.child_len >= 1 {
+        let cid = ast.children[n.child_start]
+        let cname = cg_slice_safe(src, ast.nodes[cid].start, ast.nodes[cid].end).trim_view()
+        if cname == "Vec::new" { return true }
+    } else if n.kind == .ExprIdent {
+        let name = cg_slice_safe(src, n.start, n.end).trim_view().to_owned()
+        if cg_find_local(cg, name) is .Some(li) {
+            return cg.locals[li].is_vec
+        }
+    }
+    false
+}
+
+priv fn cg_infer_is_string(cg: Codegen, ast: quarz_rust_parser.Ast, src: str, expr_id: u64) -> bool {
+    let n = ast.nodes[expr_id]
+    if n.kind == .ExprCall && n.child_len >= 1 {
+        let cid = ast.children[n.child_start]
+        let cname = cg_slice_safe(src, ast.nodes[cid].start, ast.nodes[cid].end).trim_view()
+        if cname == "String::new" || cname == "String::from" { return true }
+    } else if n.kind == .ExprIdent {
+        let name = cg_slice_safe(src, n.start, n.end).trim_view().to_owned()
+        if cg_find_local(cg, name) is .Some(li) {
+            return cg.locals[li].is_string
+        }
+    }
+    false
+}
+
+priv fn cg_infer_is_box(cg: Codegen, ast: quarz_rust_parser.Ast, src: str, expr_id: u64) -> bool {
+    let n = ast.nodes[expr_id]
+    if n.kind == .ExprCall && n.child_len >= 1 {
+        let cid = ast.children[n.child_start]
+        let cname = cg_slice_safe(src, ast.nodes[cid].start, ast.nodes[cid].end).trim_view()
+        if cname == "Box::new" { return true }
+    } else if n.kind == .ExprIdent {
+        let name = cg_slice_safe(src, n.start, n.end).trim_view().to_owned()
+        if cg_find_local(cg, name) is .Some(li) {
+            return cg.locals[li].is_box
+        }
+    }
+    false
+}
+
 priv fn cg_infer_is_enum(cg: Codegen, ast: quarz_rust_parser.Ast, src: str, expr_id: u64) -> bool {
     let n = ast.nodes[expr_id]
     match n.kind {
@@ -1454,8 +1871,17 @@ priv fn cg_infer_is_enum(cg: Codegen, ast: quarz_rust_parser.Ast, src: str, expr
             }
             false
         },
+        .ExprMethodCall => {
+            if n.child_len >= 1 {
+                let recv_id = ast.children[n.child_start]
+                let mname = cg_extract_method_name(src, ast.nodes[recv_id].end)
+                if mname == "pop" { return true }
+            }
+            false
+        },
         .ExprIdent => {
             let name = cg_slice_safe(src, n.start, n.end).trim_view().to_owned()
+            if name == "None" { return true }
             if cg_find_local(cg, name) is .Some(li) {
                 return cg.locals[li].is_enum
             }
@@ -1548,6 +1974,9 @@ priv fn cg_emit_stmt_let(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, 
                 }
                 let is_en = (!ty_name.is_empty() && cg_find_enum(cg, ty_name) is .Some(_)) || cg_infer_is_enum(cg, ast, src, iid)
                 let is_s = (!ty_name.is_empty() && cg_is_str_type(ty_name)) || cg_infer_is_str(cg, ast, src, iid)
+                let is_vec = (!ty_name.is_empty() && cg_is_vec_type(ty_name)) || cg_infer_is_vec(cg, ast, src, iid)
+                let is_string = (!ty_name.is_empty() && cg_is_string_type(ty_name)) || cg_infer_is_string(cg, ast, src, iid)
+                let is_box = (!ty_name.is_empty() && cg_is_box_type(ty_name)) || cg_infer_is_box(cg, ast, src, iid)
                 cg_emit_expr(mut cg, ast, src, iid)?
                 if is_en {
                     let off = cg_alloc_local_full(mut cg, var_name, 2, "", false, 0, false, false, true)
@@ -1557,6 +1986,9 @@ priv fn cg_emit_stmt_let(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, 
                     let off = cg_alloc_local_ext(mut cg, var_name, 2, "", false, 0, false, false, false, true, 0)
                     cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - off }, .Rax)?
                     cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: (0 - off) + 8 }, .Rdx)?
+                } else if is_vec || is_string || is_box {
+                    let off = cg_alloc_local_rt(mut cg, var_name, 1, "", false, 0, false, false, false, false, 0, is_vec, is_string, is_box)
+                    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - off }, .Rax)?
                 } else {
                     let is_ptr = !ty_name.is_empty() && ty_name.starts_with("&")
                     let is_arr = !ty_name.is_empty() && cg_is_array_ref_type(ty_name)
@@ -1772,6 +2204,48 @@ priv fn cg_emit_call_expr(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str,
         cg.asm.mov_ri64(.Rax, 0)
         return
     }
+    if callee == "Vec::new" || callee == "String::new" {
+        cg.asm.mov_ri64(.Rdi, 24)
+        cg_emit_call_label_aligned(mut cg, cg.alloc_lbl, 0)?
+        cg.asm.mov_ri64(.Rcx, 0)
+        cg.asm.mov_mr(.BaseDisp { base: .Rax, disp: 0 }, .Rcx)?
+        cg.asm.mov_mr(.BaseDisp { base: .Rax, disp: 8 }, .Rcx)?
+        cg.asm.mov_mr(.BaseDisp { base: .Rax, disp: 16 }, .Rcx)?
+        return
+    }
+    if callee == "String::from" {
+        cg.asm.mov_ri64(.Rdi, 24)
+        cg_emit_call_label_aligned(mut cg, cg.alloc_lbl, 0)?
+        let hdr_tmp = cg_alloc_temp(mut cg)
+        cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - hdr_tmp }, .Rax)?
+        cg.asm.mov_ri64(.Rcx, 0)
+        cg.asm.mov_mr(.BaseDisp { base: .Rax, disp: 0 }, .Rcx)?
+        cg.asm.mov_mr(.BaseDisp { base: .Rax, disp: 8 }, .Rcx)?
+        cg.asm.mov_mr(.BaseDisp { base: .Rax, disp: 16 }, .Rcx)?
+        if nargs >= 1 {
+            cg_emit_expr(mut cg, ast, src, ast.children[node.child_start + 1])?
+            cg.asm.mov_rr(.Rsi, .Rax) // add_ptr
+            // rdx already has add_len for &str literal / local
+            cg.asm.mov_rm(.Rdi, .BaseDisp { base: .Rbp, disp: 0 - hdr_tmp })?
+            cg_emit_call_label_aligned(mut cg, cg.string_push_str_lbl, 0)?
+        }
+        cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: 0 - hdr_tmp })?
+        return
+    }
+    if callee == "Box::new" {
+        let val_tmp = cg_alloc_temp(mut cg)
+        if nargs >= 1 {
+            cg_emit_expr(mut cg, ast, src, ast.children[node.child_start + 1])?
+        } else {
+            cg.asm.mov_ri64(.Rax, 0)
+        }
+        cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - val_tmp }, .Rax)?
+        cg.asm.mov_ri64(.Rdi, 8)
+        cg_emit_call_label_aligned(mut cg, cg.alloc_lbl, 0)?
+        cg.asm.mov_rm(.Rcx, .BaseDisp { base: .Rbp, disp: 0 - val_tmp })?
+        cg.asm.mov_mr(.BaseDisp { base: .Rax, disp: 0 }, .Rcx)?
+        return
+    }
     if cg_find_enum_variant(cg, callee) is .Some((tag, _has_pay)) {
         if nargs >= 1 {
             cg_emit_expr(mut cg, ast, src, ast.children[node.child_start + 1])?
@@ -1829,6 +2303,11 @@ priv fn cg_emit_method_call(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: st
             let var_name = cg_slice_safe(src, recv_node.start, recv_node.end).trim_view().to_owned()
             if cg_find_local(cg, var_name) is .Some(li) {
                 let lv = cg.locals[li]
+                if lv.is_vec || lv.is_string {
+                    cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: 0 - lv.offset })?
+                    cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rax, disp: 8 })?
+                    return
+                }
                 if lv.is_str {
                     cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: (0 - lv.offset) + 8 })?
                     return
@@ -1846,7 +2325,126 @@ priv fn cg_emit_method_call(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: st
         }
     }
     if mname == "as_bytes" {
+        if recv_node.kind == .ExprIdent {
+            let var_name = cg_slice_safe(src, recv_node.start, recv_node.end).trim_view().to_owned()
+            if cg_find_local(cg, var_name) is .Some(li) {
+                let lv = cg.locals[li]
+                if lv.is_string {
+                    cg.asm.mov_rm(.Rcx, .BaseDisp { base: .Rbp, disp: 0 - lv.offset })?
+                    cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rcx, disp: 0 })?
+                    cg.asm.mov_rm(.Rdx, .BaseDisp { base: .Rcx, disp: 8 })?
+                    return
+                }
+            }
+        }
         cg_emit_expr(mut cg, ast, src, recv_id)?
+        return
+    }
+    if mname == "push" && recv_node.kind == .ExprIdent {
+        let var_name = cg_slice_safe(src, recv_node.start, recv_node.end).trim_view().to_owned()
+        if cg_find_local(cg, var_name) is .Some(li) {
+            if cg.locals[li].is_vec {
+                let lv_off = cg.locals[li].offset
+                let val_tmp = cg_alloc_temp(mut cg)
+                if node.child_len >= 2 {
+                    cg_emit_expr(mut cg, ast, src, ast.children[node.child_start + 1])?
+                } else {
+                    cg.asm.mov_ri64(.Rax, 0)
+                }
+                cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - val_tmp }, .Rax)?
+                cg.asm.mov_rm(.Rdi, .BaseDisp { base: .Rbp, disp: 0 - lv_off })?
+                cg.asm.mov_rm(.Rsi, .BaseDisp { base: .Rbp, disp: 0 - val_tmp })?
+                cg_emit_call_label_aligned(mut cg, cg.vec_push_lbl, 0)?
+                return
+            }
+        }
+    }
+    if mname == "pop" && recv_node.kind == .ExprIdent {
+        let var_name = cg_slice_safe(src, recv_node.start, recv_node.end).trim_view().to_owned()
+        if cg_find_local(cg, var_name) is .Some(li) {
+            if cg.locals[li].is_vec {
+                let lv_off = cg.locals[li].offset
+                cg.asm.mov_rm(.R8, .BaseDisp { base: .Rbp, disp: 0 - lv_off })?
+                cg.asm.mov_rm(.Rcx, .BaseDisp { base: .R8, disp: 8 })? // len
+                let non_empty = cg.asm.create_label()
+                let done = cg.asm.create_label()
+                cg.asm.test_rr(.Rcx, .Rcx)
+                cg.asm.jcc_label(.NE, non_empty)?
+                cg.asm.mov_ri64(.Rax, 0) // None
+                cg.asm.mov_ri64(.Rdx, 0)
+                cg.asm.jmp_label(done)?
+                cg.asm.bind_label(non_empty)?
+                cg.asm.alu_ri32(.Sub, .Rcx, 1)
+                cg.asm.mov_mr(.BaseDisp { base: .R8, disp: 8 }, .Rcx)?
+                cg.asm.mov_rm(.R9, .BaseDisp { base: .R8, disp: 0 })? // ptr
+                cg.asm.mov_rm(.Rdx, .IndexDisp { base: .R9, index: .Rcx, scale: 8, disp: 0 })?
+                cg.asm.mov_ri64(.Rax, 1) // Some
+                cg.asm.bind_label(done)?
+                return
+            }
+        }
+    }
+    if mname == "push_str" && recv_node.kind == .ExprIdent {
+        let var_name = cg_slice_safe(src, recv_node.start, recv_node.end).trim_view().to_owned()
+        if cg_find_local(cg, var_name) is .Some(li) {
+            if cg.locals[li].is_string {
+                let lv_off = cg.locals[li].offset
+                if node.child_len >= 2 {
+                    let arg_id = ast.children[node.child_start + 1]
+                    if cg_infer_is_string(cg, ast, src, arg_id) {
+                        cg_emit_expr(mut cg, ast, src, arg_id)?
+                        cg.asm.mov_rm(.Rsi, .BaseDisp { base: .Rax, disp: 0 })?
+                        cg.asm.mov_rm(.Rdx, .BaseDisp { base: .Rax, disp: 8 })?
+                    } else {
+                        cg_emit_expr(mut cg, ast, src, arg_id)?
+                        cg.asm.mov_rr(.Rsi, .Rax)
+                    }
+                    cg.asm.mov_rm(.Rdi, .BaseDisp { base: .Rbp, disp: 0 - lv_off })?
+                    cg_emit_call_label_aligned(mut cg, cg.string_push_str_lbl, 0)?
+                }
+                return
+            }
+        }
+    }
+    if mname == "is_some" || mname == "is_ok" {
+        cg_emit_expr(mut cg, ast, src, recv_id)?
+        cg.asm.test_rr(.Rax, .Rax)
+        cg.asm.setcc_r(.NE, .Rax)
+        cg.asm.movzx_rb(.Rax, .Rax)
+        return
+    }
+    if mname == "is_none" || mname == "is_err" {
+        cg_emit_expr(mut cg, ast, src, recv_id)?
+        cg.asm.test_rr(.Rax, .Rax)
+        cg.asm.setcc_r(.E, .Rax)
+        cg.asm.movzx_rb(.Rax, .Rax)
+        return
+    }
+    if mname == "unwrap" {
+        cg_emit_expr(mut cg, ast, src, recv_id)?
+        let ok_lbl = cg.asm.create_label()
+        cg.asm.test_rr(.Rax, .Rax)
+        cg.asm.jcc_label(.NE, ok_lbl)?
+        cg_emit_panic_msg(mut cg, "called `unwrap()` on a None/Err value\n")?
+        cg.asm.bind_label(ok_lbl)?
+        cg.asm.mov_rr(.Rax, .Rdx)
+        return
+    }
+    if mname == "unwrap_or" {
+        cg_emit_expr(mut cg, ast, src, recv_id)?
+        let ok_lbl = cg.asm.create_label()
+        let end_lbl = cg.asm.create_label()
+        cg.asm.test_rr(.Rax, .Rax)
+        cg.asm.jcc_label(.NE, ok_lbl)?
+        if node.child_len >= 2 {
+            cg_emit_expr(mut cg, ast, src, ast.children[node.child_start + 1])?
+        } else {
+            cg.asm.mov_ri64(.Rax, 0)
+        }
+        cg.asm.jmp_label(end_lbl)?
+        cg.asm.bind_label(ok_lbl)?
+        cg.asm.mov_rr(.Rax, .Rdx)
+        cg.asm.bind_label(end_lbl)?
         return
     }
     if recv_node.kind != .ExprIdent {
@@ -1911,6 +2509,9 @@ priv fn cg_emit_expr(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, node
                 }
             } else if cg_find_const(cg, name) is .Some(cv) {
                 cg.asm.mov_ri64(.Rax, cv)
+            } else if name == "None" {
+                cg.asm.mov_ri64(.Rax, 0)
+                cg.asm.mov_ri64(.Rdx, 0)
             } else if cg_find_fn(cg, name) is .Some(fi) {
                 cg.asm.lea_rip_label(.Rax, cg.fns[fi].label)?
             } else {
@@ -2175,9 +2776,19 @@ priv fn cg_emit_expr(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, node
             let lv_off = cg.locals[li].offset
             let lv_ptr = cg.locals[li].is_ptr
             let lv_str = cg.locals[li].is_str
+            let lv_vec = cg.locals[li].is_vec
+            let lv_string = cg.locals[li].is_string
             cg_emit_expr(mut cg, ast, src, idx_id)?
             cg.asm.mov_rr(.Rcx, .Rax)
-            if lv_str {
+            if lv_string {
+                cg.asm.mov_rm(.Rdx, .BaseDisp { base: .Rbp, disp: 0 - lv_off })?
+                cg.asm.mov_rm(.Rdx, .BaseDisp { base: .Rdx, disp: 0 })? // data ptr
+                cg.asm.movzx_rm_b(.Rax, .IndexDisp { base: .Rdx, index: .Rcx, scale: 1, disp: 0 })?
+            } else if lv_vec {
+                cg.asm.mov_rm(.Rdx, .BaseDisp { base: .Rbp, disp: 0 - lv_off })?
+                cg.asm.mov_rm(.Rdx, .BaseDisp { base: .Rdx, disp: 0 })? // data ptr
+                cg.asm.mov_rm(.Rax, .IndexDisp { base: .Rdx, index: .Rcx, scale: 8, disp: 0 })?
+            } else if lv_str {
                 cg.asm.mov_rm(.Rdx, .BaseDisp { base: .Rbp, disp: 0 - lv_off })?
                 cg.asm.movzx_rm_b(.Rax, .IndexDisp { base: .Rdx, index: .Rcx, scale: 1, disp: 0 })?
             } else if lv_ptr {
@@ -2272,15 +2883,36 @@ priv fn cg_emit_expr(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, node
             }
             cg.asm.jmp_label(cg.epilogue_lbl)?
         },
+        .ExprTry => {
+            if node.child_len < 1 { return }
+            let inner_id = ast.children[node.child_start]
+            cg_emit_expr(mut cg, ast, src, inner_id)?
+            let ok_lbl = cg.asm.create_label()
+            cg.asm.test_rr(.Rax, .Rax)
+            cg.asm.jcc_label(.NE, ok_lbl)?
+            // tag == 0 (None / Err): propagate (rax=0, rdx=payload) via early return
+            cg.asm.jmp_label(cg.epilogue_lbl)?
+            cg.asm.bind_label(ok_lbl)?
+            cg.asm.mov_rr(.Rax, .Rdx)
+        },
         .ExprMatch => cg_emit_match(mut cg, ast, src, node_id)?,
         .ExprMacroCall => {
             if node.child_len < 1 { return }
             let path_id = ast.children[node.child_start]
             let mname = cg_slice_safe(src, ast.nodes[path_id].start, ast.nodes[path_id].end).trim_view()
             if mname == "println" {
-                cg_emit_println(mut cg, ast, src, node_id, true)?
+                cg_emit_println(mut cg, ast, src, node_id, true, 1)?
             } else if mname == "print" {
-                cg_emit_println(mut cg, ast, src, node_id, false)?
+                cg_emit_println(mut cg, ast, src, node_id, false, 1)?
+            } else if mname == "eprintln" {
+                cg_emit_println(mut cg, ast, src, node_id, true, 2)?
+            } else if mname == "eprint" {
+                cg_emit_println(mut cg, ast, src, node_id, false, 2)?
+            } else if mname == "panic" {
+                cg_emit_println(mut cg, ast, src, node_id, true, 2)?
+                cg.asm.mov_ri64(.Rdi, 101)
+                cg.asm.mov_ri64(.Rax, 60) // sys_exit
+                cg.asm.syscall()
             } else {
                 cg.asm.mov_ri64(.Rax, 0)
             }
@@ -2372,7 +3004,10 @@ priv fn cg_compile_fn(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, fn_
                         ""
                     }
                     let is_ptr_final = p_is_ptr || p_tlen > 0 || !p_struct.is_empty()
-                    let off = cg_alloc_local_ext(mut cg, pname, 1, p_struct, p_is_arr_ref, 0, false, is_ptr_final, false, false, p_tlen)
+                    let p_is_vec = !pty.is_empty() && cg_is_vec_type(clean_pty)
+                    let p_is_string = !pty.is_empty() && cg_is_string_type(clean_pty)
+                    let p_is_box = !pty.is_empty() && cg_is_box_type(clean_pty)
+                    let off = cg_alloc_local_rt(mut cg, pname, 1, p_struct, p_is_arr_ref, 0, false, is_ptr_final, false, false, p_tlen, p_is_vec, p_is_string, p_is_box)
                     cg_load_incoming_word(mut cg, abi_idx, 0 - off)?
                     abi_idx += 1
                 }
@@ -2522,11 +3157,17 @@ pub fn compile_rust_to_elf64_with_opts(raw_src: str, optimize: bool) -> Result<V
         asm: asm,
         rodata: std.bytes.Bytes.new(),
         rodata_patches: [],
+        bss_patches: [],
         structs: [],
         consts: [],
         enums: [],
         fns: [],
         print_i64_lbl: quarz_x86_64.LabelId { raw: 0 },
+        print_i64_fd_lbl: quarz_x86_64.LabelId { raw: 0 },
+        alloc_lbl: quarz_x86_64.LabelId { raw: 0 },
+        panic_lbl: quarz_x86_64.LabelId { raw: 0 },
+        vec_push_lbl: quarz_x86_64.LabelId { raw: 0 },
+        string_push_str_lbl: quarz_x86_64.LabelId { raw: 0 },
         locals: [],
         frame_used: 0,
         stack_depth: 0,
@@ -2541,6 +3182,23 @@ pub fn compile_rust_to_elf64_with_opts(raw_src: str, optimize: bool) -> Result<V
         has_err: false,
     }
     cg.print_i64_lbl = cg.asm.create_label()
+    cg.print_i64_fd_lbl = cg.asm.create_label()
+    cg.alloc_lbl = cg.asm.create_label()
+    cg.panic_lbl = cg.asm.create_label()
+    cg.vec_push_lbl = cg.asm.create_label()
+    cg.string_push_str_lbl = cg.asm.create_label()
+
+    // Pre-register built-in Option<T> and Result<T, E> enums (0 = None/Err, 1 = Some/Ok).
+    let opt_vars: Vec<EnumVariantDef> = [
+        EnumVariantDef { name: "None", tag: 0, has_payload: false },
+        EnumVariantDef { name: "Some", tag: 1, has_payload: true },
+    ]
+    cg.enums.push(EnumDef { name: "Option", variants: move opt_vars })
+    let res_vars: Vec<EnumVariantDef> = [
+        EnumVariantDef { name: "Err", tag: 0, has_payload: true },
+        EnumVariantDef { name: "Ok", tag: 1, has_payload: true },
+    ]
+    cg.enums.push(EnumDef { name: "Result", variants: move res_vars })
 
     // Pass 1: collect top-level structs, enums, and consts so fn/impl signatures resolve them.
     let root = ast.nodes[ast.root]
@@ -2593,8 +3251,12 @@ pub fn compile_rust_to_elf64_with_opts(raw_src: str, optimize: bool) -> Result<V
     cg.asm.mov_ri64(.Rax, 60) // sys_exit
     cg.asm.syscall()
 
-    // Emit built-in print_i64 runtime helper.
+    // Emit built-in runtime helpers.
     cg_emit_print_i64_helper(mut cg) catch { _ => return .Err("failed to emit print_i64 helper") }
+    cg_emit_alloc_helper(mut cg) catch { _ => return .Err("failed to emit alloc helper") }
+    cg_emit_panic_helper(mut cg) catch { _ => return .Err("failed to emit panic helper") }
+    cg_emit_vec_push_helper(mut cg) catch { _ => return .Err("failed to emit vec_push helper") }
+    cg_emit_string_push_str_helper(mut cg) catch { _ => return .Err("failed to emit string_push_str helper") }
 
     // Compile all user functions and impl methods.
     let fn_count = cg.fns.len()
@@ -2643,7 +3305,7 @@ pub fn compile_rust_to_elf64_with_opts(raw_src: str, optimize: bool) -> Result<V
     }
 
     let base_vaddr: u64 = 0x400000
-    let text_off: u64 = 128
+    let text_off: u64 = if cg.bss_patches.len() > 0 { 176 } else { 128 }
     let text_vaddr = base_vaddr + text_off
     let rodata_vec = std.bytes.Bytes.into_vec(move cg.rodata)
     let rodata_off = cg_align_up_u64(text_off + text.len(), 16)
@@ -2657,6 +3319,12 @@ pub fn compile_rust_to_elf64_with_opts(raw_src: str, optimize: bool) -> Result<V
 
     let total_sz = if rodata_vec.len() > 0 { rodata_off + rodata_vec.len() } else { text_off + text.len() }
 
+    // Patch .bss heap_state addresses (if allocator is used).
+    let bss_vaddr = cg_align_up_u64(base_vaddr + total_sz, 0x1000)
+    for bi in 0..cg.bss_patches.len() {
+        cg_patch_u64_le(mut text, cg.bss_patches[bi], bss_vaddr)
+    }
+
     let elf = quarz_elf64.ElfBuilder.new(quarz_elf64.ET_EXEC, quarz_elf64.EM_X86_64)
     elf.set_entry(text_vaddr)
     elf.add_phdr(quarz_elf64.Phdr {
@@ -2669,6 +3337,18 @@ pub fn compile_rust_to_elf64_with_opts(raw_src: str, optimize: bool) -> Result<V
         p_memsz: total_sz,
         p_align: 0x1000,
     })
+    if cg.bss_patches.len() > 0 {
+        elf.add_phdr(quarz_elf64.Phdr {
+            p_type: quarz_elf64.PT_LOAD,
+            p_flags: quarz_elf64.PF_R | quarz_elf64.PF_W,
+            p_offset: 0,
+            p_vaddr: bss_vaddr,
+            p_paddr: bss_vaddr,
+            p_filesz: 0,
+            p_memsz: 0x1000,
+            p_align: 0x1000,
+        })
+    }
     let _ = elf.add_section(
         ".text",
         quarz_elf64.Shdr {
