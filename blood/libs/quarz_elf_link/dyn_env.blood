@@ -19,6 +19,31 @@ pub struct DynEnv {
     pub runpath: str
 }
 
+pub struct ResolvedDynPlan {
+    pub env: DynEnv
+    pub needed_sonames: Vec<str>
+    pub resolved_paths: Vec<str>
+    pub missing_libs: Vec<str>
+}
+
+pub struct SysLibSpec {
+    pub link_name: str
+    pub soname: str
+    pub category: str
+}
+
+pub struct ResolvedSysLib {
+    pub link_name: str
+    pub soname: str
+    pub full_path: str
+    pub search_source: str
+}
+
+priv struct TaggedSearchDir {
+    dir: str
+    source: str
+}
+
 @derive(Copy)
 priv struct LoadSeg {
     vaddr: u64
@@ -262,19 +287,302 @@ pub fn discover_host_dyn_env() -> DynEnv needs { std.sys.Fs } {
     }
 }
 
+priv fn is_valid_sys_link_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || name == "." || name.contains("..") {
+        return false
+    }
+    for i in 0..n {
+        let b = name.byte(i)
+        if b < 32 || b == 127 || b == 47 || b == 92 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn known_sys_libs() -> Vec<SysLibSpec> {
+    [
+        SysLibSpec { link_name: "c", soname: "libc.so.6", category: "libc" },
+        SysLibSpec { link_name: "m", soname: "libm.so.6", category: "libc" },
+        SysLibSpec { link_name: "dl", soname: "libdl.so.2", category: "libc" },
+        SysLibSpec { link_name: "pthread", soname: "libpthread.so.0", category: "libc" },
+        SysLibSpec { link_name: "rt", soname: "librt.so.1", category: "libc" },
+        SysLibSpec { link_name: "vulkan", soname: "libvulkan.so.1", category: "gpu" },
+        SysLibSpec { link_name: "wayland-client", soname: "libwayland-client.so.0", category: "windowing" },
+        SysLibSpec { link_name: "X11", soname: "libX11.so.6", category: "windowing" },
+        SysLibSpec { link_name: "asound", soname: "libasound.so.2", category: "audio" },
+        SysLibSpec { link_name: "udev", soname: "libudev.so.1", category: "system" },
+        SysLibSpec { link_name: "GL", soname: "libGL.so.1", category: "gpu" },
+        SysLibSpec { link_name: "z", soname: "libz.so.1", category: "compression" },
+    ]
+}
+
+pub fn map_link_name_to_soname(link_name: str) -> Option<str> {
+    if !is_valid_sys_link_name(link_name) {
+        return .None
+    }
+    match link_name {
+        "c" => .Some("libc.so.6"),
+        "m" => .Some("libm.so.6"),
+        "dl" => .Some("libdl.so.2"),
+        "pthread" => .Some("libpthread.so.0"),
+        "rt" => .Some("librt.so.1"),
+        "vulkan" => .Some("libvulkan.so.1"),
+        "wayland-client" => .Some("libwayland-client.so.0"),
+        "X11" => .Some("libX11.so.6"),
+        "asound" => .Some("libasound.so.2"),
+        "udev" => .Some("libudev.so.1"),
+        "GL" => .Some("libGL.so.1"),
+        "z" => .Some("libz.so.1"),
+        _ => .Some("lib${link_name}.so"),
+    }
+}
+
 pub fn default_lib_soname(name: str) -> str {
-    match name {
-        "c" => "libc.so.6",
-        "m" => "libm.so.6",
-        "dl" => "libdl.so.2",
-        "pthread" => "libpthread.so.0",
-        "rt" => "librt.so.1",
-        "vulkan" => "libvulkan.so.1",
-        "wayland-client" => "libwayland-client.so.0",
-        _ => if name.contains(".so") {
-            name.clone()
+    if name.contains(".so") {
+        return name.clone()
+    }
+    if map_link_name_to_soname(name) is .Some(soname) {
+        return soname
+    }
+    "lib${name}.so"
+}
+
+priv fn split_colon_unique(raw: str, mut out: Vec<str>, mut seen: Set<str>) {
+    if raw.is_empty() {
+        return
+    }
+    let parts = raw.split(":")
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if !p.is_empty() && seen.insert(p.clone()) {
+            out.push(p.clone())
+        }
+    }
+}
+
+priv fn push_unique_tagged_dir(mut out: Vec<TaggedSearchDir>, mut seen: Set<str>, dir: str, source: str) {
+    if !dir.is_empty() && seen.insert(dir.clone()) {
+        out.push(TaggedSearchDir { dir: dir.clone(), source: source.clone() })
+    }
+}
+
+priv fn push_unique_str(value: str, mut out: Vec<str>, mut seen: Set<str>) {
+    if !value.is_empty() && seen.insert(value.clone()) {
+        out.push(value.clone())
+    }
+}
+
+priv fn join_colon(parts: [str]) -> str {
+    let out: str = ""
+    for i in 0..parts.len() {
+        if i > 0 {
+            out.push(":")
+        }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn pkg_config_sibling_lib(pc_dir: str) -> Option<str> {
+    let parent = std.path.parent(pc_dir) catch { NotFound { .. } => return .None }
+    if parent.is_empty() {
+        return .None
+    }
+    if pc_dir.ends_with("/pkgconfig") || parent.ends_with("/lib") || parent.ends_with("/lib64") {
+        .Some(parent)
+    } else {
+        .Some(std.path.join(parent, "lib"))
+    }
+}
+
+priv fn append_ld_so_conf_dirs(mut out: Vec<TaggedSearchDir>, mut seen: Set<str>) needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("/etc/ld.so.conf") catch {
+        std.sys.IoError { .. } => return,
+        std.Malformed { .. } => return,
+    }
+    let lines = raw.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with("include") {
+            continue
+        }
+        if line.starts_with("/") {
+            push_unique_tagged_dir(mut out, mut seen, line, "ld_so_conf")
+        }
+    }
+}
+
+priv fn collect_tagged_search_dirs(extra_dirs: [str], host_runpath: str) -> Vec<TaggedSearchDir> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<TaggedSearchDir> = []
+    let seen: Set<str> = Set.new()
+
+    // 1. Explicit caller-provided directories (e.g. Nix store /lib or custom build dirs)
+    for i in 0..extra_dirs.len() {
+        push_unique_tagged_dir(mut out, mut seen, extra_dirs[i].clone(), "extra_dirs")
+    }
+
+    // 2. LD_LIBRARY_PATH and LIBRARY_PATH
+    let env_vars: Vec<str> = ["LD_LIBRARY_PATH", "LIBRARY_PATH"]
+    for v in 0..env_vars.len() {
+        let key = env_vars[v]
+        if std.sys.Env.var(key) is .Some(val) {
+            let parts = val.split(":")
+            for i in 0..parts.len() {
+                let p = parts[i]
+                if !p.is_empty() {
+                    push_unique_tagged_dir(mut out, mut seen, p, key)
+                }
+            }
+        }
+    }
+
+    // 3. /proc/self/exe ELF64 DT_RUNPATH / DT_RPATH (works on NixOS with zero hardcoded store paths)
+    if !host_runpath.is_empty() {
+        let rp_parts = host_runpath.split(":")
+        for i in 0..rp_parts.len() {
+            let p = rp_parts[i]
+            if !p.is_empty() {
+                push_unique_tagged_dir(mut out, mut seen, p, "elf_runpath")
+            }
+        }
+    }
+
+    // 4. PKG_CONFIG_PATH sibling ../lib
+    if std.sys.Env.var("PKG_CONFIG_PATH") is .Some(pc_path) {
+        let parts = pc_path.split(":")
+        for i in 0..parts.len() {
+            if pkg_config_sibling_lib(parts[i]) is .Some(candidate) {
+                push_unique_tagged_dir(mut out, mut seen, candidate, "PKG_CONFIG_PATH")
+            }
+        }
+    }
+
+    // 5. NixOS OpenGL/Vulkan driver directory and /etc/ld.so.conf entries
+    push_unique_tagged_dir(mut out, mut seen, "/run/opengl-driver/lib", "opengl_driver")
+    append_ld_so_conf_dirs(mut out, mut seen)
+
+    // 6. Standard distro FHS library directories
+    let std_dirs: Vec<str> = [
+        "/lib/x86_64-linux-gnu",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib64",
+        "/lib64",
+        "/usr/lib",
+        "/lib",
+        "/lib/aarch64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+    ]
+    for i in 0..std_dirs.len() {
+        push_unique_tagged_dir(mut out, mut seen, std_dirs[i].clone(), "system_default")
+    }
+
+    out
+}
+
+pub fn discover_library_search_dirs(extra_dirs: Vec<str>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let host_env = discover_host_dyn_env()
+    let tagged = collect_tagged_search_dirs(extra_dirs.view_of(), host_env.runpath)
+    let out: Vec<str> = Vec.with_capacity(tagged.len())
+    for i in 0..tagged.len() {
+        out.push(tagged[i].dir.clone())
+    }
+    out
+}
+
+pub fn resolve_sys_lib(link_name: str, extra_dirs: Vec<str>) -> Option<ResolvedSysLib> needs { std.sys.Env, std.sys.Fs } {
+    let soname = map_link_name_to_soname(link_name)?
+    let host_env = discover_host_dyn_env()
+    let dirs = collect_tagged_search_dirs(extra_dirs.view_of(), host_env.runpath)
+    for i in 0..dirs.len() {
+        let entry = dirs[i]
+        let candidate = std.path.join(entry.dir, soname)
+        let ok = std.sys.Fs.exists(candidate) catch { std.sys.IoError { .. } => false }
+        if ok {
+            return .Some(ResolvedSysLib {
+                link_name: link_name.clone(),
+                soname: soname,
+                full_path: candidate,
+                search_source: entry.source,
+            })
+        }
+    }
+    .None
+}
+
+priv fn find_soname_in_tagged_dirs(soname: str, dirs: [TaggedSearchDir]) -> Option<str> needs { std.sys.Fs } {
+    for i in 0..dirs.len() {
+        let candidate = std.path.join(dirs[i].dir, soname)
+        let ok = std.sys.Fs.exists(candidate) catch { std.sys.IoError { .. } => false }
+        if ok {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+priv fn parent_dir_opt(path: str) -> Option<str> {
+    try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+pub fn resolve_dyn_link_env(
+    link_names: [str],
+    extra_dirs: Vec<str>
+) -> ResolvedDynPlan needs { std.sys.Env, std.sys.Fs } {
+    let host_env = discover_host_dyn_env()
+    let search_dirs = collect_tagged_search_dirs(extra_dirs.view_of(), host_env.runpath)
+
+    let runpath_dirs: Vec<str> = []
+    let seen_runpath: Set<str> = Set.new()
+    split_colon_unique(host_env.runpath, mut runpath_dirs, mut seen_runpath)
+
+    let needed_sonames: Vec<str> = []
+    let seen_sonames: Set<str> = Set.new()
+    let resolved_paths: Vec<str> = []
+    let seen_paths: Set<str> = Set.new()
+    let missing_libs: Vec<str> = []
+    let seen_missing: Set<str> = Set.new()
+
+    for i in 0..link_names.len() {
+        let raw = link_names[i]
+        if raw.is_empty() {
+            continue
+        }
+
+        let is_soname = raw.contains(".so")
+        let soname: str = if is_soname {
+            raw.clone()
+        } else if map_link_name_to_soname(raw) is .Some(mapped) {
+            mapped
         } else {
-            "lib${name}.so"
+            push_unique_str(raw, mut missing_libs, mut seen_missing)
+            continue
+        }
+
+        push_unique_str(soname, mut needed_sonames, mut seen_sonames)
+
+        if find_soname_in_tagged_dirs(soname, search_dirs.view_of()) is .Some(full_path) {
+            push_unique_str(full_path, mut resolved_paths, mut seen_paths)
+            if parent_dir_opt(full_path) is .Some(parent) {
+                push_unique_str(parent, mut runpath_dirs, mut seen_runpath)
+            }
+        } else {
+            push_unique_str(soname, mut missing_libs, mut seen_missing)
+        }
+    }
+
+    ResolvedDynPlan {
+        env: DynEnv {
+            interp: host_env.interp,
+            runpath: join_colon(runpath_dirs.view_of()),
         },
+        needed_sonames: needed_sonames,
+        resolved_paths: resolved_paths,
+        missing_libs: missing_libs,
     }
 }
