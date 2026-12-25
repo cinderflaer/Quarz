@@ -343,3 +343,161 @@ test "run_watch_loop exits cleanly on timeout_ms when idle" {
         assert ok
     }
 }
+
+priv fn push_qrzd_frame(mut out: std.bytes.Bytes, kind: u8, seq: u32, payload: [u8]) {
+    out.push_u32_le(QRZD_MAGIC_LE)
+    out.push_u16_le(QRZD_VERSION)
+    out.push_byte(kind)
+    out.push_byte(0)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_u32_le(seq)
+    out.push_bytes(payload)
+}
+
+priv fn push_fd_chan(ch: std.sync.Channel<std.os.Fd>, move fd: std.os.Fd) needs { std.sys.Net } {
+    match ch.try_send(move fd) {
+        .Ok(()) => {},
+        .Err(.Full { item }) => { let _ = try std.sys.Net.close(move item) },
+        .Err(.Closed { item }) => { let _ = try std.sys.Net.close(move item) },
+    }
+}
+
+priv fn serve_one_mock_qrzd(move listener: std.os.Fd, mock_out: str, mock_err: str) -> (bool, u8, u32, str) needs { std.sys.Net, std.sys.Unix } {
+    defer {
+        let _ = try std.sys.Net.close(move listener)
+    }
+    let conn = std.sys.Unix.accept(listener) catch {
+        std.sys.IoError { .. } => return (false, 255u8, 0u32, "")
+    }
+    defer {
+        let _ = try std.sys.Net.close(move conn)
+    }
+    let .Some(hdr_b) = qrzd_recv_exact(conn, QRZD_HEADER_SIZE) else {
+        return (false, 255u8, 0u32, "")
+    }
+    let hv = hdr_b.view_of()
+    let magic = std.bytes.load_u32_le(hv, 0)
+    let ver = std.bytes.load_u16_le(hv, 4)
+    let kind = hv[6]
+    let plen = std.bytes.load_u32_le(hv, 8).to_u64()
+    let seq = std.bytes.load_u32_le(hv, 12)
+    if magic != QRZD_MAGIC_LE || ver != QRZD_VERSION || kind != QRZD_KIND_RUN {
+        return (false, 255u8, seq, "")
+    }
+    let .Some(pb) = qrzd_recv_exact(conn, plen) else {
+        return (false, 255u8, seq, "")
+    }
+    let pv = pb.view_of()
+    let cmd_b = pv[0]
+    let cwd_len = std.bytes.load_u32_le(pv, 7).to_u64()
+    let dir_off = 11 + cwd_len
+    let dir_len = std.bytes.load_u32_le(pv, dir_off).to_u64()
+    let dir_s = std.text.from_utf8_slice(pv[dir_off + 4..dir_off + 4 + dir_len]) catch {
+        std.Malformed { .. } => return (false, 255u8, seq, "")
+    }
+
+    let reply = std.bytes.Bytes.new()
+    push_qrzd_frame(mut reply, QRZD_KIND_STDOUT, seq, std.bytes.of_str(mock_out).view_of())
+    push_qrzd_frame(mut reply, QRZD_KIND_STDERR, seq, std.bytes.of_str(mock_err).view_of())
+    let done = std.bytes.Bytes.with_capacity(QRZD_DONE_SIZE)
+    done.push_byte(0)
+    done.push_byte(1)
+    done.push_u64_le(42)
+    push_qrzd_frame(mut reply, QRZD_KIND_DONE, seq, done.view_of())
+    let sent_ok = qrzd_send_all(conn, reply)
+    (sent_ok, cmd_b, seq, dir_s)
+}
+
+test "try_daemon_run forwards QRZD Run decodes Done and falls back when absent" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("qwatch_dmn_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let root = tmp.path()
+        let missing_sock = join_path(root, "does-not-exist.sock")
+        assert try_daemon_run(missing_sock, .Check, root).is_none()
+        assert try_daemon_run(missing_sock, .Lint, root).is_none()
+        assert try_daemon_run(missing_sock, .Fmt, root).is_none()
+
+        let pid = std.os.current_pid()
+        let sock_path = "/tmp/qw-dmn-$pid.sock"
+        let _ = try std.sys.Fs.remove(sock_path)
+        defer { let _ = try std.sys.Fs.remove(sock_path) }
+        let listener = std.sys.Unix.listen_with_mode(sock_path, 4, 0o600)?
+        let lch = std.sync.Channel.new<std.os.Fd>(1)
+        defer { std.sync.Channel.close_drain(move lch) { move f => let _ = try std.sys.Net.close(move f) } }
+        push_fd_chan(lch, move listener)
+
+        let mock_out = "ok from mock daemon\n"
+        let mock_err = "warn: mock\n"
+        let srv_ok = scope {
+            let req_task = fork {
+                match try lch.recv() {
+                    .Ok(l) => serve_one_mock_qrzd(move l, mock_out, mock_err),
+                    .Err(_) => (false, 255u8, 0u32, ""),
+                }
+            }
+            let got = try_daemon_run(sock_path, .Check, root)
+            let (sent_ok, cmd_b, seq, dir_s) = std.tasks.Task.join_ok(move req_task)
+            sent_ok && cmd_b == 0 && seq == 1 && dir_s == root
+                && got == .Some(DaemonTriggerResult {
+                    exit_code: 0,
+                    cached_hit: true,
+                    elapsed_us: 42,
+                    stdout: mock_out,
+                    stderr: mock_err,
+                })
+        }
+        assert srv_ok
+    }
+}
+
+test "run_watch_test_smart skips unaffected tests on unrelated edit and respects no_skip" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("qwatch_smart_")?
+        let root = tmp.path()
+        let src_dir = join_path(root, "src")
+        let cache_dir = join_path(root, ".quarz-cache")
+        let ok = try {
+            std.sys.Fs.make_dir_all(src_dir)?
+            std.sys.Fs.make_dir_all(cache_dir)?
+            let lib_rs = join_path(src_dir, "lib.rs")
+            std.sys.write_text(
+                lib_rs,
+                "fn alpha() -> i32 { 1 }\nfn beta() -> i32 { 2 }\n#[test]\nfn test_alpha() { assert_eq!(alpha(), 1); }\n#[test]\nfn test_beta() { assert_eq!(beta(), 2); }\n",
+            )?
+
+            let cases: Vec<quarz_test_runner.TestCase> = [
+                quarz_test_runner.TestCase { name: "test_alpha" },
+                quarz_test_runner.TestCase { name: "test_beta" },
+            ]
+
+            // First save: both tests run and pass.
+            let s1 = run_watch_test_smart(root, cache_dir, false, cases, { _tc =>
+                quarz_test_runner.TestExecution { panicked: false, output: "ok", duration_ns: 10 }
+            })?
+            assert s1.passed == 2 && s1.skipped_cached == 0 && s1.failed == 0
+
+            // Second save: edit unrelated helper `beta`; `test_alpha` must skip!
+            std.sys.write_text(
+                lib_rs,
+                "fn alpha() -> i32 { 1 }\nfn beta() -> i32 { 3 }\n#[test]\nfn test_alpha() { assert_eq!(alpha(), 1); }\n#[test]\nfn test_beta() { assert_eq!(beta(), 3); }\n",
+            )?
+            let s2 = run_watch_test_smart(root, cache_dir, false, cases, { _tc =>
+                quarz_test_runner.TestExecution { panicked: false, output: "ok", duration_ns: 10 }
+            })?
+            assert s2.passed == 1 && s2.skipped_cached == 1 && s2.failed == 0
+
+            // Third save with --no-skip: all tests run again.
+            let s3 = run_watch_test_smart(root, cache_dir, true, cases, { _tc =>
+                quarz_test_runner.TestExecution { panicked: false, output: "ok", duration_ns: 10 }
+            })?
+            s3.passed == 2 && s3.skipped_cached == 0 && s3.failed == 0
+        } catch {
+            std.sys.IoError { .. } => false
+            quarz_test_runner.RunnerError { .. } => false
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}

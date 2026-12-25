@@ -444,9 +444,20 @@ pub fn decode_run_request(data: [u8]) -> Result<RunRequest, str> {
     .Ok(RunRequest { cmd, ci, json, timeout_ms, cwd, dir, args, env_delta })
 }
 
-/// Fast-path decoder for `.Run` requests that extracts `(cmd, dir)` without
-/// allocating `cwd`, `Vec<str>` args, or `Vec<EnvDelta>`.
-pub fn decode_run_request_dir_fast(data: [u8]) -> Result<(RunCmd, str), str> {
+priv fn bytes_eq_str(data: [u8], s: str) -> bool {
+    if data.len() != s.len() { return false }
+    let n = data.len()
+    loop (i: u64 = 0) {
+        if i >= n { break true }
+        if data[i] != s.byte(i) { break false }
+        continue(i + 1)
+    }
+}
+
+/// Fast-path decoder for `.Run` requests that avoids allocating `dir` when it
+/// matches `cached_dir` byte-for-byte (zero heap allocs on warm keep-alive hits).
+/// Returns `.Ok((cmd, .None))` on cache hit, `.Ok((cmd, .Some(new_dir)))` on miss.
+pub fn decode_run_request_dir_cached(data: [u8], cached_dir: str) -> Result<(RunCmd, Option<str>), str> {
     let c = Cursor {}
     let cmd_raw = match read_u8(data, mut c) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let cmd = match run_cmd_from_u8(cmd_raw) { .Ok(v) => v, .Err(e) => return .Err(e) }
@@ -454,7 +465,23 @@ pub fn decode_run_request_dir_fast(data: [u8]) -> Result<(RunCmd, str), str> {
     let _ = match read_bool(data, mut c) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let _ = match read_u32_le(data, mut c) { .Ok(v) => v, .Err(e) => return .Err(e) }
     match skip_str_lp(data, mut c, MAX_PATH_BYTES) { .Ok(()) => {}, .Err(e) => return .Err(e) }
-    let dir = match read_str_lp(data, mut c, MAX_PATH_BYTES) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let dir_len = match read_u32_le(data, mut c) {
+        .Ok(v) => v.to_u64(),
+        .Err(e) => return .Err(e),
+    }
+    if dir_len > MAX_PATH_BYTES { return .Err("string length $dir_len exceeds limit $MAX_PATH_BYTES") }
+    if data.len() - c.pos < dir_len { return .Err("truncated string payload") }
+    let dir_start = c.pos
+    let dir_end = dir_start + dir_len
+    c.pos = dir_end
+    let dir_opt: Option<str> = if !cached_dir.is_empty() && bytes_eq_str(data[dir_start..dir_end], cached_dir) {
+        .None
+    } else {
+        match try std.text.from_utf8_slice(data[dir_start..dir_end]) {
+            .Ok(s) => .Some(s),
+            .Err(_) => return .Err("invalid UTF-8 in wire string"),
+        }
+    }
     let nargs = match read_u32_le(data, mut c) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
     if nargs > MAX_ARGS_COUNT { return .Err("too many args in request") }
     for _ in 0..nargs {
@@ -467,7 +494,17 @@ pub fn decode_run_request_dir_fast(data: [u8]) -> Result<(RunCmd, str), str> {
         match skip_str_lp(data, mut c, MAX_ENV_BYTES) { .Ok(()) => {}, .Err(e) => return .Err(e) }
     }
     if c.pos != data.len() { return .Err("trailing bytes in run request") }
-    .Ok((cmd, dir))
+    .Ok((cmd, dir_opt))
+}
+
+/// Fast-path decoder for `.Run` requests that extracts `(cmd, dir)` without
+/// allocating `cwd`, `Vec<str>` args, or `Vec<EnvDelta>`.
+pub fn decode_run_request_dir_fast(data: [u8]) -> Result<(RunCmd, str), str> {
+    match decode_run_request_dir_cached(data, "") {
+        .Ok((cmd, .Some(dir))) => .Ok((cmd, dir)),
+        .Ok((cmd, .None)) => .Ok((cmd, "")),
+        .Err(e) => .Err(e),
+    }
 }
 
 pub fn encode_done_into(mut out: std.bytes.Bytes, d: DoneReply) {
@@ -642,6 +679,7 @@ pub struct FrameConn {
     pub rx_buf: std.bytes.Bytes
     pub rx_pos: u64 = 0
     pub tx_buf: std.bytes.Bytes
+    pub last_dir: str = ""
 }
 
 pub fn frame_conn_new() -> FrameConn {
@@ -653,6 +691,7 @@ pub fn frame_conn_with_capacity(rx_cap: u64, tx_cap: u64) -> FrameConn {
         rx_buf: std.bytes.Bytes.with_capacity(rx_cap),
         rx_pos: 0,
         tx_buf: std.bytes.Bytes.with_capacity(tx_cap),
+        last_dir: "",
     }
 }
 
@@ -680,6 +719,55 @@ pub fn append_done_frame(mut out: std.bytes.Bytes, seq: u32, d: DoneReply) {
 pub fn append_text_frame(mut out: std.bytes.Bytes, seq: u32, kind: FrameKind, text: str) {
     append_header_unchecked(mut out, kind, text.len().to_u32(), seq)
     out.push_str(text)
+}
+
+/// Appends a complete framed message to `conn.tx_buf` without flushing,
+/// enabling multi-request keep-alive pipelining over a single `send_from` syscall.
+pub fn frame_conn_queue_frame(mut conn: FrameConn, kind: FrameKind, seq: u32, payload: [u8]) -> Result<(), str> {
+    let cap = max_payload_for(kind).to_u64()
+    if payload.len() > cap {
+        return .Err("frame payload ${payload.len()} exceeds cap $cap")
+    }
+    append_header_unchecked(mut conn.tx_buf, kind, payload.len().to_u32(), seq)
+    if !payload.is_empty() {
+        conn.tx_buf.push_bytes(payload)
+    }
+    .Ok(())
+}
+
+/// Appends StdoutChunk + StderrChunk + Done directly into `conn.tx_buf` without
+/// clearing or flushing. Returns `false` if either chunk exceeds `CHUNK_MAX_BYTES`.
+pub fn frame_conn_queue_run_reply(
+    mut conn: FrameConn,
+    seq: u32,
+    stdout: str,
+    stderr: str,
+    done: DoneReply,
+) -> bool {
+    let max_chunk = CHUNK_MAX_BYTES.to_u64()
+    if stdout.len() > max_chunk || stderr.len() > max_chunk {
+        return false
+    }
+    if !stdout.is_empty() {
+        append_text_frame(mut conn.tx_buf, seq, .StdoutChunk, stdout)
+    }
+    if !stderr.is_empty() {
+        append_text_frame(mut conn.tx_buf, seq, .StderrChunk, stderr)
+    }
+    append_done_frame(mut conn.tx_buf, seq, done)
+    true
+}
+
+pub fn frame_conn_queue_err(mut conn: FrameConn, seq: u32, code: ErrCode, message: str) -> Result<(), str> {
+    let hdr_off = conn.tx_buf.len()
+    append_header_unchecked(mut conn.tx_buf, .Err, 0, seq)
+    match encode_err_into(mut conn.tx_buf, ErrReply { code, message: message.clone() }) {
+        .Ok(()) => {},
+        .Err(msg) => return .Err(msg),
+    }
+    let plen = (conn.tx_buf.len() - hdr_off - HEADER_SIZE).to_u32()
+    conn.tx_buf.put_u32_le(hdr_off + 8, plen)
+    .Ok(())
 }
 
 pub fn frame_conn_flush(mut conn: FrameConn, fd: std.os.Fd) needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
@@ -714,7 +802,7 @@ pub fn frame_conn_send(mut conn: FrameConn, fd: std.os.Fd, hdr: FrameHeader, pay
     frame_conn_flush(mut conn, fd)?
 }
 
-pub fn frame_conn_send_empty(mut conn: FrameConn, fd: std.os.Fd, kind: FrameKind, seq: u32) needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+priv fn frame_conn_send_empty(mut conn: FrameConn, fd: std.os.Fd, kind: FrameKind, seq: u32) needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
     conn.tx_buf.clear()
     append_header_unchecked(mut conn.tx_buf, kind, 0, seq)
     frame_conn_flush(mut conn, fd)?

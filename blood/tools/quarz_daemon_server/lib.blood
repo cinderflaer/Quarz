@@ -47,6 +47,7 @@ pub struct CliConfig {
     pub socket_override: str = ""
     pub idle_secs: u64 = 300
     pub bench_iters: u64 = 20
+    pub pipe_batch: u64 = 16
     pub rss_workspaces: u64 = 10
     pub json: bool = false
 }
@@ -430,6 +431,187 @@ priv fn handle_local_frame(
     }
 }
 
+priv fn handle_local_frame_queued(
+    mut conn: FrameConn,
+    fd: std.os.Fd,
+    span: FrameSpan,
+    mut state: ServerState,
+    idle_ns: u64,
+    dispatch: fn(RunRequest) -> RunResult,
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    let hdr = span.header
+    let seq = hdr.seq
+    match hdr.kind {
+        .Ping => {
+            if idle_ns > 0 { state.last_activity_ns = std.sys.Clock.now() }
+            append_header_unchecked(mut conn.tx_buf, .Pong, 0, seq)
+            true
+        },
+        .Hello => {
+            if idle_ns > 0 { state.last_activity_ns = std.sys.Clock.now() }
+            let dec = if hdr.len == 0 {
+                let empty: [u8; 0] = []
+                decode_hello(empty)
+            } else {
+                decode_hello(conn.rx_buf.view_range(span.start, span.end))
+            }
+            match dec {
+                .Ok(h) => {
+                    if h.protocol_version != PROTOCOL_VERSION {
+                        let _ = frame_conn_queue_err(mut conn, seq, .VersionMismatch, "unsupported protocol version: ${h.protocol_version}")
+                        return true
+                    }
+                    append_header_unchecked(mut conn.tx_buf, .Welcome, HELLO_SIZE.to_u32(), seq)
+                    encode_hello_into(mut conn.tx_buf, Hello {
+                        compiler_digest: state.compiler_digest,
+                        env_digest: state.env_digest,
+                        protocol_version: PROTOCOL_VERSION,
+                        pid: state.pid,
+                        abi_tag: abi_tag(),
+                    })
+                },
+                .Err(msg) => {
+                    let _ = frame_conn_queue_err(mut conn, seq, .BadRequest, msg)
+                },
+            }
+            true
+        },
+        .Status => {
+            let now_ns = std.sys.Clock.now()
+            state.last_activity_ns = now_ns
+            let uptime_s = if now_ns >= state.started_at_ns {
+                (now_ns - state.started_at_ns) / 1_000_000_000
+            } else {
+                0
+            }
+            let st = StatusReply {
+                pid: state.pid,
+                uptime_s,
+                workspaces: state.workspaces,
+                requests: state.requests,
+                cache_hits: state.cache_hits,
+                rss_bytes: read_self_rss_bytes(),
+                compiler_digest: state.compiler_digest,
+            }
+            append_header_unchecked(mut conn.tx_buf, .StatusReply, STATUS_REPLY_SIZE.to_u32(), seq)
+            encode_status_reply_into(mut conn.tx_buf, st)
+            true
+        },
+        .Stop => {
+            if idle_ns > 0 { state.last_activity_ns = std.sys.Clock.now() }
+            state.stop_flag = true
+            append_done_frame(mut conn.tx_buf, seq, DoneReply { exit_code: 0, cached_hit: false, elapsed_us: 0 })
+            false
+        },
+        .Run => {
+            let dec = if hdr.len == 0 {
+                let empty: [u8; 0] = []
+                decode_run_request(empty)
+            } else {
+                decode_run_request(conn.rx_buf.view_range(span.start, span.end))
+            }
+            match dec {
+                .Ok(req) => {
+                    let t0 = if idle_ns > 0 { std.sys.Clock.now() } else { 0 }
+                    let res = dispatch(req)
+                    let elapsed_us = if idle_ns > 0 {
+                        let t1 = std.sys.Clock.now()
+                        state.last_activity_ns = t1
+                        if t1 >= t0 { (t1 - t0) / 1_000 } else { 0 }
+                    } else {
+                        0
+                    }
+                    state.requests += 1
+                    if res.cached_hit { state.cache_hits += 1 }
+                    if !req.dir.is_empty() && !state.seen_dirs.contains(req.dir) {
+                        let _ = state.seen_dirs.insert(req.dir.clone())
+                        state.workspaces = state.seen_dirs.len().to_u32()
+                    }
+                    let done = DoneReply {
+                        exit_code: res.exit_code,
+                        cached_hit: res.cached_hit,
+                        elapsed_us,
+                    }
+                    if !frame_conn_queue_run_reply(mut conn, seq, res.stdout, res.stderr, done) {
+                        frame_conn_flush(mut conn, fd)?
+                        frame_conn_send_run_reply(mut conn, fd, seq, res.stdout, res.stderr, done)?
+                    }
+                },
+                .Err(msg) => {
+                    let _ = frame_conn_queue_err(mut conn, seq, .BadRequest, msg)
+                },
+            }
+            true
+        },
+        .Cancel => {
+            if idle_ns > 0 { state.last_activity_ns = std.sys.Clock.now() }
+            append_done_frame(mut conn.tx_buf, seq, DoneReply { exit_code: 130, cached_hit: false, elapsed_us: 0 })
+            true
+        },
+        _ => {
+            let _ = frame_conn_queue_err(mut conn, seq, .BadRequest, "unexpected frame kind: ${hdr.kind}")
+            true
+        },
+    }
+}
+
+priv fn dispatch_workspace_span_queued(
+    mut conn: FrameConn,
+    fd: std.os.Fd,
+    span: FrameSpan,
+    mut mgr: WorkspaceManager,
+    mut state: ServerState,
+    idle_ns: u64,
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, quarz_watch.InotifyLibc } fails { std.sys.IoError } {
+    if span.header.kind == .Run {
+        let seq = span.header.seq
+        let dec = if span.header.len == 0 {
+            let empty: [u8; 0] = []
+            decode_run_request_dir_cached(empty, conn.last_dir)
+        } else {
+            decode_run_request_dir_cached(conn.rx_buf.view_range(span.start, span.end), conn.last_dir)
+        }
+        match dec {
+            .Ok((_, dir_opt)) => {
+                let dir_hit = dir_opt.is_none()
+                if dir_opt is .Some(new_dir) {
+                    conn.last_dir = new_dir
+                }
+                let t0 = if idle_ns > 0 { std.sys.Clock.now() } else { 0 }
+                let res = check_workspace_dir(mut mgr, conn.last_dir)
+                let elapsed_us = if idle_ns > 0 {
+                    let t1 = std.sys.Clock.now()
+                    state.last_activity_ns = t1
+                    if t1 >= t0 { (t1 - t0) / 1_000 } else { 0 }
+                } else {
+                    0
+                }
+                state.requests += 1
+                if res.cached_hit { state.cache_hits += 1 }
+                state.workspaces = workspace_manager_count(mgr)
+                if !dir_hit && !conn.last_dir.is_empty() && !state.seen_dirs.contains(conn.last_dir) {
+                    let _ = state.seen_dirs.insert(conn.last_dir.clone())
+                }
+                let done = DoneReply {
+                    exit_code: res.exit_code,
+                    cached_hit: res.cached_hit,
+                    elapsed_us,
+                }
+                if !frame_conn_queue_run_reply(mut conn, seq, res.stdout, res.stderr, done) {
+                    frame_conn_flush(mut conn, fd)?
+                    frame_conn_send_run_reply(mut conn, fd, seq, res.stdout, res.stderr, done)?
+                }
+            },
+            .Err(msg) => {
+                let _ = frame_conn_queue_err(mut conn, seq, .BadRequest, msg)
+            },
+        }
+        true
+    } else {
+        handle_local_frame_queued(mut conn, fd, span, mut state, idle_ns, default_dispatch_run)?
+    }
+}
+
 priv fn serve_client_fd(
     move fd: std.os.Fd,
     move state: std.sync.Shared<std.sync.Mutex<ServerState>>,
@@ -646,49 +828,31 @@ pub fn run_workspace_server(
                     let got = try frame_conn_recv_span(mut conn, client_fd)
                     match got {
                         .Ok(span) => {
-                            if span.header.kind == .Run {
-                                let seq = span.header.seq
-                                let dec = if span.header.len == 0 {
-                                    let empty: [u8; 0] = []
-                                    decode_run_request_dir_fast(empty)
-                                } else {
-                                    decode_run_request_dir_fast(conn.rx_buf.view_range(span.start, span.end))
-                                }
-                                frame_conn_reset_if_consumed(mut conn)
-                                match dec {
-                                    .Ok((_, dir)) => {
-                                        let t0 = std.sys.Clock.now()
-                                        let res = check_workspace_dir(mut mgr, dir)
-                                        let t1 = std.sys.Clock.now()
-                                        let elapsed_us = if t1 >= t0 { (t1 - t0) / 1_000 } else { 0 }
-                                        state.last_activity_ns = t1
-                                        state.requests += 1
-                                        if res.cached_hit { state.cache_hits += 1 }
-                                        state.workspaces = workspace_manager_count(mgr)
-                                        if !dir.is_empty() && !state.seen_dirs.contains(dir) {
-                                            let _ = state.seen_dirs.insert(dir.clone())
-                                        }
-                                        match try frame_conn_send_run_reply(mut conn, client_fd, seq, res.stdout, res.stderr, DoneReply {
-                                            exit_code: res.exit_code,
-                                            cached_hit: res.cached_hit,
-                                            elapsed_us,
-                                        }) {
-                                            .Ok(()) => {},
-                                            .Err(_) => { keep_conn = false },
-                                        }
+                            conn.tx_buf.clear()
+                            let k0 = (try dispatch_workspace_span_queued(mut conn, client_fd, span, mut mgr, mut state, idle_ns)).ok() ?? false
+                            if !k0 { keep_conn = false }
+                            loop {
+                                if !keep_conn { break }
+                                match frame_conn_try_decode_span(mut conn) {
+                                    .Ok(.Some(next_span)) => {
+                                        let kn = (try dispatch_workspace_span_queued(mut conn, client_fd, next_span, mut mgr, mut state, idle_ns)).ok() ?? false
+                                        if !kn { keep_conn = false }
                                     },
+                                    .Ok(.None) => break,
                                     .Err(msg) => {
-                                        match try frame_conn_send_err(mut conn, client_fd, seq, .BadRequest, msg) {
-                                            .Ok(()) => {},
-                                            .Err(_) => { keep_conn = false },
-                                        }
+                                        let _ = frame_conn_queue_err(mut conn, 0, .BadFrame, msg)
+                                        keep_conn = false
+                                        break
                                     },
                                 }
-                            } else {
-                                let k = (try handle_local_frame(mut conn, client_fd, span, mut state, idle_ns, default_dispatch_run)).ok() ?? false
-                                frame_conn_reset_if_consumed(mut conn)
-                                if !k { keep_conn = false }
                             }
+                            if conn.tx_buf.len() > 0 {
+                                match try frame_conn_flush(mut conn, client_fd) {
+                                    .Ok(()) => {},
+                                    .Err(_) => { keep_conn = false },
+                                }
+                            }
+                            frame_conn_reset_if_consumed(mut conn)
                         },
                         .Err(err) => {
                             if err.kind == .Invalid {
@@ -740,13 +904,183 @@ priv fn run_control_rpc(sock_path: str, kind: FrameKind) -> Frame needs { std.sy
     frame_conn_recv_frame(mut conn, fd)?
 }
 
+priv fn make_pipe_bench_workspace(ws_root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let src_dir = std.path.join(ws_root, "src")
+    std.sys.Fs.make_dir_all(src_dir)?
+    let cargo = "[package]\nname = \"qrzd_pipe_bench\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+    std.sys.write_text(std.path.join(ws_root, "Cargo.toml"), cargo)?
+    let lib_rs = std.path.join(src_dir, "lib.rs")
+    std.sys.write_text(lib_rs, "pub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n")?
+    lib_rs
+}
+
+priv fn fmt_pipe_us_1(ns: u64) -> str {
+    let tenths = ns / 100
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "$whole.$frac"
+}
+
+priv fn fmt_pipe_ms_3(ns: u64) -> str {
+    let micros = ns / 1_000
+    let whole = micros / 1_000
+    let frac = micros % 1_000
+    let fstr = if frac < 10 {
+        "00$frac"
+    } else if frac < 100 {
+        "0$frac"
+    } else {
+        "$frac"
+    }
+    "$whole.$fstr"
+}
+
+priv fn fmt_pipe_mb_2(bytes: u64) -> str {
+    let hundredths = (bytes * 100) / (1024 * 1024)
+    let whole = hundredths / 100
+    let frac = hundredths % 100
+    let fstr = if frac < 10 { "0$frac" } else { "$frac" }
+    "$whole.$fstr"
+}
+
+priv fn pipe_pct(sorted: Vec<u64>, p: u64) -> u64 {
+    let n = sorted.len()
+    if n == 0 { return 0 }
+    let idx = (n * p) / 100
+    if idx >= n { sorted[n - 1] } else { sorted[idx] }
+}
+
+priv fn pipe_encode_run_payload(dir: str) -> std.bytes.Bytes fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(64 + dir.len())
+    let req = RunRequest { cmd: .Check, cwd: ".", dir: dir.clone() }
+    match encode_run_request_into(mut buf, req) {
+        .Ok(()) => buf,
+        .Err(msg) => fail std.sys.io(std.sys.IoKind.Invalid, msg),
+    }
+}
+
+priv fn pipe_wait_done(mut conn: FrameConn, fd: std.os.Fd) -> DoneReply needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let span = frame_conn_recv_span(mut conn, fd)?
+        if span.header.kind == .Done {
+            let res = decode_done(conn.rx_buf.view_range(span.start, span.end))
+            match res {
+                .Ok(d) => break d,
+                .Err(msg) => fail std.sys.io(std.sys.IoKind.Invalid, msg),
+            }
+        }
+        continue
+    }
+}
+
+/// Benchmarks single-shot keep-alive and pipelined keep-alive Unix-socket RPC latency.
+pub fn run_pipe_bench(
+    iters: u64,
+    batch: u64,
+    sock_path: str,
+) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    if sock_path.is_empty() {
+        fail std.sys.io(std.sys.IoKind.Invalid, "bench-pipe requires --socket PATH")
+    }
+    let count = if iters == 0 { 200 } else { iters }
+    let batch_sz = if batch == 0 { 16 } else { batch }
+    let pid = std.os.current_pid()
+    let ws_root = "/tmp/qrzd-pipe-bench-$pid"
+    defer {
+        match try std.sys.Fs.remove_tree(ws_root) { .Ok(()) => {}, .Err(_) => {} }
+    }
+    match try std.sys.Fs.remove_tree(ws_root) { .Ok(()) => {}, .Err(_) => {} }
+    let _ = make_pipe_bench_workspace(ws_root)?
+
+    let fd = std.sys.Unix.connect(sock_path)?
+    defer { std.sys.Net.close_quiet(move fd) }
+    let conn = frame_conn_new()
+    let req_payload = pipe_encode_run_payload(ws_root)?
+    let req_view = req_payload.view_of()
+
+    // Cold warmup RPC
+    conn.tx_buf.clear()
+    match frame_conn_queue_frame(mut conn, .Run, 1, req_view) {
+        .Ok(()) => {},
+        .Err(msg) => fail std.sys.io(std.sys.IoKind.Invalid, msg),
+    }
+    let t0 = std.sys.Clock.now()
+    frame_conn_flush(mut conn, fd)?
+    let _ = pipe_wait_done(mut conn, fd)?
+    let cold_ns = std.sys.Clock.now() - t0
+    frame_conn_reset_if_consumed(mut conn)
+
+    // Single-shot keep-alive warm RTT
+    let warm_samples: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count {
+        conn.tx_buf.clear()
+        let s0 = std.sys.Clock.now()
+        match frame_conn_queue_frame(mut conn, .Run, (i + 2).to_u32(), req_view) {
+            .Ok(()) => {},
+            .Err(msg) => fail std.sys.io(std.sys.IoKind.Invalid, msg),
+        }
+        frame_conn_flush(mut conn, fd)?
+        let _ = pipe_wait_done(mut conn, fd)?
+        warm_samples.push(std.sys.Clock.now() - s0)
+        frame_conn_reset_if_consumed(mut conn)
+    }
+
+    // Pipelined keep-alive warm RTT (amortized per-RPC)
+    let pipe_samples: Vec<u64> = Vec.with_capacity((count / batch_sz) + 1)
+    let seq_base: u64 = count + 2
+    loop (done_n: u64 = 0) {
+        if done_n >= count { break }
+        let rem = count - done_n
+        let n = if rem < batch_sz { rem } else { batch_sz }
+        conn.tx_buf.clear()
+        let b0 = std.sys.Clock.now()
+        for j in 0..n {
+            match frame_conn_queue_frame(mut conn, .Run, (seq_base + done_n + j).to_u32(), req_view) {
+                .Ok(()) => {},
+                .Err(msg) => fail std.sys.io(std.sys.IoKind.Invalid, msg),
+            }
+        }
+        frame_conn_flush(mut conn, fd)?
+        for _ in 0..n {
+            let _ = pipe_wait_done(mut conn, fd)?
+        }
+        let batch_ns = std.sys.Clock.now() - b0
+        frame_conn_reset_if_consumed(mut conn)
+        pipe_samples.push(batch_ns / n)
+        continue(done_n + n)
+    }
+
+    // Fetch live daemon RSS via Status RPC
+    conn.tx_buf.clear()
+    append_header_unchecked(mut conn.tx_buf, .Status, 0, (seq_base + count + 1).to_u32())
+    frame_conn_flush(mut conn, fd)?
+    let st_frame = frame_conn_recv_frame(mut conn, fd)?
+    let daemon_rss: u64 = if st_frame.header.kind == .StatusReply {
+        match decode_status_reply(st_frame.payload.view_of()) {
+            .Ok(s) => s.rss_bytes,
+            .Err(_) => 0,
+        }
+    } else {
+        0
+    }
+
+    warm_samples.sort()
+    pipe_samples.sort()
+    let wp50 = pipe_pct(warm_samples, 50)
+    let wp99 = pipe_pct(warm_samples, 99)
+    let pp50 = pipe_pct(pipe_samples, 50)
+    let pp99 = pipe_pct(pipe_samples, 99)
+    "quarz-daemon-server bench-pipe (unix-socket, iters=$count, batch=$batch_sz): cold_ms=${fmt_pipe_ms_3(cold_ns)} warm_p50_us=${fmt_pipe_us_1(wp50)} warm_p99_us=${fmt_pipe_us_1(wp99)} pipe_p50_us=${fmt_pipe_us_1(pp50)} pipe_p99_us=${fmt_pipe_us_1(pp99)} daemon_rss=${fmt_pipe_mb_2(daemon_rss)}MB (${daemon_rss}B)\n"
+}
+
 pub fn parse_cli_args(args: Vec<str>) -> Result<CliConfig, str> {
     let cfg = CliConfig {}
+    let pipe_pos: u64 = 0
     let n = args.len()
     loop (i: u64 = 0) {
         if i >= n {
             if cfg.command.is_empty() {
-                break .Err("usage: quarz-daemon-server [--socket PATH] [--idle-secs N] [--json] <start|stop|status|__serve|bench|bench-rss>")
+                break .Err("usage: quarz-daemon-server [--socket PATH] [--idle-secs N] [--json] <start|stop|status|__serve|bench|bench-pipe|bench-rss>")
             }
             break .Ok(cfg)
         }
@@ -764,7 +1098,7 @@ pub fn parse_cli_args(args: Vec<str>) -> Result<CliConfig, str> {
             cfg.json = true
             continue(i + 1)
         } else if a == "-h" || a == "--help" {
-            break .Err("usage: quarz-daemon-server [--socket PATH] [--idle-secs N] [--json] <start|stop|status|__serve|bench|bench-rss>")
+            break .Err("usage: quarz-daemon-server [--socket PATH] [--idle-secs N] [--json] <start|stop|status|__serve|bench|bench-pipe|bench-rss>")
         } else if a.starts_with("-") {
             break .Err("unknown flag: $a")
         } else if cfg.command.is_empty() {
@@ -773,6 +1107,17 @@ pub fn parse_cli_args(args: Vec<str>) -> Result<CliConfig, str> {
         } else if cfg.command == "bench" {
             let parsed = (try std.num.parse_u64(a)).ok() ?? break .Err("invalid bench iterations: $a")
             cfg.bench_iters = parsed
+            continue(i + 1)
+        } else if cfg.command == "bench-pipe" {
+            let parsed = (try std.num.parse_u64(a)).ok() ?? break .Err("invalid bench-pipe arg: $a")
+            if pipe_pos == 0 {
+                cfg.bench_iters = parsed
+            } else if pipe_pos == 1 {
+                cfg.pipe_batch = parsed
+            } else {
+                break .Err("unexpected argument: $a")
+            }
+            pipe_pos += 1
             continue(i + 1)
         } else if cfg.command == "bench-rss" {
             let parsed = (try std.num.parse_u64(a)).ok() ?? break .Err("invalid bench-rss workspaces: $a")
@@ -795,6 +1140,11 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys
     try {
         if cfg.command == "bench" {
             let line = run_workspace_bench(cfg.bench_iters, cfg.socket_override)?
+            std.sys.Stdio.write_out(line)?
+            return 0
+        }
+        if cfg.command == "bench-pipe" {
+            let line = run_pipe_bench(cfg.bench_iters, cfg.pipe_batch, cfg.socket_override)?
             std.sys.Stdio.write_out(line)?
             return 0
         }

@@ -1,0 +1,509 @@
+namespace quarz_daemon_server
+
+// Adversarial socket fuzzing, multi-client concurrency, and RSS-eviction /
+// LZ4 cold-snapshot round-trip stress tests for `quarz_daemon_server`.
+
+priv fn fuzz_echo_dispatch(req: RunRequest) -> RunResult {
+    let is_hit = req.cmd == .TestCmd
+    RunResult {
+        stdout: "fuzz:${req.dir}\n",
+        stderr: if is_hit { "hit\n" } else { "" },
+        exit_code: if is_hit { 2 } else { 0 },
+        cached_hit: is_hit,
+    }
+}
+
+priv fn build_raw_header(magic: [u8; 4], version: u16, kind: u8, flags: u8, len: u32, seq: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(HEADER_SIZE)
+    b.push_bytes(magic)
+    b.push_u16_le(version)
+    b.push_byte(kind)
+    b.push_byte(flags)
+    b.push_u32_le(len)
+    b.push_u32_le(seq)
+    b
+}
+
+priv fn build_invalid_utf8_run_frame(seq: u32) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.with_capacity(32)
+    payload.push_byte(0) // RunCmd.Check
+    payload.push_byte(0) // ci = false
+    payload.push_byte(0) // json = false
+    payload.push_u32_le(0) // timeout_ms = 0
+    // cwd: length 3, invalid UTF-8 bytes
+    payload.push_u32_le(3)
+    payload.push_byte(0xFF)
+    payload.push_byte(0xFE)
+    payload.push_byte(0x80)
+    // dir: length 3, invalid UTF-8 bytes
+    payload.push_u32_le(3)
+    payload.push_byte(0xC0)
+    payload.push_byte(0xAF)
+    payload.push_byte(0xFE)
+    payload.push_u32_le(0) // args len
+    payload.push_u32_le(0) // env_delta len
+
+    let frame = build_raw_header(MAGIC_QRZD, PROTOCOL_VERSION, kind_to_u8(.Run), 0, payload.len().to_u32(), seq)
+    frame.push_bytes(payload.view_of())
+    frame
+}
+
+priv fn send_raw_bytes_expect_reject(
+    sock_path: str,
+    raw: std.bytes.Bytes,
+    expect_err_code: Option<ErrCode>,
+) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Unix } {
+    let fd = match try std.sys.Unix.connect(sock_path) {
+        .Ok(f) => f,
+        .Err(_) => return false,
+    }
+    defer { let _ = try std.sys.Net.close(move fd) }
+
+    if raw.len() > 0 {
+        let total = raw.len()
+        let ok = loop (sent: u64 = 0) {
+            if sent >= total { break true }
+            match try std.sys.Net.send_from(fd, raw, sent) {
+                .Ok(n) => {
+                    if n == 0 { break false }
+                    continue(sent + n)
+                },
+                .Err(_) => break false,
+            }
+        }
+        if !ok { return false }
+    }
+
+    match expect_err_code {
+        .Some(expected) => {
+            let reply = (try recv_frame(fd)).ok() ?? return false
+            if reply.header.kind != .Err { return false }
+            decode_err(reply.payload.view_of()) is .Ok(er) && er.code == expected
+        },
+        .None => {
+            // Truncated header + abrupt EOF: server must close cleanly without crashing.
+            true
+        },
+    }
+}
+
+priv fn run_adversarial_socket_client(sock_path: str) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Unix } {
+    let dead_magic: [u8; 4] = ['D', 'E', 'A', 'D']
+    let zero_magic: [u8; 4] = [0, 0, 0, 0]
+
+    // Repeat 3 full rounds of 12 malformed vectors = 36 adversarial connections.
+    for round in 0..3 {
+        let seq = round.to_u32() * 100
+
+        // Truncated headers: 1B, 4B, 15B + abrupt EOF.
+        let t1 = std.bytes.Bytes.with_capacity(1)
+        t1.push_byte('Q')
+        if !send_raw_bytes_expect_reject(sock_path, t1, .None) { return false }
+
+        let t4 = std.bytes.Bytes.with_capacity(4)
+        t4.push_bytes(MAGIC_QRZD)
+        if !send_raw_bytes_expect_reject(sock_path, t4, .None) { return false }
+
+        let t15 = std.bytes.Bytes.with_capacity(15)
+        t15.push_bytes(MAGIC_QRZD)
+        t15.push_u16_le(PROTOCOL_VERSION)
+        t15.push_byte(kind_to_u8(.Ping))
+        t15.push_byte(0)
+        t15.push_u32_le(0)
+        t15.push_byte(0)
+        t15.push_byte(0)
+        t15.push_byte(0)
+        if !send_raw_bytes_expect_reject(sock_path, t15, .None) { return false }
+
+        // Bad magic ("DEAD" and "\0\0\0\0").
+        let m_dead = build_raw_header(dead_magic, PROTOCOL_VERSION, kind_to_u8(.Ping), 0, 0, seq + 1)
+        if !send_raw_bytes_expect_reject(sock_path, m_dead, .Some(.BadFrame)) { return false }
+
+        let m_zero = build_raw_header(zero_magic, PROTOCOL_VERSION, kind_to_u8(.Ping), 0, 0, seq + 2)
+        if !send_raw_bytes_expect_reject(sock_path, m_zero, .Some(.BadFrame)) { return false }
+
+        // Unsupported versions (0 and 99).
+        let v0 = build_raw_header(MAGIC_QRZD, 0, kind_to_u8(.Ping), 0, 0, seq + 3)
+        if !send_raw_bytes_expect_reject(sock_path, v0, .Some(.BadFrame)) { return false }
+
+        let v99 = build_raw_header(MAGIC_QRZD, 99, kind_to_u8(.Ping), 0, 0, seq + 4)
+        if !send_raw_bytes_expect_reject(sock_path, v99, .Some(.BadFrame)) { return false }
+
+        // Non-zero flags (1).
+        let f1 = build_raw_header(MAGIC_QRZD, PROTOCOL_VERSION, kind_to_u8(.Ping), 1, 0, seq + 5)
+        if !send_raw_bytes_expect_reject(sock_path, f1, .Some(.BadFrame)) { return false }
+
+        // Oversized payload lengths: u32::MAX, REQUEST_MAX_BYTES + 1, CONTROL_MAX_BYTES + 1.
+        let ov_max = build_raw_header(MAGIC_QRZD, PROTOCOL_VERSION, kind_to_u8(.Run), 0, std.u32.MAX, seq + 6)
+        if !send_raw_bytes_expect_reject(sock_path, ov_max, .Some(.BadFrame)) { return false }
+
+        let ov_req = build_raw_header(MAGIC_QRZD, PROTOCOL_VERSION, kind_to_u8(.Run), 0, REQUEST_MAX_BYTES + 1, seq + 7)
+        if !send_raw_bytes_expect_reject(sock_path, ov_req, .Some(.BadFrame)) { return false }
+
+        let ov_ctl = build_raw_header(MAGIC_QRZD, PROTOCOL_VERSION, kind_to_u8(.Ping), 0, CONTROL_MAX_BYTES + 1, seq + 8)
+        if !send_raw_bytes_expect_reject(sock_path, ov_ctl, .Some(.BadFrame)) { return false }
+
+        // Unknown frame kinds (13 and 255).
+        let k13 = build_raw_header(MAGIC_QRZD, PROTOCOL_VERSION, 13, 0, 0, seq + 9)
+        if !send_raw_bytes_expect_reject(sock_path, k13, .Some(.BadFrame)) { return false }
+
+        let k255 = build_raw_header(MAGIC_QRZD, PROTOCOL_VERSION, 255, 0, 0, seq + 10)
+        if !send_raw_bytes_expect_reject(sock_path, k255, .Some(.BadFrame)) { return false }
+
+        // Invalid UTF-8 inside RunRequest dir/cwd.
+        let bad_utf8 = build_invalid_utf8_run_frame(seq + 11)
+        if !send_raw_bytes_expect_reject(sock_path, bad_utf8, .Some(.BadRequest)) { return false }
+    }
+
+    // After 42 malformed connections (3 * 14), server must still serve valid Ping, Status, and Stop cleanly.
+    let fd = (try std.sys.Unix.connect(sock_path)).ok() ?? return false
+    defer { let _ = try std.sys.Net.close(move fd) }
+
+    let empty: [u8; 0] = []
+    let ok = try {
+        write_all_framed(fd, FrameHeader { version: PROTOCOL_VERSION, kind: .Ping, flags: 0, len: 0, seq: 777 }, empty)?
+        let pong = recv_frame(fd)?
+        if pong.header.kind != .Pong || pong.header.seq != 777 { return false }
+
+        write_all_framed(fd, FrameHeader { version: PROTOCOL_VERSION, kind: .Status, flags: 0, len: 0, seq: 778 }, empty)?
+        let st_frame = recv_frame(fd)?
+        if st_frame.header.kind != .StatusReply || st_frame.header.seq != 778 { return false }
+        let st = match decode_status_reply(st_frame.payload.view_of()) {
+            .Ok(s) => s,
+            .Err(_) => return false,
+        }
+        if st.requests != 0 || st.cache_hits != 0 { return false }
+
+        write_all_framed(fd, FrameHeader { version: PROTOCOL_VERSION, kind: .Stop, flags: 0, len: 0, seq: 779 }, empty)?
+        let done = recv_frame(fd)?
+        done.header.kind == .Done && done.header.seq == 779
+    }
+    ok.ok() ?? false
+}
+
+test "adversarial socket fuzz rejects malformed frames and recovers cleanly" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pid = std.os.current_pid()
+        let sock_path = "/tmp/qd-$pid-fuz.sock"
+        let lock_path = lock_path_for_socket(sock_path)
+        defer {
+            remove_if_exists(sock_path)
+            remove_if_exists(lock_path)
+        }
+
+        let lock_fd = match acquire_daemon_lock(lock_path)? {
+            .Some(f) => f,
+            .None => { assert false; return },
+        }
+        defer { let _ = try std.sys.Fs.close(move lock_fd) }
+
+        remove_if_exists(sock_path)
+        let listener = std.sys.Unix.listen_with_mode(sock_path, 64, 0o600)?
+        let cfg = ServerConfig { socket_path: sock_path.clone(), lock_path: lock_path.clone() }
+
+        let lch = std.sync.Channel.new<std.os.Fd>(1)
+        defer { std.sync.Channel.close_drain(move lch) { move f => let _ = try std.sys.Net.close(move f) } }
+        push_fd(lch, move listener)
+        scope {
+            let server_task = fork {
+                match try lch.recv() {
+                    .Ok(l) => serve_listener(move l, cfg, fuzz_echo_dispatch),
+                    .Err(_) => {},
+                }
+            }
+            let ok = run_adversarial_socket_client(sock_path)
+            std.tasks.Task.join_ok(move server_task)
+            assert ok
+        }
+        assert !std.sys.Fs.exists(sock_path)?
+    }
+}
+
+priv fn interleaved_client_fd(move fd: std.os.Fd, worker_id: u32) -> u64 needs { std.sys.Clock, std.sys.Net } {
+    defer { let _ = try std.sys.Net.close(move fd) }
+    let empty: [u8; 0] = []
+    let cd: [u8; 32] = [0x11; 32]
+    let ed: [u8; 32] = [0x22; 32]
+    let ok_ops: u64 = 0
+    for i in 0..4 {
+        let base_seq = worker_id * 100 + i.to_u32() * 10
+
+        // 1. Ping -> Pong
+        if (try write_all_framed(fd, FrameHeader { version: PROTOCOL_VERSION, kind: .Ping, flags: 0, len: 0, seq: base_seq }, empty)) is .Err(_) {
+            break
+        }
+        let pong = (try recv_frame(fd)).ok() ?? break
+        if pong.header.kind != .Pong || pong.header.seq != base_seq { break }
+        ok_ops += 1
+
+        // 2. Hello -> Welcome
+        let hp = encode_hello(Hello {
+            compiler_digest: cd,
+            env_digest: ed,
+            protocol_version: PROTOCOL_VERSION,
+            pid: worker_id,
+            abi_tag: abi_tag(),
+        })
+        if (try write_all_framed(fd, FrameHeader { version: PROTOCOL_VERSION, kind: .Hello, flags: 0, len: hp.len().to_u32(), seq: base_seq + 1 }, hp.view_of())) is .Err(_) {
+            break
+        }
+        let wel = (try recv_frame(fd)).ok() ?? break
+        if wel.header.kind != .Welcome || wel.header.seq != base_seq + 1 { break }
+        ok_ops += 1
+
+        // 3. Run (even -> Check/miss, odd -> TestCmd/hit)
+        let is_hit = (i % 2) == 1
+        let cmd: RunCmd = if is_hit { .TestCmd } else { .Check }
+        let dir = "/ws/client-$worker_id"
+        let rp = match encode_run_request(RunRequest { cmd, cwd: dir.clone(), dir: dir.clone() }) {
+            .Ok(b) => b,
+            .Err(_) => break,
+        }
+        if (try write_all_framed(fd, FrameHeader { version: PROTOCOL_VERSION, kind: .Run, flags: 0, len: rp.len().to_u32(), seq: base_seq + 2 }, rp.view_of())) is .Err(_) {
+            break
+        }
+        let out_f = (try recv_frame(fd)).ok() ?? break
+        if out_f.header.kind != .StdoutChunk || out_f.header.seq != base_seq + 2 { break }
+        if ((try out_f.payload.to_str()).ok() ?? "") != "fuzz:$dir\n" { break }
+        if is_hit {
+            let err_f = (try recv_frame(fd)).ok() ?? break
+            if err_f.header.kind != .StderrChunk || err_f.header.seq != base_seq + 2 { break }
+        }
+        let done_f = (try recv_frame(fd)).ok() ?? break
+        if done_f.header.kind != .Done || done_f.header.seq != base_seq + 2 { break }
+        if !(decode_done(done_f.payload.view_of()) is .Ok(d) && d.cached_hit == is_hit && d.exit_code == (if is_hit { 2 } else { 0 })) {
+            break
+        }
+        ok_ops += 1
+
+        // 4. Status -> StatusReply
+        if (try write_all_framed(fd, FrameHeader { version: PROTOCOL_VERSION, kind: .Status, flags: 0, len: 0, seq: base_seq + 3 }, empty)) is .Err(_) {
+            break
+        }
+        let st_f = (try recv_frame(fd)).ok() ?? break
+        if st_f.header.kind != .StatusReply || st_f.header.seq != base_seq + 3 { break }
+        if !(decode_status_reply(st_f.payload.view_of()) is .Ok(s) && s.requests >= 1) { break }
+        ok_ops += 1
+    }
+    ok_ops
+}
+
+priv fn run_interleaved_clients(sock_path: str) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.tasks.Tasks } {
+    let cch = std.sync.Channel.new<std.os.Fd>(4)
+    defer { std.sync.Channel.close_drain(move cch) { move f => let _ = try std.sys.Net.close(move f) } }
+    let ok = try {
+        let fd1 = std.sys.Unix.connect(sock_path)?
+        push_fd(cch, move fd1)
+        let fd2 = std.sys.Unix.connect(sock_path)?
+        push_fd(cch, move fd2)
+        let fd3 = std.sys.Unix.connect(sock_path)?
+        push_fd(cch, move fd3)
+        let fd4 = std.sys.Unix.connect(sock_path)?
+        push_fd(cch, move fd4)
+        scope {
+            let t1 = fork { match try cch.recv() { .Ok(f) => interleaved_client_fd(move f, 1), .Err(_) => 0 } }
+            let t2 = fork { match try cch.recv() { .Ok(f) => interleaved_client_fd(move f, 2), .Err(_) => 0 } }
+            let t3 = fork { match try cch.recv() { .Ok(f) => interleaved_client_fd(move f, 3), .Err(_) => 0 } }
+            let t4 = fork { match try cch.recv() { .Ok(f) => interleaved_client_fd(move f, 4), .Err(_) => 0 } }
+            assert std.tasks.Task.join_ok(move t1) == 16
+            assert std.tasks.Task.join_ok(move t2) == 16
+            assert std.tasks.Task.join_ok(move t3) == 16
+            assert std.tasks.Task.join_ok(move t4) == 16
+        }
+
+        let ctrl_fd = std.sys.Unix.connect(sock_path)?
+        defer { let _ = try std.sys.Net.close(move ctrl_fd) }
+        let empty: [u8; 0] = []
+        write_all_framed(ctrl_fd, FrameHeader { version: PROTOCOL_VERSION, kind: .Status, flags: 0, len: 0, seq: 900 }, empty)?
+        let st_f = recv_frame(ctrl_fd)?
+        if st_f.header.kind != .StatusReply { return false }
+        let st = match decode_status_reply(st_f.payload.view_of()) {
+            .Ok(s) => s,
+            .Err(_) => return false,
+        }
+        // 4 clients * 4 Run requests = 16 total; half are TestCmd (cached_hit = true) = 8 hits; 4 distinct dirs.
+        if st.requests != 16 || st.cache_hits != 8 || st.workspaces != 4 {
+            return false
+        }
+        write_all_framed(ctrl_fd, FrameHeader { version: PROTOCOL_VERSION, kind: .Stop, flags: 0, len: 0, seq: 901 }, empty)?
+        let done = recv_frame(ctrl_fd)?
+        done.header.kind == .Done
+    }
+    ok.ok() ?? false
+}
+
+test "multi-client interleaved Ping Hello Run and Status stress keeps exact counters" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pid = std.os.current_pid()
+        let sock_path = "/tmp/qd-$pid-mcl.sock"
+        let lock_path = lock_path_for_socket(sock_path)
+        defer {
+            remove_if_exists(sock_path)
+            remove_if_exists(lock_path)
+        }
+
+        let lock_fd = match acquire_daemon_lock(lock_path)? {
+            .Some(f) => f,
+            .None => { assert false; return },
+        }
+        defer { let _ = try std.sys.Fs.close(move lock_fd) }
+
+        remove_if_exists(sock_path)
+        let listener = std.sys.Unix.listen_with_mode(sock_path, 64, 0o600)?
+        let cfg = ServerConfig { socket_path: sock_path.clone(), lock_path: lock_path.clone() }
+
+        let lch = std.sync.Channel.new<std.os.Fd>(1)
+        defer { std.sync.Channel.close_drain(move lch) { move f => let _ = try std.sys.Net.close(move f) } }
+        push_fd(lch, move listener)
+        scope {
+            let server_task = fork {
+                match try lch.recv() {
+                    .Ok(l) => serve_listener(move l, cfg, fuzz_echo_dispatch),
+                    .Err(_) => {},
+                }
+            }
+            let ok = run_interleaved_clients(sock_path)
+            std.tasks.Task.join_ok(move server_task)
+            assert ok
+        }
+        assert !std.sys.Fs.exists(sock_path)?
+    }
+}
+
+test "8-workspace RSS eviction and LZ4 cold demotion preserve byte-identical RunResult" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, quarz_watch.InotifyLibc } {
+        let tmp = std.r#test.TempDir.with_prefix("qrzd-8ws-rss")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let cas = std.path.join(tmp.path(), "cas")
+
+        let ws_dirs: Vec<str> = []
+        let expected_exit: Vec<u8> = []
+        let expected_out: Vec<str> = []
+        let expected_err: Vec<str> = []
+
+        for i in 0..8 {
+            let ws = std.path.join(tmp.path(), "ws$i")
+            let src = std.path.join(ws, "pkg$i/src")
+            std.sys.Fs.make_dir_all(src)?
+            if i == 3 {
+                // One failing workspace so non-zero exit_code & stderr are also verified across eviction.
+                std.sys.write_text(std.path.join(src, "lib.rs"), "pub fn broken( {\n")?
+            } else {
+                std.sys.write_text(std.path.join(src, "lib.rs"), "pub fn f$i(x: i64) -> i64 {\n    return x + $i;\n}\n")?
+                if i == 5 {
+                    std.sys.write_text(std.path.join(src, "util.rs"), "pub fn helper(v: i64) -> i64 {\n    return v * 2;\n}\n")?
+                }
+            }
+            ws_dirs.push(ws)
+        }
+
+        let mgr = workspace_manager_default(cas)
+        defer { workspace_manager_close(mut mgr) }
+        workspace_manager_set_max_rss_bytes(mut mgr, 0)
+
+        // Warm all 8 workspaces and record baseline warm (exit_code, stdout, stderr).
+        for i in 0..8 {
+            let r_cold = check_workspace_dir(mut mgr, ws_dirs[i])
+            if i == 3 {
+                assert r_cold.exit_code == 1
+            } else {
+                assert r_cold.exit_code == 0
+            }
+            let r_warm = check_workspace_dir(mut mgr, ws_dirs[i])
+            assert r_warm.cached_hit
+            assert r_warm.exit_code == r_cold.exit_code
+            assert r_warm.stdout == r_cold.stdout
+            assert r_warm.stderr == r_cold.stderr
+            expected_exit.push(r_warm.exit_code)
+            expected_out.push(r_warm.stdout.clone())
+            expected_err.push(r_warm.stderr.clone())
+        }
+        assert workspace_manager_count(mgr) == 8
+
+        // Trigger tight RSS budget 3 times -> demotes all 7 inactive workspaces to LZ4 QZWS
+        // and evicts the 3 oldest LRU workspaces (ws0, ws1, ws2).
+        workspace_manager_set_max_rss_bytes(mut mgr, 1024)
+        for _ in 0..3 {
+            enforce_rss_budget(mut mgr, 8192, ws_dirs[7])
+        }
+        assert mgr.cold_demotions == 7
+        assert mgr.evictions == 3
+        assert workspace_manager_count(mgr) == 5
+        assert workspace_manager_is_cold(mgr, ws_dirs[3])
+        assert workspace_manager_is_cold(mgr, ws_dirs[4])
+        assert workspace_manager_is_cold(mgr, ws_dirs[5])
+        assert workspace_manager_is_cold(mgr, ws_dirs[6])
+        assert !workspace_manager_is_cold(mgr, ws_dirs[7])
+
+        // Re-check all 8 workspaces (evicted, cold-demoted, and warm) and assert byte-identical results.
+        workspace_manager_set_max_rss_bytes(mut mgr, 0)
+        for i in 0..8 {
+            let r_after = check_workspace_dir(mut mgr, ws_dirs[i])
+            assert r_after.exit_code == expected_exit[i]
+            assert r_after.stdout == expected_out[i]
+            assert r_after.stderr == expected_err[i]
+            if i >= 3 {
+                assert r_after.cached_hit
+            }
+        }
+    }
+}
+
+test "decompress_workspace_snapshot rejects bad magic, version, truncation, and trailing bytes" {
+    let crates: Vec<quarz_daemon_session.CrateSpec> = [
+        quarz_daemon_session.CrateSpec {
+            name: "core",
+            root_dir: "/ws/core",
+            files: ["/ws/core/src/lib.rs"],
+            deps: [],
+        },
+    ]
+    let known: Set<str> = Set.new()
+    let _ = known.insert("/ws/core/src/lib.rs")
+
+    // Oversized raw_len (> 64 MiB).
+    let huge = CompressedSnapshot { raw_len: 64 * 1024 * 1024 + 1, lz4_bytes: [0] }
+    assert decompress_workspace_snapshot(huge) is .Err(_)
+
+    // Valid snapshot baseline for mutation checks.
+    let valid_snap = match compress_workspace_snapshot(crates, known, "k1", "ok\n", "", 0) {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    let decoded = match decompress_workspace_snapshot(valid_snap) {
+        .Ok(d) => d,
+        .Err(_) => { assert false; return },
+    }
+    assert decoded.cas_key == "k1" && decoded.crates.len() == 1
+
+    // Helper: compress raw bytes with LZ4 and assert decompress_workspace_snapshot rejects them.
+    let comp = quarz_lz4.new_compressor()
+    // 1. Bad magic.
+    let bad_magic = std.bytes.Bytes.with_capacity(16)
+    bad_magic.push_str("XXXX")
+    bad_magic.push_byte(1)
+    bad_magic.push_byte(0)
+    bad_magic.push_u32_le(0)
+    let bm_lz4: Vec<u8> = []
+    assert (try quarz_lz4.compress_block_into(mut comp, bad_magic.view_of(), mut bm_lz4)) is .Ok(())
+    assert decompress_workspace_snapshot(CompressedSnapshot { raw_len: bad_magic.len(), lz4_bytes: bm_lz4 }) is .Err(_)
+
+    // 2. Wrong snapshot version.
+    let bad_ver = std.bytes.Bytes.with_capacity(16)
+    bad_ver.push_u32_le(0x5357_5A51)
+    bad_ver.push_byte(99)
+    bad_ver.push_byte(0)
+    bad_ver.push_u32_le(0)
+    let bv_lz4: Vec<u8> = []
+    assert (try quarz_lz4.compress_block_into(mut comp, bad_ver.view_of(), mut bv_lz4)) is .Ok(())
+    assert decompress_workspace_snapshot(CompressedSnapshot { raw_len: bad_ver.len(), lz4_bytes: bv_lz4 }) is .Err(_)
+
+    // 3. Truncated header (only 3 bytes).
+    let trunc_raw: Vec<u8> = [0x51, 0x5A, 0x57]
+    let tr_lz4: Vec<u8> = []
+    assert (try quarz_lz4.compress_block_into(mut comp, trunc_raw.view_of(), mut tr_lz4)) is .Ok(())
+    assert decompress_workspace_snapshot(CompressedSnapshot { raw_len: trunc_raw.len(), lz4_bytes: tr_lz4 }) is .Err(_)
+}

@@ -596,6 +596,10 @@ pub struct WatchLoopConfig {
     pub max_runs: u64
     pub json: bool
     pub timeout_ms: u64
+    pub socket_path: str = ""
+    pub no_daemon: bool = false
+    pub cache_dir: str = ""
+    pub no_skip: bool = false
 }
 
 /// Default configuration for `run_watch_loop`.
@@ -609,6 +613,10 @@ pub fn default_watch_loop_config(dir: str, cmd: WatchCommand) -> WatchLoopConfig
         max_runs: 0,
         json: false,
         timeout_ms: 0,
+        socket_path: "",
+        no_daemon: false,
+        cache_dir: "",
+        no_skip: false,
     }
 }
 
@@ -912,6 +920,10 @@ pub fn parse_watch_cli_args(args: [str]) -> WatchLoopConfig fails { WatchCliErro
     let max_runs: u64 = 0
     let json = false
     let timeout_ms: u64 = 0
+    let socket_path = ""
+    let no_daemon = false
+    let cache_dir = ""
+    let no_skip = false
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
@@ -961,6 +973,28 @@ pub fn parse_watch_cli_args(args: [str]) -> WatchLoopConfig fails { WatchCliErro
             i += 1
             continue
         }
+        if a == "--socket" {
+            if i + 1 >= args.len() { fail .MissingFlagValue }
+            socket_path = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if a == "--no-daemon" {
+            no_daemon = true
+            i += 1
+            continue
+        }
+        if a == "--cache-dir" {
+            if i + 1 >= args.len() { fail .MissingFlagValue }
+            cache_dir = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if a == "--no-skip" {
+            no_skip = true
+            i += 1
+            continue
+        }
         if a.starts_with("-") {
             fail .UnknownFlag
         }
@@ -983,6 +1017,10 @@ pub fn parse_watch_cli_args(args: [str]) -> WatchLoopConfig fails { WatchCliErro
         max_runs: max_runs,
         json: json,
         timeout_ms: timeout_ms,
+        socket_path: socket_path,
+        no_daemon: no_daemon,
+        cache_dir: cache_dir,
+        no_skip: no_skip,
     }
 }
 
@@ -1010,7 +1048,341 @@ priv fn run_watch_child(bin: str, cmd_name: str, dir: str) -> u8 needs { std.sys
     exit_code_of(output.status)
 }
 
+// Compact QRZD v1 client helpers (avoids cyclic dependency on quarz_daemon_server).
+priv const QRZD_MAGIC_LE: u32 = 0x445A5251
+priv const BLZD_MAGIC_LE: u32 = 0x445A4C42
+priv const QRZD_VERSION: u16 = 1
+priv const QRZD_HEADER_SIZE: u64 = 16
+priv const QRZD_DONE_SIZE: u64 = 10
+priv const QRZD_KIND_RUN: u8 = 2
+priv const QRZD_KIND_STDOUT: u8 = 8
+priv const QRZD_KIND_STDERR: u8 = 9
+priv const QRZD_KIND_DONE: u8 = 10
+priv const QRZD_KIND_ERR: u8 = 12
+priv const QRZD_MAX_FRAME_LEN: u64 = 1_048_576
+priv const QRZD_MAX_PATH_BYTES: u64 = 4_096
+priv const QRZD_MAX_FRAMES: u64 = 256
+priv const QRZD_MAX_IO_ITERS: u64 = 4_096
+
+/// Result decoded from a QRZD v1 `.Run` RPC reply.
+@derive(Eq, Show)
+pub struct DaemonTriggerResult {
+    pub exit_code: u8
+    pub cached_hit: bool
+    pub elapsed_us: u64
+    pub stdout: str
+    pub stderr: str
+}
+
+priv fn qrzd_send_all(fd: std.os.Fd, buf: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let total = buf.len()
+    loop (sent: u64 = 0, iters: u64 = 0) {
+        if sent >= total { return true }
+        if iters >= QRZD_MAX_IO_ITERS { return false }
+        let n = std.sys.Net.send_from(fd, buf, sent) catch {
+            std.sys.IoError { .. } => return false
+        }
+        if n == 0 { return false }
+        continue(sent + n, iters + 1)
+    }
+}
+
+priv fn qrzd_recv_exact(fd: std.os.Fd, want: u64) -> Option<std.bytes.Bytes> needs { std.sys.Net } {
+    let out = std.bytes.Bytes.with_capacity(want)
+    loop (iters: u64 = 0) {
+        if out.len() >= want { return .Some(out) }
+        if iters >= QRZD_MAX_IO_ITERS { return .None }
+        let rem = want - out.len()
+        let got = std.sys.Net.recv_upto(fd, mut out, rem) catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if got == 0 { return .None }
+        continue(iters + 1)
+    }
+}
+
+priv fn qrzd_find_socket_in_dir(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let listed = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    for i in 0..listed.len() {
+        let item = listed[i]
+        if item.name.starts_with("daemon-") && item.name.ends_with(".sock") {
+            return .Some(join_path(dir, item.name))
+        }
+    }
+    .None
+}
+
+/// Resolves the daemon Unix socket path from explicit config, `QUARZ_DAEMON_SOCKET`,
+/// or the default runtime directory (`$XDG_RUNTIME_DIR/quarz` or `$HOME/.quarz/run`).
+pub fn resolve_daemon_socket_path(config: WatchLoopConfig) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if !config.socket_path.is_empty() {
+        return .Some(config.socket_path.clone())
+    }
+    if std.sys.Env.var("QUARZ_DAEMON_SOCKET") is .Some(env_sock) {
+        if !env_sock.is_empty() {
+            return .Some(env_sock)
+        }
+    }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(xdg) {
+        if !xdg.is_empty() {
+            if qrzd_find_socket_in_dir(join_path(xdg, "quarz")) is .Some(p) {
+                return .Some(p)
+            }
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            if qrzd_find_socket_in_dir(join_path(home, ".quarz/run")) is .Some(p) {
+                return .Some(p)
+            }
+        }
+    }
+    .None
+}
+
+/// Forwards a `Check` or `Test` run request directly to a resident QRZD v1 daemon
+/// over its Unix domain socket. Returns `.None` if the socket is absent, refused,
+/// unsupported for `cmd`, or returns a malformed/error reply so callers can fall back.
+pub fn try_daemon_run(
+    sock_path: str,
+    cmd: WatchCommand,
+    dir: str,
+) -> Option<DaemonTriggerResult> needs { std.sys.Unix, std.sys.Net } {
+    if sock_path.is_empty() || dir.len() > QRZD_MAX_PATH_BYTES {
+        return .None
+    }
+    let cmd_byte: u8 = match cmd {
+        .Check => 0
+        .Test => 1
+        .Lint => return .None
+        .Fmt => return .None
+    }
+    let fd = std.sys.Unix.connect(sock_path) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    defer {
+        let _ = try std.sys.Net.close(move fd)
+    }
+
+    let payload = std.bytes.Bytes.with_capacity(32 + dir.len() * 2)
+    payload.push_byte(cmd_byte)
+    payload.push_byte(0)
+    payload.push_byte(0)
+    payload.push_u32_le(0)
+    payload.push_u32_le(dir.len().to_u32())
+    payload.push_str(dir)
+    payload.push_u32_le(dir.len().to_u32())
+    payload.push_str(dir)
+    payload.push_u32_le(0)
+    payload.push_u32_le(0)
+
+    let frame = std.bytes.Bytes.with_capacity(QRZD_HEADER_SIZE + payload.len())
+    frame.push_u32_le(QRZD_MAGIC_LE)
+    frame.push_u16_le(QRZD_VERSION)
+    frame.push_byte(QRZD_KIND_RUN)
+    frame.push_byte(0)
+    frame.push_u32_le(payload.len().to_u32())
+    frame.push_u32_le(1)
+    frame.push_bytes(payload.view_of())
+
+    if !qrzd_send_all(fd, frame) {
+        return .None
+    }
+
+    let stdout_buf = std.bytes.Bytes.new()
+    let stderr_buf = std.bytes.Bytes.new()
+    for _ in 0..QRZD_MAX_FRAMES {
+        let .Some(hdr_bytes) = qrzd_recv_exact(fd, QRZD_HEADER_SIZE) else {
+            return .None
+        }
+        let hview = hdr_bytes.view_of()
+        let magic = std.bytes.load_u32_le(hview, 0)
+        if magic != QRZD_MAGIC_LE && magic != BLZD_MAGIC_LE {
+            return .None
+        }
+        let version = std.bytes.load_u16_le(hview, 4)
+        if version != QRZD_VERSION {
+            return .None
+        }
+        let kind = hview[6]
+        let flags = hview[7]
+        if flags != 0 {
+            return .None
+        }
+        let plen = std.bytes.load_u32_le(hview, 8).to_u64()
+        if plen > QRZD_MAX_FRAME_LEN {
+            return .None
+        }
+        let pbuf = if plen > 0 {
+            let .Some(b) = qrzd_recv_exact(fd, plen) else {
+                return .None
+            }
+            b
+        } else {
+            std.bytes.Bytes.new()
+        }
+        if kind == QRZD_KIND_STDOUT {
+            if stdout_buf.len() + plen <= QRZD_MAX_FRAME_LEN {
+                stdout_buf.push_bytes(pbuf.view_of())
+            }
+            continue
+        }
+        if kind == QRZD_KIND_STDERR {
+            if stderr_buf.len() + plen <= QRZD_MAX_FRAME_LEN {
+                stderr_buf.push_bytes(pbuf.view_of())
+            }
+            continue
+        }
+        if kind == QRZD_KIND_DONE {
+            if plen != QRZD_DONE_SIZE {
+                return .None
+            }
+            let dv = pbuf.view_of()
+            let exit_code = dv[0]
+            let cached_raw = dv[1]
+            if cached_raw != 0 && cached_raw != 1 {
+                return .None
+            }
+            let elapsed_us = std.bytes.load_u64_le(dv, 2)
+            let out_str = stdout_buf.to_str() catch {
+                std.Malformed { .. } => return .None
+            }
+            let err_str = stderr_buf.to_str() catch {
+                std.Malformed { .. } => return .None
+            }
+            return .Some(DaemonTriggerResult {
+                exit_code: exit_code,
+                cached_hit: cached_raw == 1,
+                elapsed_us: elapsed_us,
+                stdout: out_str,
+                stderr: err_str,
+            })
+        }
+        if kind == QRZD_KIND_ERR {
+            return .None
+        }
+        return .None
+    }
+    .None
+}
+
+/// Scans `.rs` files under `dir` (skipping hidden/ignored directories), analyzes their
+/// call graph with `quarz_test_runner.analyze_sources`, and executes `cases` via
+/// `quarz_test_runner.run_suite_smart` using `cache_dir` (unless `no_skip` is true).
+pub fn run_watch_test_smart(
+    dir: str,
+    cache_dir: str,
+    no_skip: bool,
+    cases: Vec<quarz_test_runner.TestCase>,
+    exec_fn: quarz_test_runner.TestCase -> quarz_test_runner.TestExecution,
+) -> quarz_test_runner.SuiteSummary needs { std.sys.Fs } fails { quarz_test_runner.RunnerError } {
+    let dirs = collect_watch_dirs(dir)
+    let sources: Vec<quarz_test_runner.SourceFile> = []
+    for i in 0..dirs.len() {
+        let d = dirs[i]
+        let listed = try {
+            std.sys.Fs.list(d)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        for j in 0..listed.len() {
+            let item = listed[j]
+            if item.kind != .File || !item.name.ends_with(".rs") {
+                continue
+            }
+            let full = join_path(d, item.name)
+            let text = try {
+                std.sys.Fs.read_text(full)?
+            } catch {
+                std.sys.IoError { .. } => continue
+                std.Malformed { .. } => continue
+            }
+            sources.push(quarz_test_runner.SourceFile {
+                path: relative_subpath(dir, full),
+                content: text,
+            })
+        }
+    }
+    let graph = quarz_test_runner.analyze_sources(sources)
+    let opts = quarz_test_runner.FilterOptions {
+        no_skip: no_skip,
+        cache_dir: cache_dir.clone(),
+    }
+    quarz_test_runner.run_suite_smart(cases, opts, graph, cache_dir, exec_fn)?
+}
+
+priv fn emit_watch_trigger_line(
+    config: WatchLoopConfig,
+    cmd_name: str,
+    run_idx: u64,
+    exit_code: u8,
+    via_daemon: bool,
+    files: Vec<str>,
+) -> u8 needs { std.sys.Stdio } {
+    let line = if config.json {
+        let ev = WatchTriggerEvent {
+            run: run_idx,
+            cmd: cmd_name.clone(),
+            dir: config.dir.clone(),
+            exit_code: exit_code,
+            files: files.clone(),
+        }
+        let out = std.json.encode(ev)
+        out.push("\n")
+        out
+    } else {
+        let mode = if via_daemon { "daemon" } else { "local" }
+        "[watch #$run_idx] quarz $cmd_name ${config.dir} ($mode) -> exit $exit_code (${files.len()} files)\n"
+    }
+    let wrote = try {
+        std.sys.Stdio.write_out(line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed to write watch output")
+            false
+        }
+    }
+    if !wrote { 2 } else { exit_code }
+}
+
+/// Runs the upgraded `watch --cmd check|lint|fmt|test` CLI loop with QRZD v1 daemon
+/// forwarding enabled for `check`/`test` and seamless fallback to local execution.
+pub fn run_watch_cmd_cli_with_daemon(
+    config: WatchLoopConfig,
+) -> u8 needs { InotifyLibc, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net } {
+    let bin = std.sys.Env.var("QUARZ_BIN") ?? "quarz"
+    let cmd_name = watch_command_name(config.cmd)
+    let summary = run_watch_loop(config, { files, run_idx =>
+        let via_daemon = false
+        let exit_code: u8 = 0
+        if !config.no_daemon && (config.cmd == .Check || config.cmd == .Test) {
+            if resolve_daemon_socket_path(config) is .Some(sock) {
+                if try_daemon_run(sock, config.cmd, config.dir) is .Some(dres) {
+                    via_daemon = true
+                    exit_code = dres.exit_code
+                }
+            }
+        }
+        if !via_daemon {
+            exit_code = run_watch_child(bin, cmd_name, config.dir)
+        }
+        emit_watch_trigger_line(config, cmd_name, run_idx, exit_code, via_daemon, files)
+    }) catch {
+        err => {
+            let msg = format_inotify_error(err)
+            std.sys.Stdio.eprintln("error: $msg for '${config.dir}'")
+            return 2
+        }
+    }
+    summary.last_exit
+}
+
 /// Runs the upgraded `watch --cmd check|lint|fmt|test` CLI loop using `std.sys.Process.run`.
+/// Kept signature-compatible for callers without `std.sys.Unix`/`std.sys.Net`; prefer
+/// `run_watch_cmd_cli_with_daemon` when socket capabilities are available.
 pub fn run_watch_cmd_cli(
     config: WatchLoopConfig,
 ) -> u8 needs { InotifyLibc, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process } {
@@ -1018,30 +1390,7 @@ pub fn run_watch_cmd_cli(
     let cmd_name = watch_command_name(config.cmd)
     let summary = run_watch_loop(config, { files, run_idx =>
         let exit_code = run_watch_child(bin, cmd_name, config.dir)
-        let line = if config.json {
-            let ev = WatchTriggerEvent {
-                run: run_idx,
-                cmd: cmd_name.clone(),
-                dir: config.dir.clone(),
-                exit_code: exit_code,
-                files: files.clone(),
-            }
-            let out = std.json.encode(ev)
-            out.push("\n")
-            out
-        } else {
-            "[watch #$run_idx] quarz $cmd_name ${config.dir} -> exit $exit_code (${files.len()} files)\n"
-        }
-        let wrote = try {
-            std.sys.Stdio.write_out(line)?
-            true
-        } catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("error: failed to write watch output")
-                false
-            }
-        }
-        if !wrote { 2 } else { exit_code }
+        emit_watch_trigger_line(config, cmd_name, run_idx, exit_code, false, files)
     }) catch {
         err => {
             let msg = format_inotify_error(err)

@@ -760,3 +760,91 @@ test "single-package Cargo.toml discovery uses package name and watches src" {
         assert watch_dirs.contains(src)
     }
 }
+
+test "diamond DAG check_workspace_with_dirty tracks crates_rechecked/skipped and LZ4 snapshot preserves deps" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, quarz_watch.InotifyLibc } {
+        let tmp = std.r#test.TempDir.with_prefix("qrzd-diamond")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let ws = std.path.join(tmp.path(), "ws")
+        let cas = std.path.join(tmp.path(), "cas")
+        let crates_root = std.path.join(ws, "crates")
+        for c in ["core", "lib_a", "lib_b", "app", "sibling"] {
+            std.sys.Fs.make_dir_all(std.path.join(crates_root, "$c/src"))?
+        }
+
+        std.sys.write_text(
+            std.path.join(ws, "Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n",
+        )?
+        std.sys.write_text(std.path.join(crates_root, "core/Cargo.toml"), "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")?
+        std.sys.write_text(std.path.join(crates_root, "core/src/lib.rs"), "pub fn base(x: i32) -> i32 {\n    return x;\n}\n")?
+
+        std.sys.write_text(std.path.join(crates_root, "lib_a/Cargo.toml"), "[package]\nname = \"lib_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncore = { path = \"../core\" }\n")?
+        let lib_a_rs = std.path.join(crates_root, "lib_a/src/lib.rs")
+        std.sys.write_text(lib_a_rs, "use core::base;\npub fn fa(x: i32) -> i32 {\n    return base(x) + 1;\n}\n")?
+
+        std.sys.write_text(std.path.join(crates_root, "lib_b/Cargo.toml"), "[package]\nname = \"lib_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncore = { path = \"../core\" }\n")?
+        std.sys.write_text(std.path.join(crates_root, "lib_b/src/lib.rs"), "use core::base;\npub fn fb(x: i32) -> i32 {\n    return base(x) + 2;\n}\n")?
+
+        std.sys.write_text(std.path.join(crates_root, "app/Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nlib_a = { path = \"../lib_a\" }\nlib_b = { path = \"../lib_b\" }\n")?
+        std.sys.write_text(std.path.join(crates_root, "app/src/main.rs"), "use lib_a::fa;\nuse lib_b::fb;\npub fn main() -> i32 {\n    return fa(1) + fb(2);\n}\n")?
+
+        std.sys.write_text(std.path.join(crates_root, "sibling/Cargo.toml"), "[package]\nname = \"sibling\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")?
+        std.sys.write_text(std.path.join(crates_root, "sibling/src/lib.rs"), "pub fn other() -> bool {\n    return true;\n}\n")?
+
+        let mgr = workspace_manager_default(cas)
+        defer { workspace_manager_close(mut mgr) }
+        workspace_manager_set_max_rss_bytes(mut mgr, 0)
+
+        // 1. Cold check: 5 rechecked, 0 skipped.
+        let r1 = check_workspace_dir(mut mgr, ws)
+        assert r1.exit_code == 0 && !r1.cached_hit
+        assert mgr.last_path_kind == .Cold
+        assert mgr.last_crates_rechecked == 5
+        assert mgr.last_crates_skipped == 0
+
+        // 2. Simulated empty dirty -> WarmHit: 0 rechecked, 5 skipped.
+        let r2 = check_workspace_with_dirty(mut mgr, ws, [])
+        assert r2.exit_code == 0 && r2.cached_hit
+        assert mgr.last_path_kind == .WarmHit
+        assert mgr.last_crates_rechecked == 0
+        assert mgr.last_crates_skipped == 5
+
+        // 3. Simulated dirty on untouched lib_a (zero disk writes!) -> BodySplice: 1 rechecked, 4 skipped.
+        let r3 = check_workspace_with_dirty(mut mgr, ws, [lib_a_rs.clone()])
+        assert r3.exit_code == 0 && !r3.cached_hit
+        assert mgr.last_path_kind == .BodySplice
+        assert mgr.last_crates_rechecked == 1
+        assert mgr.last_crates_skipped == 4
+
+        // 4. LZ4 snapshot demotion + rehydration preserves CrateSpec.deps on diamond DAG.
+        let .Some(idx) = mgr.entry_index.lookup(ws) else {
+            assert false
+            return
+        }
+        assert demote_workspace_to_cold(mut mgr.entries_vec[idx])
+        assert mgr.entries_vec[idx].is_cold
+        assert rehydrate_workspace_from_cold(mut mgr.entries_vec[idx])
+        assert !mgr.entries_vec[idx].is_cold
+        let saw_app_deps = false
+        for c in mgr.entries_vec[idx].crates {
+            if c.name == "app" {
+                assert c.deps.len() == 2
+                assert c.deps.contains("lib_a") && c.deps.contains("lib_b")
+                saw_app_deps = true
+            }
+        }
+        assert saw_app_deps
+
+        // 5. Re-warm then change lib_a signature -> SigInvalidate: 2 rechecked (lib_a, app), 3 skipped.
+        let _ = check_workspace_with_dirty(mut mgr, ws, [lib_a_rs.clone()])
+        std.sys.write_text(lib_a_rs, "use core::base;\npub fn fa(x: i32, y: i32) -> i32 {\n    return base(x) + y;\n}\n")?
+        let r5 = check_workspace_dir(mut mgr, ws)
+        assert r5.exit_code == 1 && !r5.cached_hit
+        assert mgr.last_path_kind == .SigInvalidate
+        assert mgr.last_crates_rechecked == 2
+        assert mgr.last_crates_skipped == 3
+        assert r5.stderr.contains("E0061")
+    }
+}
