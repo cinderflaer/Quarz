@@ -1,0 +1,938 @@
+namespace quarz_blood_driver
+
+// Source-to-source lowering for `async fn`/`.await`/`block_on` and multi-argument
+// `format!` macros. Runs ahead of both x86-64 ELF64 (`compile_x86_64_elf` /
+// `compile_x86_64_elf_opt`) and WASM 1.0 (`compile_rust_to_wasm`) backends:
+//
+// - `async fn f(...) -> T` -> `fn f(...) -> T`
+// - `expr.await` -> `expr` (preserving nested chains like `foo().await + bar().await`)
+// - `block_on(expr)` / `futures::executor::block_on(expr)` -> `(expr)`
+// - `format!("{}-{}:{}", a, b, c)` (supports `{}`, `{:.N}`, `{{`/`}}`, literal segments,
+//   `String`, `&str`, `i64`, and `bool`) lowered to `String::new()` + `.push_str(...)`
+//   + inline decimal digit formatting (`emit_qfmt_push_i64`) so both ELF64 and WASM
+//   execute `format!` natively with zero external runtime dependencies.
+
+priv const QFMT_TY_UNKNOWN: u8 = 0
+priv const QFMT_TY_I64: u8 = 1
+priv const QFMT_TY_STR: u8 = 2
+priv const QFMT_TY_BOOL: u8 = 3
+
+priv struct AfVarType {
+    name: str
+    ty: u8
+}
+
+priv struct AfLowerState {
+    counter: u64
+    vars: Vec<AfVarType>
+}
+
+priv fn af_new_state() -> AfLowerState {
+    AfLowerState {
+        counter: 0,
+        vars: [],
+    }
+}
+
+priv fn af_next_id(mut st: AfLowerState) -> u64 {
+    let id = st.counter
+    st.counter += 1
+    id
+}
+
+priv fn af_set_var_ty(mut st: AfLowerState, name: str, ty: u8) {
+    if name.is_empty() || ty == QFMT_TY_UNKNOWN {
+        return
+    }
+    for i in 0..st.vars.len() {
+        if st.vars[i].name == name {
+            st.vars[i].ty = ty
+            return
+        }
+    }
+    st.vars.push(AfVarType { name: name.clone(), ty: ty })
+}
+
+priv fn af_lookup_var_ty(st: AfLowerState, name: str) -> u8 {
+    for i in 0..st.vars.len() {
+        if st.vars[i].name == name {
+            return st.vars[i].ty
+        }
+    }
+    QFMT_TY_UNKNOWN
+}
+
+priv fn af_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn af_is_ident_cont(b: u8) -> bool {
+    af_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn af_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn af_slice(src: str, start: u64, end: u64) -> str {
+    let n = src.len()
+    let s = if start < n { start } else { n }
+    let e = if end < n { end } else { n }
+    if e <= s { return "" }
+    src[s..e].clone()
+}
+
+priv fn af_skip_ws(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    let i = pos
+    while i < n && af_is_ws(src.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn af_skip_ws_and_comments(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    let i = pos
+    while i < n {
+        if af_is_ws(src.byte(i)) {
+            i += 1
+            continue
+        }
+        if i + 1 < n && src.byte(i) == '/' && src.byte(i + 1) == '/' {
+            i += 2
+            while i < n && src.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if i + 1 < n && src.byte(i) == '/' && src.byte(i + 1) == '*' {
+            i = af_scan_block_comment(src, i)
+            continue
+        }
+        break
+    }
+    i
+}
+
+priv fn af_scan_block_comment(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    if pos + 1 >= n || src.byte(pos) != '/' || src.byte(pos + 1) != '*' {
+        return pos
+    }
+    let depth: u64 = 1
+    let i = pos + 2
+    while i < n && depth > 0 {
+        if i + 1 < n && src.byte(i) == '/' && src.byte(i + 1) == '*' {
+            depth += 1
+            i += 2
+            continue
+        }
+        if i + 1 < n && src.byte(i) == '*' && src.byte(i + 1) == '/' {
+            depth -= 1
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn af_scan_ident(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    if pos >= n || !af_is_ident_start(src.byte(pos)) { return pos }
+    let i = pos + 1
+    while i < n && af_is_ident_cont(src.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn af_scan_str_lit(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    if pos >= n || src.byte(pos) != '"' { return pos }
+    let i = pos + 1
+    while i < n {
+        let b = src.byte(i)
+        if b == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if b == '"' {
+            return i + 1
+        }
+        i += 1
+    }
+    n
+}
+
+// Scans a Rust raw string literal `r"..."` or `r#"..."#`.
+// Returns end offset after closing delimiter, or `pos` if not a raw string.
+priv fn af_scan_raw_str_lit(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    if pos >= n || src.byte(pos) != 'r' { return pos }
+    let i = pos + 1
+    let hashes: u64 = 0
+    while i < n && src.byte(i) == '#' {
+        hashes += 1
+        i += 1
+    }
+    if i >= n || src.byte(i) != '"' { return pos }
+    i += 1
+    while i < n {
+        if src.byte(i) == '"' {
+            let ok = true
+            if i + 1 + hashes <= n {
+                for h in 0..hashes {
+                    if src.byte(i + 1 + h) != '#' {
+                        ok = false
+                        break
+                    }
+                }
+                if ok {
+                    return i + 1 + hashes
+                }
+            } else {
+                return n
+            }
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn af_scan_char_lit(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    if pos >= n || src.byte(pos) != '\'' { return pos }
+    let i = pos + 1
+    if i < n && src.byte(i) == '\\' {
+        i += 2
+    } else if i < n {
+        i += 1
+    }
+    if i < n && src.byte(i) == '\'' {
+        return i + 1
+    }
+    // Lifetime token like `'a` or `'static`.
+    pos + 1
+}
+
+priv fn af_scan_balanced(src: str, open_pos: u64, open_ch: u8, close_ch: u8) -> u64 {
+    let n = src.len()
+    if open_pos >= n || src.byte(open_pos) != open_ch { return open_pos }
+    let depth: u64 = 1
+    let i = open_pos + 1
+    while i < n && depth > 0 {
+        let b = src.byte(i)
+        if b == '"' {
+            i = af_scan_str_lit(src, i)
+            continue
+        }
+        if b == 'r' {
+            let r_end = af_scan_raw_str_lit(src, i)
+            if r_end > i {
+                i = r_end
+                continue
+            }
+        }
+        if b == '\'' {
+            i = af_scan_char_lit(src, i)
+            continue
+        }
+        if i + 1 < n && b == '/' && src.byte(i + 1) == '/' {
+            i += 2
+            while i < n && src.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if i + 1 < n && b == '/' && src.byte(i + 1) == '*' {
+            i = af_scan_block_comment(src, i)
+            continue
+        }
+        if b == open_ch {
+            depth += 1
+        } else if b == close_ch {
+            depth -= 1
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn af_split_top_args(args: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = args.len()
+    let start: u64 = 0
+    let p_depth: u64 = 0
+    let b_depth: u64 = 0
+    let c_depth: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let ch = args.byte(i)
+        if ch == '"' {
+            i = af_scan_str_lit(args, i)
+            continue
+        }
+        if ch == 'r' {
+            let r_end = af_scan_raw_str_lit(args, i)
+            if r_end > i {
+                i = r_end
+                continue
+            }
+        }
+        if ch == '\'' {
+            i = af_scan_char_lit(args, i)
+            continue
+        }
+        if i + 1 < n && ch == '/' && args.byte(i + 1) == '/' {
+            i += 2
+            while i < n && args.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if i + 1 < n && ch == '/' && args.byte(i + 1) == '*' {
+            i = af_scan_block_comment(args, i)
+            continue
+        }
+        if ch == '(' { p_depth += 1 }
+        else if ch == ')' && p_depth > 0 { p_depth -= 1 }
+        else if ch == '[' { b_depth += 1 }
+        else if ch == ']' && b_depth > 0 { b_depth -= 1 }
+        else if ch == '{' { c_depth += 1 }
+        else if ch == '}' && c_depth > 0 { c_depth -= 1 }
+        else if ch == ',' && p_depth == 0 && b_depth == 0 && c_depth == 0 {
+            let part = af_slice(args, start, i).trim()
+            if !part.is_empty() { out.push(part.clone()) }
+            start = i + 1
+        }
+        i += 1
+    }
+    let tail = af_slice(args, start, n).trim()
+    if !tail.is_empty() { out.push(tail.clone()) }
+    out
+}
+
+priv fn af_push_escaped_rust_str(mut out: str, raw: str) {
+    out.push("\"")
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '\\' {
+            out.push("\\\\")
+        } else if b == '"' {
+            out.push("\\\"")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else {
+            out.push(af_slice(raw, i, i + 1))
+        }
+    }
+    out.push("\"")
+}
+
+// Decodes a quoted Rust string literal `"..."` into its unescaped raw bytes as `str`.
+priv fn af_decode_str_lit(lit: str) -> Option<str> {
+    let t = lit.trim()
+    if t.len() < 2 || t.byte(0) != '"' || t.byte(t.len() - 1) != '"' {
+        return .None
+    }
+    let buf = std.bytes.Bytes.with_capacity(t.len())
+    let i: u64 = 1
+    let end = t.len() - 1
+    while i < end {
+        let b = t.byte(i)
+        if b == '\\' && i + 1 < end {
+            let next = t.byte(i + 1)
+            if next == 'n' { buf.push_byte('\n') }
+            else if next == 'r' { buf.push_byte('\r') }
+            else if next == 't' { buf.push_byte('\t') }
+            else if next == '\\' { buf.push_byte('\\') }
+            else if next == '"' { buf.push_byte('"') }
+            else if next == '\'' { buf.push_byte('\'') }
+            else if next == '0' { buf.push_byte(0) }
+            else { buf.push_byte(next) }
+            i += 2
+            continue
+        }
+        buf.push_byte(b)
+        i += 1
+    }
+    try {
+        .Some(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn af_is_simple_ident(s: str) -> bool {
+    let t = s.trim()
+    if t.is_empty() || !af_is_ident_start(t.byte(0)) {
+        return false
+    }
+    for i in 1..t.len() {
+        if !af_is_ident_cont(t.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn af_has_top_level_cmp_or_logic(expr: str) -> bool {
+    let n = expr.len()
+    let p_depth: u64 = 0
+    let b_depth: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let ch = expr.byte(i)
+        if ch == '"' {
+            i = af_scan_str_lit(expr, i)
+            continue
+        }
+        if ch == '\'' {
+            i = af_scan_char_lit(expr, i)
+            continue
+        }
+        if ch == '(' { p_depth += 1 }
+        else if ch == ')' && p_depth > 0 { p_depth -= 1 }
+        else if ch == '[' { b_depth += 1 }
+        else if ch == ']' && b_depth > 0 { b_depth -= 1 }
+        else if p_depth == 0 && b_depth == 0 {
+            if i + 1 < n {
+                let nx = expr.byte(i + 1)
+                if (ch == '=' && nx == '=') || (ch == '!' && nx == '=') ||
+                   (ch == '<' && nx == '=') || (ch == '>' && nx == '=') ||
+                   (ch == '&' && nx == '&') || (ch == '|' && nx == '|') {
+                    return true
+                }
+            }
+            if ch == '<' || ch == '>' {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn af_infer_type_annot(ty_str: str) -> u8 {
+    let t = ty_str.trim()
+    if t == "bool" {
+        return QFMT_TY_BOOL
+    }
+    if t == "String" || t == "&str" || t == "&'static str" || t == "str" {
+        return QFMT_TY_STR
+    }
+    if t == "i64" || t == "i32" || t == "u64" || t == "u32" || t == "usize" || t == "isize" || t == "i8" || t == "u8" {
+        return QFMT_TY_I64
+    }
+    QFMT_TY_UNKNOWN
+}
+
+priv fn af_infer_expr_ty(st: AfLowerState, expr: str) -> u8 {
+    let t = expr.trim()
+    if t.is_empty() { return QFMT_TY_UNKNOWN }
+    if t.starts_with("\"") && t.ends_with("\"") && t.len() >= 2 {
+        return QFMT_TY_STR
+    }
+    if t.starts_with("String::") || t.starts_with("format!(") || t.starts_with("std::format!(") {
+        return QFMT_TY_STR
+    }
+    if t == "true" || t == "false" {
+        return QFMT_TY_BOOL
+    }
+    if t.starts_with("!") || af_has_top_level_cmp_or_logic(t) {
+        return QFMT_TY_BOOL
+    }
+    if t.starts_with("(") && t.ends_with(")") && af_scan_balanced(t, 0, '(', ')') == t.len() {
+        return af_infer_expr_ty(st, af_slice(t, 1, t.len() - 1))
+    }
+    if af_is_simple_ident(t) {
+        let vt = af_lookup_var_ty(st, t)
+        if vt != QFMT_TY_UNKNOWN {
+            return vt
+        }
+    }
+    QFMT_TY_I64
+}
+
+// Formats a decimal float literal string `raw` to `prec` fractional digits (trunc/pad).
+priv fn af_format_float_lit(raw: str, prec: u64) -> Option<str> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let i: u64 = 0
+    if t.byte(0) == '-' {
+        i = 1
+    }
+    if i >= t.len() { return .None }
+    let dot_pos: u64 = t.len()
+    let saw_digit = false
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == '.' && dot_pos == t.len() {
+            dot_pos = i
+        } else if b >= '0' && b <= '9' {
+            saw_digit = true
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    if !saw_digit || dot_pos == t.len() {
+        return .None
+    }
+    let out = ""
+    out.push(af_slice(t, 0, dot_pos))
+    if prec > 0 {
+        out.push(".")
+        let frac_start = dot_pos + 1
+        let frac_len = t.len() - frac_start
+        let copy_len = if frac_len < prec { frac_len } else { prec }
+        out.push(af_slice(t, frac_start, frac_start + copy_len))
+        for _ in copy_len..prec {
+            out.push("0")
+        }
+    }
+    .Some(out)
+}
+
+// Emits inline decimal integer-to-ASCII conversion pushing directly onto `dst_var`.
+// Mirrors `__qfmt_push_i64` semantics without requiring `&mut String` FFI/ABI across backends.
+priv fn emit_qfmt_push_i64(mut out: str, id: u64, dst_var: str, val_expr: str) {
+    out.push("let __qfmt_v_$id: i64 = $val_expr; ")
+    out.push("let mut __qfmt_n_$id: i64 = __qfmt_v_$id; ")
+    out.push("if __qfmt_v_$id == -9223372036854775808 { $dst_var.push_str(\"-9223372036854775808\"); } else { ")
+    out.push("if __qfmt_v_$id < 0 { $dst_var.push(45); __qfmt_n_$id = 0 - __qfmt_v_$id; } ")
+    out.push("let mut __qfmt_div_$id: i64 = 1; ")
+    out.push("let mut __qfmt_tmp_$id: i64 = __qfmt_n_$id / 10; ")
+    out.push("while __qfmt_tmp_$id > 0 { __qfmt_div_$id = __qfmt_div_$id * 10; __qfmt_tmp_$id = __qfmt_tmp_$id / 10; } ")
+    out.push("let mut __qfmt_rem_$id: i64 = __qfmt_n_$id; ")
+    out.push("while __qfmt_div_$id > 0 { ")
+    out.push("let __qfmt_d_$id: i64 = __qfmt_rem_$id / __qfmt_div_$id; ")
+    out.push("__qfmt_rem_$id = __qfmt_rem_$id - __qfmt_d_$id * __qfmt_div_$id; ")
+    out.push("__qfmt_div_$id = __qfmt_div_$id / 10; ")
+    out.push("$dst_var.push(48 + __qfmt_d_$id); ")
+    out.push("} ")
+    out.push("} ")
+}
+
+priv fn af_emit_push_arg(
+    mut st: AfLowerState,
+    mut out: str,
+    dst_var: str,
+    raw_arg: str,
+    has_prec: bool,
+    prec: u64,
+) {
+    let arg_ty = af_infer_expr_ty(st, raw_arg)
+    let lowered_arg = af_lower_inner(mut st, raw_arg)
+    if has_prec {
+        if af_format_float_lit(raw_arg, prec) is .Some(formatted_flt) {
+            out.push("$dst_var.push_str(")
+            af_push_escaped_rust_str(mut out, formatted_flt)
+            out.push("); ")
+            return
+        }
+    }
+    if arg_ty == QFMT_TY_STR {
+        out.push("$dst_var.push_str($lowered_arg); ")
+    } else if arg_ty == QFMT_TY_BOOL {
+        out.push("if $lowered_arg { $dst_var.push_str(\"true\"); } else { $dst_var.push_str(\"false\"); } ")
+    } else {
+        let id = af_next_id(mut st)
+        emit_qfmt_push_i64(mut out, id, dst_var, lowered_arg)
+        if has_prec && prec > 0 {
+            let zeros = "."
+            for _ in 0..prec {
+                zeros.push("0")
+            }
+            out.push("$dst_var.push_str(")
+            af_push_escaped_rust_str(mut out, zeros)
+            out.push("); ")
+        }
+    }
+}
+
+priv fn af_parse_precision_spec(spec: str) -> Option<u64> {
+    if !spec.starts_with(":.") {
+        return .None
+    }
+    let digits = af_slice(spec, 2, spec.len())
+    if digits.is_empty() {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        if val > 18 {
+            val = 18
+        }
+    }
+    .Some(val)
+}
+
+// Lowers a `format!(tmpl, arg1, arg2, ...)` invocation into statements pushing onto `dst_var`.
+// Returns `.Some(stmts)` if `args_raw` is valid `format!` syntax, else `.None`.
+priv fn af_build_format_stmts(mut st: AfLowerState, dst_var: str, args_raw: str) -> Option<str> {
+    let args = af_split_top_args(args_raw)
+    if args.is_empty() {
+        return .None
+    }
+    let tmpl = af_decode_str_lit(args[0]) ?? return .None
+    let out = ""
+    let lit = ""
+    let arg_idx: u64 = 1
+    let n = tmpl.len()
+    let i: u64 = 0
+    while i < n {
+        let b = tmpl.byte(i)
+        if b == '{' {
+            if i + 1 < n && tmpl.byte(i + 1) == '{' {
+                lit.push("{")
+                i += 2
+                continue
+            }
+            let close = i + 1
+            while close < n && tmpl.byte(close) != '}' {
+                close += 1
+            }
+            if close >= n {
+                return .None
+            }
+            if !lit.is_empty() {
+                out.push("$dst_var.push_str(")
+                af_push_escaped_rust_str(mut out, lit)
+                out.push("); ")
+                lit = ""
+            }
+            let spec = af_slice(tmpl, i + 1, close).trim()
+            if arg_idx >= args.len() {
+                return .None
+            }
+            let raw_arg = args[arg_idx]
+            arg_idx += 1
+            if spec.is_empty() {
+                af_emit_push_arg(mut st, mut out, dst_var, raw_arg, false, 0)
+            } else if af_parse_precision_spec(spec) is .Some(prec) {
+                af_emit_push_arg(mut st, mut out, dst_var, raw_arg, true, prec)
+            } else {
+                // Unknown format specifier fallback (e.g. `{:?}`): emit argument directly.
+                af_emit_push_arg(mut st, mut out, dst_var, raw_arg, false, 0)
+            }
+            i = close + 1
+            continue
+        }
+        if b == '}' && i + 1 < n && tmpl.byte(i + 1) == '}' {
+            lit.push("}")
+            i += 2
+            continue
+        }
+        lit.push(af_slice(tmpl, i, i + 1))
+        i += 1
+    }
+    if !lit.is_empty() {
+        out.push("$dst_var.push_str(")
+        af_push_escaped_rust_str(mut out, lit)
+        out.push("); ")
+    }
+    .Some(out)
+}
+
+// Matches `block_on(...)` or `futures::executor::block_on(...)` starting at `pos`.
+// Returns `.Some((end_pos, inner_args))` if matched.
+priv fn af_match_block_on(src: str, pos: u64) -> Option<(u64, str)> {
+    let n = src.len()
+    let id_end = af_scan_ident(src, pos)
+    let first = af_slice(src, pos, id_end)
+    let cur = id_end
+    if first == "futures" {
+        cur = af_skip_ws(src, cur)
+        if cur + 1 >= n || src.byte(cur) != ':' || src.byte(cur + 1) != ':' { return .None }
+        cur = af_skip_ws(src, cur + 2)
+        let e2 = af_scan_ident(src, cur)
+        if af_slice(src, cur, e2) != "executor" { return .None }
+        cur = af_skip_ws(src, e2)
+        if cur + 1 >= n || src.byte(cur) != ':' || src.byte(cur + 1) != ':' { return .None }
+        cur = af_skip_ws(src, cur + 2)
+        let e3 = af_scan_ident(src, cur)
+        if af_slice(src, cur, e3) != "block_on" { return .None }
+        cur = e3
+    } else if first != "block_on" {
+        return .None
+    }
+    cur = af_skip_ws(src, cur)
+    if cur >= n || src.byte(cur) != '(' { return .None }
+    let rp = af_scan_balanced(src, cur, '(', ')')
+    if rp <= cur + 1 { return .None }
+    .Some((rp, af_slice(src, cur + 1, rp - 1)))
+}
+
+// Matches `format!(...)` or `std::format!(...)` starting at `pos`.
+priv fn af_match_format_macro(src: str, pos: u64) -> Option<(u64, str)> {
+    let n = src.len()
+    let id_end = af_scan_ident(src, pos)
+    let first = af_slice(src, pos, id_end)
+    let cur = id_end
+    if first == "std" {
+        cur = af_skip_ws(src, cur)
+        if cur + 1 >= n || src.byte(cur) != ':' || src.byte(cur + 1) != ':' { return .None }
+        cur = af_skip_ws(src, cur + 2)
+        let e2 = af_scan_ident(src, cur)
+        if af_slice(src, cur, e2) != "format" { return .None }
+        cur = e2
+    } else if first != "format" {
+        return .None
+    }
+    cur = af_skip_ws(src, cur)
+    if cur >= n || src.byte(cur) != '!' { return .None }
+    cur = af_skip_ws(src, cur + 1)
+    if cur >= n || src.byte(cur) != '(' { return .None }
+    let rp = af_scan_balanced(src, cur, '(', ')')
+    if rp <= cur + 1 { return .None }
+    .Some((rp, af_slice(src, cur + 1, rp - 1)))
+}
+
+// Tracks `let [mut] name [: Ty] = rhs;` types and directly lowers
+// `let [mut] name = format!(...);` to `let mut name = String::new(); ...;`
+// so both ELF64 and WASM mark `name` as an owned `String` local.
+priv fn af_try_lower_let(mut st: AfLowerState, src: str, pos: u64) -> Option<(u64, str)> {
+    let n = src.len()
+    let p = af_skip_ws(src, pos + 3)
+    let mut_end = af_scan_ident(src, p)
+    if af_slice(src, p, mut_end) == "mut" {
+        p = af_skip_ws(src, mut_end)
+    }
+    let name_end = af_scan_ident(src, p)
+    if name_end == p { return .None }
+    let var_name = af_slice(src, p, name_end)
+    p = af_skip_ws(src, name_end)
+
+    let annot_ty: u8 = QFMT_TY_UNKNOWN
+    if p < n && src.byte(p) == ':' {
+        let ty_start = af_skip_ws(src, p + 1)
+        p = ty_start
+        while p < n && src.byte(p) != '=' && src.byte(p) != ';' {
+            if src.byte(p) == '<' {
+                p = af_scan_balanced(src, p, '<', '>')
+                continue
+            }
+            if src.byte(p) == '[' {
+                p = af_scan_balanced(src, p, '[', ']')
+                continue
+            }
+            p += 1
+        }
+        annot_ty = af_infer_type_annot(af_slice(src, ty_start, p))
+    }
+    if p >= n || src.byte(p) != '=' { return .None }
+    let rhs_start = af_skip_ws(src, p + 1)
+
+    // Direct lowering: `let [mut] s [: String] = [std::]format!(...);`
+    if af_match_format_macro(src, rhs_start) is .Some((fmt_end, fmt_args)) {
+        let after = af_skip_ws(src, fmt_end)
+        if after < n && src.byte(after) == ';' {
+            if af_build_format_stmts(mut st, var_name, fmt_args) is .Some(stmts) {
+                af_set_var_ty(mut st, var_name, QFMT_TY_STR)
+                return .Some((after + 1, "let mut $var_name = String::new(); $stmts"))
+            }
+        }
+    }
+
+    // Record inferred variable type for subsequent `format!` calls.
+    let semi = rhs_start
+    while semi < n && src.byte(semi) != ';' {
+        let b = src.byte(semi)
+        if b == '"' { semi = af_scan_str_lit(src, semi); continue }
+        if b == '(' { semi = af_scan_balanced(src, semi, '(', ')'); continue }
+        if b == '[' { semi = af_scan_balanced(src, semi, '[', ']'); continue }
+        if b == '{' { semi = af_scan_balanced(src, semi, '{', '}'); continue }
+        semi += 1
+    }
+    let rhs_ty = if annot_ty != QFMT_TY_UNKNOWN {
+        annot_ty
+    } else {
+        af_infer_expr_ty(st, af_slice(src, rhs_start, semi))
+    }
+    af_set_var_ty(mut st, var_name, rhs_ty)
+    .None
+}
+
+priv fn af_try_track_fn_params(mut st: AfLowerState, src: str, fn_pos: u64) {
+    let n = src.len()
+    let p = af_skip_ws(src, fn_pos + 2)
+    let name_end = af_scan_ident(src, p)
+    if name_end == p { return }
+    p = af_skip_ws(src, name_end)
+    if p < n && src.byte(p) == '<' {
+        p = af_scan_balanced(src, p, '<', '>')
+        p = af_skip_ws(src, p)
+    }
+    if p >= n || src.byte(p) != '(' { return }
+    let rp = af_scan_balanced(src, p, '(', ')')
+    if rp <= p + 1 { return }
+    let params = af_split_top_args(af_slice(src, p + 1, rp - 1))
+    for i in 0..params.len() {
+        let param = params[i]
+        let colon = try {
+            param.find(":")?
+        } catch {
+            NotFound {} => continue,
+        }
+        let lhs = af_slice(param, 0, colon).trim()
+        let pname = if lhs.starts_with("mut ") {
+            af_slice(lhs, 4, lhs.len()).trim()
+        } else {
+            lhs
+        }
+        let pty = af_infer_type_annot(af_slice(param, colon + 1, param.len()))
+        if af_is_simple_ident(pname) && pty != QFMT_TY_UNKNOWN {
+            af_set_var_ty(mut st, pname, pty)
+        }
+    }
+}
+
+priv fn af_lower_inner(mut st: AfLowerState, src: str) -> str {
+    let out = ""
+    let n = src.len()
+    let i: u64 = 0
+    let prev_word = ""
+    while i < n {
+        let ch = src.byte(i)
+
+        // Preserve line comments.
+        if i + 1 < n && ch == '/' && src.byte(i + 1) == '/' {
+            let start = i
+            i += 2
+            while i < n && src.byte(i) != '\n' { i += 1 }
+            out.push(af_slice(src, start, i))
+            continue
+        }
+        // Preserve block comments (including nested).
+        if i + 1 < n && ch == '/' && src.byte(i + 1) == '*' {
+            let end = af_scan_block_comment(src, i)
+            out.push(af_slice(src, i, end))
+            i = end
+            continue
+        }
+        // Preserve string literals.
+        if ch == '"' {
+            let end = af_scan_str_lit(src, i)
+            out.push(af_slice(src, i, end))
+            i = end
+            prev_word = ""
+            continue
+        }
+        // Preserve raw string literals.
+        if ch == 'r' {
+            let r_end = af_scan_raw_str_lit(src, i)
+            if r_end > i {
+                out.push(af_slice(src, i, r_end))
+                i = r_end
+                prev_word = ""
+                continue
+            }
+        }
+        // Preserve char literals (do not break lifetimes).
+        if ch == '\'' {
+            let end = af_scan_char_lit(src, i)
+            out.push(af_slice(src, i, end))
+            i = end
+            prev_word = ""
+            continue
+        }
+
+        // Strip `.await` (preserving nested chains like `foo().await + bar().await`).
+        if ch == '.' {
+            let after_dot = af_skip_ws(src, i + 1)
+            let kw_end = af_scan_ident(src, after_dot)
+            if af_slice(src, after_dot, kw_end) == "await" {
+                i = kw_end
+                prev_word = ""
+                continue
+            }
+            out.push(".")
+            i += 1
+            prev_word = "."
+            continue
+        }
+
+        // Identifiers & keywords.
+        if af_is_ident_start(ch) {
+            let end = af_scan_ident(src, i)
+            let ident = af_slice(src, i, end)
+
+            // Lower `async fn f(...)` -> `fn f(...)` (and `async unsafe fn`).
+            if ident == "async" && prev_word != "." {
+                let next_p = af_skip_ws_and_comments(src, end)
+                let next_end = af_scan_ident(src, next_p)
+                let next_kw = af_slice(src, next_p, next_end)
+                if next_kw == "fn" || next_kw == "unsafe" {
+                    i = next_p
+                    prev_word = ""
+                    continue
+                }
+            }
+
+            // Track function parameter types for accurate `format!` lowering.
+            if ident == "fn" {
+                af_try_track_fn_params(mut st, src, i)
+            }
+
+            // Track `let` types & directly lower `let s = format!(...);`.
+            if ident == "let" {
+                if af_try_lower_let(mut st, src, i) is .Some((next_pos, repl)) {
+                    out.push(repl)
+                    i = next_pos
+                    prev_word = ""
+                    continue
+                }
+            }
+
+            // Lower `block_on(expr)` / `futures::executor::block_on(expr)` -> `(expr)`.
+            if prev_word != "fn" && prev_word != "." && (ident == "block_on" || ident == "futures") {
+                if af_match_block_on(src, i) is .Some((bo_end, inner)) {
+                    let lowered_inner = af_lower_inner(mut st, inner)
+                    out.push("(")
+                    out.push(lowered_inner)
+                    out.push(")")
+                    i = bo_end
+                    prev_word = ""
+                    continue
+                }
+            }
+
+            // Lower expression-position `format!(...)` / `std::format!(...)`.
+            if ident == "format" || ident == "std" {
+                if af_match_format_macro(src, i) is .Some((fmt_end, fmt_args)) {
+                    let id = af_next_id(mut st)
+                    let dst = "__qfmt_s_$id"
+                    if af_build_format_stmts(mut st, dst, fmt_args) is .Some(stmts) {
+                        out.push("{ let mut $dst = String::new(); $stmts $dst }")
+                        i = fmt_end
+                        prev_word = ""
+                        continue
+                    }
+                }
+            }
+
+            out.push(ident)
+            prev_word = ident
+            i = end
+            continue
+        }
+
+        if !af_is_ws(ch) {
+            prev_word = af_slice(src, i, i + 1)
+        }
+        out.push(af_slice(src, i, i + 1))
+        i += 1
+    }
+    out
+}
+
+priv fn lower_async_and_format(src: str) -> str {
+    let st = af_new_state()
+    af_lower_inner(mut st, src)
+}
