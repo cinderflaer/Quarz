@@ -4,10 +4,14 @@ namespace quarz_blood_driver
 //   - `const TABLE: [u8; N] = *b"...";`
 //   - `const LUT: &[u8] = b"...";` / `const LUT: &[u8; N] = b"...";`
 //   - `static TABLE: [u8|u16|u32|u64|i64; N] = [...];` (incl. hex/oct/bin/underscore/typed literals & `[val; N]` repeats)
+//   - `static TABLE: Align8<[u8; N]> = Align8([...]);` / `Align64<[u8; N]>` wrappers
+//   - `pub const NAME: (u64, u64) = (lo, hi);` (and N-tuple integer consts with bitwise/shift const exprs)
 //
 // Lowers tables into pure-ASCII `.rodata` string literals + O(1) accessor functions so
-// `TABLE[idx]`, `TABLE.len()`, and `TABLE.as_ptr()` compile natively on both x86-64 ELF64
-// and WASM with zero stack overflow even for multi-kilobyte (4KB+) tables.
+// `TABLE[idx]`, `TABLE.len()`, `TABLE.as_ptr()`, `TABLE.0[idx]`, `TABLE.0.len()`,
+// `TABLE.0.as_ptr()`, `TABLE.0.get_unchecked(idx)`, and `TABLE.0.get(idx).unwrap_or(&def)`
+// compile natively on both x86-64 ELF64 and WASM with zero stack overflow even for
+// multi-kilobyte (4KB+) tables.
 
 // ============================================================================
 // UTF-8 safe scanning helpers
@@ -402,6 +406,212 @@ priv fn rca_parse_int_lit(raw: str, allow_byte_char: bool) -> Option<u64> {
     }
 }
 
+priv fn rca_is_int_type(s: str) -> bool {
+    s == "u8" || s == "u16" || s == "u32" || s == "u64" || s == "u128" || s == "usize"
+        || s == "i8" || s == "i16" || s == "i32" || s == "i64" || s == "i128" || s == "isize"
+}
+
+priv fn rca_format_u64_hex(val: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(18)
+    out.push_str("0x")
+    let started = false
+    let k: u64 = 16
+    while k > 0 {
+        k -= 1
+        let nib = (val >> (k * 4)) & 0xF
+        if nib != 0 || started || k == 0 {
+            out.push_byte(rca_hex_char(nib))
+            started = true
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "0" }
+}
+
+// Evaluates a constant integer expression (literals, parens, unary `-`/`+`/`!`,
+// binary `|`, `^`, `&`, `<<`, `>>`, `+`, `-`, `*`, `/`, `%`).
+// Returns `.Some((value, end_pos))` on success.
+@overflow(wrap)
+priv fn rca_eval_primary(s: str, pos: u64, allow_byte_char: bool, depth: u64) -> Option<(u64, u64)> {
+    if depth > 32 { return .None }
+    let n = s.len()
+    let p = rca_skip_ws_and_comments(s, pos)
+    if p >= n { return .None }
+    let b = s.byte(p)
+    if b == '(' {
+        let (v, after) = rca_eval_bitor(s, p + 1, allow_byte_char, depth + 1) ?? return .None
+        let p2 = rca_skip_ws_and_comments(s, after)
+        if p2 >= n || s.byte(p2) != ')' { return .None }
+        return .Some((v, p2 + 1))
+    }
+    if b == '-' {
+        let (v, after) = rca_eval_primary(s, p + 1, allow_byte_char, depth + 1) ?? return .None
+        return .Some((0 - v, after))
+    }
+    if b == '+' {
+        return rca_eval_primary(s, p + 1, allow_byte_char, depth + 1)
+    }
+    if b == '!' {
+        let (v, after) = rca_eval_primary(s, p + 1, allow_byte_char, depth + 1) ?? return .None
+        return .Some((v ^ 0xFFFFFFFFFFFFFFFF, after))
+    }
+    if allow_byte_char && b == 'b' && p + 1 < n && s.byte(p + 1) == '\'' {
+        let end_ch = rca_skip_char_or_lifetime(s, p + 1)
+        let raw = rca_slice_str(s, p, end_ch)
+        let v = rca_parse_byte_char_lit(raw) ?? return .None
+        return .Some((v, end_ch))
+    }
+    if b >= '0' && b <= '9' {
+        let i = p
+        while i < n {
+            let c = s.byte(i)
+            if rca_is_ident_char(c) {
+                i += 1
+            } else {
+                break
+            }
+        }
+        let raw = rca_slice_str(s, p, i)
+        let v = rca_parse_int_lit(raw, false) ?? return .None
+        return .Some((v, i))
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn rca_eval_mul(s: str, pos: u64, allow_byte_char: bool, depth: u64) -> Option<(u64, u64)> {
+    let (lhs, cur) = rca_eval_primary(s, pos, allow_byte_char, depth) ?? return .None
+    let acc = lhs
+    let p = cur
+    let n = s.len()
+    loop {
+        let op_p = rca_skip_ws_and_comments(s, p)
+        if op_p >= n { break }
+        let b = s.byte(op_p)
+        if b == '*' || b == '/' || b == '%' {
+            let (rhs, next_p) = rca_eval_primary(s, op_p + 1, allow_byte_char, depth) ?? return .None
+            if b == '*' {
+                acc = acc * rhs
+            } else if b == '/' {
+                if rhs == 0 { return .None }
+                acc = acc / rhs
+            } else {
+                if rhs == 0 { return .None }
+                acc = acc % rhs
+            }
+            p = next_p
+            continue
+        }
+        break
+    }
+    .Some((acc, p))
+}
+
+@overflow(wrap)
+priv fn rca_eval_add(s: str, pos: u64, allow_byte_char: bool, depth: u64) -> Option<(u64, u64)> {
+    let (lhs, cur) = rca_eval_mul(s, pos, allow_byte_char, depth) ?? return .None
+    let acc = lhs
+    let p = cur
+    let n = s.len()
+    loop {
+        let op_p = rca_skip_ws_and_comments(s, p)
+        if op_p >= n { break }
+        let b = s.byte(op_p)
+        if b == '+' || b == '-' {
+            let (rhs, next_p) = rca_eval_mul(s, op_p + 1, allow_byte_char, depth) ?? return .None
+            acc = if b == '+' { acc + rhs } else { acc - rhs }
+            p = next_p
+            continue
+        }
+        break
+    }
+    .Some((acc, p))
+}
+
+@overflow(wrap)
+priv fn rca_eval_shift(s: str, pos: u64, allow_byte_char: bool, depth: u64) -> Option<(u64, u64)> {
+    let (lhs, cur) = rca_eval_add(s, pos, allow_byte_char, depth) ?? return .None
+    let acc = lhs
+    let p = cur
+    let n = s.len()
+    loop {
+        let op_p = rca_skip_ws_and_comments(s, p)
+        if op_p + 1 >= n { break }
+        let b0 = s.byte(op_p)
+        let b1 = s.byte(op_p + 1)
+        if (b0 == '<' && b1 == '<') || (b0 == '>' && b1 == '>') {
+            let (rhs, next_p) = rca_eval_add(s, op_p + 2, allow_byte_char, depth) ?? return .None
+            if rhs >= 64 { return .None }
+            acc = if b0 == '<' { acc << rhs } else { acc >> rhs }
+            p = next_p
+            continue
+        }
+        break
+    }
+    .Some((acc, p))
+}
+
+@overflow(wrap)
+priv fn rca_eval_bitand(s: str, pos: u64, allow_byte_char: bool, depth: u64) -> Option<(u64, u64)> {
+    let (lhs, cur) = rca_eval_shift(s, pos, allow_byte_char, depth) ?? return .None
+    let acc = lhs
+    let p = cur
+    let n = s.len()
+    loop {
+        let op_p = rca_skip_ws_and_comments(s, p)
+        if op_p >= n || s.byte(op_p) != '&' { break }
+        if op_p + 1 < n && s.byte(op_p + 1) == '&' { break }
+        let (rhs, next_p) = rca_eval_shift(s, op_p + 1, allow_byte_char, depth) ?? return .None
+        acc = acc & rhs
+        p = next_p
+    }
+    .Some((acc, p))
+}
+
+@overflow(wrap)
+priv fn rca_eval_bitxor(s: str, pos: u64, allow_byte_char: bool, depth: u64) -> Option<(u64, u64)> {
+    let (lhs, cur) = rca_eval_bitand(s, pos, allow_byte_char, depth) ?? return .None
+    let acc = lhs
+    let p = cur
+    let n = s.len()
+    loop {
+        let op_p = rca_skip_ws_and_comments(s, p)
+        if op_p >= n || s.byte(op_p) != '^' { break }
+        let (rhs, next_p) = rca_eval_bitand(s, op_p + 1, allow_byte_char, depth) ?? return .None
+        acc = acc ^ rhs
+        p = next_p
+    }
+    .Some((acc, p))
+}
+
+@overflow(wrap)
+priv fn rca_eval_bitor(s: str, pos: u64, allow_byte_char: bool, depth: u64) -> Option<(u64, u64)> {
+    let (lhs, cur) = rca_eval_bitxor(s, pos, allow_byte_char, depth) ?? return .None
+    let acc = lhs
+    let p = cur
+    let n = s.len()
+    loop {
+        let op_p = rca_skip_ws_and_comments(s, p)
+        if op_p >= n || s.byte(op_p) != '|' { break }
+        if op_p + 1 < n && s.byte(op_p + 1) == '|' { break }
+        let (rhs, next_p) = rca_eval_bitxor(s, op_p + 1, allow_byte_char, depth) ?? return .None
+        acc = acc | rhs
+        p = next_p
+    }
+    .Some((acc, p))
+}
+
+priv fn rca_eval_const_int(raw: str, allow_byte_char: bool) -> Option<u64> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    if rca_parse_int_lit(t, allow_byte_char) is .Some(v) {
+        return .Some(v)
+    }
+    let (val, end_p) = rca_eval_bitor(t, 0, allow_byte_char, 0) ?? return .None
+    let after = rca_skip_ws_and_comments(t, end_p)
+    if after != t.len() { return .None }
+    .Some(val)
+}
+
 // Decodes a Rust byte string literal (`b"..."` or `br#"..."#`) into raw bytes.
 priv fn rca_decode_byte_str(s: str, pos: u64) -> Option<(Vec<u8>, u64)> {
     let n = s.len()
@@ -543,13 +753,25 @@ priv fn rca_encode_bytes_hex(bytes: [u8]) -> Option<str> {
 // Table metadata & type parsing
 // ============================================================================
 
+struct RcaBoolAlias {
+    name: str
+    val: bool
+}
+
 struct RcaTable {
     name: str
-    elem_ty: str     // "u8", "u16", "u32", "u64", "i64"
+    elem_ty: str          // "bool", "u8", "u16", "u32", "u64", "i64"
     count: u64
     is_ascii_bytes: bool
-    payload: str     // escaped ASCII literal body OR pure lowercase hex string
-    hex_width: u64   // 2 for u8, 4 for u16, 8 for u32, 16 for u64/i64
+    is_align_wrapped: bool
+    payload: str          // escaped ASCII literal body OR pure lowercase hex string
+    hex_width: u64        // 2 for u8, 4 for u16, 8 for u32, 16 for u64/i64
+}
+
+struct RcaTupleConst {
+    name: str
+    elem_tys: Vec<str>
+    elem_vals: Vec<str>
 }
 
 priv fn rca_elem_hex_width(ty: str) -> u64 {
@@ -596,15 +818,149 @@ priv fn rca_parse_array_type(ty_raw: str) -> Option<str> {
     } else {
         inner
     }
-    if elem == "u8" || elem == "u16" || elem == "u32" || elem == "u64" || elem == "i64" {
+    if elem == "bool" || elem == "u8" || elem == "u16" || elem == "u32" || elem == "u64" || elem == "i64" {
         .Some(elem)
     } else {
         .None
     }
 }
 
+// Parses `Align8<[u8; N]>` / `Align64<[u8; N]>` wrapper type or plain array type.
+// Returns `.Some((elem_ty, wrapper_name))` where `wrapper_name` is "" for plain arrays.
+priv fn rca_parse_table_type(ty_raw: str) -> Option<(str, str)> {
+    let t = ty_raw.trim()
+    let wrapper = ""
+    let inner = t.clone()
+    if rca_starts_at(t, 0, "Align8") {
+        let p = rca_skip_ws_and_comments(t, 6)
+        if p < t.len() && t.byte(p) == '<' {
+            let close = rca_find_matching(t, p, '<', '>') ?? return .None
+            if rca_skip_ws_and_comments(t, close + 1) == t.len() {
+                wrapper = "Align8"
+                inner = rca_slice_str(t, p + 1, close).trim()
+            }
+        }
+    } else if rca_starts_at(t, 0, "Align64") {
+        let p = rca_skip_ws_and_comments(t, 7)
+        if p < t.len() && t.byte(p) == '<' {
+            let close = rca_find_matching(t, p, '<', '>') ?? return .None
+            if rca_skip_ws_and_comments(t, close + 1) == t.len() {
+                wrapper = "Align64"
+                inner = rca_slice_str(t, p + 1, close).trim()
+            }
+        }
+    }
+    let elem = rca_parse_array_type(inner) ?? return .None
+    .Some((elem, wrapper))
+}
+
+// Unwraps `Align8(expr)` / `Align64(expr)` when `wrapper` is non-empty.
+priv fn rca_unwrap_align_init(init_raw: str, wrapper: str) -> Option<str> {
+    if wrapper.is_empty() {
+        return .Some(init_raw.trim())
+    }
+    let t = init_raw.trim()
+    let wlen = wrapper.len()
+    if !rca_starts_at(t, 0, wrapper) { return .None }
+    let p = rca_skip_ws_and_comments(t, wlen)
+    if p >= t.len() || t.byte(p) != '(' { return .None }
+    let close = rca_find_matching(t, p, '(', ')') ?? return .None
+    if rca_skip_ws_and_comments(t, close + 1) != t.len() { return .None }
+    .Some(rca_slice_str(t, p + 1, close).trim())
+}
+
+// Splits a comma-separated list inside `(...)` at depth 0, respecting comments/strings/chars.
+priv fn rca_split_top_commas(inner: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let n = inner.len()
+    let start: u64 = 0
+    let p_depth: u64 = 0
+    let b_depth: u64 = 0
+    let c_depth: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i < n {
+            let b = inner.byte(i)
+            if b == '/' && i + 1 < n && inner.byte(i + 1) == '/' {
+                i = rca_skip_line_comment(inner, i)
+                continue
+            }
+            if b == '/' && i + 1 < n && inner.byte(i + 1) == '*' {
+                i = rca_skip_block_comment(inner, i)
+                continue
+            }
+            if rca_try_skip_raw_str(inner, i) is .Some(end_raw) {
+                i = end_raw
+                continue
+            }
+            if b == '"' {
+                i = rca_skip_quoted_str(inner, i)
+                continue
+            }
+            if b == '\'' {
+                i = rca_skip_char_or_lifetime(inner, i)
+                continue
+            }
+            if b == '(' { p_depth += 1 }
+            else if b == ')' && p_depth > 0 { p_depth -= 1 }
+            else if b == '[' { b_depth += 1 }
+            else if b == ']' && b_depth > 0 { b_depth -= 1 }
+            else if b == '{' { c_depth += 1 }
+            else if b == '}' && c_depth > 0 { c_depth -= 1 }
+            else if b == ',' && p_depth == 0 && b_depth == 0 && c_depth == 0 {
+                let seg = rca_slice_str(inner, start, i).trim()
+                if !seg.is_empty() {
+                    parts.push(seg)
+                }
+                start = i + 1
+                i += 1
+                continue
+            }
+            i = rca_next_char_end(inner, i)
+            continue
+        }
+        let seg = rca_slice_str(inner, start, i).trim()
+        if !seg.is_empty() {
+            parts.push(seg)
+        }
+        break
+    }
+    parts
+}
+
+// Parses a tuple of integer types like `(u64, u64)` or `(u32, u32, u32)`.
+priv fn rca_parse_tuple_int_type(ty_raw: str) -> Option<Vec<str>> {
+    let t = ty_raw.trim()
+    let n = t.len()
+    if n < 4 || t.byte(0) != '(' { return .None }
+    let close = rca_find_matching(t, 0, '(', ')') ?? return .None
+    if rca_skip_ws_and_comments(t, close + 1) != n { return .None }
+    let inner = rca_slice_str(t, 1, close).trim()
+    if inner.is_empty() { return .None }
+    let parts = rca_split_top_commas(inner)
+    if parts.len() < 2 { return .None }
+    for i in 0..parts.len() {
+        if !rca_is_int_type(parts[i]) {
+            return .None
+        }
+    }
+    .Some(move parts)
+}
+
+priv fn rca_eval_bool_elem(raw: str, bool_aliases: [RcaBoolAlias]) -> Option<bool> {
+    let t = raw.trim()
+    if t == "true" { return .Some(true) }
+    if t == "false" { return .Some(false) }
+    for i in 0..bool_aliases.len() {
+        if bool_aliases[i].name == t {
+            return .Some(bool_aliases[i].val)
+        }
+    }
+    .None
+}
+
 // Parses `[val; N]` or `[e0, e1, ...]` initializer expression into a table payload.
-priv fn rca_parse_array_init(elem_ty: str, init_raw: str) -> Option<(u64, bool, str)> {
+priv fn rca_parse_array_init(elem_ty: str, init_raw: str, bool_aliases: [RcaBoolAlias]) -> Option<(u64, bool, str)> {
     let t = init_raw.trim()
     let pos: u64 = 0
     if pos < t.len() && t.byte(pos) == '&' {
@@ -618,7 +974,7 @@ priv fn rca_parse_array_init(elem_ty: str, init_raw: str) -> Option<(u64, bool, 
     let allow_bchar = elem_ty == "u8"
     let hex_w = rca_elem_hex_width(elem_ty)
     if inner.is_empty() {
-        return .Some((0, elem_ty == "u8", ""))
+        return .Some((0, elem_ty == "u8" || elem_ty == "bool", ""))
     }
     // Check for repeat syntax `[val; N]` at top level.
     let semi_pos: Option<u64> = .None
@@ -639,8 +995,19 @@ priv fn rca_parse_array_init(elem_ty: str, init_raw: str) -> Option<(u64, bool, 
     if semi_pos is .Some(sp) {
         let val_s = rca_slice_str(inner, 0, sp).trim()
         let cnt_s = rca_slice_str(inner, sp + 1, inner.len()).trim()
-        let val = rca_parse_int_lit(val_s, allow_bchar) ?? return .None
-        let count = rca_parse_int_lit(cnt_s, false) ?? return .None
+        let count = rca_eval_const_int(cnt_s, false) ?? return .None
+        if count > 131072 { return .None }
+        if elem_ty == "bool" {
+            let bv = rca_eval_bool_elem(val_s, bool_aliases) ?? return .None
+            let ch: u8 = if bv { '1' } else { '0' }
+            let bb = std.bytes.Bytes.with_capacity(count)
+            for _ in 0..count {
+                bb.push_byte(ch)
+            }
+            let bs = bb.to_str() catch { std.Malformed { .. } => return .None }
+            return .Some((count, true, bs))
+        }
+        let val = rca_eval_const_int(val_s, allow_bchar) ?? return .None
         if count > 131072 { return .None }
         if elem_ty == "u8" {
             let bval = (val & 0xFF).to_u8()
@@ -692,24 +1059,34 @@ priv fn rca_parse_array_init(elem_ty: str, init_raw: str) -> Option<(u64, bool, 
         if i == n || inner.byte(i) == ',' {
             let elem_s = rca_slice_str(inner, start, i).trim()
             if !elem_s.is_empty() {
-                let val = rca_parse_int_lit(elem_s, allow_bchar) ?? return .None
-                if elem_ty == "u8" {
-                    raw_bytes.push((val & 0xFF).to_u8())
+                if elem_ty == "bool" {
+                    let bv = rca_eval_bool_elem(elem_s, bool_aliases) ?? return .None
+                    raw_bytes.push(if bv { '1' } else { '0' })
+                    count += 1
                 } else {
-                    let mask_val = if elem_ty == "u16" {
-                        val & 0xFFFF
-                    } else if elem_ty == "u32" {
-                        val & 0xFFFFFFFF
+                    let val = rca_eval_const_int(elem_s, allow_bchar) ?? return .None
+                    if elem_ty == "u8" {
+                        raw_bytes.push((val & 0xFF).to_u8())
                     } else {
-                        val
+                        let mask_val = if elem_ty == "u16" {
+                            val & 0xFFFF
+                        } else if elem_ty == "u32" {
+                            val & 0xFFFFFFFF
+                        } else {
+                            val
+                        }
+                        rca_push_hex_val(mut hb, mask_val, hex_w)
                     }
-                    rca_push_hex_val(mut hb, mask_val, hex_w)
+                    count += 1
                 }
-                count += 1
             }
             start = i + 1
         }
         i += 1
+    }
+    if elem_ty == "bool" {
+        let s = rca_escape_ascii_bytes(raw_bytes) ?? return .None
+        return .Some((count, true, s))
     }
     if elem_ty == "u8" {
         if rca_bytes_all_ascii_safe(raw_bytes) {
@@ -798,9 +1175,8 @@ priv fn rca_find_decl_semi(s: str, start: u64) -> Option<u64> {
     .None
 }
 
-// Attempts to parse a `const`/`static` array table declaration starting at `pos`.
-// Returns `.Some((table, end_pos_after_semi))` if matched.
-priv fn rca_try_parse_table_decl(s: str, pos: u64) -> Option<(RcaTable, u64)> {
+// Parses a `const`/`static` declaration header (`name`, `ty_raw`, `init_raw`, `semi_pos`).
+priv fn rca_split_decl(s: str, pos: u64) -> Option<(str, str, str, u64)> {
     let after_kw = rca_match_const_or_static_decl_start(s, pos) ?? return .None
     // Reject `const fn` / `pub const fn` / `const unsafe fn`.
     let p = rca_skip_ws_and_comments(s, after_kw)
@@ -840,20 +1216,42 @@ priv fn rca_try_parse_table_decl(s: str, pos: u64) -> Option<(RcaTable, u64)> {
     }
     let eq = eq_pos ?? return .None
     let ty_raw = rca_slice_str(s, p_ty, eq).trim()
-    let elem_ty = rca_parse_array_type(ty_raw) ?? return .None
     let init_start = rca_skip_ws_and_comments(s, eq + 1)
     let init_raw = rca_slice_str(s, init_start, semi_pos).trim()
     if init_raw.is_empty() { return .None }
+    .Some((name, ty_raw, init_raw, semi_pos))
+}
+
+priv fn rca_try_parse_bool_const(s: str, pos: u64) -> Option<(RcaBoolAlias, u64)> {
+    let (name, ty_raw, init_raw, semi_pos) = rca_split_decl(s, pos) ?? return .None
+    if ty_raw.trim() != "bool" { return .None }
+    let iv = init_raw.trim()
+    if iv == "true" {
+        return .Some((RcaBoolAlias { name: name, val: true }, semi_pos + 1))
+    }
+    if iv == "false" {
+        return .Some((RcaBoolAlias { name: name, val: false }, semi_pos + 1))
+    }
+    .None
+}
+
+// Attempts to parse a `const`/`static` array or `Align8`/`Align64` table declaration starting at `pos`.
+// Returns `.Some((table, end_pos_after_semi))` if matched.
+priv fn rca_try_parse_table_decl(s: str, pos: u64, bool_aliases: [RcaBoolAlias]) -> Option<(RcaTable, u64)> {
+    let (name, ty_raw, init_raw, semi_pos) = rca_split_decl(s, pos) ?? return .None
+    let (elem_ty, wrapper) = rca_parse_table_type(ty_raw) ?? return .None
+    let is_wrapped = !wrapper.is_empty()
+    let inner_init = rca_unwrap_align_init(init_raw, wrapper) ?? return .None
     // Case 1: `*b"..."` / `b"..."` / `*br#"..."#` / `br#"..."#` for `u8` tables.
     if elem_ty == "u8" {
-        let bp = init_start
-        if s.byte(bp) == '*' {
-            bp = rca_skip_ws_and_comments(s, bp + 1)
+        let bp: u64 = 0
+        if inner_init.len() > 0 && inner_init.byte(bp) == '*' {
+            bp = rca_skip_ws_and_comments(inner_init, bp + 1)
         }
-        if bp < semi_pos && s.byte(bp) == 'b' {
-            if rca_decode_byte_str(s, bp) is .Some((raw_bytes, end_bs)) {
-                let after_bs = rca_skip_ws_and_comments(s, end_bs)
-                if after_bs == semi_pos {
+        if bp < inner_init.len() && inner_init.byte(bp) == 'b' {
+            if rca_decode_byte_str(inner_init, bp) is .Some((raw_bytes, end_bs)) {
+                let after_bs = rca_skip_ws_and_comments(inner_init, end_bs)
+                if after_bs == inner_init.len() {
                     let count = raw_bytes.len()
                     let is_ascii = rca_bytes_all_ascii_safe(raw_bytes)
                     let payload = if is_ascii {
@@ -866,6 +1264,7 @@ priv fn rca_try_parse_table_decl(s: str, pos: u64) -> Option<(RcaTable, u64)> {
                         elem_ty: elem_ty,
                         count: count,
                         is_ascii_bytes: is_ascii,
+                        is_align_wrapped: is_wrapped,
                         payload: payload,
                         hex_width: 2,
                     }
@@ -875,18 +1274,51 @@ priv fn rca_try_parse_table_decl(s: str, pos: u64) -> Option<(RcaTable, u64)> {
         }
     }
     // Case 2: `[val; N]` or `[e0, e1, ...]` array literal.
-    if rca_parse_array_init(elem_ty, init_raw) is .Some((count, is_ascii, payload)) {
+    if rca_parse_array_init(elem_ty, inner_init, bool_aliases) is .Some((count, is_ascii, payload)) {
         let tbl = RcaTable {
             name: name,
             elem_ty: elem_ty,
             count: count,
             is_ascii_bytes: is_ascii,
+            is_align_wrapped: is_wrapped,
             payload: payload,
             hex_width: rca_elem_hex_width(elem_ty),
         }
         return .Some((move tbl, semi_pos + 1))
     }
     .None
+}
+
+// Attempts to parse a tuple integer const declaration like `pub const ASCII_START: (u64, u64) = (lo, hi);`.
+priv fn rca_try_parse_tuple_const_decl(s: str, pos: u64) -> Option<(RcaTupleConst, u64)> {
+    let (name, ty_raw, init_raw, semi_pos) = rca_split_decl(s, pos) ?? return .None
+    let elem_tys = rca_parse_tuple_int_type(ty_raw) ?? return .None
+    let n = init_raw.len()
+    if n < 2 || init_raw.byte(0) != '(' { return .None }
+    let close = rca_find_matching(init_raw, 0, '(', ')') ?? return .None
+    if rca_skip_ws_and_comments(init_raw, close + 1) != n { return .None }
+    let inner = rca_slice_str(init_raw, 1, close).trim()
+    let raw_vals = rca_split_top_commas(inner)
+    if raw_vals.len() != elem_tys.len() { return .None }
+    let elem_vals: Vec<str> = []
+    for i in 0..raw_vals.len() {
+        let rv = raw_vals[i].clone()
+        let ty = elem_tys[i]
+        let can_fold_u64 = ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "usize"
+        if can_fold_u64 {
+            if rca_eval_const_int(rv, false) is .Some(folded) {
+                elem_vals.push(rca_format_u64_hex(folded))
+                continue
+            }
+        }
+        elem_vals.push(rv)
+    }
+    let tc = RcaTupleConst {
+        name: name,
+        elem_tys: move elem_tys,
+        elem_vals: move elem_vals,
+    }
+    .Some((move tc, semi_pos + 1))
 }
 
 // ============================================================================
@@ -900,7 +1332,14 @@ priv fn rca_find_table(tables: [RcaTable], name: str) -> Option<u64> {
     .None
 }
 
-priv fn rca_emit_helpers(tables: [RcaTable]) -> str {
+priv fn rca_find_tuple(tuples: [RcaTupleConst], name: str) -> Option<u64> {
+    for i in 0..tuples.len() {
+        if tuples[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn rca_emit_helpers(tables: [RcaTable], tuples: [RcaTupleConst]) -> str {
     let needs_hex = for i in 0..tables.len() {
         if !tables[i].is_ascii_bytes {
             break true
@@ -909,13 +1348,21 @@ priv fn rca_emit_helpers(tables: [RcaTable]) -> str {
         false
     }
     let out = ""
+    for i in 0..tuples.len() {
+        let tc = tuples[i]
+        for k in 0..tc.elem_tys.len() {
+            out.push("const ${tc.name}__${k}: ${tc.elem_tys[k]} = ${tc.elem_vals[k]};\n")
+        }
+    }
     if needs_hex {
         out.push("fn __rca_hex_nib(b: u64) -> u64 { if b >= 97 { b - 87 } else if b >= 65 { b - 55 } else { b - 48 } }\n")
     }
     for i in 0..tables.len() {
         let t = tables[i]
         let ret_ty = if t.elem_ty == "i64" { "i64" } else { "u64" }
-        if t.is_ascii_bytes {
+        if t.elem_ty == "bool" {
+            out.push("fn __rca_get_${t.name}(idx: usize) -> bool { \"${t.payload}\".as_bytes()[idx] != 48 }\n")
+        } else if t.is_ascii_bytes {
             out.push("fn __rca_get_${t.name}(idx: usize) -> u64 { \"${t.payload}\".as_bytes()[idx] as u64 }\n")
         } else if t.elem_ty == "u8" {
             out.push("fn __rca_get_${t.name}(idx: usize) -> u64 { let __s = \"${t.payload}\".as_bytes(); let __b = idx * 2; (__rca_hex_nib(__s[__b] as u64) * 16) + __rca_hex_nib(__s[__b + 1] as u64) }\n")
@@ -927,9 +1374,23 @@ priv fn rca_emit_helpers(tables: [RcaTable]) -> str {
     out
 }
 
-// Rewrites `TABLE[idx]`, `TABLE.len()`, and `TABLE.as_ptr()` in code while keeping
-// comments, strings, raw strings, char/byte literals, lifetimes, and UTF-8 untouched.
-priv fn rca_rewrite_refs(src: str, tables: [RcaTable]) -> str {
+priv fn rca_strip_trailing_deref(s: str) -> str {
+    let n = s.len()
+    let i = n
+    while i > 0 && rca_is_ws(s.byte(i - 1)) {
+        i -= 1
+    }
+    if i > 0 && s.byte(i - 1) == '*' {
+        return rca_slice_str(s, 0, i - 1)
+    }
+    s.clone()
+}
+
+// Rewrites `TABLE[idx]`, `TABLE.len()`, `TABLE.as_ptr()`, `ALIGN_TABLE.0[idx]`,
+// `ALIGN_TABLE.0.len()`, `ALIGN_TABLE.0.as_ptr()`, `ALIGN_TABLE.0.get_unchecked(idx)`,
+// `ALIGN_TABLE.0.get(idx).unwrap_or(&def)`, and `TUPLE.0` -> `TUPLE__0` in code while
+// keeping comments, strings, raw strings, char/byte literals, lifetimes, and UTF-8 untouched.
+priv fn rca_rewrite_refs(src: str, tables: [RcaTable], tuples: [RcaTupleConst]) -> str {
     let n = src.len()
     let out = ""
     let pos: u64 = 0
@@ -977,19 +1438,48 @@ priv fn rca_rewrite_refs(src: str, tables: [RcaTable]) -> str {
             let prev_ok = pos == 0 || (!rca_is_ident_char(src.byte(pos - 1)) && src.byte(pos - 1) != '.')
             if prev_ok {
                 let (ident, end_id) = rca_read_ident(src, pos)
+                // Tuple const field access: `NAME.0` -> `NAME__0`.
+                if rca_find_tuple(tuples, ident) is .Some(tci) {
+                    let tc = tuples[tci]
+                    let p_dot = rca_skip_ws_and_comments(src, end_id)
+                    if p_dot < n && src.byte(p_dot) == '.' {
+                        let p_dig = rca_skip_ws_and_comments(src, p_dot + 1)
+                        let d_end = p_dig
+                        while d_end < n && src.byte(d_end) >= '0' && src.byte(d_end) <= '9' {
+                            d_end += 1
+                        }
+                        if d_end > p_dig && (d_end >= n || !rca_is_ident_char(src.byte(d_end))) {
+                            let idx_s = rca_slice_str(src, p_dig, d_end)
+                            if rca_parse_int_lit(idx_s, false) is .Some(fidx) {
+                                if fidx < tc.elem_tys.len() {
+                                    out.push("${tc.name}__${fidx}")
+                                    pos = d_end
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
                 if rca_find_table(tables, ident) is .Some(ti) {
                     let t = tables[ti]
                     let p_after = rca_skip_ws_and_comments(src, end_id)
-                    // `TABLE[idx]` -> `__rca_get_TABLE(idx)`
+                    // Unwrap optional `.0` for `Align8`/`Align64` wrapper tables.
+                    if t.is_align_wrapped && p_after < n && src.byte(p_after) == '.' {
+                        let p_zero = rca_skip_ws_and_comments(src, p_after + 1)
+                        if p_zero < n && src.byte(p_zero) == '0' && (p_zero + 1 >= n || !rca_is_ident_char(src.byte(p_zero + 1))) {
+                            p_after = rca_skip_ws_and_comments(src, p_zero + 1)
+                        }
+                    }
+                    // `TABLE[idx]` or `TABLE.0[idx]` -> `__rca_get_TABLE(idx)`
                     if p_after < n && src.byte(p_after) == '[' {
                         if rca_find_matching(src, p_after, '[', ']') is .Some(close_br) {
-                            let inner_idx = rca_rewrite_refs(rca_slice_str(src, p_after + 1, close_br), tables)
+                            let inner_idx = rca_rewrite_refs(rca_slice_str(src, p_after + 1, close_br), tables, tuples)
                             out.push("__rca_get_${t.name}(${inner_idx})")
                             pos = close_br + 1
                             continue
                         }
                     }
-                    // `TABLE.len()` -> `N`, `TABLE.as_ptr()` -> `"<payload>".as_bytes().as_ptr()`
+                    // Method rewrites on `TABLE` or `TABLE.0`.
                     if p_after < n && src.byte(p_after) == '.' {
                         let p_m = rca_skip_ws_and_comments(src, p_after + 1)
                         let (mname, end_m) = rca_read_ident(src, p_m)
@@ -1004,6 +1494,41 @@ priv fn rca_rewrite_refs(src: str, tables: [RcaTable]) -> str {
                                 }
                                 pos = p_rp + 1
                                 continue
+                            }
+                        }
+                        if mname == "get_unchecked" && p_lp < n && src.byte(p_lp) == '(' {
+                            if rca_find_matching(src, p_lp, '(', ')') is .Some(close_p) {
+                                let inner_idx = rca_rewrite_refs(rca_slice_str(src, p_lp + 1, close_p), tables, tuples)
+                                out.push("__rca_get_${t.name}(${inner_idx})")
+                                pos = close_p + 1
+                                continue
+                            }
+                        }
+                        if mname == "get" && p_lp < n && src.byte(p_lp) == '(' {
+                            if rca_find_matching(src, p_lp, '(', ')') is .Some(close_get) {
+                                let p_dot2 = rca_skip_ws_and_comments(src, close_get + 1)
+                                if p_dot2 < n && src.byte(p_dot2) == '.' {
+                                    let p_u = rca_skip_ws_and_comments(src, p_dot2 + 1)
+                                    let (m2, end_m2) = rca_read_ident(src, p_u)
+                                    let p_ulp = rca_skip_ws_and_comments(src, end_m2)
+                                    if m2 == "unwrap_or" && p_ulp < n && src.byte(p_ulp) == '(' {
+                                        if rca_find_matching(src, p_ulp, '(', ')') is .Some(close_u) {
+                                            let idx_raw = rca_slice_str(src, p_lp + 1, close_get)
+                                            let idx_l = rca_rewrite_refs(idx_raw, tables, tuples)
+                                            let def_raw = rca_slice_str(src, p_ulp + 1, close_u).trim()
+                                            let def_clean = if def_raw.len() > 1 && def_raw.byte(0) == '&' {
+                                                rca_slice_str(def_raw, 1, def_raw.len()).trim()
+                                            } else {
+                                                def_raw
+                                            }
+                                            let def_l = rca_rewrite_refs(def_clean, tables, tuples)
+                                            out = rca_strip_trailing_deref(out)
+                                            out.push("(if (${idx_l}) < ${t.count} { __rca_get_${t.name}(${idx_l}) } else { ${def_l} })")
+                                            pos = close_u + 1
+                                            continue
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1048,6 +1573,8 @@ priv fn lower_rodata_const_arrays(src: str) -> str {
     }
     let n = src.len()
     let tables: Vec<RcaTable> = []
+    let tuples: Vec<RcaTupleConst> = []
+    let bool_aliases: Vec<RcaBoolAlias> = []
     let stripped = ""
     let pos: u64 = 0
     while pos < n {
@@ -1091,9 +1618,28 @@ priv fn lower_rodata_const_arrays(src: str) -> str {
             continue
         }
         if (b == 'p' || b == 'c' || b == 's') && (pos == 0 || !rca_is_ident_char(src.byte(pos - 1))) {
-            if rca_try_parse_table_decl(src, pos) is .Some((tbl, end_decl)) {
+            if rca_try_parse_bool_const(src, pos) is .Some((ba, end_decl)) {
+                let exists = for k in 0..bool_aliases.len() {
+                    if bool_aliases[k].name == ba.name { break true }
+                } else {
+                    false
+                }
+                if !exists {
+                    bool_aliases.push(move ba)
+                }
+                pos = end_decl
+                continue
+            }
+            if rca_try_parse_table_decl(src, pos, bool_aliases) is .Some((tbl, end_decl)) {
                 if rca_find_table(tables, tbl.name).is_none() {
                     tables.push(move tbl)
+                }
+                pos = end_decl
+                continue
+            }
+            if rca_try_parse_tuple_const_decl(src, pos) is .Some((tc, end_decl)) {
+                if rca_find_tuple(tuples, tc.name).is_none() {
+                    tuples.push(move tc)
                 }
                 pos = end_decl
                 continue
@@ -1103,11 +1649,11 @@ priv fn lower_rodata_const_arrays(src: str) -> str {
         stripped.push(rca_slice_str(src, pos, next_p))
         pos = next_p
     }
-    if tables.is_empty() {
+    if tables.is_empty() && tuples.is_empty() {
         return src.clone()
     }
-    let helpers = rca_emit_helpers(tables)
-    let rewritten = rca_rewrite_refs(stripped, tables)
+    let helpers = rca_emit_helpers(tables, tuples)
+    let rewritten = rca_rewrite_refs(stripped, tables, tuples)
     let ins = rca_find_insert_pos(rewritten)
     let out = ""
     out.push(rca_slice_str(rewritten, 0, ins))
