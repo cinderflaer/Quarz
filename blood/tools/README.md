@@ -1,0 +1,83 @@
+# Core Tools (`blood/tools/`)
+
+Pure Blood `0.0.23` developer tools, resident daemon, LSP 3.17 server, Cargo compatibility ops, linting, test runner, documentation generator, store codecs, and unified C-ABI staticlib bundle.
+
+All **21** packages are workspace members via `"tools/*"` in [`/blood/workspace.blood`](/blood/workspace.blood).
+
+## Quickstart
+
+```sh
+export BLOOD_CC=/run/current-system/sw/bin/clang
+cd blood
+blood check
+blood lint
+blood test --all-reaching
+```
+
+Every `.blood` file declares `namespace <pkg_name>` on line 1. All packages declare `entry: "<pkg>.main"` except `quarz_staticlib_bundle`, which is a C-ABI `staticlib` (`src: "."`, `ffi: Ffi { symbols: ["quarz_blood_*"] }`).
+
+## Category Summary
+
+| Category | Packages | Highlights |
+|---|---:|---|
+| Daemon & LSP | 3 | `quarz_daemon_server`, `quarz_daemon_session`, `quarz_lsp_server` |
+| Cargo & Package Tooling | 5 | `quarz_build_host`, `quarz_cargo_ops`, `quarz_pkg_solve`, `quarz_pkg_targets`, `quarz_pkg_workspace` |
+| Lint, Test, Doc & Fuzz | 5 | `quarz_lint_core`, `quarz_lint_cli`, `quarz_test_runner`, `quarz_doc_gen`, `quarz_fuzz_bench` |
+| Store & Cache Codecs | 4 | `quarz_flow_ok`, `quarz_store_extents`, `quarz_store_flate`, `quarz_store_journal` |
+| Binary Tools, CLI & FFI | 4 | `quarz_ar`, `quarz_nm`, `quarz_cli_router`, `quarz_staticlib_bundle` |
+| **Total** | **21** | Includes `quarz_staticlib_bundle` (`libquarz_blood.a`) |
+
+## Package Inventory (21 Packages)
+
+### Daemon & LSP (3)
+
+| Package | Role | Key Files | Deps |
+|---|---|---|---|
+| `quarz_daemon_server` | Resident Unix-domain-socket daemon server with `flock`-protected socket lifecycle, stale cleanup, and stat-based compiler digest | `lib.blood`, `wire.blood`, `workspace.blood` | `quarz_daemon_session`, [`quarz_watch`](/blood/pkg/README.md) (`allow_ffi: true`), [`quarz_cas`](/blood/pkg/README.md) |
+| `quarz_daemon_session` | Watch-then-scan incremental session state machine and dirty-path matching semantics (`Witness.DirtySnapshot`) | `lib.blood`, `upper_session.blood` | — |
+| `quarz_lsp_server` | LSP 3.17 server (`serve`, `bench <DIR>`, `self-test`) with navigation, completion, signature help, inlay hints, semantic tokens, code actions, formatting, and diagnostics (`caps: [.Clock, .Env, .Fs, .Stdio, .Process, .Scheduler]`) | `main.blood`, `nav.blood`, `intel.blood`, `bench.blood` | [`quarz_lsp_core`](/blood/utils/README.md), [`quarz_fmt`](/blood/utils/README.md), `quarz_lint_core` |
+
+### Cargo & Package Tooling (5)
+
+| Package | Role | Key Files | Deps |
+|---|---|---|---|
+| `quarz_build_host` | Deterministic `cargo metadata --format-version 1` JSON generator, sandboxed read-only `build.rs` host with BLAKE3 hashing and `cargo:` directive parsing, and `harness = false` target runner | `lib.blood` | `quarz_pkg_workspace`, `quarz_pkg_solve`, `quarz_pkg_targets`, [`quarz_blake3`](/blood/libs/README.md) |
+| `quarz_cargo_ops` | Cargo helper subcommands: `tree`, `add`, `remove`, `expand`, `audit`, `bloat`, `fmt-diff` (`caps: [.Fs, .Env, .Stdio]`) | `lib.blood`, `cargo_tree.blood`, `cargo_edit.blood`, `cargo_expand.blood`, `cargo_audit_bloat.blood`, `cargo_fmt_diff.blood` | [`quarz_fmt`](/blood/utils/README.md), [`quarz_diff`](/blood/utils/README.md), [`quarz_rust_macros`](/blood/compiler/README.md) |
+| `quarz_pkg_solve` | SemVer 2.0 Cargo/Quarz dependency resolver with preference ranking, compatibility/`links` uniqueness, and fixed-point feature unification | `lib.blood` | — |
+| `quarz_pkg_targets` | Cargo target auto-discovery engine (`build.rs`/`build.bl`, `[lib]`, `src/main.*`, `src/bin/*`, `benches/`, `examples/`) | `lib.blood` | — |
+| `quarz_pkg_workspace` | Workspace member, `exclude`, `default-members`, and `[workspace.package]`/`[workspace.dependencies]` inheritance resolver with glob matching | `lib.blood` | — |
+
+### Lint, Test, Doc & Fuzz (5)
+
+| Package | Role | Key Files | Deps |
+|---|---|---|---|
+| `quarz_lint_core` | Fast SoA Rust lexer, delimiter-matched parser, and rule engine with machine-applicable fixes and JSON/text formatting | `lib.blood`, `lexer.blood`, `parser.blood`, `rules.blood`, `types.blood` | — |
+| `quarz_lint_cli` | `quarz-lint` / `quarz-clippy` CLI with single-pass Rust lexer, 18 lint rules (11 auto-fixable), `-D`/`-W`/`-A` flags, and inline `#[allow\|warn\|deny\|forbid]` | `lib.blood` | [`quarz_par`](/blood/libs/README.md) |
+| `quarz_test_runner` | Test harness, filter engine (`--list`, `-k`/`--filter`, `--exact`, `--skip`, `--ignored`, `--include-ignored`, `--fail-fast`, `--json`), and `should_panic` verifier | `lib.blood` | — |
+| `quarz_doc_gen` | `quarz-doc` Rust doc-comment extractor (`//!`, `///`, `/*! */`, `/** */`, `#[doc = "..."]`) and CSP-safe static HTML5 / Markdown generator | `lib.blood` | — |
+| `quarz_fuzz_bench` | Adversarial Rust fuzz corpus and runner across lexer, parser, formatter, linter, and macros (`caps: [.Fs, .Env, .Stdio, .Process, .Clock]`) | `lib.blood`, `corpus.blood`, `runner.blood` | [`rust_lex`](/blood/pkg/README.md), [`quarz_rust_parser`](/blood/compiler/README.md), [`quarz_fmt`](/blood/utils/README.md), `quarz_lint_core`, [`quarz_rust_macros`](/blood/compiler/README.md) |
+
+### Store & Cache Codecs (4)
+
+| Package | Role | Key Files | Deps |
+|---|---|---|---|
+| `quarz_flow_ok` | Compact per-crate bitmap cache (`QRZFLOK1`) of bodies verified clean under `depth == .flow` with XXH64 checksum (legacy `BLZFLOK1` compat decode) | `lib.blood` | — |
+| `quarz_store_extents` | Immutable extent-aligned packed blob container (`QZEX01Q1`) with BLAKE3-256 seal and sorted directory | `lib.blood` | [`quarz_blake3`](/blood/libs/README.md), [`quarz_lz4`](/blood/pkg/README.md), [`quarz_zstd`](/blood/libs/README.md) |
+| `quarz_store_flate` | RFC 1951 DEFLATE (stored, fixed/dynamic Huffman + LZ77), RFC 1952 Gzip, and RFC 1950 Zlib codec with 9-bit tables and anti-bomb limits | `lib.blood` | — |
+| `quarz_store_journal` | Append-only write-ahead journal (`QRZJW001` / `QRZJF001`) with alternating 4 KiB head slots for power-cut safety and chained frames | `lib.blood` | — |
+
+### Binary Tools, CLI Router & FFI Bundle (4)
+
+| Package | Role | Key Files | Deps |
+|---|---|---|---|
+| `quarz_ar` | Unix `ar` static library reader/writer supporting GNU (`!<arch>\n`, `/`, `/SYM64/`, `//`), BSD (`#1/N`, `__.SYMDEF`), and thin (`!<thin>\n`) archives | `lib.blood` | — |
+| `quarz_nm` | Bounds-checked `nm` symbol reader for 64-bit ELF (LE/BE) and 64-bit Mach-O objects | `lib.blood`, `synth.blood` | — |
+| `quarz_cli_router` | Unified CLI argument parser, flag validator, typo suggester, conflict detector, and auto-help router | `lib.blood` | — |
+| `quarz_staticlib_bundle` | C-ABI `staticlib` (`libquarz_blood.a`, `src: "."`, `caps: []`, `ffi: ["quarz_blood_*"]`) exporting glob, SemVer, cache-size parsing, package-name validation, XXH64, and LZ4 | `lib.blood` | [`quarz_blake3`](/blood/libs/README.md), [`quarz_crc`](/blood/libs/README.md), [`quarz_zstd`](/blood/libs/README.md), [`quarz_aead`](/blood/libs/README.md) |
+
+## Related Documentation
+
+- [`/blood/README.md`](/blood/README.md) — Workspace inventory and NixOS quickstart
+- [`/docs/CLI.md`](/docs/CLI.md) — Unified `quarz-blood` CLI reference
+- [`/docs/LSP.md`](/docs/LSP.md) — LSP server architecture and editor configs
+- [`/blood/utils/README.md`](/blood/utils/README.md) — Shared utility packages (`quarz_lsp_core`, `quarz_fmt`, `quarz_diff`)

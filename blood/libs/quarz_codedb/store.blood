@@ -1,0 +1,501 @@
+namespace quarz_codedb
+
+/// Creates an empty in-memory `CodeDb`.
+pub fn db_new() -> CodeDb {
+    CodeDb {
+        items: Map.new(),
+        edges: [],
+        files: [],
+        history: [],
+    }
+}
+
+/// Computes the canonical content-addressed BLAKE3 hex hash for a semantic Rust item.
+pub fn hash_item_semantic(
+    kind: ItemKind,
+    name: str,
+    signature: str,
+    canonical_tokens: str,
+) -> str {
+    let k = item_kind_name(kind)
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(k)
+    buf.push_byte(0)
+    buf.push_str(name)
+    buf.push_byte(0)
+    buf.push_str(signature)
+    buf.push_byte(0)
+    buf.push_str(canonical_tokens)
+    let raw = std.bytes.Bytes.into_vec(move buf)
+    blake3_bytes_hex(raw.view_of())
+}
+
+/// Computes the deterministic Merkle-style tree hash over sorted file entries.
+pub fn compute_tree_hash(files: [FileEntry]) -> str {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..files.len() {
+        let f = files[i]
+        buf.push_str(f.path)
+        buf.push_byte(0)
+        buf.push_str(f.file_hash)
+        buf.push_byte(10)
+    }
+    let raw = std.bytes.Bytes.into_vec(move buf)
+    blake3_bytes_hex(raw.view_of())
+}
+
+/// Computes a git-style snapshot ID from `tree_hash`, `parent_id`, and `message`.
+pub fn compute_snapshot_id(tree_hash: str, parent_id: str, message: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("qcdb-commit\n")
+    buf.push_str("tree:")
+    buf.push_str(tree_hash)
+    buf.push_byte(10)
+    buf.push_str("parent:")
+    buf.push_str(parent_id)
+    buf.push_byte(10)
+    buf.push_str("msg:")
+    buf.push_str(message)
+    let raw = std.bytes.Bytes.into_vec(move buf)
+    blake3_bytes_hex(raw.view_of())
+}
+
+priv fn compare_edge(a: CallEdge, b: CallEdge) -> Ordering {
+    let c = compare_str(a.caller, b.caller)
+    match c {
+        .Equal => compare_str(a.callee, b.callee)
+        other => other
+    }
+}
+
+priv fn dedup_and_sort_edges(mut edges: Vec<CallEdge>) {
+    if edges.len() <= 1 {
+        return
+    }
+    edges.sort_by { a, b => compare_edge(a, b) }
+    let out: Vec<CallEdge> = []
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if out.len() == 0 {
+            out.push(CallEdge {
+                caller: e.caller.clone(),
+                callee: e.callee.clone(),
+            })
+        } else {
+            let prev = out[out.len() - 1]
+            if prev.caller != e.caller || prev.callee != e.callee {
+                out.push(CallEdge {
+                    caller: e.caller.clone(),
+                    callee: e.callee.clone(),
+                })
+            }
+        }
+    }
+    edges = move out
+}
+
+/// Parses and ingests one Rust source file into `db` under `rel_path`.
+pub fn ingest_source(mut db: CodeDb, rel_path: str, src: str) {
+    let parsed = parse_rust_source(src)
+    let item_hashes: Vec<str> = []
+
+    for i in 0..parsed.items.len() {
+        let pi = parsed.items[i]
+        let h = hash_item_semantic(pi.kind, pi.name, pi.signature, pi.canonical)
+        item_hashes.push(h.clone())
+        if !db.items.contains(h) {
+            let key = h.clone()
+            db.items.insert(move key, ItemRecord {
+                hash: move h,
+                kind: pi.kind,
+                name: pi.name.clone(),
+                path: rel_path.clone(),
+                signature: pi.signature.clone(),
+                source: pi.source.clone(),
+                order: pi.order,
+                line: pi.line,
+            })
+        }
+    }
+
+    for i in 0..parsed.edges.len() {
+        let e = parsed.edges[i]
+        db.edges.push(CallEdge {
+            caller: e.caller.clone(),
+            callee: e.callee.clone(),
+        })
+    }
+
+    let file_hash = blake3_hex(parsed.canonical_file)
+    db.files.push(FileEntry {
+        path: rel_path.clone(),
+        file_hash: move file_hash,
+        item_hashes: move item_hashes,
+        preamble: parsed.preamble.clone(),
+    })
+}
+
+/// Sorts files/edges deterministically and records a new `CommitMeta` snapshot entry.
+pub fn finalize_snapshot(mut db: CodeDb, message: str, view: ViewMode) -> CommitMeta {
+    db.files.sort_by { a, b => compare_str(a.path, b.path) }
+    dedup_and_sort_edges(mut db.edges)
+    let tree_hash = compute_tree_hash(db.files.view_of())
+    let parent_id = if db.history.len() > 0 {
+        db.history[db.history.len() - 1].snapshot_id.clone()
+    } else {
+        ""
+    }
+    let snapshot_id = compute_snapshot_id(tree_hash, parent_id, message)
+    let meta = CommitMeta {
+        snapshot_id: snapshot_id.clone(),
+        parent_id: parent_id.clone(),
+        tree_hash: tree_hash.clone(),
+        message: message.clone(),
+        view: view,
+    }
+    db.history.push(CommitMeta {
+        snapshot_id: move snapshot_id,
+        parent_id: move parent_id,
+        tree_hash: move tree_hash,
+        message: message.clone(),
+        view: view,
+    })
+    meta
+}
+
+priv fn should_skip_dir(name: str) -> bool {
+    name == ".git" || name == "target" || name == "." || name == ".."
+}
+
+priv fn collect_rs_files(
+    root: str,
+    rel_dir: str,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } fails { DbError } {
+    let abs_dir = if rel_dir.is_empty() {
+        root.clone()
+    } else {
+        std.path.join(root, rel_dir)
+    }
+    let entries = std.sys.Fs.list(abs_dir) catch {
+        _ => { fail .IoError }
+    }
+    entries.sort_by { a, b => compare_str(a.name, b.name) }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let rel_path = if rel_dir.is_empty() {
+            e.name.clone()
+        } else {
+            let p = rel_dir.clone()
+            p.push("/")
+            p.push(e.name)
+            p
+        }
+        match e.kind {
+            .Dir => {
+                if !should_skip_dir(e.name) {
+                    collect_rs_files(root, rel_path, mut out)?
+                }
+            }
+            .File => {
+                if e.name.ends_with(".rs") {
+                    out.push(move rel_path)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Imports all `.rs` files under `dir` into a new content-addressed `CodeDb` snapshot.
+pub fn import_dir(
+    dir: str,
+    view: ViewMode,
+    message: str,
+) -> CodeDb needs { std.sys.Fs } fails { DbError } {
+    let rel_paths: Vec<str> = []
+    collect_rs_files(dir, "", mut rel_paths)?
+    rel_paths.sort_by { a, b => compare_str(a, b) }
+
+    let db = db_new()
+    for i in 0..rel_paths.len() {
+        let rel = rel_paths[i]
+        let full = std.path.join(dir, rel)
+        let src = std.sys.Fs.read_text(full) catch {
+            _ => { fail .IoError }
+        }
+        ingest_source(mut db, rel, src)
+    }
+    let _ = finalize_snapshot(mut db, message, view)
+    db
+}
+
+/// Reconstructs deterministic formatted `.rs` source text for one `FileEntry`.
+pub fn render_file_source(db: CodeDb, file: FileEntry) -> str {
+    let buf: str = ""
+    if !file.preamble.is_empty() {
+        buf.push(file.preamble)
+        if file.item_hashes.len() > 0 {
+            buf.push("\n\n")
+        }
+    }
+    for i in 0..file.item_hashes.len() {
+        if i > 0 {
+            buf.push("\n\n")
+        }
+        let h = file.item_hashes[i]
+        match db.items.get_view(h) {
+            .Some(item) => {
+                buf.push(item.source)
+            }
+            .None => {}
+        }
+    }
+    if buf.is_empty() {
+        return ""
+    }
+    buf.push("\n")
+    format_rust_canonical(buf)
+}
+
+priv fn parent_dir_opt(path: str) -> Option<str> {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == 47 {
+            if i == 0 {
+                return .Some("/")
+            }
+            return .Some(path[0..i].clone())
+        }
+    }
+    .None
+}
+
+/// Exports all files in `db` to `dir` as deterministically formatted `.rs` files.
+pub fn export_dir(db: CodeDb, dir: str) needs { std.sys.Fs } fails { DbError } {
+    std.sys.Fs.make_dir_all(dir) catch {
+        _ => { fail .IoError }
+    }
+    for i in 0..db.files.len() {
+        let f = db.files[i]
+        let out_path = std.path.join(dir, f.path)
+        if parent_dir_opt(out_path) is .Some(parent) {
+            std.sys.Fs.make_dir_all(parent) catch {
+                _ => { fail .IoError }
+            }
+        }
+        let formatted = render_file_source(db, f)
+        std.sys.write_text(out_path, formatted) catch {
+            _ => { fail .IoError }
+        }
+    }
+}
+
+priv struct ItemSlot {
+    pub key: str
+    pub path: str
+    pub item_kind: ItemKind
+    pub name: str
+    pub hash: str
+}
+
+priv fn build_item_slots(db: CodeDb) -> Vec<ItemSlot> {
+    let counts: Map<str, u64> = Map.new()
+    let slots: Vec<ItemSlot> = []
+
+    for fi in 0..db.files.len() {
+        let f = db.files[fi]
+        for ii in 0..f.item_hashes.len() {
+            let h = f.item_hashes[ii]
+            let .Some(item) = db.items.get_view(h) else { continue }
+            let kstr = item_kind_name(item.kind)
+            let base = "${f.path}::$kstr::${item.name}"
+            let occ = counts.lookup(base) ?? 0
+            counts.insert(base.clone(), occ + 1)
+            let slot_key = "$base#$occ"
+            slots.push(ItemSlot {
+                key: move slot_key,
+                path: f.path.clone(),
+                item_kind: item.kind,
+                name: item.name.clone(),
+                hash: h.clone(),
+            })
+        }
+    }
+    slots
+}
+
+priv fn compare_diff(a: ItemDiff, b: ItemDiff) -> Ordering {
+    let c1 = compare_str(a.path, b.path)
+    match c1 {
+        .Equal => {
+            let c2 = compare_str(item_kind_name(a.item_kind), item_kind_name(b.item_kind))
+            match c2 {
+                .Equal => compare_str(a.name, b.name)
+                other => other
+            }
+        }
+        other => other
+    }
+}
+
+/// Computes semantic item-level diffs between snapshots `a` and `b`.
+/// Whitespace, indentation, and comment-only edits produce 0 diffs.
+pub fn diff_dbs(a: CodeDb, b: CodeDb) -> Vec<ItemDiff> {
+    let slots_a = build_item_slots(a)
+    let slots_b = build_item_slots(b)
+
+    let map_a: Map<str, ItemSlot> = Map.new()
+    for i in 0..slots_a.len() {
+        let s = slots_a[i]
+        map_a.insert(s.key.clone(), ItemSlot {
+            key: s.key.clone(),
+            path: s.path.clone(),
+            item_kind: s.item_kind,
+            name: s.name.clone(),
+            hash: s.hash.clone(),
+        })
+    }
+
+    let map_b: Map<str, ItemSlot> = Map.new()
+    for i in 0..slots_b.len() {
+        let s = slots_b[i]
+        map_b.insert(s.key.clone(), ItemSlot {
+            key: s.key.clone(),
+            path: s.path.clone(),
+            item_kind: s.item_kind,
+            name: s.name.clone(),
+            hash: s.hash.clone(),
+        })
+    }
+
+    let diffs: Vec<ItemDiff> = []
+
+    for i in 0..slots_a.len() {
+        let sa = slots_a[i]
+        match map_b.get_view(sa.key) {
+            .Some(sb) => {
+                if sa.hash != sb.hash {
+                    diffs.push(ItemDiff {
+                        kind: .Modified,
+                        path: sa.path.clone(),
+                        item_kind: sa.item_kind,
+                        name: sa.name.clone(),
+                        old_hash: sa.hash.clone(),
+                        new_hash: sb.hash.clone(),
+                    })
+                }
+            }
+            .None => {
+                diffs.push(ItemDiff {
+                    kind: .Removed,
+                    path: sa.path.clone(),
+                    item_kind: sa.item_kind,
+                    name: sa.name.clone(),
+                    old_hash: sa.hash.clone(),
+                    new_hash: "",
+                })
+            }
+        }
+    }
+
+    for i in 0..slots_b.len() {
+        let sb = slots_b[i]
+        if !map_a.contains(sb.key) {
+            diffs.push(ItemDiff {
+                kind: .Added,
+                path: sb.path.clone(),
+                item_kind: sb.item_kind,
+                name: sb.name.clone(),
+                old_hash: "",
+                new_hash: sb.hash.clone(),
+            })
+        }
+    }
+
+    diffs.sort_by { x, y => compare_diff(x, y) }
+    diffs
+}
+
+priv fn sym_matches(candidate: str, query: str) -> bool {
+    if candidate == query {
+        return true
+    }
+    let suffix = "::$query"
+    candidate.ends_with(suffix)
+}
+
+/// Finds all items matching `sym` (exact match or `::sym` suffix match).
+pub fn query_symbol(db: CodeDb, sym: str) -> Vec<ItemRecord> {
+    let out: Vec<ItemRecord> = []
+    for k in db.items.keys_view() {
+        let .Some(item) = db.items.get_view(k) else { continue }
+        if sym_matches(item.name, sym) {
+            out.push(clone_item_record(item))
+        }
+    }
+    out.sort_by { a, b =>
+        let c = compare_str(a.path, b.path)
+        match c {
+            .Equal => compare_str(a.name, b.name)
+            other => other
+        }
+    }
+    out
+}
+
+/// Returns sorted unique callers invoking `sym`.
+pub fn query_callers(db: CodeDb, sym: str) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for i in 0..db.edges.len() {
+        let e = db.edges[i]
+        if sym_matches(e.callee, sym) && seen.insert(e.caller.clone()) {
+            out.push(e.caller.clone())
+        }
+    }
+    out.sort_by { a, b => compare_str(a, b) }
+    out
+}
+
+/// Returns sorted unique callees invoked by `sym`.
+pub fn query_callees(db: CodeDb, sym: str) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for i in 0..db.edges.len() {
+        let e = db.edges[i]
+        if sym_matches(e.caller, sym) && seen.insert(e.callee.clone()) {
+            out.push(e.callee.clone())
+        }
+    }
+    out.sort_by { a, b => compare_str(a, b) }
+    out
+}
+
+/// Returns summary statistics for `db`.
+pub fn query_stats(db: CodeDb) -> DbStats {
+    let item_count: u64 = 0
+    for i in 0..db.files.len() {
+        item_count += db.files[i].item_hashes.len()
+    }
+    let head = if db.history.len() > 0 {
+        db.history[db.history.len() - 1].snapshot_id.clone()
+    } else {
+        ""
+    }
+    let tree = if db.history.len() > 0 {
+        db.history[db.history.len() - 1].tree_hash.clone()
+    } else {
+        compute_tree_hash(db.files.view_of())
+    }
+    DbStats {
+        file_count: db.files.len(),
+        item_count: item_count,
+        unique_items: db.items.len(),
+        edge_count: db.edges.len(),
+        snapshot_count: db.history.len(),
+        head_snapshot: move head,
+        tree_hash: move tree,
+    }
+}

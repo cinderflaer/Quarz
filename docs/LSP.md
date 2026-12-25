@@ -1,0 +1,132 @@
+# LSP Server (`quarz-lsp`)
+
+`quarz_lsp_server` (`/blood/tools/quarz_lsp_server/`) is a pure-Blood LSP 3.17 server communicating over stdio with `Content-Length` JSON-RPC 2.0 framing. It is embedded in `quarz-blood` and invoked via `quarz-blood lsp`.
+
+## Subcommands
+
+```sh
+quarz-blood lsp serve                       # stdio LSP 3.17 loop (default when no subcommand is given)
+quarz-blood lsp bench <DIR> [--threads N]   # cold index + query latency benchmark
+quarz-blood lsp self-test                   # built-in initialize -> didOpen -> find -> shutdown -> exit check
+```
+
+## Architecture
+
+- **Core state & index (`quarz_lsp_core`):** Tracks server lifecycle (`Uninitialized`, `Initialized`, `ShuttingDown`, `Exited`), open UTF-16 documents, diagnostics, and `WorkspaceIndex`.
+- **Workspace scanning:** `initialize` reads `rootUri`, `rootPath`, or `workspaceFolders[0].uri` and runs `WorkspaceIndex.scan_workspace(root_dir, 12)` (`DEFAULT_SCAN_THREADS = 12`).
+- **Incremental sync:** Advertises `textDocumentSync: { openClose: true, change: 2, save: { includeText: true } }`. Every `didOpen`, `didChange`, and `didSave` re-indexes the document and pushes `textDocument/publishDiagnostics`.
+- **Formatting & lint integration:** Uses `quarz_fmt` for document/range formatting and `quarz_lint_core` (82 rules) for diagnostics.
+- **Cancellation:** Honors `$/cancelRequest` and returns JSON-RPC error `-32800` for cancelled requests.
+
+## Supported LSP Methods
+
+Verified directly against `route_message` in `/blood/tools/quarz_lsp_server/main.blood`:
+
+| Category | Method | Server Capability / Notes |
+|---|---|---|
+| Lifecycle | `initialize` | Returns `serverInfo: { name: "quarz-lsp", version: "0.1.0" }` and full capabilities |
+| Lifecycle | `initialized` | No-op notification |
+| Lifecycle | `shutdown` | Transitions state to `ShuttingDown`, replies `null` |
+| Lifecycle | `exit` | Exits `0` after `shutdown`, `1` otherwise |
+| Lifecycle | `$/cancelRequest` | Marks request ID cancelled |
+| Sync | `textDocument/didOpen` | Opens doc, indexes file, publishes diagnostics |
+| Sync | `textDocument/didChange` | Applies incremental/full UTF-16 edits, re-indexes, publishes diagnostics |
+| Sync | `textDocument/didSave` | Updates doc, re-indexes, publishes diagnostics |
+| Sync | `textDocument/didClose` | Closes doc, clears diagnostics (removes from index if deleted on disk) |
+| Intelligence | `textDocument/hover` | `hoverProvider: true` |
+| Navigation | `textDocument/definition` | `definitionProvider: true` |
+| Navigation | `textDocument/declaration` | `declarationProvider: true` |
+| Navigation | `textDocument/typeDefinition` | `typeDefinitionProvider: true` |
+| Navigation | `textDocument/references` | `referencesProvider: true` (`context.includeDeclaration`, default `true`) |
+| Refactoring | `textDocument/prepareRename` | `renameProvider: { prepareProvider: true }` |
+| Refactoring | `textDocument/rename` | Returns workspace edits for `newName` |
+| Symbols | `textDocument/documentSymbol` | `documentSymbolProvider: true` |
+| Symbols | `workspace/symbol` | `workspaceSymbolProvider: true` |
+| Completion | `textDocument/completion` | Trigger characters: `.`, `:` |
+| Hints | `textDocument/signatureHelp` | Trigger characters: `(`, `,` |
+| Hints | `textDocument/inlayHint` | `inlayHintProvider: true` |
+| Tokens | `textDocument/semanticTokens/full` | 19 token types, 6 token modifiers |
+| Fixes | `textDocument/codeAction` | `codeActionProvider: true` |
+| Formatting | `textDocument/formatting` | `documentFormattingProvider: true` |
+| Formatting | `textDocument/rangeFormatting` | `documentRangeFormattingProvider: true` |
+
+Semantic token types: `namespace`, `type`, `class`, `enum`, `interface`, `struct`, `typeParameter`, `parameter`, `variable`, `property`, `enumMember`, `function`, `method`, `macro`, `keyword`, `comment`, `string`, `number`, `operator`.
+Semantic token modifiers: `declaration`, `definition`, `readonly`, `static`, `deprecated`, `public`.
+
+## Verified Latency (Wave 15, `--release --opt 3`)
+
+Measured on Linux 7.3.10 x86_64 (AMD Ryzen 5 7600, 12T) via `quarz lsp bench`:
+
+| Corpus | Cold Index | Hover p50 | Definition p50 | Completion p50 | References p50 | InlayHint p50 / p99 | DocSymbol p50 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `ripgrep` (105f, 5,201 sym) | **24 ms** (`54.2 MB` RSS Δ) | **1.62 µs** | **1.20 µs** | **10.18 µs** | **6.80 µs** | **48.57 / 403.85 µs** | **4.51 µs** |
+| `Alagaësia: World` (172f, 4,263 sym) | **36 ms** (`64.3 MB` RSS Δ) | **1.33 µs** | **0.59 µs** | **10.98 µs** | **1.94 µs** | **79.27 / 171.64 µs** | **2.88 µs** |
+
+## Editor Configurations
+
+Ensure `quarz-blood` is on your `$PATH` (or replace `"quarz-blood"` with the full binary path).
+
+### Neovim / LazyVim (`nvim-lspconfig`)
+
+```lua
+local lspconfig = require("lspconfig")
+local configs = require("lspconfig.configs")
+
+if not configs.quarz_lsp then
+  configs.quarz_lsp = {
+    default_config = {
+      cmd = { "quarz-blood", "lsp", "serve" },
+      filetypes = { "rust" },
+      root_dir = lspconfig.util.root_pattern("Cargo.toml", ".git"),
+      settings = {},
+    },
+  }
+end
+
+lspconfig.quarz_lsp.setup({})
+```
+
+### VS Code (Generic LSP Client / `settings.json`)
+
+Using a generic stdio LSP client extension (or custom `LanguageClient`):
+
+```json
+{
+  "command": "quarz-blood",
+  "args": ["lsp", "serve"],
+  "languages": ["rust"],
+  "rootPatterns": ["Cargo.toml", ".git"]
+}
+```
+
+### Helix (`~/.config/helix/languages.toml`)
+
+```toml
+[language-server.quarz-lsp]
+command = "quarz-blood"
+args = ["lsp", "serve"]
+
+[[language]]
+name = "rust"
+language-servers = ["quarz-lsp"]
+```
+
+### Zed (`~/.config/zed/settings.json`)
+
+```json
+{
+  "lsp": {
+    "quarz-lsp": {
+      "binary": {
+        "path": "quarz-blood",
+        "arguments": ["lsp", "serve"]
+      }
+    }
+  },
+  "languages": {
+    "Rust": {
+      "language_servers": ["quarz-lsp"]
+    }
+  }
+}
+```
