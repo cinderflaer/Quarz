@@ -1,0 +1,540 @@
+namespace quarz_registry
+
+// Offline `ExternCrateRoot` bridge for `quarz_registry`.
+// Maps non-root `Cargo.lock` (v3/v4) dependencies to verified unpacked
+// `<crate>-<ver>/src/lib.rs` roots, preferring `vendor/` when `.quarz/config.toml`
+// or `cfg.vendor_dir` is present, otherwise `{registry_root}/src/{name}-{ver}/`.
+// Rejects path traversal (`..`), backslashes, NUL bytes, invalid names/versions,
+// and symlinks at every resolved path component.
+
+priv struct EbLockPkg {
+    name: str
+    version: str
+    source: str
+    checksum: str
+}
+
+priv fn eb_trim_trailing_slash(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 && s.starts_with("/") {
+        return "/"
+    }
+    s[0..end].clone()
+}
+
+priv fn eb_join_path(base: str, rel: str) -> str {
+    if base.is_empty() {
+        return rel.clone()
+    }
+    let clean = eb_trim_trailing_slash(base)
+    if clean == "/" {
+        let out = "/"
+        out.push(rel)
+        return out
+    }
+    let out = clean
+    out.push("/")
+    out.push(rel)
+    out
+}
+
+priv fn eb_validate_no_bad_bytes(s: str, label: str) fails { RegistryError } {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0 {
+            fail .UnsafePath { path: s.clone(), detail: "NUL byte in ${label}" }
+        }
+        if b == '\\' {
+            fail .UnsafePath { path: s.clone(), detail: "backslash in ${label}" }
+        }
+    }
+}
+
+priv fn eb_validate_dir_path(path: str, label: str) fails { RegistryError } {
+    if path.is_empty() {
+        fail .UnsafePath { path: path.clone(), detail: "empty ${label}" }
+    }
+    eb_validate_no_bad_bytes(path, label)?
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        if parts[i] == ".." {
+            fail .UnsafePath { path: path.clone(), detail: "parent directory traversal forbidden in ${label}" }
+        }
+    }
+}
+
+priv fn eb_validate_crate_name(name: str) -> str fails { RegistryError } {
+    let n = name.len()
+    if n == 0 || n > 64 {
+        fail .InvalidCrateName { name: name.clone() }
+    }
+    eb_validate_no_bad_bytes(name, "crate name")?
+    if name.contains("..") || name.contains("/") {
+        fail .UnsafePath { path: name.clone(), detail: "path syntax forbidden in crate name" }
+    }
+    if name.byte(0) == '-' || name.byte(n - 1) == '-' {
+        fail .InvalidCrateName { name: name.clone() }
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let raw = name.byte(i)
+        let b = if raw >= 'A' && raw <= 'Z' { raw + 32 } else { raw }
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok {
+            fail .InvalidCrateName { name: name.clone() }
+        }
+        out.push_byte(b)
+    }
+    out.to_str() catch {
+        _ => fail .InvalidCrateName { name: name.clone() }
+    }
+}
+
+priv fn eb_validate_version(version: str) -> str fails { RegistryError } {
+    let trimmed = version.trim()
+    if trimmed.is_empty() {
+        fail .UnsafePath { path: version.clone(), detail: "empty version" }
+    }
+    eb_validate_no_bad_bytes(trimmed, "version")?
+    if trimmed.contains("/") || trimmed.contains("..") {
+        fail .UnsafePath { path: version.clone(), detail: "path traversal in version" }
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 33 || b > 126 {
+            fail .UnsafePath { path: version.clone(), detail: "invalid character in version" }
+        }
+    }
+    trimmed
+}
+
+priv fn eb_normalize_lib_name(name: str) -> str {
+    name.replace("-", "_")
+}
+
+priv fn eb_unquote_toml_str(raw: str) -> str {
+    let s = raw.trim()
+    let n = s.len()
+    if n >= 2 {
+        let first = s.byte(0)
+        let last = s.byte(n - 1)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return s[1..n - 1].clone()
+        }
+    }
+    s
+}
+
+priv fn eb_strip_comment(line: str) -> str {
+    let in_str = false
+    let quote: u8 = 0
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if in_str {
+            if b == quote && (quote == '\'' || i == 0 || line.byte(i - 1) != '\\') {
+                in_str = false
+            }
+        } else if b == '"' || b == '\'' {
+            in_str = true
+            quote = b
+        } else if b == '#' {
+            return line[0..i].trim()
+        }
+    }
+    line.trim()
+}
+
+priv fn eb_split_kv(line: str) -> Option<(str, str)> {
+    let in_str = false
+    let quote: u8 = 0
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if in_str {
+            if b == quote && (quote == '\'' || i == 0 || line.byte(i - 1) != '\\') {
+                in_str = false
+            }
+        } else if b == '"' || b == '\'' {
+            in_str = true
+            quote = b
+        } else if b == '=' {
+            let k = line[0..i].trim()
+            let v = line[i + 1..line.len()].trim()
+            return .Some((k, v))
+        }
+    }
+    .None
+}
+
+priv fn eb_lstat_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    .Some(st.kind)
+}
+
+priv fn eb_reject_symlink(path: str, label: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { RegistryError } {
+    let kind_opt = eb_lstat_kind(path)
+    if kind_opt is .Some(k) {
+        if k == .Symlink {
+            fail .UnsafePath { path: path.clone(), detail: "symlink forbidden at ${label}" }
+        }
+    }
+    kind_opt
+}
+
+priv fn eb_parse_lock_packages(raw: str) -> Vec<EbLockPkg> {
+    let out: Vec<EbLockPkg> = []
+    let lines = raw.lines()
+    let in_pkg = false
+    let cur_name: str = ""
+    let cur_ver: str = ""
+    let cur_src: str = ""
+    let cur_cksum: str = ""
+
+    for i in 0..lines.len() {
+        let line = eb_strip_comment(lines[i])
+        if line.is_empty() {
+            continue
+        }
+        if line == "[[package]]" {
+            if in_pkg && !cur_name.is_empty() && !cur_src.is_empty() {
+                out.push(EbLockPkg {
+                    name: cur_name,
+                    version: cur_ver,
+                    source: cur_src,
+                    checksum: cur_cksum,
+                })
+            }
+            in_pkg = true
+            cur_name = ""
+            cur_ver = ""
+            cur_src = ""
+            cur_cksum = ""
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            if in_pkg && !cur_name.is_empty() && !cur_src.is_empty() {
+                out.push(EbLockPkg {
+                    name: cur_name,
+                    version: cur_ver,
+                    source: cur_src,
+                    checksum: cur_cksum,
+                })
+                cur_name = ""
+                cur_ver = ""
+                cur_src = ""
+                cur_cksum = ""
+            }
+            in_pkg = false
+            continue
+        }
+        if !in_pkg {
+            continue
+        }
+        let .Some((k, v)) = eb_split_kv(line) else { continue }
+        let val = eb_unquote_toml_str(v)
+        if k == "name" {
+            cur_name = val
+        } else if k == "version" {
+            cur_ver = val
+        } else if k == "source" {
+            cur_src = val
+        } else if k == "checksum" {
+            cur_cksum = val
+        }
+    }
+    if in_pkg && !cur_name.is_empty() && !cur_src.is_empty() {
+        out.push(EbLockPkg {
+            name: cur_name,
+            version: cur_ver,
+            source: cur_src,
+            checksum: cur_cksum,
+        })
+    }
+    out
+}
+
+priv fn eb_parse_vendor_dir_from_config(raw: str) -> Option<str> {
+    let lines = raw.lines()
+    let in_vendor_section = false
+    for i in 0..lines.len() {
+        let line = eb_strip_comment(lines[i])
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            let hdr = line[1..line.len() - 1].trim()
+            in_vendor_section = hdr == "source.vendored-sources"
+            continue
+        }
+        if !in_vendor_section {
+            continue
+        }
+        let .Some((k, v)) = eb_split_kv(line) else { continue }
+        if k == "directory" {
+            let dir = eb_unquote_toml_str(v)
+            if !dir.is_empty() {
+                return .Some(dir)
+            }
+        }
+    }
+    .None
+}
+
+priv fn eb_resolve_vendor_root(
+    workspace_root: str,
+    cfg_vendor_dir: str
+) -> Option<str> needs { std.sys.Fs } fails { RegistryError } {
+    if !cfg_vendor_dir.is_empty() {
+        eb_validate_dir_path(cfg_vendor_dir, "vendor_dir")?
+        let full = if cfg_vendor_dir.starts_with("/") {
+            eb_trim_trailing_slash(cfg_vendor_dir)
+        } else {
+            eb_join_path(workspace_root, eb_trim_trailing_slash(cfg_vendor_dir))
+        }
+        eb_reject_symlink(full, "vendor_dir")?
+        return .Some(full)
+    }
+    let config_path = eb_join_path(workspace_root, ".quarz/config.toml")
+    let cfg_kind = eb_reject_symlink(config_path, ".quarz/config.toml")?
+    if cfg_kind is .Some(.File) {
+        let raw = std.sys.Fs.read_text(config_path) catch {
+            std.sys.IoError { .. } => fail .IoError { detail: "failed to read .quarz/config.toml" }
+            Malformed => fail .ParseError { detail: "invalid UTF-8 in .quarz/config.toml" }
+        }
+        if eb_parse_vendor_dir_from_config(raw) is .Some(dir) {
+            eb_validate_dir_path(dir, "vendor directory in .quarz/config.toml")?
+            let full = if dir.starts_with("/") {
+                eb_trim_trailing_slash(dir)
+            } else {
+                eb_join_path(workspace_root, eb_trim_trailing_slash(dir))
+            }
+            eb_reject_symlink(full, "vendor directory")?
+            return .Some(full)
+        }
+    }
+    .None
+}
+
+priv fn eb_resolve_lib_name(crate_dir: str, crate_name: str) -> str needs { std.sys.Fs } fails { RegistryError } {
+    let default_lib = eb_normalize_lib_name(crate_name)
+    let toml_path = eb_join_path(crate_dir, "Cargo.toml")
+    let kind_opt = eb_reject_symlink(toml_path, "crate Cargo.toml")?
+    if !(kind_opt is .Some(.File)) {
+        return default_lib
+    }
+    let raw = std.sys.Fs.read_text(toml_path) catch {
+        std.sys.IoError { .. } => return default_lib
+        Malformed => return default_lib
+    }
+    let lines = raw.lines()
+    let in_lib = false
+    for i in 0..lines.len() {
+        let line = eb_strip_comment(lines[i])
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            let hdr = line[1..line.len() - 1].trim()
+            in_lib = hdr == "lib"
+            continue
+        }
+        if !in_lib {
+            continue
+        }
+        let .Some((k, v)) = eb_split_kv(line) else { continue }
+        if k == "name" {
+            let custom = eb_unquote_toml_str(v)
+            if !custom.is_empty() {
+                eb_validate_no_bad_bytes(custom, "lib name")?
+                if custom.contains("/") || custom.contains("..") {
+                    fail .UnsafePath { path: custom, detail: "path traversal in [lib] name" }
+                }
+                return eb_normalize_lib_name(custom)
+            }
+        }
+    }
+    default_lib
+}
+
+priv fn eb_read_ok_checksum(crate_dir: str, lock_cksum: str) -> str needs { std.sys.Fs } fails { RegistryError } {
+    let trimmed = lock_cksum.trim()
+    if !trimmed.is_empty() {
+        return trimmed
+    }
+    let ok_path = eb_join_path(crate_dir, ".quarz-ok")
+    let kind_opt = eb_reject_symlink(ok_path, ".quarz-ok")?
+    if kind_opt is .Some(.File) {
+        let raw = std.sys.Fs.read_text(ok_path) catch {
+            std.sys.IoError { .. } => return ""
+            Malformed => return ""
+        }
+        return raw.trim()
+    }
+    ""
+}
+
+priv fn eb_probe_crate_dir(
+    crate_dir: str,
+    name: str,
+    version: str,
+    from_vendor: bool,
+    lock_cksum: str
+) -> Option<ExternCrateRoot> needs { std.sys.Fs } fails { RegistryError } {
+    let dir_kind = eb_reject_symlink(crate_dir, "crate directory")?
+    if !(dir_kind is .Some(.Dir)) {
+        return .None
+    }
+    let src_dir = eb_join_path(crate_dir, "src")
+    let src_kind = eb_reject_symlink(src_dir, "crate src directory")?
+    if !(src_kind is .Some(.Dir)) {
+        return .None
+    }
+    let lib_rs = eb_join_path(src_dir, "lib.rs")
+    let lib_kind = eb_reject_symlink(lib_rs, "crate src/lib.rs")?
+    if !(lib_kind is .Some(.File)) {
+        return .None
+    }
+    let lib_name = eb_resolve_lib_name(crate_dir, name)?
+    let checksum = eb_read_ok_checksum(crate_dir, lock_cksum)?
+    .Some(ExternCrateRoot {
+        name: name.clone(),
+        lib_name,
+        version: version.clone(),
+        lib_rs_path: lib_rs,
+        crate_dir: crate_dir.clone(),
+        from_vendor,
+        checksum,
+    })
+}
+
+priv fn eb_cmp_root(a: ExternCrateRoot, b: ExternCrateRoot) -> Ordering {
+    let nc = cmp_str(a.name, b.name)
+    if nc != .Equal {
+        return nc
+    }
+    cmp_str(a.version, b.version)
+}
+
+priv fn eb_push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let hex: view str = "0123456789abcdef"
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20 {
+            let hi = (b >> 4).to_u64()
+            let lo = (b & 0x0f).to_u64()
+            out.push_str("\\u00")
+            out.push_byte(hex.byte(hi))
+            out.push_byte(hex.byte(lo))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+// Resolve every non-root dependency in `{cfg.workspace_root}/Cargo.lock` to its verified unpacked
+// `<crate>-<ver>/src/lib.rs`, preferring `vendor/` when `.quarz/config.toml` or `cfg.vendor_dir`
+// is present, otherwise `{cfg.registry_root}/src/{name}-{ver}/`.
+// Strict security: validates crate names, versions, rejects `..`, `\`, NUL, and symlinks!
+pub fn resolve_extern_crates(
+    cfg: ExternResolveConfig
+) -> Vec<ExternCrateRoot> needs { std.sys.Env, std.sys.Fs } fails { RegistryError } {
+    eb_validate_dir_path(cfg.workspace_root, "workspace_root")?
+    let ws_root = eb_trim_trailing_slash(cfg.workspace_root)
+    if !cfg.registry_root.is_empty() {
+        eb_validate_dir_path(cfg.registry_root, "registry_root")?
+    }
+    let reg_cfg = RegistryConfig { root_dir: cfg.registry_root.clone() }
+    let registry_root = resolve_registry_root(reg_cfg)
+    eb_validate_dir_path(registry_root, "registry_root")?
+
+    let vendor_root_opt = eb_resolve_vendor_root(ws_root, cfg.vendor_dir)?
+
+    let lock_path = eb_join_path(ws_root, "Cargo.lock")
+    let lock_kind = eb_reject_symlink(lock_path, "Cargo.lock")?
+    if !(lock_kind is .Some(.File)) {
+        fail .NotFound { detail: "Cargo.lock not found at ${lock_path}" }
+    }
+    let lock_text = std.sys.Fs.read_text(lock_path) catch {
+        std.sys.IoError { .. } => fail .IoError { detail: "failed to read Cargo.lock" }
+        Malformed => fail .ParseError { detail: "invalid UTF-8 in Cargo.lock" }
+    }
+    let pkgs = eb_parse_lock_packages(lock_text)
+
+    let out: Vec<ExternCrateRoot> = Vec.with_capacity(pkgs.len())
+    for i in 0..pkgs.len() {
+        let pkg = pkgs[i]
+        let name = eb_validate_crate_name(pkg.name)?
+        let version = eb_validate_version(pkg.version)?
+
+        let resolved: Option<ExternCrateRoot> = .None
+        if vendor_root_opt is .Some(vroot) {
+            let ver_dir = eb_join_path(vroot, "${name}-${version}")
+            resolved = eb_probe_crate_dir(ver_dir, name, version, true, pkg.checksum)?
+            if resolved.is_none() {
+                let plain_dir = eb_join_path(vroot, name)
+                resolved = eb_probe_crate_dir(plain_dir, name, version, true, pkg.checksum)?
+            }
+        }
+        if resolved.is_none() {
+            let src_dir = crate_src_dir(registry_root, name, version)
+            resolved = eb_probe_crate_dir(src_dir, name, version, false, pkg.checksum)?
+        }
+        let .Some(entry) = resolved else {
+            fail .NotFound { detail: "extern crate not found: ${name}-${version}" }
+        }
+        out.push(move entry)
+    }
+
+    out.sort_by { a, b => eb_cmp_root(a, b) }
+    out
+}
+
+pub fn format_extern_crates_json(roots: Vec<ExternCrateRoot>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..roots.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let r = roots[i]
+        out.push_str("{\"name\":")
+        eb_push_json_str(mut out, r.name)
+        out.push_str(",\"lib_name\":")
+        eb_push_json_str(mut out, r.lib_name)
+        out.push_str(",\"version\":")
+        eb_push_json_str(mut out, r.version)
+        out.push_str(",\"lib_rs_path\":")
+        eb_push_json_str(mut out, r.lib_rs_path)
+        out.push_str(",\"crate_dir\":")
+        eb_push_json_str(mut out, r.crate_dir)
+        out.push_str(",\"from_vendor\":")
+        if r.from_vendor {
+            out.push_str("true")
+        } else {
+            out.push_str("false")
+        }
+        out.push_str(",\"checksum\":")
+        eb_push_json_str(mut out, r.checksum)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.to_str() catch {
+        Malformed => "[]"
+    }
+}

@@ -1,0 +1,941 @@
+namespace quarz_registry
+
+// Backtracking SemVer dependency constraint solver, Cargo.lock v3/v4 parser/formatter,
+// and cycle-safe BFS reachability pruning for `quarz_registry`.
+
+priv struct Candidate {
+    entry: IndexEntry
+    ver: quarz_semver.Version
+}
+
+priv struct CompiledConstraint {
+    package: str
+    req: quarz_semver.VersionReq
+    req_raw: str
+    features: Vec<str>
+    default_features: bool
+}
+
+priv struct ActiveReqSet {
+    reqs: Vec<quarz_semver.VersionReq>
+    raws: Vec<str>
+    features: Vec<str>
+    default_features: bool
+}
+
+priv struct FeatureQueueItem {
+    pkg: str
+    feat: str
+}
+
+priv struct PropagateResult {
+    ok: bool
+    conflict_detail: str
+    active: Map<str, ActiveReqSet>
+    unified_features: Map<str, Vec<str>>
+    unassigned: Vec<str>
+}
+
+priv enum SearchOutcome {
+    Solved { assigned: Map<str, u64>, features: Map<str, Vec<str>>, backtracks: u64 }
+    Conflict { detail: str, backtracks: u64 }
+    BacktrackLimit { detail: str, backtracks: u64 }
+}
+
+priv fn cmp_str_lex(a: str, b: str) -> Ordering {
+    let min_len = std.num.min(a.len(), b.len())
+    for i in 0..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb {
+            return .Less
+        }
+        if ba > bb {
+            return .Greater
+        }
+    }
+    if a.len() < b.len() {
+        return .Less
+    }
+    if a.len() > b.len() {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn clone_index_dep(d: IndexDep) -> IndexDep {
+    let feats: Vec<str> = Vec.with_capacity(d.features.len())
+    for i in 0..d.features.len() {
+        feats.push(d.features[i].clone())
+    }
+    let target: Option<str> = match d.target {
+        .Some(t) => .Some(t.clone()),
+        .None => .None,
+    }
+    let package: Option<str> = match d.package {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    IndexDep {
+        name: d.name.clone(),
+        req: d.req.clone(),
+        features: feats,
+        optional: d.optional,
+        default_features: d.default_features,
+        target,
+        kind: d.kind.clone(),
+        package,
+    }
+}
+
+priv fn clone_feature_entry(f: FeatureEntry) -> FeatureEntry {
+    let enables: Vec<str> = Vec.with_capacity(f.enables.len())
+    for i in 0..f.enables.len() {
+        enables.push(f.enables[i].clone())
+    }
+    FeatureEntry {
+        name: f.name.clone(),
+        enables,
+    }
+}
+
+priv fn clone_index_entry(e: IndexEntry) -> IndexEntry {
+    let deps: Vec<IndexDep> = Vec.with_capacity(e.deps.len())
+    for i in 0..e.deps.len() {
+        deps.push(clone_index_dep(e.deps[i]))
+    }
+    let features: Vec<FeatureEntry> = Vec.with_capacity(e.features.len())
+    for i in 0..e.features.len() {
+        features.push(clone_feature_entry(e.features[i]))
+    }
+    let links: Option<str> = match e.links {
+        .Some(l) => .Some(l.clone()),
+        .None => .None,
+    }
+    let rust_version: Option<str> = match e.rust_version {
+        .Some(rv) => .Some(rv.clone()),
+        .None => .None,
+    }
+    IndexEntry {
+        name: e.name.clone(),
+        vers: e.vers.clone(),
+        deps,
+        cksum: e.cksum.clone(),
+        features,
+        yanked: e.yanked,
+        links,
+        rust_version,
+        v: e.v,
+    }
+}
+
+priv fn clone_version(v: quarz_semver.Version) -> quarz_semver.Version {
+    let pre: Vec<str> = Vec.with_capacity(v.pre.len())
+    for i in 0..v.pre.len() {
+        pre.push(v.pre[i].clone())
+    }
+    let build: Vec<str> = Vec.with_capacity(v.build.len())
+    for i in 0..v.build.len() {
+        build.push(v.build[i].clone())
+    }
+    quarz_semver.Version {
+        major: v.major,
+        minor: v.minor,
+        patch: v.patch,
+        pre,
+        build,
+    }
+}
+
+priv fn clone_req(r: quarz_semver.VersionReq) -> quarz_semver.VersionReq {
+    let comps: Vec<quarz_semver.Comparator> = Vec.with_capacity(r.comparators.len())
+    for i in 0..r.comparators.len() {
+        let c = r.comparators[i]
+        let pre: Vec<str> = Vec.with_capacity(c.pre.len())
+        for j in 0..c.pre.len() {
+            pre.push(c.pre[j].clone())
+        }
+        comps.push(quarz_semver.Comparator {
+            op: c.op,
+            major: c.major,
+            minor: c.minor,
+            patch: c.patch,
+            pre,
+        })
+    }
+    quarz_semver.VersionReq { comparators: comps }
+}
+
+priv fn parse_req_or_err(raw: str) -> quarz_semver.VersionReq fails { RegistryError } {
+    let trimmed = raw.trim()
+    let effective = if trimmed.is_empty() { "*" } else { trimmed }
+    quarz_semver.parse_req(effective) catch {
+        e => fail .ParseError { detail: "invalid version req '$raw': ${std.text.show(e)}" }
+    }
+}
+
+priv fn build_candidates(
+    index_map: Map<str, Vec<IndexEntry>>
+) -> Map<str, Vec<Candidate>> fails { RegistryError } {
+    let out: Map<str, Vec<Candidate>> = Map.new()
+    index_map.for_each { pkg_name, entries =>
+        let cands: Vec<Candidate> = Vec.with_capacity(entries.len())
+        for i in 0..entries.len() {
+            let e = entries[i]
+            if e.yanked {
+                continue
+            }
+            let ver = quarz_semver.parse_version(e.vers) catch {
+                err => fail .ParseError { detail: "invalid version '${e.vers}' for '$pkg_name': ${std.text.show(err)}" }
+            }
+            cands.push(Candidate {
+                entry: clone_index_entry(e),
+                ver,
+            })
+        }
+        // Sort highest version first for deterministic highest-compatible selection.
+        cands.sort_by { a, b =>
+            match quarz_semver.cmp_version(a.ver, b.ver) {
+                .Greater => .Less,
+                .Less => .Greater,
+                .Equal => cmp_str_lex(a.entry.vers, b.entry.vers),
+            }
+        }
+        out.insert(pkg_name.clone(), cands)
+    }
+    out
+}
+
+priv fn dep_target_pkg(d: IndexDep) -> str {
+    match d.package {
+        .Some(p) => p.clone(),
+        .None => d.name.clone(),
+    }
+}
+
+priv fn has_feature_def(entry: IndexEntry, feat_name: str) -> bool {
+    for i in 0..entry.features.len() {
+        if entry.features[i].name == feat_name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_unique_str(mut list: Vec<str>, item: str) {
+    for i in 0..list.len() {
+        if list[i] == item {
+            return
+        }
+    }
+    list.push(item.clone())
+}
+
+priv fn format_conflict_reqs(pkg: str, raws: Vec<str>) -> str {
+    let joined = std.text.join(raws, ", ")
+    "cannot resolve package '$pkg': no non-yanked version matches [$joined]"
+}
+
+priv fn record_active_constraint(
+    mut active: Map<str, ActiveReqSet>,
+    pkg: str,
+    req: quarz_semver.VersionReq,
+    req_raw: str,
+    features: Vec<str>,
+    default_features: bool
+) {
+    if active.lookup(pkg) is .Some(cur) {
+        let reqs = cur.reqs
+        let raws = cur.raws
+        let feats = cur.features
+        reqs.push(clone_req(req))
+        raws.push(req_raw.clone())
+        for i in 0..features.len() {
+            push_unique_str(mut feats, features[i])
+        }
+        let df = cur.default_features || default_features
+        active.insert(pkg.clone(), ActiveReqSet {
+            reqs,
+            raws,
+            features: feats,
+            default_features: df,
+        })
+    } else {
+        let reqs: Vec<quarz_semver.VersionReq> = [clone_req(req)]
+        let raws: Vec<str> = [req_raw.clone()]
+        let feats: Vec<str> = []
+        for i in 0..features.len() {
+            push_unique_str(mut feats, features[i])
+        }
+        active.insert(pkg.clone(), ActiveReqSet {
+            reqs,
+            raws,
+            features: feats,
+            default_features,
+        })
+    }
+}
+
+priv fn matches_all_reqs(ver: quarz_semver.Version, reqs: Vec<quarz_semver.VersionReq>) -> bool {
+    for i in 0..reqs.len() {
+        if !quarz_semver.matches(reqs[i], ver) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_dep_by_name(entry: IndexEntry, name: str) -> Option<u64> {
+    for i in 0..entry.deps.len() {
+        if entry.deps[i].name == name && entry.deps[i].kind != "dev" {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// Compute active constraints, unified feature sets, optional dep activation,
+// and check consistency for all currently assigned packages.
+priv fn propagate(
+    roots: Vec<CompiledConstraint>,
+    candidates: Map<str, Vec<Candidate>>,
+    assigned: Map<str, u64>
+) -> PropagateResult fails { RegistryError } {
+    let active: Map<str, ActiveReqSet> = Map.new()
+    let feat_sets: Map<str, Set<str>> = Map.new()
+    let opt_enabled: Map<str, Set<str>> = Map.new()
+    let dep_extra_feats: Map<str, Map<str, Vec<str>>> = Map.new()
+    let feat_queue: Vec<FeatureQueueItem> = []
+
+    for i in 0..roots.len() {
+        let r = roots[i]
+        record_active_constraint(
+            mut active,
+            r.package,
+            clone_req(r.req),
+            r.req_raw,
+            r.features,
+            r.default_features,
+        )
+    }
+
+    // Track which (pkg, dep_index) edges have already been emitted into `active`.
+    let emitted_edges: Set<str> = Set.new()
+    let seeded_default: Set<str> = Set.new()
+    let seeded_req_feats: Map<str, Set<str>> = Map.new()
+
+    let changed = true
+    while changed {
+        changed = false
+
+        // Step 1: seed requested & default features for every assigned package with active reqs.
+        let active_keys = active.keys_view()
+        for ki in 0..active_keys.len() {
+            let pkg = active_keys[ki].clone()
+            if !assigned.contains(pkg) {
+                continue
+            }
+            let cand_idx = assigned.get(pkg) catch { NotFound => continue }
+            let pkg_cands = candidates.get(pkg) catch { NotFound => continue }
+            let entry = pkg_cands[cand_idx].entry
+            let req_set = active.get(pkg) catch { NotFound => continue }
+
+            if req_set.default_features && has_feature_def(entry, "default") {
+                if seeded_default.insert(pkg.clone()) {
+                    feat_queue.push(FeatureQueueItem { pkg: pkg.clone(), feat: "default" })
+                    changed = true
+                }
+            }
+            for fi in 0..req_set.features.len() {
+                let f = req_set.features[fi].clone()
+                let seen = seeded_req_feats.lookup(pkg) ?? Set.new()
+                if seen.insert(f.clone()) {
+                    feat_queue.push(FeatureQueueItem { pkg: pkg.clone(), feat: f })
+                    changed = true
+                }
+                seeded_req_feats.insert(pkg.clone(), seen)
+            }
+        }
+
+        // Step 2: expand feature queue (handles `dep:x`, `dep/feat`, `dep?/feat`, and feature chains).
+        let qhead: u64 = 0
+        while qhead < feat_queue.len() {
+            let item = feat_queue[qhead]
+            qhead += 1
+            let pkg = item.pkg.clone()
+            let feat = item.feat.clone()
+            if !assigned.contains(pkg) {
+                continue
+            }
+            let cand_idx = assigned.get(pkg) catch { NotFound => continue }
+            let pkg_cands = candidates.get(pkg) catch { NotFound => continue }
+            let entry = pkg_cands[cand_idx].entry
+
+            if feat.starts_with("dep:") {
+                let dep_name = feat[4..feat.len()].clone()
+                let oset = opt_enabled.lookup(pkg) ?? Set.new()
+                if oset.insert(dep_name) {
+                    changed = true
+                }
+                opt_enabled.insert(pkg.clone(), oset)
+                continue
+            }
+
+            let slash_res = feat.find("/") catch { NotFound => feat.len() }
+            if slash_res < feat.len() {
+                let raw_dep = feat[0..slash_res].clone()
+                let sub_feat = feat[(slash_res + 1)..feat.len()].clone()
+                let is_weak = raw_dep.ends_with("?")
+                let dep_name = if is_weak {
+                    raw_dep[0..(raw_dep.len() - 1)].clone()
+                } else {
+                    raw_dep
+                }
+                if !is_weak {
+                    let oset = opt_enabled.lookup(pkg) ?? Set.new()
+                    if oset.insert(dep_name.clone()) {
+                        changed = true
+                    }
+                    opt_enabled.insert(pkg.clone(), oset)
+                }
+                let dmap = dep_extra_feats.lookup(pkg) ?? Map.new()
+                let flist = dmap.lookup(dep_name) ?? []
+                let prev_len = flist.len()
+                push_unique_str(mut flist, sub_feat)
+                if flist.len() != prev_len {
+                    changed = true
+                }
+                dmap.insert(dep_name, flist)
+                dep_extra_feats.insert(pkg.clone(), dmap)
+                continue
+            }
+
+            let fset = feat_sets.lookup(pkg) ?? Set.new()
+            if !fset.insert(feat.clone()) {
+                feat_sets.insert(pkg.clone(), fset)
+                continue
+            }
+            feat_sets.insert(pkg.clone(), fset)
+            changed = true
+
+            // Implicitly enable an optional dep of the same name unless explicitly shadowed via `dep:` syntax.
+            if find_dep_by_name(entry, feat) is .Some(di) {
+                if entry.deps[di].optional {
+                    let oset = opt_enabled.lookup(pkg) ?? Set.new()
+                    oset.insert(feat.clone())
+                    opt_enabled.insert(pkg.clone(), oset)
+                }
+            }
+
+            // Enqueue transitive feature enables.
+            for fi in 0..entry.features.len() {
+                let fe = entry.features[fi]
+                if fe.name == feat {
+                    for ei in 0..fe.enables.len() {
+                        feat_queue.push(FeatureQueueItem {
+                            pkg: pkg.clone(),
+                            feat: fe.enables[ei].clone(),
+                        })
+                    }
+                }
+            }
+        }
+        feat_queue.clear()
+
+        // Step 3: emit active dependencies of every assigned package with active reqs.
+        let active_keys_view = active.keys_view()
+        let active_keys2: Vec<str> = Vec.with_capacity(active_keys_view.len())
+        for aki in 0..active_keys_view.len() {
+            active_keys2.push(active_keys_view[aki].clone())
+        }
+        for ki in 0..active_keys2.len() {
+            let pkg = active_keys2[ki].clone()
+            if !assigned.contains(pkg) {
+                continue
+            }
+            let cand_idx = assigned.get(pkg) catch { NotFound => continue }
+            let pkg_cands = candidates.get(pkg) catch { NotFound => continue }
+            let entry = pkg_cands[cand_idx].entry
+
+            for di in 0..entry.deps.len() {
+                let dep = entry.deps[di]
+                if dep.kind == "dev" {
+                    continue
+                }
+                if dep.optional {
+                    let enabled = match opt_enabled.lookup(pkg) {
+                        .Some(oset) => oset.contains(dep.name),
+                        .None => false,
+                    }
+                    if !enabled {
+                        continue
+                    }
+                }
+                let target = dep_target_pkg(dep)
+                let edge_key = "$pkg\t$di"
+                let extra_feats: Vec<str> = match dep_extra_feats.lookup(pkg) {
+                    .Some(dmap) => dmap.lookup(dep.name) ?? [],
+                    .None => [],
+                }
+
+                if emitted_edges.insert(edge_key) {
+                    let parsed_req = parse_req_or_err(dep.req)?
+                    let merged_feats: Vec<str> = []
+                    for fj in 0..dep.features.len() {
+                        push_unique_str(mut merged_feats, dep.features[fj])
+                    }
+                    for fj in 0..extra_feats.len() {
+                        push_unique_str(mut merged_feats, extra_feats[fj])
+                    }
+                    record_active_constraint(
+                        mut active,
+                        target,
+                        parsed_req,
+                        dep.req,
+                        merged_feats,
+                        dep.default_features,
+                    )
+                    changed = true
+                } else if !extra_feats.is_empty() {
+                    // Forward newly activated weak/non-weak `dep/feat` features to already-emitted target.
+                    if active.lookup(target) is .Some(cur) {
+                        let cur_feats = cur.features
+                        let prev_len = cur_feats.len()
+                        for fj in 0..extra_feats.len() {
+                            push_unique_str(mut cur_feats, extra_feats[fj])
+                        }
+                        if cur_feats.len() != prev_len {
+                            changed = true
+                        }
+                        active.insert(target, ActiveReqSet {
+                            reqs: cur.reqs,
+                            raws: cur.raws,
+                            features: cur_feats,
+                            default_features: cur.default_features,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 4: verify every assigned package satisfies all active reqs, and collect unassigned pkgs.
+    let unassigned: Vec<str> = []
+    let final_keys = active.keys_view()
+    for ki in 0..final_keys.len() {
+        let pkg = final_keys[ki].clone()
+        let req_set = active.get(pkg) catch { NotFound => continue }
+        if assigned.lookup(pkg) is .Some(cand_idx) {
+            let pkg_cands = candidates.get(pkg) catch { NotFound => continue }
+            let ver = pkg_cands[cand_idx].ver
+            if !matches_all_reqs(ver, req_set.reqs) {
+                return PropagateResult {
+                    ok: false,
+                    conflict_detail: format_conflict_reqs(pkg, req_set.raws),
+                    active: Map.new(),
+                    unified_features: Map.new(),
+                    unassigned: [],
+                }
+            }
+        } else {
+            unassigned.push(pkg)
+        }
+    }
+    unassigned.sort_by { a, b => cmp_str_lex(a, b) }
+
+    // Materialize sorted feature vectors for every active package.
+    let unified_features: Map<str, Vec<str>> = Map.new()
+    for ki in 0..final_keys.len() {
+        let pkg = final_keys[ki].clone()
+        let feats: Vec<str> = []
+        if feat_sets.lookup(pkg) is .Some(fset) {
+            let fv = fset.items_view()
+            for fi in 0..fv.len() {
+                feats.push(fv[fi].clone())
+            }
+        }
+        feats.sort_by { a, b => cmp_str_lex(a, b) }
+        unified_features.insert(pkg, feats)
+    }
+
+    PropagateResult {
+        ok: true,
+        conflict_detail: "",
+        active,
+        unified_features,
+        unassigned,
+    }
+}
+
+priv fn matching_candidate_indices(
+    candidates: Map<str, Vec<Candidate>>,
+    pkg: str,
+    reqs: Vec<quarz_semver.VersionReq>
+) -> Vec<u64> {
+    if !candidates.contains(pkg) {
+        return []
+    }
+    let pkg_cands = candidates.get(pkg) catch { NotFound => return [] }
+    let out: Vec<u64> = []
+    for i in 0..pkg_cands.len() {
+        if matches_all_reqs(pkg_cands[i].ver, reqs) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+priv fn clone_assigned(m: Map<str, u64>) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    m.for_each { k, v =>
+        out.insert(k.clone(), v)
+    }
+    out
+}
+
+priv fn search_backtrack(
+    roots: Vec<CompiledConstraint>,
+    candidates: Map<str, Vec<Candidate>>,
+    assigned: Map<str, u64>,
+    backtracks: u64,
+    max_backtracks: u64
+) -> SearchOutcome fails { RegistryError } {
+    let prop = propagate(roots, candidates, assigned)?
+    if !prop.ok {
+        return .Conflict { detail: prop.conflict_detail, backtracks }
+    }
+    if prop.unassigned.is_empty() {
+        return .Solved {
+            assigned: clone_assigned(assigned),
+            features: prop.unified_features,
+            backtracks,
+        }
+    }
+
+    // MRV (Minimum Remaining Values) heuristic with alphabetical tie-breaking.
+    let best_pkg = ""
+    let best_indices: Vec<u64> = []
+    let found_best = false
+    for i in 0..prop.unassigned.len() {
+        let pkg = prop.unassigned[i].clone()
+        let req_set = prop.active.get(pkg) catch { NotFound => continue }
+        let matches = matching_candidate_indices(candidates, pkg, req_set.reqs)
+        if matches.is_empty() {
+            return .Conflict {
+                detail: format_conflict_reqs(pkg, req_set.raws),
+                backtracks,
+            }
+        }
+        if !found_best || matches.len() < best_indices.len() {
+            best_pkg = pkg
+            best_indices = matches
+            found_best = true
+        }
+    }
+
+    let bt = backtracks
+    let last_detail = "no compatible solution found for '$best_pkg'"
+    for ci in 0..best_indices.len() {
+        let next_assigned = clone_assigned(assigned)
+        next_assigned.insert(best_pkg.clone(), best_indices[ci])
+        match search_backtrack(roots, candidates, next_assigned, bt, max_backtracks)? {
+            .Solved { assigned: sol, features: feats, backtracks: final_bt } => {
+                return .Solved { assigned: sol, features: feats, backtracks: final_bt }
+            },
+            .BacktrackLimit { detail: d, backtracks: final_bt } => {
+                return .BacktrackLimit { detail: d, backtracks: final_bt }
+            },
+            .Conflict { detail: d, backtracks: next_bt } => {
+                last_detail = d
+                bt = next_bt
+                if ci + 1 < best_indices.len() {
+                    bt += 1
+                    if bt > max_backtracks {
+                        return .BacktrackLimit {
+                            detail: "backtrack limit exceeded ($max_backtracks): $last_detail",
+                            backtracks: bt,
+                        }
+                    }
+                }
+            },
+        }
+    }
+    .Conflict { detail: last_detail, backtracks: bt }
+}
+
+// Real SemVer backtracking constraint solver (`^`, `~`, `>=`, `<=`, `>`, `<`, `=`, `*`,
+// compound comma-separated reqs, prerelease rules, yanked exclusion, workspace feature unification,
+// deterministic highest-compatible selection with bounded backtracking).
+pub fn solve_semver_graph(
+    roots: Vec<SolverConstraint>,
+    index_map: Map<str, Vec<IndexEntry>>,
+    max_backtracks: u64
+) -> SolverResolution fails { RegistryError } {
+    let candidates = build_candidates(index_map)?
+    let compiled: Vec<CompiledConstraint> = Vec.with_capacity(roots.len())
+    for i in 0..roots.len() {
+        let r = roots[i]
+        if r.optional {
+            continue
+        }
+        let parsed = parse_req_or_err(r.req)?
+        let feats: Vec<str> = Vec.with_capacity(r.features.len())
+        for j in 0..r.features.len() {
+            feats.push(r.features[j].clone())
+        }
+        compiled.push(CompiledConstraint {
+            package: r.package.clone(),
+            req: parsed,
+            req_raw: r.req.clone(),
+            features: feats,
+            default_features: r.default_features,
+        })
+    }
+
+    let empty_assigned: Map<str, u64> = Map.new()
+    match search_backtrack(compiled, candidates, empty_assigned, 0, max_backtracks)? {
+        .Solved { assigned: sol, features: feats, backtracks: bt } => {
+            let selected: Map<str, IndexEntry> = Map.new()
+            let sol_keys = sol.keys_view()
+            for i in 0..sol_keys.len() {
+                let pkg = sol_keys[i].clone()
+                let idx = sol.get(pkg) catch { NotFound => continue }
+                let pkg_cands = candidates.get(pkg) catch { NotFound => continue }
+                selected.insert(pkg, clone_index_entry(pkg_cands[idx].entry))
+            }
+            // Return only features for selected packages (sorted).
+            let final_features: Map<str, Vec<str>> = Map.new()
+            let sel_keys = selected.keys_view()
+            for i in 0..sel_keys.len() {
+                let pkg = sel_keys[i].clone()
+                let fl = feats.lookup(pkg) ?? []
+                final_features.insert(pkg, fl)
+            }
+            SolverResolution {
+                selected,
+                features: final_features,
+                backtracks: bt,
+            }
+        },
+        .BacktrackLimit { detail: d, backtracks: _bt } => fail .SolveError { detail: d },
+        .Conflict { detail: d, backtracks: _bt } => fail .SolveError { detail: d },
+    }
+}
+
+// Faithful Cargo v3 / v4 `Cargo.lock` parser & writer.
+pub fn parse_cargo_lock_v34(raw: str) -> CargoLockDoc fails { RegistryError } {
+    let lf = quarz_lock.parse_lock(raw) catch {
+        e => fail .ParseError { detail: "Cargo.lock parse error: ${std.text.show(e)}" }
+    }
+    let packages: Vec<CargoLockPackage> = Vec.with_capacity(lf.packages.len())
+    for i in 0..lf.packages.len() {
+        let p = lf.packages[i]
+        let deps: Vec<str> = Vec.with_capacity(p.dependencies.len())
+        for j in 0..p.dependencies.len() {
+            deps.push(p.dependencies[j].clone())
+        }
+        let source: Option<str> = match p.source {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        }
+        let checksum: Option<str> = match p.checksum {
+            .Some(c) => .Some(c.clone()),
+            .None => .None,
+        }
+        packages.push(CargoLockPackage {
+            name: p.name.clone(),
+            version: p.version.clone(),
+            source,
+            checksum,
+            dependencies: deps,
+        })
+    }
+    CargoLockDoc {
+        version: lf.version,
+        packages,
+    }
+}
+
+pub fn format_cargo_lock_v34(doc: CargoLockDoc) -> str {
+    let lock_ver = if doc.version == 0 { 4 } else { doc.version }
+    let pkgs: Vec<quarz_lock.LockPackage> = Vec.with_capacity(doc.packages.len())
+    for i in 0..doc.packages.len() {
+        let p = doc.packages[i]
+        let deps: Vec<str> = Vec.with_capacity(p.dependencies.len())
+        for j in 0..p.dependencies.len() {
+            deps.push(p.dependencies[j].clone())
+        }
+        deps.sort_by { a, b => cmp_str_lex(a, b) }
+        let source: Option<str> = match p.source {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        }
+        let checksum: Option<str> = match p.checksum {
+            .Some(c) => .Some(c.clone()),
+            .None => .None,
+        }
+        pkgs.push(quarz_lock.LockPackage {
+            name: p.name.clone(),
+            version: p.version.clone(),
+            source,
+            checksum,
+            dependencies: deps,
+        })
+    }
+    pkgs.sort_by { a, b =>
+        let c = cmp_str_lex(a.name, b.name)
+        if c != .Equal {
+            c
+        } else {
+            cmp_str_lex(a.version, b.version)
+        }
+    }
+    quarz_lock.format_lock(quarz_lock.Lockfile {
+        version: lock_ver,
+        packages: pkgs,
+    })
+}
+
+priv fn split_lock_dep_ref(dep_str: str) -> (str, str) {
+    let s = dep_str.trim()
+    let sp = s.find(" ") catch {
+        NotFound => {
+            let at = s.find("@") catch {
+                NotFound => return (s, "")
+            }
+            return (s[0..at].clone(), s[(at + 1)..s.len()].trim())
+        },
+    }
+    let name = s[0..sp].clone()
+    let rest = s[(sp + 1)..s.len()].trim()
+    let ver_end = rest.find(" ") catch {
+        NotFound => rest.len()
+    }
+    let ver = rest[0..ver_end].clone()
+    (name, ver)
+}
+
+priv fn resolve_lock_dep_indices(
+    dep_str: str,
+    by_name: Map<str, Vec<u64>>,
+    by_name_ver: Map<str, u64>
+) -> Vec<u64> {
+    let (name, ver) = split_lock_dep_ref(dep_str)
+    if !ver.is_empty() {
+        let key = "$name $ver"
+        if by_name_ver.lookup(key) is .Some(idx) {
+            return [idx]
+        }
+    }
+    by_name.lookup(name) ?? []
+}
+
+// Cycle-safe BFS reachability pruning of unreferenced packages from `CargoLockDoc`.
+pub fn prune_unreferenced_lock_packages(
+    doc: CargoLockDoc,
+    root_names: Vec<str>,
+    root_direct_deps: Vec<str>
+) -> (CargoLockDoc, Vec<str>) {
+    let by_name: Map<str, Vec<u64>> = Map.new()
+    let by_name_ver: Map<str, u64> = Map.new()
+    for i in 0..doc.packages.len() {
+        let p = doc.packages[i]
+        let indices = by_name.lookup(p.name) ?? []
+        indices.push(i)
+        by_name.insert(p.name.clone(), indices)
+        let nv_key = "${p.name} ${p.version}"
+        by_name_ver.insert(nv_key, i)
+    }
+
+    let root_set: Set<str> = Set.new()
+    for i in 0..root_names.len() {
+        root_set.insert(root_names[i].clone())
+    }
+
+    let keep: Set<u64> = Set.new()
+    let queue: Vec<u64> = []
+
+    // Mark root packages as kept without re-traversing their old dependency lists
+    // so removed direct dependencies are genuinely pruned.
+    for i in 0..doc.packages.len() {
+        if root_set.contains(doc.packages[i].name) {
+            keep.insert(i)
+        }
+    }
+
+    // Seed BFS from the root's remaining direct dependencies.
+    for i in 0..root_direct_deps.len() {
+        let targets = resolve_lock_dep_indices(root_direct_deps[i], by_name, by_name_ver)
+        for ti in 0..targets.len() {
+            let idx = targets[ti]
+            if keep.insert(idx) {
+                queue.push(idx)
+            }
+        }
+    }
+
+    // Cycle-safe BFS reachability traversal.
+    let head: u64 = 0
+    while head < queue.len() {
+        let idx = queue[head]
+        head += 1
+        let deps = doc.packages[idx].dependencies
+        for di in 0..deps.len() {
+            let targets = resolve_lock_dep_indices(deps[di], by_name, by_name_ver)
+            for ti in 0..targets.len() {
+                let target_idx = targets[ti]
+                if keep.insert(target_idx) {
+                    queue.push(target_idx)
+                }
+            }
+        }
+    }
+
+    let kept_pkgs: Vec<CargoLockPackage> = []
+    let pruned_names: Vec<str> = []
+    for i in 0..doc.packages.len() {
+        let p = doc.packages[i]
+        if keep.contains(i) {
+            let deps: Vec<str> = []
+            if root_set.contains(p.name) {
+                // Keep only root dependencies that remain reachable.
+                for di in 0..p.dependencies.len() {
+                    let targets = resolve_lock_dep_indices(p.dependencies[di], by_name, by_name_ver)
+                    let any_kept = false
+                    for ti in 0..targets.len() {
+                        if keep.contains(targets[ti]) {
+                            any_kept = true
+                        }
+                    }
+                    if any_kept {
+                        deps.push(p.dependencies[di].clone())
+                    }
+                }
+            } else {
+                for di in 0..p.dependencies.len() {
+                    deps.push(p.dependencies[di].clone())
+                }
+            }
+            let source: Option<str> = match p.source {
+                .Some(s) => .Some(s.clone()),
+                .None => .None,
+            }
+            let checksum: Option<str> = match p.checksum {
+                .Some(c) => .Some(c.clone()),
+                .None => .None,
+            }
+            kept_pkgs.push(CargoLockPackage {
+                name: p.name.clone(),
+                version: p.version.clone(),
+                source,
+                checksum,
+                dependencies: deps,
+            })
+        } else {
+            pruned_names.push(p.name.clone())
+        }
+    }
+
+    pruned_names.sort_by { a, b => cmp_str_lex(a, b) }
+    (CargoLockDoc { version: doc.version, packages: kept_pkgs }, pruned_names)
+}
