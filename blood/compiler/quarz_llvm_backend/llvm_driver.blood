@@ -1,0 +1,389 @@
+namespace quarz_llvm_backend
+
+// Distro-agnostic LLVM toolchain discovery and clang/lld/ar compilation driver.
+// Resolves tools via explicit QUARZ_* environment overrides and $PATH only.
+
+// ---------------------------------------------------------------------------
+// Toolchain Discovery
+// ---------------------------------------------------------------------------
+
+/// Discovered paths or names for LLVM-compatible build tools.
+pub struct LlvmToolchain {
+    pub clang: str
+    pub llc: str
+    pub opt: str
+    pub lld: str
+    pub ar: str
+}
+
+priv fn join_dir_and_name(dir: str, name: str) -> str {
+    if (dir.ends_with("/")) {
+        "$dir$name"
+    } else {
+        "$dir/$name"
+    }
+}
+
+priv fn is_regular_or_link(path: str) -> bool needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { kind: _, path: _ } => false }
+    if (!exists) {
+        return false
+    }
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { kind: _, path: _ } => return true }
+    st.kind != .Dir
+}
+
+priv fn find_in_path(candidates: [str]) -> str needs { std.sys.Env, std.sys.Fs } {
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    if (path_env.is_empty()) {
+        return ""
+    }
+    let dirs = path_env.split(":")
+    for cand in candidates {
+        for dir in dirs {
+            let trimmed = dir.trim()
+            if (!trimmed.is_empty()) {
+                let full = join_dir_and_name(trimmed, cand)
+                if (is_regular_or_link(full)) {
+                    return full
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn resolve_tool(env_key: str, candidates: [str]) -> str needs { std.sys.Env, std.sys.Fs } {
+    let override_val = (std.sys.Env.var(env_key) ?? "").trim()
+    if (!override_val.is_empty()) {
+        return override_val
+    }
+    find_in_path(candidates)
+}
+
+/// Discovers `clang`, `llc`, `opt`, `lld`, and `ar` via `QUARZ_*` overrides then `$PATH`.
+pub fn discover_llvm_toolchain() -> LlvmToolchain needs { std.sys.Env, std.sys.Fs } {
+    LlvmToolchain {
+        clang: resolve_tool("QUARZ_CLANG", ["clang"]),
+        llc: resolve_tool("QUARZ_LLC", ["llc"]),
+        opt: resolve_tool("QUARZ_OPT", ["opt"]),
+        lld: resolve_tool("QUARZ_LLD", ["ld.lld", "lld"]),
+        ar: resolve_tool("QUARZ_AR", ["llvm-ar", "ar"]),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Options & Results
+// ---------------------------------------------------------------------------
+
+/// Options controlling LLVM IR compilation, optimization, and linking.
+pub struct LlvmCompileOptions {
+    pub opt_level: LlvmOptLevel
+    pub thin_lto: bool
+    pub shared_pic: bool
+    pub emit_obj_only: bool
+    pub use_lld: bool
+    pub trim_paths: str
+    pub link_libs: Vec<str>
+    pub extra_objs: Vec<str>
+    pub out_path: str
+}
+
+/// Returns default compilation options targeting `out_path` at `-O0`.
+pub fn default_compile_options(out_path: str) -> LlvmCompileOptions {
+    LlvmCompileOptions {
+        opt_level: .O0,
+        thin_lto: false,
+        shared_pic: false,
+        emit_obj_only: false,
+        use_lld: true,
+        trim_paths: "",
+        link_libs: [],
+        extra_objs: [],
+        out_path: out_path.clone(),
+    }
+}
+
+/// Structured result returned by LLVM driver compile, link, and archive calls.
+pub struct LlvmCompileResult {
+    pub ok: bool
+    pub exit_code: i32
+    pub out_path: str
+    pub stdout: str
+    pub stderr: str
+    pub command: str
+}
+
+// ---------------------------------------------------------------------------
+// Flag & Library Normalization Helpers
+// ---------------------------------------------------------------------------
+
+priv fn basename_after_slash(s: str) -> str {
+    let parts = s.split("/")
+    if (parts.len() == 0) {
+        return s.clone()
+    }
+    parts[parts.len() - 1].clone()
+}
+
+priv fn strip_shared_suffix(s: str) -> str {
+    let so_idx = s.find(".so") catch { NotFound => {
+        if (s.ends_with(".a") && s.len() > 2) {
+            return s[0..(s.len() - 2)].clone()
+        }
+        return s.clone()
+    } }
+    s[0..so_idx].clone()
+}
+
+/// Normalizes a library specification (e.g. `libm.so.6`, `m`, `-lm`) to a `-l<name>` flag.
+/// Returns `""` for empty inputs or redundant `libc` (`c`), which clang links automatically.
+priv fn normalize_link_flag(raw: str) -> str {
+    let s = raw.trim()
+    if (s.is_empty()) {
+        return ""
+    }
+    let body = if (s.starts_with("-l") && s.len() > 2) {
+        s[2..s.len()].clone()
+    } else {
+        strip_shared_suffix(basename_after_slash(s))
+    }
+    let stem = if (body.starts_with("lib") && body.len() > 3) {
+        body[3..body.len()].clone()
+    } else {
+        body
+    }
+    if (stem.is_empty() || stem == "c") {
+        return ""
+    }
+    "-l$stem"
+}
+
+priv fn format_command_line(program: str, args: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(program)
+    for a in args {
+        out.push_byte(' ')
+        if (a.contains(" ")) {
+            out.push_byte('"')
+            out.push_str(a)
+            out.push_byte('"')
+        } else {
+            out.push_str(a)
+        }
+    }
+    out.to_str() catch { Malformed => program.clone() }
+}
+
+priv fn exit_code_of(status: std.sys.Exit) -> i32 {
+    match (status) {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 128 + number.to_i32()
+        .Unknown => -1
+    }
+}
+
+priv fn push_common_flags(mut args: Vec<str>, opts: LlvmCompileOptions, tc: LlvmToolchain) {
+    args.push(llvm_opt_flag(opts.opt_level))
+    if (opts.thin_lto) {
+        args.push("-flto=thin")
+    }
+    if (opts.shared_pic) {
+        args.push("-shared")
+        args.push("-fPIC")
+    }
+    if (!opts.trim_paths.is_empty()) {
+        if (opts.trim_paths.contains("=")) {
+            args.push("-ffile-prefix-map=${opts.trim_paths}")
+        } else {
+            args.push("-ffile-prefix-map=${opts.trim_paths}=.")
+        }
+    }
+    if (opts.emit_obj_only) {
+        args.push("-c")
+    } else if (opts.use_lld && !tc.lld.is_empty()) {
+        args.push("-fuse-ld=lld")
+    }
+}
+
+priv fn push_link_libs(mut args: Vec<str>, link_libs: [str]) {
+    let seen: Set<str> = Set.new()
+    for raw in link_libs {
+        let flag = normalize_link_flag(raw)
+        if (!flag.is_empty() && !seen.contains(flag)) {
+            seen.insert(flag.clone())
+            args.push(flag)
+        }
+    }
+}
+
+priv fn run_tool(
+    program: str,
+    args: Vec<str>,
+    out_path: str,
+) -> Result<LlvmCompileResult, str> needs { std.sys.Process } {
+    let cmd_text = format_command_line(program, args.view_of())
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let output = std.sys.Process.run_status(cmd) catch { e =>
+        return .Err("failed to execute $program: ${e.kind.message()}")
+    }
+    let code = exit_code_of(output.status)
+    .Ok(LlvmCompileResult {
+        ok: code == 0,
+        exit_code: code,
+        out_path: out_path.clone(),
+        stdout: output.stdout,
+        stderr: output.stderr,
+        command: cmd_text,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Public Driver Entry Points
+// ---------------------------------------------------------------------------
+
+/// Compiles an LLVM IR `.ll` file into an object, shared library, or executable via `clang`.
+pub fn compile_llvm_ir_file(
+    ll_path: str,
+    opts: LlvmCompileOptions,
+) -> Result<LlvmCompileResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if (ll_path.is_empty()) {
+        return .Err("empty LLVM IR input path")
+    }
+    if (opts.out_path.is_empty()) {
+        return .Err("empty output path")
+    }
+    let tc = discover_llvm_toolchain()
+    if (tc.clang.is_empty()) {
+        return .Err("clang not found in PATH or QUARZ_CLANG")
+    }
+
+    let args: Vec<str> = []
+    push_common_flags(mut args, opts, tc)
+    args.push("-x")
+    args.push("ir")
+    args.push(ll_path.clone())
+    if (!opts.emit_obj_only && opts.extra_objs.len() > 0) {
+        args.push("-x")
+        args.push("none")
+        for obj in opts.extra_objs {
+            if (!obj.is_empty()) {
+                args.push(obj.clone())
+            }
+        }
+    }
+    args.push("-o")
+    args.push(opts.out_path.clone())
+    if (!opts.emit_obj_only) {
+        push_link_libs(mut args, opts.link_libs.view_of())
+    }
+    run_tool(tc.clang, args, opts.out_path)
+}
+
+/// Writes `ir_text` to a temporary `.ll` file next to `opts.out_path`, compiles it, and removes the temp file.
+pub fn compile_llvm_ir_str(
+    ir_text: str,
+    opts: LlvmCompileOptions,
+) -> Result<LlvmCompileResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if (opts.out_path.is_empty()) {
+        return .Err("empty output path")
+    }
+    let pid = std.sys.Process.pid()
+    let tmp_ll = "${opts.out_path}.quarz_tmp_$pid.ll"
+    let bytes = std.bytes.of_str(ir_text)
+    std.sys.Fs.write(tmp_ll, bytes) catch { e =>
+        return .Err("failed to write temporary LLVM IR $tmp_ll: ${e.kind.message()}")
+    }
+    let res = compile_llvm_ir_file(tmp_ll, opts)
+    let cleanup_err = try {
+        std.sys.Fs.remove(tmp_ll)?
+        ""
+    } catch { std.sys.IoError { kind, path: _ } =>
+        if (kind == .NotFound) { "" } else { kind.message() }
+    }
+    if (!cleanup_err.is_empty()) {
+        match (res) {
+            .Ok(r) => {
+                let note = if (r.stderr.is_empty()) {
+                    "warning: failed to remove temp IR $tmp_ll: $cleanup_err"
+                } else {
+                    "${r.stderr}\nwarning: failed to remove temp IR $tmp_ll: $cleanup_err"
+                }
+                return .Ok(LlvmCompileResult {
+                    ok: r.ok,
+                    exit_code: r.exit_code,
+                    out_path: r.out_path,
+                    stdout: r.stdout,
+                    stderr: note,
+                    command: r.command,
+                })
+            }
+            .Err(msg) => return .Err("$msg (temp cleanup: $cleanup_err)")
+        }
+    }
+    res
+}
+
+/// Links one or more object files into a shared library or executable via `clang`.
+pub fn link_llvm_objects(
+    obj_paths: Vec<str>,
+    opts: LlvmCompileOptions,
+) -> Result<LlvmCompileResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if (obj_paths.len() == 0 && opts.extra_objs.len() == 0) {
+        return .Err("no object files provided to link")
+    }
+    if (opts.out_path.is_empty()) {
+        return .Err("empty output path")
+    }
+    let tc = discover_llvm_toolchain()
+    if (tc.clang.is_empty()) {
+        return .Err("clang not found in PATH or QUARZ_CLANG")
+    }
+
+    let args: Vec<str> = []
+    push_common_flags(mut args, opts, tc)
+    for obj in obj_paths {
+        if (!obj.is_empty()) {
+            args.push(obj.clone())
+        }
+    }
+    for obj in opts.extra_objs {
+        if (!obj.is_empty()) {
+            args.push(obj.clone())
+        }
+    }
+    args.push("-o")
+    args.push(opts.out_path.clone())
+    if (!opts.emit_obj_only) {
+        push_link_libs(mut args, opts.link_libs.view_of())
+    }
+    run_tool(tc.clang, args, opts.out_path)
+}
+
+/// Archives object files into a static archive (`.a` / `.rlib`) via `llvm-ar rcs` or `ar rcs`.
+pub fn archive_llvm_objects(
+    obj_paths: Vec<str>,
+    archive_path: str,
+) -> Result<LlvmCompileResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if (obj_paths.len() == 0) {
+        return .Err("no object files provided to archive")
+    }
+    if (archive_path.is_empty()) {
+        return .Err("empty archive path")
+    }
+    let tc = discover_llvm_toolchain()
+    if (tc.ar.is_empty()) {
+        return .Err("llvm-ar or ar not found in PATH or QUARZ_AR")
+    }
+
+    let args: Vec<str> = ["rcs", archive_path.clone()]
+    for obj in obj_paths {
+        if (!obj.is_empty()) {
+            args.push(obj.clone())
+        }
+    }
+    run_tool(tc.ar, args, archive_path)
+}
