@@ -1,0 +1,821 @@
+namespace quarz_aarch64
+
+// Pure-Blood AArch64 (ARMv8-A / A64) user-mode ELF64 execution verifier.
+// Loads an emitted EM_AARCH64 ELF64 binary into isolated virtual regions
+// (.text RX, .rodata RO, stack RW), executes 32-bit little-endian A64
+// instructions (x0..x30, sp, pc, NZCV flags, Linux SVC #0 write(64) and
+// exit_group(93)), enforces a strict step fuel cap, and traps OOB memory.
+
+pub const AARCH64_SIM_DEFAULT_MAX_STEPS: u64 = 2000000
+pub const AARCH64_SIM_STACK_BASE: u64 = 0x00800000
+pub const AARCH64_SIM_STACK_SIZE: u64 = 0x00040000 // 256 KiB
+
+pub struct Aarch64SimResult {
+    pub exit_code: u64
+    pub stdout: str
+    pub stdout_bytes: Vec<u8>
+    pub steps: u64
+}
+
+pub struct Aarch64Sim {
+    pub regs: Vec<u64> // x0..x30 (31 general-purpose registers)
+    pub sp: u64
+    pub pc: u64
+    pub flag_n: bool
+    pub flag_z: bool
+    pub flag_c: bool
+    pub flag_v: bool
+    pub text: Vec<u8>
+    pub text_vaddr: u64
+    pub rodata: Vec<u8>
+    pub rodata_vaddr: u64
+    pub stack: Vec<u8>
+    pub stack_base: u64
+    pub stdout_bytes: Vec<u8>
+    pub exit_code: u64
+    pub exited: bool
+    pub steps: u64
+}
+
+// ---------- Wrapping Arithmetic Helpers ----------
+
+@overflow(wrap)
+priv fn wrap_add64(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn wrap_sub64(a: u64, b: u64) -> u64 {
+    a - b
+}
+
+@overflow(wrap)
+priv fn wrap_mul64(a: u64, b: u64) -> u64 {
+    a * b
+}
+
+@overflow(wrap)
+priv fn wrap_add_i64(addr: u64, off: i64) -> u64 {
+    (addr.to_i64() + off).to_u64()
+}
+
+priv fn wrap_sdiv64(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        return 0
+    }
+    if a == -9223372036854775808 && b == -1 {
+        return a
+    }
+    a / b
+}
+
+priv fn wrap_sdiv32(a: i32, b: i32) -> i32 {
+    if b == 0 {
+        return 0
+    }
+    if a == -2147483648 && b == -1 {
+        return a
+    }
+    a / b
+}
+
+@overflow(wrap)
+priv fn wrap_asr64(val: u64, sh: u64) -> u64 {
+    let s = sh & 63
+    (val.to_i64() >> s.to_i64()).to_u64()
+}
+
+@overflow(wrap)
+priv fn wrap_asr32(val: u32, sh: u32) -> u32 {
+    let s = sh & 31
+    (val.to_i32() >> s.to_i32()).to_u32()
+}
+
+priv fn mask_width(val: u64, is_64: bool) -> u64 {
+    if is_64 { val } else { val & 0xFFFFFFFF }
+}
+
+priv fn apply_shift(val: u64, shift_type: u32, amount: u32, is_64: bool) -> u64 {
+    let masked = mask_width(val, is_64)
+    if amount == 0 {
+        return masked
+    }
+    let res: u64 = match shift_type {
+        0 => masked << amount.to_u64()
+        1 => masked >> amount.to_u64()
+        2 => {
+            if is_64 {
+                wrap_asr64(masked, amount.to_u64())
+            } else {
+                wrap_asr32(masked.to_u32(), amount).to_u64()
+            }
+        }
+        _ => masked
+    }
+    mask_width(res, is_64)
+}
+
+// ---------- ASCII / Byte Conversion ----------
+
+priv fn sim_bytes_to_str(bytes: [u8]) -> str {
+    let ascii = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    let out = ""
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 10 {
+            out.push("\n")
+        } else if b == 9 {
+            out.push("\t")
+        } else if b == 13 {
+            out.push("\r")
+        } else if b >= 32 && b <= 126 {
+            let idx = (b - 32).to_u64()
+            out.push(ascii[idx..idx + 1])
+        } else {
+            out.push("?")
+        }
+    }
+    out
+}
+
+// ---------- Register Access ----------
+
+priv fn sim_get_zr(sim: Aarch64Sim, r: u32) -> u64 {
+    if r == 31 { 0 } else { sim.regs[r.to_u64()] }
+}
+
+priv fn sim_set_zr(mut sim: Aarch64Sim, r: u32, val: u64) {
+    if r != 31 {
+        sim.regs[r.to_u64()] = val
+    }
+}
+
+priv fn sim_get_sp(sim: Aarch64Sim, r: u32) -> u64 {
+    if r == 31 { sim.sp } else { sim.regs[r.to_u64()] }
+}
+
+priv fn sim_set_sp(mut sim: Aarch64Sim, r: u32, val: u64) {
+    if r == 31 {
+        sim.sp = val
+    } else {
+        sim.regs[r.to_u64()] = val
+    }
+}
+
+// ---------- NZCV Flags & Conditions ----------
+
+priv fn set_flags_add(mut sim: Aarch64Sim, is_64: bool, a: u64, b: u64, res: u64) {
+    let ma = mask_width(a, is_64)
+    let mb = mask_width(b, is_64)
+    let mr = mask_width(res, is_64)
+    let sign_bit: u64 = if is_64 { 0x8000000000000000 } else { 0x80000000 }
+    sim.flag_n = (mr & sign_bit) != 0
+    sim.flag_z = mr == 0
+    sim.flag_c = mr < ma
+    sim.flag_v = ((~(ma ^ mb)) & (ma ^ mr) & sign_bit) != 0
+}
+
+priv fn set_flags_sub(mut sim: Aarch64Sim, is_64: bool, a: u64, b: u64, res: u64) {
+    let ma = mask_width(a, is_64)
+    let mb = mask_width(b, is_64)
+    let mr = mask_width(res, is_64)
+    let sign_bit: u64 = if is_64 { 0x8000000000000000 } else { 0x80000000 }
+    sim.flag_n = (mr & sign_bit) != 0
+    sim.flag_z = mr == 0
+    sim.flag_c = ma >= mb // ARM64: C = NOT(borrow)
+    sim.flag_v = ((ma ^ mb) & (ma ^ mr) & sign_bit) != 0
+}
+
+priv fn set_flags_logic(mut sim: Aarch64Sim, is_64: bool, res: u64) {
+    let mr = mask_width(res, is_64)
+    let sign_bit: u64 = if is_64 { 0x8000000000000000 } else { 0x80000000 }
+    sim.flag_n = (mr & sign_bit) != 0
+    sim.flag_z = mr == 0
+    sim.flag_c = false
+    sim.flag_v = false
+}
+
+priv fn eval_cond(sim: Aarch64Sim, cond: u32) -> bool {
+    match cond & 0xF {
+        0 => sim.flag_z                                 // EQ
+        1 => !sim.flag_z                                // NE
+        2 => sim.flag_c                                 // CS / HS
+        3 => !sim.flag_c                                // CC / LO
+        4 => sim.flag_n                                 // MI
+        5 => !sim.flag_n                                // PL
+        6 => sim.flag_v                                 // VS
+        7 => !sim.flag_v                                // VC
+        8 => sim.flag_c && !sim.flag_z                  // HI
+        9 => !sim.flag_c || sim.flag_z                  // LS
+        10 => sim.flag_n == sim.flag_v                  // GE
+        11 => sim.flag_n != sim.flag_v                  // LT
+        12 => !sim.flag_z && (sim.flag_n == sim.flag_v) // GT
+        13 => sim.flag_z || (sim.flag_n != sim.flag_v)  // LE
+        _ => true                                       // AL / NV
+    }
+}
+
+// ---------- Memory Access (Strict Bounds & Permissions) ----------
+
+priv fn in_region(addr: u64, width: u64, base: u64, size: u64) -> bool {
+    if size == 0 || addr < base {
+        return false
+    }
+    let off = addr - base
+    if off >= size {
+        return false
+    }
+    width <= (size - off)
+}
+
+priv fn mem_read_u8(sim: Aarch64Sim, addr: u64) -> Result<u8, str> {
+    if in_region(addr, 1, sim.stack_base, sim.stack.len()) {
+        return .Ok(sim.stack[addr - sim.stack_base])
+    }
+    if in_region(addr, 1, sim.rodata_vaddr, sim.rodata.len()) {
+        return .Ok(sim.rodata[addr - sim.rodata_vaddr])
+    }
+    if in_region(addr, 1, sim.text_vaddr, sim.text.len()) {
+        return .Ok(sim.text[addr - sim.text_vaddr])
+    }
+    .Err("memory read out of bounds at 0x${hex_u32(addr.to_u32())}")
+}
+
+priv fn mem_read_bytes(sim: Aarch64Sim, addr: u64, width: u64) -> Result<u64, str> {
+    if in_region(addr, width, sim.stack_base, sim.stack.len()) {
+        let base = addr - sim.stack_base
+        let acc: u64 = 0
+        for i in 0..width {
+            acc = acc | (sim.stack[base + i].to_u64() << (i * 8))
+        }
+        return .Ok(acc)
+    }
+    if in_region(addr, width, sim.rodata_vaddr, sim.rodata.len()) {
+        let base = addr - sim.rodata_vaddr
+        let acc: u64 = 0
+        for i in 0..width {
+            acc = acc | (sim.rodata[base + i].to_u64() << (i * 8))
+        }
+        return .Ok(acc)
+    }
+    if in_region(addr, width, sim.text_vaddr, sim.text.len()) {
+        let base = addr - sim.text_vaddr
+        let acc: u64 = 0
+        for i in 0..width {
+            acc = acc | (sim.text[base + i].to_u64() << (i * 8))
+        }
+        return .Ok(acc)
+    }
+    .Err("memory read out of bounds at 0x${hex_u32(addr.to_u32())} (size $width)")
+}
+
+priv fn mem_write_bytes(mut sim: Aarch64Sim, addr: u64, width: u64, val: u64) -> Result<(), str> {
+    if in_region(addr, width, sim.stack_base, sim.stack.len()) {
+        let base = addr - sim.stack_base
+        for i in 0..width {
+            sim.stack[base + i] = ((val >> (i * 8)) & 0xFF).to_u8()
+        }
+        return .Ok(())
+    }
+    if in_region(addr, 1, sim.rodata_vaddr, sim.rodata.len()) {
+        return .Err("write fault: .rodata is read-only")
+    }
+    if in_region(addr, 1, sim.text_vaddr, sim.text.len()) {
+        return .Err("write fault: .text is read-only")
+    }
+    .Err("memory write out of bounds at 0x${hex_u32(addr.to_u32())} (size $width)")
+}
+
+priv fn fetch_insn(sim: Aarch64Sim, pc: u64) -> Result<u32, str> {
+    if (pc % 4) != 0 {
+        return .Err("unaligned instruction fetch at 0x${hex_u32(pc.to_u32())}")
+    }
+    if !in_region(pc, 4, sim.text_vaddr, sim.text.len()) {
+        return .Err("instruction fetch out of bounds at 0x${hex_u32(pc.to_u32())}")
+    }
+    let off = pc - sim.text_vaddr
+    .Ok(read_u32_le(sim.text, off))
+}
+
+// ---------- ELF64 Loader ----------
+
+/// Loads a validated Linux `EM_AARCH64` ELF64 image into a fresh user-mode simulator.
+pub fn sim_load_elf64(elf_bytes: [u8]) -> Result<Aarch64Sim, str> {
+    let rep = validate_aarch64_elf64(elf_bytes)?
+    let text: Vec<u8> = []
+    for i in 0..rep.text_size {
+        text.push(elf_bytes[rep.text_offset + i])
+    }
+    let rodata: Vec<u8> = []
+    for i in 0..rep.rodata_size {
+        rodata.push(elf_bytes[rep.rodata_offset + i])
+    }
+    let regs: Vec<u64> = []
+    for _ in 0..31 {
+        regs.push(0)
+    }
+    let stack: Vec<u8> = []
+    for _ in 0..AARCH64_SIM_STACK_SIZE {
+        stack.push(0)
+    }
+    .Ok(Aarch64Sim {
+        regs,
+        sp: AARCH64_SIM_STACK_BASE + AARCH64_SIM_STACK_SIZE,
+        pc: rep.e_entry,
+        flag_n: false,
+        flag_z: false,
+        flag_c: false,
+        flag_v: false,
+        text,
+        text_vaddr: rep.text_vaddr,
+        rodata,
+        rodata_vaddr: rep.rodata_vaddr,
+        stack,
+        stack_base: AARCH64_SIM_STACK_BASE,
+        stdout_bytes: [],
+        exit_code: 0,
+        exited: false,
+        steps: 0,
+    })
+}
+
+// ---------- Single-Instruction Step ----------
+
+priv fn handle_svc(mut sim: Aarch64Sim, imm16: u32) -> Result<(), str> {
+    if imm16 != 0 {
+        return .Err("unsupported SVC immediate #$imm16")
+    }
+    let sysno = sim.regs[8]
+    if sysno == AARCH64_SYS_WRITE {
+        let fd = sim.regs[0]
+        let buf = sim.regs[1]
+        let count = sim.regs[2]
+        if fd != 1 {
+            return .Err("unsupported SYS_write fd=$fd (only stdout fd=1)")
+        }
+        if count > 1048576 {
+            return .Err("SYS_write length exceeds simulator limit")
+        }
+        for i in 0..count {
+            let b = mem_read_u8(sim, wrap_add64(buf, i))?
+            sim.stdout_bytes.push(b)
+        }
+        sim.regs[0] = count
+        return .Ok(())
+    }
+    if sysno == AARCH64_SYS_EXIT_GROUP {
+        sim.exit_code = sim.regs[0]
+        sim.exited = true
+        return .Ok(())
+    }
+    .Err("unsupported Linux AArch64 syscall #$sysno")
+}
+
+/// Executes a single 32-bit AArch64 instruction at `sim.pc`.
+pub fn sim_step(mut sim: Aarch64Sim) -> Result<(), str> {
+    if sim.exited {
+        return .Ok(())
+    }
+    let pc = sim.pc
+    let word = fetch_insn(sim, pc)?
+    let next_pc = wrap_add64(pc, 4)
+
+    // NOP
+    if word == 0xD503201F {
+        sim.pc = next_pc
+        sim.steps += 1
+        return .Ok(())
+    }
+    // SVC #imm16
+    if (word & 0xFFE0001F) == 0xD4000001 {
+        let imm16 = (word >> 5) & 0xFFFF
+        handle_svc(mut sim, imm16)?
+        sim.pc = next_pc
+        sim.steps += 1
+        return .Ok(())
+    }
+    // RET [Rn]
+    if (word & 0xFFFFFC1F) == 0xD65F0000 {
+        let rn = (word >> 5) & 0x1F
+        sim.pc = sim_get_zr(sim, rn)
+        sim.steps += 1
+        return .Ok(())
+    }
+    // BR Rn
+    if (word & 0xFFFFFC1F) == 0xD61F0000 {
+        let rn = (word >> 5) & 0x1F
+        sim.pc = sim_get_zr(sim, rn)
+        sim.steps += 1
+        return .Ok(())
+    }
+    // BLR Rn
+    if (word & 0xFFFFFC1F) == 0xD63F0000 {
+        let rn = (word >> 5) & 0x1F
+        let target = sim_get_zr(sim, rn)
+        sim.regs[30] = next_pc
+        sim.pc = target
+        sim.steps += 1
+        return .Ok(())
+    }
+    // B / BL imm26
+    if (word & 0xFC000000) == 0x14000000 {
+        let off = sign_extend_i64(word & 0x03FFFFFF, 26) * 4
+        sim.pc = wrap_add_i64(pc, off)
+        sim.steps += 1
+        return .Ok(())
+    }
+    if (word & 0xFC000000) == 0x94000000 {
+        let off = sign_extend_i64(word & 0x03FFFFFF, 26) * 4
+        sim.regs[30] = next_pc
+        sim.pc = wrap_add_i64(pc, off)
+        sim.steps += 1
+        return .Ok(())
+    }
+    // B.cond imm19
+    if (word & 0xFF000010) == 0x54000000 {
+        let cond = word & 0xF
+        if eval_cond(sim, cond) {
+            let off = sign_extend_i64((word >> 5) & 0x7FFFF, 19) * 4
+            sim.pc = wrap_add_i64(pc, off)
+        } else {
+            sim.pc = next_pc
+        }
+        sim.steps += 1
+        return .Ok(())
+    }
+    // CBZ / CBNZ
+    if (word & 0x7E000000) == 0x34000000 {
+        let is_64 = (word & 0x80000000) != 0
+        let is_nz = (word & 0x01000000) != 0
+        let rt = word & 0x1F
+        let val = mask_width(sim_get_zr(sim, rt), is_64)
+        let taken = if is_nz { val != 0 } else { val == 0 }
+        if taken {
+            let off = sign_extend_i64((word >> 5) & 0x7FFFF, 19) * 4
+            sim.pc = wrap_add_i64(pc, off)
+        } else {
+            sim.pc = next_pc
+        }
+        sim.steps += 1
+        return .Ok(())
+    }
+    // ADR / ADRP
+    if (word & 0x1F000000) == 0x10000000 {
+        let is_adrp = (word & 0x80000000) != 0
+        let rd = word & 0x1F
+        let immlo = (word >> 29) & 0x3
+        let immhi = (word >> 5) & 0x7FFFF
+        let imm = sign_extend_i64((immhi << 2) | immlo, 21)
+        let res = if is_adrp {
+            let page_base = pc & 0xFFFFFFFFFFFFF000
+            wrap_add_i64(page_base, imm * 4096)
+        } else {
+            wrap_add_i64(pc, imm)
+        }
+        sim_set_zr(mut sim, rd, res)
+        sim.pc = next_pc
+        sim.steps += 1
+        return .Ok(())
+    }
+    // Move wide: MOVN / MOVZ / MOVK
+    if (word & 0x7F800000) == 0x52800000 || (word & 0x7F800000) == 0x72800000 || (word & 0x7F800000) == 0x12800000 {
+        let is_64 = (word & 0x80000000) != 0
+        let opc = (word >> 29) & 0x3
+        let hw = ((word >> 21) & 0x3).to_u64()
+        let imm16 = ((word >> 5) & 0xFFFF).to_u64()
+        let rd = word & 0x1F
+        let shift = hw * 16
+        let res: u64 = match opc {
+            0 => mask_width(~(imm16 << shift), is_64) // MOVN
+            2 => mask_width(imm16 << shift, is_64)    // MOVZ
+            _ => {
+                // MOVK
+                let cur = mask_width(sim_get_zr(sim, rd), is_64)
+                let clear_mask: u64 = ~(0xFFFFu64 << shift)
+                mask_width((cur & clear_mask) | (imm16 << shift), is_64)
+            }
+        }
+        sim_set_zr(mut sim, rd, res)
+        sim.pc = next_pc
+        sim.steps += 1
+        return .Ok(())
+    }
+    // CSINC (includes CSET alias)
+    if (word & 0x7FE00C00) == 0x1A800400 {
+        let is_64 = (word & 0x80000000) != 0
+        let rm = (word >> 16) & 0x1F
+        let cond = (word >> 12) & 0xF
+        let rn = (word >> 5) & 0x1F
+        let rd = word & 0x1F
+        let res: u64 = if eval_cond(sim, cond) {
+            mask_width(sim_get_zr(sim, rn), is_64)
+        } else {
+            mask_width(wrap_add64(sim_get_zr(sim, rm), 1), is_64)
+        }
+        sim_set_zr(mut sim, rd, res)
+        sim.pc = next_pc
+        sim.steps += 1
+        return .Ok(())
+    }
+    // UBFM / SBFM (LSL/LSR/ASR immediate aliases)
+    if (word & 0x7F800000) == 0x53000000 || (word & 0x7F800000) == 0x13000000 {
+        let is_64 = (word & 0x80000000) != 0
+        let is_sbfm = (word & 0x40000000) == 0
+        let immr = (word >> 16) & 0x3F
+        let imms = (word >> 10) & 0x3F
+        let rn = (word >> 5) & 0x1F
+        let rd = word & 0x1F
+        let width_bits: u32 = if is_64 { 64 } else { 32 }
+        let max_s: u32 = width_bits - 1
+        let src = mask_width(sim_get_zr(sim, rn), is_64)
+        let res: u64 = if is_sbfm && imms == max_s {
+            apply_shift(src, 2, immr, is_64)
+        } else if !is_sbfm && imms == max_s {
+            apply_shift(src, 1, immr, is_64)
+        } else if !is_sbfm && imms != max_s && ((imms + 1) & max_s) == immr {
+            apply_shift(src, 0, max_s - imms, is_64)
+        } else {
+            return .Err("unsupported bitfield instruction 0x${hex_u32(word)}")
+        }
+        sim_set_zr(mut sim, rd, res)
+        sim.pc = next_pc
+        sim.steps += 1
+        return .Ok(())
+    }
+    // MADD / MSUB (includes MUL alias)
+    if (word & 0x7FE00000) == 0x1B000000 {
+        let is_64 = (word & 0x80000000) != 0
+        let is_sub = (word & 0x00008000) != 0
+        let rm = (word >> 16) & 0x1F
+        let ra = (word >> 10) & 0x1F
+        let rn = (word >> 5) & 0x1F
+        let rd = word & 0x1F
+        let prod = wrap_mul64(sim_get_zr(sim, rn), sim_get_zr(sim, rm))
+        let acc = sim_get_zr(sim, ra)
+        let res = if is_sub { wrap_sub64(acc, prod) } else { wrap_add64(acc, prod) }
+        sim_set_zr(mut sim, rd, mask_width(res, is_64))
+        sim.pc = next_pc
+        sim.steps += 1
+        return .Ok(())
+    }
+    // Data-processing (2 source): UDIV / SDIV / LSLV / LSRV / ASRV
+    if (word & 0x7FE0FC00) == 0x1AC00800 {
+        let is_64 = (word & 0x80000000) != 0
+        let rm = (word >> 16) & 0x1F
+        let rn = (word >> 5) & 0x1F
+        let rd = word & 0x1F
+        let a = mask_width(sim_get_zr(sim, rn), is_64)
+        let b = mask_width(sim_get_zr(sim, rm), is_64)
+        let res: u64 = if b == 0 { 0 } else { a / b }
+        sim_set_zr(mut sim, rd, mask_width(res, is_64))
+        sim.pc = next_pc
+        sim.steps += 1
+        return .Ok(())
+    }
+    if (word & 0x7FE0FC00) == 0x1AC00C00 {
+        let is_64 = (word & 0x80000000) != 0
+        let rm = (word >> 16) & 0x1F
+        let rn = (word >> 5) & 0x1F
+        let rd = word & 0x1F
+        let a = sim_get_zr(sim, rn)
+        let b = sim_get_zr(sim, rm)
+        let res: u64 = if is_64 {
+            wrap_sdiv64(a.to_i64(), b.to_i64()).to_u64()
+        } else {
+            wrap_sdiv32(a.to_u32().to_i32(), b.to_u32().to_i32()).to_u32().to_u64()
+        }
+        sim_set_zr(mut sim, rd, mask_width(res, is_64))
+        sim.pc = next_pc
+        sim.steps += 1
+        return .Ok(())
+    }
+    if (word & 0x7FE0FC00) == 0x1AC02000 {
+        let is_64 = (word & 0x80000000) != 0
+        let rm = (word >> 16) & 0x1F
+        let rn = (word >> 5) & 0x1F
+        let rd = word & 0x1F
+        let mask_amt: u64 = if is_64 { 63 } else { 31 }
+        let sh = (sim_get_zr(sim, rm) & mask_amt).to_u32()
+        sim_set_zr(mut sim, rd, apply_shift(sim_get_zr(sim, rn), 0, sh, is_64))
+        sim.pc = next_pc
+        sim.steps += 1
+        return .Ok(())
+    }
+    if (word & 0x7FE0FC00) == 0x1AC02400 {
+        let is_64 = (word & 0x80000000) != 0
+        let rm = (word >> 16) & 0x1F
+        let rn = (word >> 5) & 0x1F
+        let rd = word & 0x1F
+        let mask_amt: u64 = if is_64 { 63 } else { 31 }
+        let sh = (sim_get_zr(sim, rm) & mask_amt).to_u32()
+        sim_set_zr(mut sim, rd, apply_shift(sim_get_zr(sim, rn), 1, sh, is_64))
+        sim.pc = next_pc
+        sim.steps += 1
+        return .Ok(())
+    }
+    if (word & 0x7FE0FC00) == 0x1AC02800 {
+        let is_64 = (word & 0x80000000) != 0
+        let rm = (word >> 16) & 0x1F
+        let rn = (word >> 5) & 0x1F
+        let rd = word & 0x1F
+        let mask_amt: u64 = if is_64 { 63 } else { 31 }
+        let sh = (sim_get_zr(sim, rm) & mask_amt).to_u32()
+        sim_set_zr(mut sim, rd, apply_shift(sim_get_zr(sim, rn), 2, sh, is_64))
+        sim.pc = next_pc
+        sim.steps += 1
+        return .Ok(())
+    }
+    // ADD / ADDS / SUB / SUBS (immediate)
+    if (word & 0x1F000000) == 0x11000000 {
+        let is_64 = (word & 0x80000000) != 0
+        let is_sub = (word & 0x40000000) != 0
+        let set_flags = (word & 0x20000000) != 0
+        let sh = (word >> 22) & 0x1
+        let imm12 = ((word >> 10) & 0xFFF).to_u64()
+        let imm = if sh == 1 { imm12 << 12 } else { imm12 }
+        let rn = (word >> 5) & 0x1F
+        let rd = word & 0x1F
+        let a = mask_width(sim_get_sp(sim, rn), is_64)
+        let res = if is_sub {
+            mask_width(wrap_sub64(a, imm), is_64)
+        } else {
+            mask_width(wrap_add64(a, imm), is_64)
+        }
+        if set_flags {
+            if is_sub {
+                set_flags_sub(mut sim, is_64, a, imm, res)
+            } else {
+                set_flags_add(mut sim, is_64, a, imm, res)
+            }
+            sim_set_zr(mut sim, rd, res)
+        } else {
+            sim_set_sp(mut sim, rd, res)
+        }
+        sim.pc = next_pc
+        sim.steps += 1
+        return .Ok(())
+    }
+    // ADD / ADDS / SUB / SUBS (shifted register)
+    if (word & 0x1F200000) == 0x0B000000 {
+        let is_64 = (word & 0x80000000) != 0
+        let is_sub = (word & 0x40000000) != 0
+        let set_flags = (word & 0x20000000) != 0
+        let shift_type = (word >> 22) & 0x3
+        let rm = (word >> 16) & 0x1F
+        let imm6 = (word >> 10) & 0x3F
+        let rn = (word >> 5) & 0x1F
+        let rd = word & 0x1F
+        let a = mask_width(sim_get_zr(sim, rn), is_64)
+        let b = apply_shift(sim_get_zr(sim, rm), shift_type, imm6, is_64)
+        let res = if is_sub {
+            mask_width(wrap_sub64(a, b), is_64)
+        } else {
+            mask_width(wrap_add64(a, b), is_64)
+        }
+        if set_flags {
+            if is_sub {
+                set_flags_sub(mut sim, is_64, a, b, res)
+            } else {
+                set_flags_add(mut sim, is_64, a, b, res)
+            }
+        }
+        sim_set_zr(mut sim, rd, res)
+        sim.pc = next_pc
+        sim.steps += 1
+        return .Ok(())
+    }
+    // AND / ORR / EOR / ANDS (shifted register)
+    if (word & 0x1F200000) == 0x0A000000 {
+        let is_64 = (word & 0x80000000) != 0
+        let opc = (word >> 29) & 0x3
+        let shift_type = (word >> 22) & 0x3
+        let rm = (word >> 16) & 0x1F
+        let imm6 = (word >> 10) & 0x3F
+        let rn = (word >> 5) & 0x1F
+        let rd = word & 0x1F
+        let a = mask_width(sim_get_zr(sim, rn), is_64)
+        let b = apply_shift(sim_get_zr(sim, rm), shift_type, imm6, is_64)
+        let res: u64 = match opc {
+            0 => a & b
+            1 => a | b
+            2 => a ^ b
+            _ => {
+                let r = a & b
+                set_flags_logic(mut sim, is_64, r)
+                r
+            }
+        }
+        sim_set_zr(mut sim, rd, mask_width(res, is_64))
+        sim.pc = next_pc
+        sim.steps += 1
+        return .Ok(())
+    }
+    // STP / LDP 64-bit pair (pre-index, post-index, signed-offset)
+    let pair_opc = word & 0xFFC00000
+    if pair_opc == 0xA9800000 || pair_opc == 0xA8C00000 || pair_opc == 0xA9000000 || pair_opc == 0xA9400000 || pair_opc == 0xA9C00000 || pair_opc == 0xA8800000 {
+        let is_load = (word & 0x00400000) != 0
+        let mode = (word >> 23) & 0x3 // 1 = post, 2 = signed off, 3 = pre
+        let imm7 = sign_extend_i64((word >> 15) & 0x7F, 7) * 8
+        let rt2 = (word >> 10) & 0x1F
+        let rn = (word >> 5) & 0x1F
+        let rt1 = word & 0x1F
+        let base = sim_get_sp(sim, rn)
+        let ea = if mode == 1 { base } else { wrap_add_i64(base, imm7) }
+        if is_load {
+            let v1 = mem_read_bytes(sim, ea, 8)?
+            let v2 = mem_read_bytes(sim, wrap_add64(ea, 8), 8)?
+            sim_set_zr(mut sim, rt1, v1)
+            sim_set_zr(mut sim, rt2, v2)
+        } else {
+            mem_write_bytes(mut sim, ea, 8, sim_get_zr(sim, rt1))?
+            mem_write_bytes(mut sim, wrap_add64(ea, 8), 8, sim_get_zr(sim, rt2))?
+        }
+        if mode == 1 || mode == 3 {
+            sim_set_sp(mut sim, rn, wrap_add_i64(base, imm7))
+        }
+        sim.pc = next_pc
+        sim.steps += 1
+        return .Ok(())
+    }
+    // LDR / STR / LDRB / STRB (unsigned scaled offset)
+    if (word & 0x3B000000) == 0x39000000 {
+        let size = (word >> 30) & 0x3
+        let is_load = (word & 0x00400000) != 0
+        let imm12 = ((word >> 10) & 0xFFF).to_u64()
+        let rn = (word >> 5) & 0x1F
+        let rt = word & 0x1F
+        let width: u64 = match size {
+            0 => 1
+            1 => 2
+            2 => 4
+            _ => 8
+        }
+        let ea = wrap_add64(sim_get_sp(sim, rn), imm12 * width)
+        if is_load {
+            let val = mem_read_bytes(sim, ea, width)?
+            sim_set_zr(mut sim, rt, val)
+        } else {
+            mem_write_bytes(mut sim, ea, width, sim_get_zr(sim, rt))?
+        }
+        sim.pc = next_pc
+        sim.steps += 1
+        return .Ok(())
+    }
+    // LDUR / STUR (unscaled signed 9-bit offset)
+    if (word & 0x3B200C00) == 0x38000000 {
+        let size = (word >> 30) & 0x3
+        let is_load = (word & 0x00400000) != 0
+        let imm9 = sign_extend_i64((word >> 12) & 0x1FF, 9)
+        let rn = (word >> 5) & 0x1F
+        let rt = word & 0x1F
+        let width: u64 = match size {
+            0 => 1
+            1 => 2
+            2 => 4
+            _ => 8
+        }
+        let ea = wrap_add_i64(sim_get_sp(sim, rn), imm9)
+        if is_load {
+            let val = mem_read_bytes(sim, ea, width)?
+            sim_set_zr(mut sim, rt, val)
+        } else {
+            mem_write_bytes(mut sim, ea, width, sim_get_zr(sim, rt))?
+        }
+        sim.pc = next_pc
+        sim.steps += 1
+        return .Ok(())
+    }
+
+    .Err("unimplemented AArch64 instruction: ${disasm_aarch64_insn(word)} (0x${hex_u32(word)}) at 0x${hex_u32(pc.to_u32())}")
+}
+
+/// Loads and runs an emitted Linux `EM_AARCH64` ELF64 binary until `SYS_exit_group`
+/// or traps on fuel exhaustion (`max_steps`), invalid syscall, or OOB memory.
+pub fn run_aarch64_elf64(elf_bytes: [u8], max_steps: u64) -> Result<Aarch64SimResult, str> {
+    let sim = sim_load_elf64(elf_bytes)?
+    while !sim.exited {
+        if sim.steps >= max_steps {
+            return .Err("simulation fuel limit exceeded ($max_steps steps) at 0x${hex_u32(sim.pc.to_u32())}")
+        }
+        sim_step(mut sim)?
+    }
+    let out_str = sim_bytes_to_str(sim.stdout_bytes.view_of())
+    .Ok(Aarch64SimResult {
+        exit_code: sim.exit_code,
+        stdout: out_str,
+        stdout_bytes: sim.stdout_bytes,
+        steps: sim.steps,
+    })
+}
+
+/// Self-check verifying the AArch64 simulator executes our emitted println ELF64.
+pub fn self_check_sim() -> bool {
+    let elf = match emit_aarch64_println_elf64("ok", 42) {
+        .Ok(b) => b
+        .Err(_) => return false
+    }
+    match run_aarch64_elf64(elf.view_of(), 1000) {
+        .Ok(r) => r.exit_code == 42 && r.stdout == "ok\n"
+        .Err(_) => false
+    }
+}

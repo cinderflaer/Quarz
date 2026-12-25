@@ -7,6 +7,8 @@ namespace quarz_daemon_server
 priv const MAX_DISCOVERED_FILES: u64 = 4_096
 priv const SNAPSHOT_MAGIC: u32 = 0x5357_5A51 // "QZWS" LE
 priv const SNAPSHOT_VERSION: u8 = 1
+priv const PERSIST_ENVELOPE_VERSION: u8 = 1
+priv const PERSIST_TAG_LEN: u64 = 32
 priv const MAX_SNAPSHOT_RAW_BYTES: u64 = 64 * 1024 * 1024
 
 pub const DEFAULT_MAX_RSS_MB: u64 = 64
@@ -51,6 +53,7 @@ pub struct WorkspaceManager {
     priv cached_valid: bool = false
     priv cas_root: str
     priv quota: quarz_cas.CasQuotaConfig
+    pub persist_dir: str = ""
     pub max_rss_bytes: u64 = DEFAULT_MAX_RSS_BYTES
     pub lru_clock: u64 = 0
     pub evictions: u64 = 0
@@ -98,6 +101,10 @@ pub fn workspace_manager_default(cas_root: str) -> WorkspaceManager {
 
 pub fn workspace_manager_set_max_rss_bytes(mut mgr: WorkspaceManager, bytes: u64) {
     mgr.max_rss_bytes = bytes
+}
+
+pub fn workspace_manager_set_persist_dir(mut mgr: WorkspaceManager, dir: str) {
+    mgr.persist_dir = dir.clone()
 }
 
 pub fn workspace_manager_count(mgr: WorkspaceManager) -> u32 {
@@ -326,6 +333,231 @@ priv fn rehydrate_workspace_from_cold(mut entry: WorkspaceEntry) -> bool {
             false
         },
     }
+}
+
+// ---------- Disk-backed atomic LZ4 QZWS snapshot persistence ----------
+
+/// Validates a `--persist-dir` path, rejecting empty values, NUL/control bytes,
+/// and `..` path traversal components.
+pub fn validate_persist_dir(dir: str) -> Result<str, str> {
+    if dir.trim().is_empty() {
+        return .Err("persist-dir must not be empty")
+    }
+    let n = dir.len()
+    for i in 0..n {
+        let b = dir.byte(i)
+        if b == 0 || b < 0x20 || b == 0x7F {
+            return .Err("persist-dir contains invalid control character")
+        }
+    }
+    let seg_start: u64 = 0
+    for i in 0..=n {
+        let is_sep = i == n || dir.byte(i) == '/' || dir.byte(i) == '\\'
+        if is_sep {
+            if i - seg_start == 2 && dir.byte(seg_start) == '.' && dir.byte(seg_start + 1) == '.' {
+                return .Err("persist-dir must not contain '..' traversal component")
+            }
+            seg_start = i + 1
+        }
+    }
+    .Ok(dir.clone())
+}
+
+priv fn persist_snapshot_filename(root_dir: str) -> str {
+    let digest = std.hash.blake3(std.bytes.of_str(root_dir).view_of())
+    "${digest_hex16(digest)}.qzws"
+}
+
+priv fn encode_persisted_snapshot_file(root_dir: str, raw_len: u64, lz4_bytes: [u8]) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.with_capacity(64 + root_dir.len() + lz4_bytes.len())
+    buf.push_u32_le(SNAPSHOT_MAGIC)
+    buf.push_byte(PERSIST_ENVELOPE_VERSION)
+    buf.push_u64_le(raw_len)
+    snap_push_str(mut buf, root_dir)
+    buf.push_u32_le(lz4_bytes.len().to_u32())
+    buf.push_bytes(lz4_bytes)
+    let tag = std.hash.blake3(buf.view_of())
+    buf.push_bytes(tag)
+    buf
+}
+
+priv fn decode_persisted_snapshot_file(data: [u8]) -> Result<(str, CompressedSnapshot), str> {
+    if data.len() < 4 + 1 + 8 + 4 + 4 + PERSIST_TAG_LEN {
+        return .Err("persisted snapshot too short")
+    }
+    let body_end = data.len() - PERSIST_TAG_LEN
+    let body = data[0..body_end]
+    let expected_tag = std.hash.blake3(body)
+    for i in 0..PERSIST_TAG_LEN {
+        if data[body_end + i] != expected_tag[i] {
+            return .Err("persisted snapshot checksum mismatch")
+        }
+    }
+    let pos: u64 = 0
+    let magic = snap_read_u32(body, mut pos)?
+    if magic != SNAPSHOT_MAGIC {
+        return .Err("bad persisted snapshot magic")
+    }
+    let ver = body[pos]
+    pos += 1
+    if ver != PERSIST_ENVELOPE_VERSION {
+        return .Err("unsupported persisted snapshot version: $ver")
+    }
+    if pos > body.len() || body.len() - pos < 8 {
+        return .Err("persisted snapshot truncated reading raw_len")
+    }
+    let raw_len = std.bytes.load_u64_le(body, pos)
+    pos += 8
+    if raw_len == 0 || raw_len > MAX_SNAPSHOT_RAW_BYTES {
+        return .Err("persisted snapshot raw_len out of bounds")
+    }
+    let root_dir = snap_read_str(body, mut pos)?
+    if root_dir.is_empty() {
+        return .Err("persisted snapshot has empty root_dir")
+    }
+    for i in 0..root_dir.len() {
+        if root_dir.byte(i) == 0 {
+            return .Err("persisted snapshot root_dir contains NUL")
+        }
+    }
+    let lz4_len = snap_read_u32(body, mut pos)?.to_u64()
+    if pos > body.len() || body.len() - pos != lz4_len {
+        return .Err("persisted snapshot length mismatch")
+    }
+    let lz4_bytes: Vec<u8> = Vec.with_capacity(lz4_len)
+    for i in 0..lz4_len {
+        lz4_bytes.push(body[pos + i])
+    }
+    .Ok((root_dir, CompressedSnapshot { raw_len, lz4_bytes }))
+}
+
+/// Atomically writes each workspace's LZ4-compressed `QZWS` snapshot to
+/// `<mgr.persist_dir>/<blake3_hex16(root_dir)>.qzws`. Returns the count saved.
+pub fn save_persisted_snapshots(mgr: WorkspaceManager) -> u64 needs { std.sys.Fs } {
+    if mgr.persist_dir.is_empty() {
+        return 0
+    }
+    if validate_persist_dir(mgr.persist_dir) is .Err(_) {
+        return 0
+    }
+    match try std.sys.Fs.make_dir_all(mgr.persist_dir) {
+        .Ok(()) => {},
+        .Err(_) => return 0,
+    }
+    let saved: u64 = 0
+    for entry in mgr.entries_vec {
+        if entry.root_dir.is_empty() {
+            continue
+        }
+        let encoded_opt: Option<std.bytes.Bytes> = if entry.is_cold {
+            match entry.cold_snapshot {
+                .Some(snap) => .Some(encode_persisted_snapshot_file(entry.root_dir, snap.raw_len, snap.lz4_bytes.view_of())),
+                .None => .None,
+            }
+        } else {
+            match compress_workspace_snapshot(
+                entry.crates,
+                entry.known_files,
+                entry.cas_key,
+                entry.last_outcome_stdout,
+                entry.last_outcome_stderr,
+                entry.last_outcome_exit,
+            ) {
+                .Ok(snap) => .Some(encode_persisted_snapshot_file(entry.root_dir, snap.raw_len, snap.lz4_bytes.view_of())),
+                .Err(_) => .None,
+            }
+        }
+        let .Some(encoded) = encoded_opt else { continue }
+        let out_path = std.path.join(mgr.persist_dir, persist_snapshot_filename(entry.root_dir))
+        match try std.sys.Fs.write_atomic(out_path, encoded.view_of()) {
+            .Ok(()) => { saved += 1 },
+            .Err(_) => {},
+        }
+    }
+    saved
+}
+
+/// Scans `<mgr.persist_dir>/*.qzws`, validates and decompresses each snapshot,
+/// and populates `mgr` as cold-hydrated entries without cold re-indexing.
+/// Corrupt or truncated `.qzws` files are skipped gracefully.
+pub fn load_persisted_snapshots(mut mgr: WorkspaceManager) -> u64 needs { std.sys.Fs, quarz_watch.InotifyLibc } {
+    if mgr.persist_dir.is_empty() {
+        return 0
+    }
+    if validate_persist_dir(mgr.persist_dir) is .Err(_) {
+        return 0
+    }
+    let entries = match try std.sys.Fs.list(mgr.persist_dir) {
+        .Ok(list) => list,
+        .Err(_) => return 0,
+    }
+    let loaded: u64 = 0
+    for ent in entries {
+        if !ent.name.ends_with(".qzws") {
+            continue
+        }
+        let full = std.path.join(mgr.persist_dir, ent.name)
+        let raw_bytes = match try std.sys.Fs.read(full) {
+            .Ok(b) => b,
+            .Err(_) => continue,
+        }
+        let (root_dir, snap) = match decode_persisted_snapshot_file(raw_bytes.view_of()) {
+            .Ok(pair) => pair,
+            .Err(_) => continue,
+        }
+        if mgr.entry_index.contains(root_dir) {
+            continue
+        }
+        let check_snap = CompressedSnapshot { raw_len: snap.raw_len, lz4_bytes: snap.lz4_bytes.clone() }
+        let ws = match decompress_workspace_snapshot(check_snap) {
+            .Ok(w) => w,
+            .Err(_) => continue,
+        }
+        let watcher = match try quarz_watch.inotify_new() {
+            .Ok(w) => w,
+            .Err(_) => continue,
+        }
+        let watch_dirs: Vec<str> = [root_dir.clone()]
+        for c in ws.crates {
+            if !c.root_dir.is_empty() && c.root_dir != root_dir {
+                watch_dirs.push(c.root_dir.clone())
+            }
+            let src_dir = std.path.join(c.root_dir, "src")
+            if (try std.sys.Fs.exists(src_dir)) is .Ok(true) {
+                watch_dirs.push(src_dir)
+            }
+        }
+        match try quarz_watch.watch_probe_dirs(mut watcher, watch_dirs) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+        mgr.lru_clock += 1
+        let entry = WorkspaceEntry {
+            root_dir: root_dir.clone(),
+            crates: [],
+            known_files: Set.new(),
+            session: quarz_daemon_session.UpperSession.new(),
+            watcher,
+            cas_key: ws.cas_key,
+            last_outcome_stdout: "",
+            last_outcome_stderr: "",
+            last_outcome_exit: ws.last_outcome_exit,
+            warm: true,
+            cold_snapshot: .Some(move snap),
+            is_cold: true,
+            last_used_seq: mgr.lru_clock,
+        }
+        let idx = mgr.entries_vec.len()
+        mgr.entries_vec.push(move entry)
+        mgr.entry_index.insert(root_dir, idx)
+        loaded += 1
+    }
+    loaded
+}
+
+/// Persists a checkpoint of all tracked workspaces into `mgr.persist_dir`.
+pub fn checkpoint_persist_dir(mgr: WorkspaceManager) -> u64 needs { std.sys.Fs } {
+    save_persisted_snapshots(mgr)
 }
 
 priv fn rebuild_entry_index(mut mgr: WorkspaceManager) {
