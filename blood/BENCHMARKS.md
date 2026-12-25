@@ -302,6 +302,17 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 | **Dynamic ELF64 `libm.so.6`** (`sin`/`cos`/`pow` × 10k, bit-exact `149.925989`, ZERO `gcc`/`clang`/`ld`) | **`14.86 ms` compile**, **`19.9 MB` RSS**, **`8,464 B` bin**, **`0.836 ms` med run** | `rustc -O`: `131.86 ms` compile, `145.4 MB` RSS, `571.9 KB` bin, `0.936 ms` med run | **1.12× faster run**, **8.9× faster compile**, **7.3× less RAM**, **67.6× smaller bin** |
 | **Unmodified Crates.io Scoreboard** (12 live crates, `quarz scoreboard`) | **FETCH `12/12`**, **LINT `12/12`**, **FMT `6/12`**, **CHECK `1/12`** (`cfg-if`), **NATIVE_BUILD `0/12`** | — | Honest baseline recorded in `docs/CRATES_IO_SCOREBOARD.md` |
 
+## Wave 25: 12/12 Crates.io `CHECK`, 10/12 `FMT`, 379 MB/s `fmt`, 2,073 Native Tests & `678/678` E2E
+
+Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 logical CPUs), **Blood `0.0.23`**, quiet host, unified `--release --opt 3` binary (`12 MB`, **2,073/2,073 native tests passing, 0 lint findings, 678/678 master E2E suite passing**).
+
+| Benchmark | `quarz` (Wave 25) | Wave 24 Baseline | Delta / Milestone |
+|---|---|---|---|
+| **Unmodified Crates.io Scoreboard** (`quarz scoreboard --check-rustfmt --verify-rustc`) | **FETCH `12/12`**, **CHECK `12/12`**, **LINT `12/12`**, **FMT `10/12`** (`+1 UPSTREAM_UNFMT`, `1 FMT_MISMATCH`), **NATIVE_BUILD `0/12`** | FETCH `12/12`, CHECK `1/12`, LINT `12/12`, FMT `6/12`, NATIVE_BUILD `0/12` | **`CHECK +11 (100%!)`**, **`FMT +4` (`11/12` rustfmt-agreeing)** |
+| **`fmt bench 1024`** & 488 RO `--check` | **`379.15 MB/s`** (`26 ms`) · **`0/488` RO diffs** (`Alagaësia: World` 175f, `ripgrep` 105f, `serde` 208f) | `359.37 MB/s` (`27 ms`) · `0/488` RO diffs | **New all-time peak (`379.15 MB/s`, +5.5%!)** |
+| **`lint --bench 500`** (300 Clippy Rules) | **`121.5 MB/s`** (`96 ms`, `280,000` findings, `72,000` autofixes) | `124.3 MB/s` (`94 ms`) | 12/12 unmodified crates.io `PASS` |
+| **Test & E2E Suites** | **`2,073/2,073` native tests** · **`678/678` live E2E** · **`0` lint findings** | `1,987/1,987` native · `626/626` E2E | **2,000+ native test milestone (+86 tests, +52 E2E!)** |
+
 ## Reproducing a Benchmark
 
 In `/nix/blood.nix`, `build-quarz-blood [OUT] [BLOOD_DIR]` builds `quarz_blood_driver` cleanly inside `nix develop` using an isolated temp `--db` and `--release --opt 3` (pure Nix build sandboxes without `nix-ld` cannot invoke `blood` through `ld-linux-x86-64.so.2`, because `/proc/self/exe` points to the loader and fails Blood's `std-store` K2 sysroot check).

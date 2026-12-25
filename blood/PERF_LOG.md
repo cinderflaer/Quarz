@@ -5,6 +5,23 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ---
 
+## Wave 25 — 12/12 Unmodified Crates.io `CHECK`, 10/12 `FMT`, 379 MB/s `fmt`, 2,073 Native Tests & 678/678 E2E (`feat/w25-unified`, Blood `v0.0.23`)
+
+- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,073/2,073 passed (0 failed)** · `quarz e2e-test run` **678/678 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs**.
+- **Binary:** `/home/cinder/.local/bin/{quarz,quarz-blood}` (`12 MB`, `--release --opt 3`).
+- **Key Wave 25 breakthroughs:** 188/188 `.rs` files parsed with `0` errors across all 12 unmodified crates.io crates, `0` borrowck false positives across all 188 files, `quarz check` fixed to parse clean source + use `quarz_lint_core` (300 rules), `#[path = "..."]` module loading + `tier1_lower.blood` + `raw_ptr_lower.blood` + `lowlevel_mem_lower.blood`, and Scoreboard v2 (`--check-rustfmt --verify-rustc`).
+
+| Metric | Wave 24 (`c2f1877295`) | Wave 25 (`feat/w25-unified`) | Delta / Milestone |
+|---|---:|---:|---|
+| **Crates.io Scoreboard `CHECK`** (12 unmodified crates) | `1/12` (`cfg-if`) | **`12/12`** (ALL 12 crates!) | **`+11` (100% perfect sweep!)** |
+| **Crates.io Scoreboard `FMT`** (12 unmodified crates) | `6/12` | **`10/12`** (`+1 UPSTREAM_UNFMT`, `1 FMT_MISMATCH`) | **`+4` (`11/12` rustfmt-agreeing)** |
+| **`quarz fmt bench 1024`** / 488 RO `--check` | `359.37 MB/s` | **`379.15 MB/s`** (`26 ms`) · **`0/488` RO diffs** | **New all-time peak (+5.5%!)** |
+| **`quarz lint --bench 500`** (300 Clippy rules) | `124.3 MB/s` | **`121.5 MB/s`** (`96 ms`, `12/12` crates.io `PASS`) | 0 workspace lint findings |
+| Master E2E suite (`quarz e2e-test run`) | `626/626` | **`678/678`** | **+52 live E2E cases** |
+| Native workspace test suite (`--all-reaching --engine native`) | `1,987/1,987` | **`2,073/2,073`** | **2,000+ test milestone (+86 tests!)** |
+
+---
+
 ## Wave 24 — Pure-Blood Dynamic ELF64 (`libc`/`libm`), Live `build.rs` + `$OUT_DIR`, `quarz_resolve`, `core`/`std` Completeness & Crates.io Scoreboard (`feat/w24-unified`, Blood `v0.0.23`)
 
 - **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **1,987/1,987 passed (0 failed)** · `quarz e2e-test run` **626/626 passed (0 failed)**.
