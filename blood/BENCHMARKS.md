@@ -313,6 +313,18 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 | **`lint --bench 500`** (300 Clippy Rules) | **`121.5 MB/s`** (`96 ms`, `280,000` findings, `72,000` autofixes) | `124.3 MB/s` (`94 ms`) | 12/12 unmodified crates.io `PASS` |
 | **Test & E2E Suites** | **`2,074/2,074` native tests** · **`678/678` live E2E** · **`0` lint findings** | `1,987/1,987` native · `626/626` E2E | **2,000+ native test milestone (+87 tests, +52 E2E!)** |
 
+## Wave 26: First Live Unmodified Crates.io `NATIVE_BUILD` + `RUN_PARITY` (`cfg-if 1.0.0`, `23.2×` Faster / `118.1×` Smaller), `0 FMT_MISMATCH`, `12/12 RUSTC_ORACLE`, 2,147 Tests & `734/734` E2E
+
+Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 logical CPUs), **Blood `0.0.23`**, quiet host, unified `--release --opt 3` binary (`13 MB`, **2,147/2,147 native tests passing, 0 lint findings, 734/734 master E2E suite passing**).
+
+| Benchmark | `quarz` (Wave 26) | `rustc 1.95.0` / Wave 25 | Delta / Milestone |
+|---|---|---|---|
+| **Live Unmodified `cfg-if 1.0.0`** (`NATIVE_BUILD` + `RUN_PARITY`) | **`6 ms` build**, **`4,616 B` ELF64**, **`PASS`** (`PARITY_OK:cfg-if:unix_branch:64`) | `rustc 1.95.0`: `139 ms` build, `545,200 B` bin | **`23.2×` faster compile**, **`118.1×` smaller binary**, **100% bit-exact parity!** |
+| **Unmodified Crates.io Scoreboard** (`quarz scoreboard --check-rustfmt --verify-rustc`) | **FETCH `12/12`**, **CHECK `12/12`**, **LINT `12/12`**, **FMT `10/12`** (**`0 FMT_MISMATCH`**, `2 UPSTREAM_UNFMT`), **NATIVE_BUILD `1/12`**, **RUN_PARITY `1/12`**, **RUSTC_ORACLE `12/12`** | W25: `0/12` BUILD, `0/12` PARITY, `1 FMT_MISMATCH`, `3/12` ORACLE | **First full green crates.io crate + `0 FMT_MISMATCH` + `12/12` oracle!** |
+| **`fmt bench 1024`** & 488 RO `--check` | **`362.91 MB/s`** (`27 ms`) · **`0/488` RO diffs** (`Alagaësia` 175f, `ripgrep` 105f, `serde` 208f) | `379.15 MB/s` · `0/488` RO diffs | `0` diffs across 488 RO files + `0` `FMT_MISMATCH` on 12 crates |
+| **`lint --bench 500`** (300 Clippy Rules) | **`124.6 MB/s`** (`94 ms`, `280,000` findings, `72,000` autofixes) | `121.5 MB/s` (`96 ms`) | **+2.5% faster**, `12/12` crates.io `PASS` |
+| **Test & E2E Suites** | **`2,147/2,147` native tests** · **`734/734` live E2E** · **`0` lint findings** | `2,074/2,074` native · `678/678` E2E | **+73 native tests, +56 live E2E!** |
+
 ## Reproducing a Benchmark
 
 In `/nix/blood.nix`, `build-quarz-blood [OUT] [BLOOD_DIR]` builds `quarz_blood_driver` cleanly inside `nix develop` using an isolated temp `--db` and `--release --opt 3` (pure Nix build sandboxes without `nix-ld` cannot invoke `blood` through `ld-linux-x86-64.so.2`, because `/proc/self/exe` points to the loader and fails Blood's `std-store` K2 sysroot check).
