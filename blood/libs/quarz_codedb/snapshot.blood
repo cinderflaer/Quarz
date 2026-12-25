@@ -451,3 +451,343 @@ pub fn load_snapshot(path: str) -> CodeDb needs { std.sys.Fs } fails { DbError }
     }
     decode_snapshot(bytes.view_of())?
 }
+
+priv const STREAM_READ_CHUNK: u64 = 65536
+priv const STREAM_OUT_FLUSH: u64 = 49152
+priv const STREAM_MAX_WIN: u64 = 524288
+priv const STREAM_HISTORY: u64 = 65536
+
+@overflow(wrap)
+priv fn fnv1a_32_update(h_in: u32, data: [u8]) -> u32 {
+    let h = h_in
+    let prime: u32 = 16777619
+    let n = data.len()
+    let i: u64 = 0
+    while n - i >= 8 {
+        let w = std.bytes.load_u64_le(data, i)
+        h = (h ^ (w & 0xFF).to_u32()) * prime
+        h = (h ^ ((w >> 8) & 0xFF).to_u32()) * prime
+        h = (h ^ ((w >> 16) & 0xFF).to_u32()) * prime
+        h = (h ^ ((w >> 24) & 0xFF).to_u32()) * prime
+        h = (h ^ ((w >> 32) & 0xFF).to_u32()) * prime
+        h = (h ^ ((w >> 40) & 0xFF).to_u32()) * prime
+        h = (h ^ ((w >> 48) & 0xFF).to_u32()) * prime
+        h = (h ^ ((w >> 56) & 0xFF).to_u32()) * prime
+        i += 8
+    }
+    while i < n {
+        h = (h ^ data[i].to_u32()) * prime
+        i += 1
+    }
+    h
+}
+
+priv fn flush_out_buf(
+    fd: std.os.Fd,
+    mut out_buf: std.bytes.Bytes,
+    mut written: u64,
+) needs { std.sys.Fs } fails { DbError } {
+    if out_buf.len() == 0 {
+        return
+    }
+    std.sys.Fs.write_all(fd, out_buf.view_of()) catch {
+        _ => { fail .IoError }
+    }
+    written += out_buf.len()
+    out_buf.clear()
+}
+
+priv fn build_header_bytes(
+    payload_len: u64,
+    digest: [u8],
+    use_raw: bool,
+    qrzc_payload_len: u64,
+    csum: u32,
+) -> std.bytes.Bytes {
+    let hdr = std.bytes.Bytes.with_capacity(HEADER_LEN + QRZC_HEADER_LEN)
+    for _ in 0..(HEADER_LEN + QRZC_HEADER_LEN) {
+        hdr.push_byte(0)
+    }
+    patch_qcdb_qrzc_headers(mut hdr, payload_len, digest, use_raw, qrzc_payload_len, csum)
+    hdr
+}
+
+priv fn stream_copy_raw_to_out(
+    src_fd: std.os.Fd,
+    out_fd: std.os.Fd,
+    total_len: u64,
+    mut hasher: quarz_blake3.Hasher,
+    mut csum: u32,
+    need_hash: bool,
+) -> (Vec<u8>, u32) needs { std.sys.Fs } fails { DbError } {
+    let buf = std.bytes.Bytes.with_capacity(STREAM_READ_CHUNK)
+    let pos: u64 = 0
+    let out_off: u64 = HEADER_LEN + QRZC_HEADER_LEN
+    while pos < total_len {
+        buf.clear()
+        let n = std.sys.Fs.read_at(src_fd, pos, STREAM_READ_CHUNK, mut buf) catch {
+            _ => { fail .IoError }
+        }
+        if n == 0 {
+            break
+        }
+        let view = buf.view_of()
+        if need_hash {
+            quarz_blake3.hasher_update(mut hasher, view)
+            csum = fnv1a_32_update(csum, view)
+        }
+        let _ = std.sys.Fs.write_at(out_fd, out_off, view) catch {
+            _ => { fail .IoError }
+        }
+        pos += n
+        out_off += n
+    }
+    std.sys.Fs.truncate(out_fd, HEADER_LEN + QRZC_HEADER_LEN + total_len) catch {
+        _ => { fail .IoError }
+    }
+    let digest = quarz_blake3.hasher_finalize_32(hasher)
+    (digest, csum)
+}
+
+priv fn remove_temp_best_effort(path: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    ok
+}
+
+/// Streaming LZ4 block compressor reading a raw serialized payload from `payload_path`
+/// and writing a standard `QCDB` v1 snapshot to `out_path` with bounded sliding-window RAM.
+priv fn compress_payload_file_to_snapshot(
+    payload_path: str,
+    total_len: u64,
+    out_path: str,
+) needs { std.sys.Fs } fails { DbError } {
+    let src_fd = std.sys.Fs.open(payload_path, .Read) catch {
+        _ => { fail .IoError }
+    }
+    defer { std.sys.Fs.close_quiet(move src_fd) }
+
+    let part_path = out_path.clone()
+    part_path.push(".part")
+    let out_fd = std.sys.Fs.open(part_path, .ReadWriteCreateTrunc) catch {
+        _ => { fail .IoError }
+    }
+    let ok = try {
+        compress_payload_fd_to_fd(src_fd, out_fd, total_len)?
+        true
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move out_fd)
+            let _ = remove_temp_best_effort(part_path)
+            fail e
+        }
+    }
+    let _ = ok
+    std.sys.Fs.close(move out_fd) catch { _ => { fail .IoError } }
+    std.sys.Fs.rename(part_path, out_path) catch { _ => { fail .IoError } }
+}
+
+priv fn compress_payload_fd_to_fd(
+    src_fd: std.os.Fd,
+    out_fd: std.os.Fd,
+    total_len: u64,
+) needs { std.sys.Fs } fails { DbError } {
+    let zero_hdr = std.bytes.Bytes.with_capacity(HEADER_LEN + QRZC_HEADER_LEN)
+    for _ in 0..(HEADER_LEN + QRZC_HEADER_LEN) {
+        zero_hdr.push_byte(0)
+    }
+    std.sys.Fs.write_all(out_fd, zero_hdr.view_of()) catch {
+        _ => { fail .IoError }
+    }
+
+    let hasher = quarz_blake3.hasher_new()
+    let csum: u32 = 2166136261
+
+    if total_len < LZ4_MF_LIMIT {
+        let (digest, final_csum) = stream_copy_raw_to_out(
+            src_fd,
+            out_fd,
+            total_len,
+            mut hasher,
+            mut csum,
+            true,
+        )?
+        let hdr = build_header_bytes(total_len, digest.view_of(), true, total_len, final_csum)
+        let _ = std.sys.Fs.write_at(out_fd, 0, hdr.view_of()) catch {
+            _ => { fail .IoError }
+        }
+        return
+    }
+
+    let table: Vec<u32> = Vec.filled(LZ4_HASH_SIZE, 0)
+    let win: Vec<u8> = Vec.with_capacity(STREAM_HISTORY + STREAM_READ_CHUNK)
+    let read_buf = std.bytes.Bytes.with_capacity(STREAM_READ_CHUNK)
+    let out_buf = std.bytes.Bytes.with_capacity(STREAM_READ_CHUNK)
+    let comp_written: u64 = 0
+    let read_pos: u64 = 0
+    let anchor: u64 = 0
+    let ip: u64 = 0
+    let eof = false
+    let force_raw = false
+
+    while !eof {
+        read_buf.clear()
+        let got = std.sys.Fs.read_at(src_fd, read_pos, STREAM_READ_CHUNK, mut read_buf) catch {
+            _ => { fail .IoError }
+        }
+        if got == 0 {
+            eof = true
+        } else {
+            let rv = read_buf.view_of()
+            quarz_blake3.hasher_update(mut hasher, rv)
+            csum = fnv1a_32_update(csum, rv)
+            for k in 0..got {
+                win.push(rv[k])
+            }
+            read_pos += got
+        }
+
+        let wlen = win.len()
+        if wlen >= LZ4_MF_LIMIT {
+            let limit = wlen - LZ4_MF_LIMIT
+            let match_limit = wlen - LZ4_LAST_LITERALS
+            let src = win.view_of()
+            while ip <= limit {
+                let v = std.bytes.load_u32_le(src, ip)
+                let h = lz4_hash4(v)
+                let raw_ref = table[h].to_u64()
+                table[h] = (ip + 1).to_u32()
+                if raw_ref > 0 {
+                    let ref_idx = raw_ref - 1
+                    let dist = if ip >= ref_idx { ip - ref_idx } else { LZ4_MAX_DIST + 1 }
+                    if ref_idx < ip && dist > 0 && dist <= LZ4_MAX_DIST && std.bytes.load_u32_le(src, ref_idx) == v {
+                        let mlen: u64 = LZ4_MIN_MATCH
+                        while ip + mlen < match_limit && src[ref_idx + mlen] == src[ip + mlen] {
+                            mlen += 1
+                        }
+                        let lit_len = ip - anchor
+                        let lit_tok: u64 = if lit_len >= 15 { 15 } else { lit_len }
+                        let m_adj = mlen - LZ4_MIN_MATCH
+                        let m_tok: u64 = if m_adj >= 15 { 15 } else { m_adj }
+                        out_buf.push_byte(((lit_tok << 4) | m_tok).to_u8())
+                        if lit_len >= 15 {
+                            lz4_push_len_ext(mut out_buf, lit_len - 15)
+                        }
+                        if lit_len > 0 {
+                            out_buf.push_bytes(src[anchor..ip])
+                        }
+                        out_buf.push_u16_le(dist.to_u16())
+                        if m_adj >= 15 {
+                            lz4_push_len_ext(mut out_buf, m_adj - 15)
+                        }
+                        ip += mlen
+                        anchor = ip
+                        if ip <= limit {
+                            let vh = lz4_hash4(std.bytes.load_u32_le(src, ip - 2))
+                            table[vh] = (ip - 1).to_u32()
+                        }
+                        if out_buf.len() >= STREAM_OUT_FLUSH {
+                            flush_out_buf(out_fd, mut out_buf, mut comp_written)?
+                        }
+                    } else {
+                        ip += 1
+                    }
+                } else {
+                    ip += 1
+                }
+            }
+        }
+
+        if !eof {
+            let shift = if anchor > STREAM_HISTORY { anchor - STREAM_HISTORY } else { 0 }
+            if shift > 0 {
+                let rem = win.len() - shift
+                for k in 0..rem {
+                    win[k] = win[shift + k]
+                }
+                while win.len() > rem {
+                    win.pop() catch { NotFound => { break } }
+                }
+                ip -= shift
+                anchor -= shift
+                for k in 0..table.len() {
+                    let entry = table[k].to_u64()
+                    if entry > shift {
+                        table[k] = (entry - shift).to_u32()
+                    } else {
+                        table[k] = 0
+                    }
+                }
+            } else if win.len() > STREAM_MAX_WIN {
+                force_raw = true
+                break
+            }
+        }
+    }
+
+    if force_raw {
+        // Finish hashing remaining payload bytes if we aborted compression early.
+        while read_pos < total_len {
+            read_buf.clear()
+            let got = std.sys.Fs.read_at(src_fd, read_pos, STREAM_READ_CHUNK, mut read_buf) catch {
+                _ => { fail .IoError }
+            }
+            if got == 0 {
+                break
+            }
+            let rv = read_buf.view_of()
+            quarz_blake3.hasher_update(mut hasher, rv)
+            csum = fnv1a_32_update(csum, rv)
+            read_pos += got
+        }
+        let (digest, final_csum) = stream_copy_raw_to_out(
+            src_fd,
+            out_fd,
+            total_len,
+            mut hasher,
+            mut csum,
+            false,
+        )?
+        let hdr = build_header_bytes(total_len, digest.view_of(), true, total_len, final_csum)
+        let _ = std.sys.Fs.write_at(out_fd, 0, hdr.view_of()) catch {
+            _ => { fail .IoError }
+        }
+    } else {
+        let last_lit = win.len() - anchor
+        if last_lit >= 15 {
+            out_buf.push_byte(0xF0)
+            lz4_push_len_ext(mut out_buf, last_lit - 15)
+        } else {
+            out_buf.push_byte((last_lit << 4).to_u8())
+        }
+        if last_lit > 0 {
+            out_buf.push_bytes(win.view_of()[anchor..win.len()])
+        }
+        flush_out_buf(out_fd, mut out_buf, mut comp_written)?
+
+        if comp_written >= total_len {
+            let (digest, final_csum) = stream_copy_raw_to_out(
+                src_fd,
+                out_fd,
+                total_len,
+                mut hasher,
+                mut csum,
+                false,
+            )?
+            let hdr = build_header_bytes(total_len, digest.view_of(), true, total_len, final_csum)
+            let _ = std.sys.Fs.write_at(out_fd, 0, hdr.view_of()) catch {
+                _ => { fail .IoError }
+            }
+        } else {
+            let digest = quarz_blake3.hasher_finalize_32(hasher)
+            let hdr = build_header_bytes(total_len, digest.view_of(), false, comp_written, csum)
+            let _ = std.sys.Fs.write_at(out_fd, 0, hdr.view_of()) catch {
+                _ => { fail .IoError }
+            }
+        }
+    }
+}

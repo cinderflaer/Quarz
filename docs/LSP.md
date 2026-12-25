@@ -1,6 +1,6 @@
 # LSP Server (`quarz-lsp`)
 
-`quarz_lsp_server` (`/blood/tools/quarz_lsp_server/`) is a pure-Blood LSP 3.17 server communicating over stdio with `Content-Length` JSON-RPC 2.0 framing. It is embedded in `quarz-blood` and invoked via `quarz-blood lsp`.
+`quarz_lsp_server` ([`/blood/tools/quarz_lsp_server/`](/blood/tools/quarz_lsp_server/)) is a pure-Blood LSP 3.17 server communicating over stdio with `Content-Length` JSON-RPC 2.0 framing. It is embedded in `quarz-blood` and invoked via `quarz-blood lsp`.
 
 ## Subcommands
 
@@ -15,12 +15,12 @@ quarz-blood lsp self-test                   # built-in initialize -> didOpen -> 
 - **Core state & index (`quarz_lsp_core`):** Tracks server lifecycle (`Uninitialized`, `Initialized`, `ShuttingDown`, `Exited`), open UTF-16 documents, diagnostics, and `WorkspaceIndex`.
 - **Workspace scanning:** `initialize` reads `rootUri`, `rootPath`, or `workspaceFolders[0].uri` and runs `WorkspaceIndex.scan_workspace(root_dir, 12)` (`DEFAULT_SCAN_THREADS = 12`).
 - **Incremental sync:** Advertises `textDocumentSync: { openClose: true, change: 2, save: { includeText: true } }`. Every `didOpen`, `didChange`, and `didSave` re-indexes the document and pushes `textDocument/publishDiagnostics`.
-- **Formatting & lint integration:** Uses `quarz_fmt` for document/range formatting and `quarz_lint_core` (82 rules) for diagnostics.
+- **Formatting & lint integration:** Uses `quarz_fmt` (**0 diffs** across 175 files on `Alagaësia: World`) for document/range formatting and `quarz_lint_core` (**105** rules) for diagnostics.
 - **Cancellation:** Honors `$/cancelRequest` and returns JSON-RPC error `-32800` for cancelled requests.
 
-## Supported LSP Methods
+## Supported LSP Methods (33 Routed)
 
-Verified directly against `route_message` in `/blood/tools/quarz_lsp_server/main.blood`:
+Verified directly against `route_message` in `/blood/tools/quarz_lsp_server/main.blood` on base commit `ee2d0eb86b`:
 
 | Category | Method | Server Capability / Notes |
 |---|---|---|
@@ -37,6 +37,7 @@ Verified directly against `route_message` in `/blood/tools/quarz_lsp_server/main
 | Navigation | `textDocument/definition` | `definitionProvider: true` |
 | Navigation | `textDocument/declaration` | `declarationProvider: true` |
 | Navigation | `textDocument/typeDefinition` | `typeDefinitionProvider: true` |
+| Navigation | `textDocument/implementation` | `implementationProvider: true` |
 | Navigation | `textDocument/references` | `referencesProvider: true` (`context.includeDeclaration`, default `true`) |
 | Refactoring | `textDocument/prepareRename` | `renameProvider: { prepareProvider: true }` |
 | Refactoring | `textDocument/rename` | Returns workspace edits for `newName` |
@@ -49,6 +50,13 @@ Verified directly against `route_message` in `/blood/tools/quarz_lsp_server/main
 | Fixes | `textDocument/codeAction` | `codeActionProvider: true` |
 | Formatting | `textDocument/formatting` | `documentFormattingProvider: true` |
 | Formatting | `textDocument/rangeFormatting` | `documentRangeFormattingProvider: true` |
+| Structure | `textDocument/documentHighlight` | Same-symbol highlights in active document |
+| Structure | `textDocument/foldingRange` | Collapsible block/item folding ranges |
+| Structure | `textDocument/selectionRange` | Nested syntactic selection expansion |
+| Lens | `textDocument/codeLens` | Item code lenses |
+| Hierarchy | `textDocument/prepareCallHierarchy` | Resolves call hierarchy item at cursor |
+| Hierarchy | `callHierarchy/incomingCalls` | Incoming callers across workspace index |
+| Hierarchy | `callHierarchy/outgoingCalls` | Outgoing callees from item |
 
 Semantic token types: `namespace`, `type`, `class`, `enum`, `interface`, `struct`, `typeParameter`, `parameter`, `variable`, `property`, `enumMember`, `function`, `method`, `macro`, `keyword`, `comment`, `string`, `number`, `operator`.
 Semantic token modifiers: `declaration`, `definition`, `readonly`, `static`, `deprecated`, `public`.
@@ -57,25 +65,19 @@ Semantic token modifiers: `declaration`, `definition`, `readonly`, `static`, `de
 
 Measured on Linux 7.3.10 x86_64 (AMD Ryzen 5 7600, 12T) via `quarz lsp bench`:
 
-### Wave 16 RAM Reduction (vs. Wave 15 Baseline)
+### Wave 17 RAM Reduction (vs. Wave 15 & Wave 16)
 
-| Corpus | Wave 15 VmRSS | Wave 16 VmRSS / VmHWM | Cold Index |
-|---|---:|---:|---:|
-| `Alagaësia: World` (175f RO, 4,335 sym) | `67,676 kB` (`64.3 MB` Δ) | **`19,504 kB`** (`16.0 MB` Δ, **-71.2%**) / `19,508 kB` | **`34 ms`** |
-| `ripgrep` (105f, 5,201 sym, Stream 1) | `55,380 kB` | **`25,668 kB`** (**-53.7%**) / `25,668 kB` | **`29 ms`** |
+| Corpus | Wave 15 VmRSS | Wave 16 VmRSS / VmHWM | Wave 17 VmRSS / VmHWM | Cold Index (W17) |
+|---|---:|---:|---:|---:|
+| `Alagaësia: World` (175f RO, 4,335 sym) | `67,676 kB` (`64.3 MB` Δ) | `19,504 kB` (`16.0 MB` Δ) / `19,508 kB` | **`12,696 kB` (`9.05 MB` Δ, -34.9% vs W16 / -81.2% vs W15)** / **`12,700 kB`** | **`26 ms`** (`docSym` **`1.29 µs`**) |
+| `ripgrep` (105f, 5,201 sym, W16 Stream 1) | `55,380 kB` | `25,668 kB` (-53.7%) / `25,668 kB` | — | `29 ms` (W16) |
 
-### Wave 15 Query Latency
+### Wave 15 Query Latency Baseline
 
 | Corpus | Cold Index | Hover p50 | Definition p50 | Completion p50 | References p50 | InlayHint p50 / p99 | DocSymbol p50 |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `ripgrep` (105f, 5,201 sym) | **24 ms** (`54.2 MB` RSS Δ) | **1.62 µs** | **1.20 µs** | **10.18 µs** | **6.80 µs** | **48.57 / 403.85 µs** | **4.51 µs** |
 | `Alagaësia: World` (172f, 4,263 sym) | **36 ms** (`64.3 MB` RSS Δ) | **1.33 µs** | **0.59 µs** | **10.98 µs** | **1.94 µs** | **79.27 / 171.64 µs** | **2.88 µs** |
-
-### Wave 17 Roadmap (In Progress)
-
-Not yet merged on base commit `1ff7e752ba`:
-- Expand LSP method coverage from 24 implemented methods toward **25+** LSP 3.17 methods.
-- Further tighten workspace indexing memory footprint toward sub-12 MB RSS.
 
 ## Editor Configurations
 

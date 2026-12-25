@@ -315,9 +315,91 @@ priv struct DirectFile {
     pub preamble: str
 }
 
-priv fn ingest_source_direct(
-    mut payload: std.bytes.Bytes,
-    mut seen: Set<str>,
+priv fn compute_tree_hash_direct(files: [DirectFile]) -> str {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..files.len() {
+        let f = files[i]
+        buf.push_str(f.path)
+        buf.push_byte(0)
+        buf.push_str(f.file_hash)
+        buf.push_byte(10)
+    }
+    let raw = std.bytes.Bytes.into_vec(move buf)
+    blake3_bytes_hex(raw.view_of())
+}
+
+/// Streams all `.rs` files under `dir` directly into a `QCDB` snapshot file on disk.
+/// Uses bounded streaming buffers and a sliding-window LZ4 compressor to stay well under 6.5 MB peak RSS.
+pub fn import_dir_to_snapshot(
+    dir: str,
+    view: ViewMode,
+    message: str,
+    out_path: str,
+) -> DbStats needs { std.sys.Fs } fails { DbError } {
+    let raw_path = out_path.clone()
+    raw_path.push(".raw.tmp")
+    let (total_len, st) = build_payload_file_stream(dir, view, message, raw_path)?
+    defer {
+        let _ = remove_temp_best_effort(raw_path)
+    }
+    compress_payload_file_to_snapshot(raw_path, total_len, out_path)?
+    st
+}
+
+@derive(Copy, Eq, Hash)
+priv struct DigestKey {
+    a: u64
+    b: u64
+}
+
+priv fn digest_key_of(digest: [u8]) -> DigestKey {
+    DigestKey {
+        a: std.bytes.load_u64_le(digest, 0),
+        b: std.bytes.load_u64_le(digest, 8),
+    }
+}
+
+priv fn flush_chunk(
+    fd: std.os.Fd,
+    mut chunk: std.bytes.Bytes,
+    mut written: u64,
+) needs { std.sys.Fs } fails { DbError } {
+    if chunk.len() == 0 {
+        return
+    }
+    std.sys.Fs.write_all(fd, chunk.view_of()) catch {
+        _ => { fail .IoError }
+    }
+    written += chunk.len()
+    chunk.clear()
+}
+
+priv fn hash_item_semantic_raw(
+    src: str,
+    toks: [SemTok],
+    item_start: u64,
+    item_end: u64,
+    kind: ItemKind,
+    name: str,
+    signature: str,
+    mut buf: std.bytes.Bytes,
+) -> Vec<u8> {
+    buf.clear()
+    buf.push_str(item_kind_name(kind))
+    buf.push_byte(0)
+    buf.push_str(name)
+    buf.push_byte(0)
+    buf.push_str(signature)
+    buf.push_byte(0)
+    push_toks_into(src, toks, item_start, item_end, mut buf)
+    quarz_blake3.hash(buf.view_of())
+}
+
+priv fn ingest_source_stream(
+    fd: std.os.Fd,
+    mut chunk: std.bytes.Bytes,
+    mut written: u64,
+    mut seen: Set<DigestKey>,
     mut edges: Vec<CallEdge>,
     mut files: Vec<DirectFile>,
     mut all_hashes: std.bytes.Bytes,
@@ -325,7 +407,7 @@ priv fn ingest_source_direct(
     src: str,
     mut toks: Vec<SemTok>,
     mut buf: std.bytes.Bytes,
-) {
+) needs { std.sys.Fs } fails { DbError } {
     fill_sem_tokens(src, mut toks)
     let hash_offset = all_hashes.len()
     let file_item_count: u64 = 0
@@ -342,7 +424,7 @@ priv fn ingest_source_direct(
                 let sig_end = find_sig_end(src, toks.view_of(), kw_idx, item_end)
                 let name = extract_item_name(src, toks.view_of(), kw_idx, kind, item_end)
                 let signature = join_toks(src, toks.view_of(), kw_idx, sig_end)
-                let h = hash_item_semantic_tokens(
+                let digest = hash_item_semantic_raw(
                     src,
                     toks.view_of(),
                     i,
@@ -352,20 +434,25 @@ priv fn ingest_source_direct(
                     signature,
                     mut buf,
                 )
-                if seen.insert(h.clone()) {
+                let dkey = digest_key_of(digest.view_of())
+                let h_hex = quarz_blake3.to_hex(digest.view_of())
+                if seen.insert(dkey) {
                     let byte_start = toks[i].start
                     let byte_end = toks[item_end - 1].end
                     let line = line_at(src, mut lcur, byte_start)
-                    push_str_lp(mut payload, h)
-                    payload.push_byte(item_kind_to_u8(kind))
-                    push_str_lp(mut payload, name)
-                    push_str_lp(mut payload, rel_path)
-                    push_str_lp(mut payload, signature)
-                    push_str_lp(mut payload, src[byte_start..byte_end])
-                    payload.push_u64_le(order)
-                    payload.push_u64_le(line)
+                    push_str_lp(mut chunk, h_hex)
+                    chunk.push_byte(item_kind_to_u8(kind))
+                    push_str_lp(mut chunk, name)
+                    push_str_lp(mut chunk, rel_path)
+                    push_str_lp(mut chunk, signature)
+                    push_str_lp(mut chunk, src[byte_start..byte_end])
+                    chunk.push_u64_le(order)
+                    chunk.push_u64_le(line)
+                    if chunk.len() >= 49152 {
+                        flush_chunk(fd, mut chunk, mut written)?
+                    }
                 }
-                all_hashes.push_str(h)
+                all_hashes.push_bytes(digest.view_of())
                 file_item_count += 1
                 extract_edges_from_item(src, toks.view_of(), kind, name, kw_idx, item_end, mut edges)
                 order += 1
@@ -389,7 +476,7 @@ priv fn ingest_source_direct(
         }
     }
 
-    if edges.len() > 8192 {
+    if edges.len() > 2048 {
         dedup_and_sort_edges(mut edges)
     }
 
@@ -405,48 +492,74 @@ priv fn ingest_source_direct(
     })
 }
 
-priv fn compute_tree_hash_direct(files: [DirectFile]) -> str {
-    let buf = std.bytes.Bytes.new()
-    for i in 0..files.len() {
-        let f = files[i]
-        buf.push_str(f.path)
-        buf.push_byte(0)
-        buf.push_str(f.file_hash)
-        buf.push_byte(10)
-    }
-    let raw = std.bytes.Bytes.into_vec(move buf)
-    blake3_bytes_hex(raw.view_of())
-}
-
-priv fn build_payload_direct(
+priv fn build_payload_file_stream(
     dir: str,
     view: ViewMode,
     message: str,
-) -> (Vec<u8>, DbStats) needs { std.sys.Fs } fails { DbError } {
+    raw_path: str,
+) -> (u64, DbStats) needs { std.sys.Fs } fails { DbError } {
+    let fd = std.sys.Fs.open(raw_path, .ReadWriteCreateTrunc) catch {
+        _ => { fail .IoError }
+    }
+    let res = try {
+        let pair = build_payload_fd_stream(dir, view, message, fd)?
+        pair
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            let _ = remove_temp_best_effort(raw_path)
+            fail e
+        }
+    }
+    std.sys.Fs.close(move fd) catch { _ => { fail .IoError } }
+    res
+}
+
+priv fn build_payload_fd_stream(
+    dir: str,
+    view: ViewMode,
+    message: str,
+    fd: std.os.Fd,
+) -> (u64, DbStats) needs { std.sys.Fs } fails { DbError } {
     let rel_paths: Vec<str> = []
-    let total_bytes = collect_rs_files(dir, "", mut rel_paths)?
+    let _ = collect_rs_files(dir, "", mut rel_paths)?
     rel_paths.sort_by { a, b => compare_str(a, b) }
 
-    // Pre-size payload close to serialized size to avoid doubling reallocations & fragmentation.
-    let est_cap = total_bytes + (total_bytes * 53) / 100 + 16384
-    let payload = std.bytes.Bytes.with_capacity(est_cap)
-    // Placeholder for u32 LE item_count
-    payload.push_u32_le(0)
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let written: u64 = 0
+    chunk.push_u32_le(0)
 
-    let seen: Set<str> = Set.new()
+    let seen: Set<DigestKey> = Set.new()
     let edges: Vec<CallEdge> = []
     let files: Vec<DirectFile> = []
     let all_hashes = std.bytes.Bytes.new()
+    let src_buf = std.bytes.Bytes.new()
     let toks: Vec<SemTok> = []
     let buf = std.bytes.Bytes.new()
 
     for i in 0..rel_paths.len() {
         let rel = rel_paths[i]
         let full = std.path.join(dir, rel)
-        let src = std.sys.Fs.read_text(full) catch {
+        src_buf.clear()
+        std.sys.Fs.read_into(full, mut src_buf) catch {
             _ => { fail .IoError }
         }
-        ingest_source_direct(mut payload, mut seen, mut edges, mut files, mut all_hashes, rel, src, mut toks, mut buf)
+        let src = std.text.from_utf8_slice(src_buf.view_of()) catch {
+            _ => { fail .Utf8Error }
+        }
+        ingest_source_stream(
+            fd,
+            mut chunk,
+            mut written,
+            mut seen,
+            mut edges,
+            mut files,
+            mut all_hashes,
+            rel,
+            src,
+            mut toks,
+            mut buf,
+        )?
     }
 
     files.sort_by { a, b => compare_str(a.path, b.path) }
@@ -460,45 +573,52 @@ priv fn build_payload_direct(
         item_count += files[i].item_count
     }
 
-    // Patch item_count at offset 0
-    let uc = unique_items.to_u32()
-    let hdr = payload.slice_mut(0, 4)
-    hdr[0] = (uc & 0xff).to_u8()
-    hdr[1] = ((uc >> 8) & 0xff).to_u8()
-    hdr[2] = ((uc >> 16) & 0xff).to_u8()
-    hdr[3] = ((uc >> 24) & 0xff).to_u8()
-
     // Call edges
-    payload.push_u32_le(edges.len().to_u32())
+    chunk.push_u32_le(edges.len().to_u32())
     for i in 0..edges.len() {
         let e = edges[i]
-        push_str_lp(mut payload, e.caller)
-        push_str_lp(mut payload, e.callee)
+        push_str_lp(mut chunk, e.caller)
+        push_str_lp(mut chunk, e.callee)
+        if chunk.len() >= 49152 {
+            flush_chunk(fd, mut chunk, mut written)?
+        }
     }
 
-    // File manifests
-    payload.push_u32_le(files.len().to_u32())
-    let hex_view = all_hashes.view_of()
+    // File manifests (convert raw 32-byte digests to 64-byte hex on the fly)
+    chunk.push_u32_le(files.len().to_u32())
+    let raw_view = all_hashes.view_of()
     for i in 0..files.len() {
         let f = files[i]
-        push_str_lp(mut payload, f.path)
-        push_str_lp(mut payload, f.file_hash)
-        push_str_lp(mut payload, f.preamble)
-        payload.push_u32_le(f.item_count.to_u32())
+        push_str_lp(mut chunk, f.path)
+        push_str_lp(mut chunk, f.file_hash)
+        push_str_lp(mut chunk, f.preamble)
+        chunk.push_u32_le(f.item_count.to_u32())
         for j in 0..f.item_count {
-            let off = f.hash_offset + j * 64
-            payload.push_u32_le(64)
-            payload.push_bytes(hex_view[off..off + 64])
+            let off = f.hash_offset + j * 32
+            let h_hex = quarz_blake3.to_hex(raw_view[off..off + 32])
+            chunk.push_u32_le(64)
+            chunk.push_str(h_hex)
+            if chunk.len() >= 49152 {
+                flush_chunk(fd, mut chunk, mut written)?
+            }
         }
     }
 
     // Snapshot / commit history (single snapshot)
-    payload.push_u32_le(1)
-    push_str_lp(mut payload, snapshot_id)
-    push_str_lp(mut payload, "")
-    push_str_lp(mut payload, tree_hash)
-    push_str_lp(mut payload, message)
-    payload.push_byte(view_mode_to_u8(view))
+    chunk.push_u32_le(1)
+    push_str_lp(mut chunk, snapshot_id)
+    push_str_lp(mut chunk, "")
+    push_str_lp(mut chunk, tree_hash)
+    push_str_lp(mut chunk, message)
+    chunk.push_byte(view_mode_to_u8(view))
+    flush_chunk(fd, mut chunk, mut written)?
+
+    // Patch u32 LE unique item count at file offset 0
+    let uc_buf = std.bytes.Bytes.with_capacity(4)
+    uc_buf.push_u32_le(unique_items.to_u32())
+    let _ = std.sys.Fs.write_at(fd, 0, uc_buf.view_of()) catch {
+        _ => { fail .IoError }
+    }
 
     let st = DbStats {
         file_count: files.len(),
@@ -509,20 +629,7 @@ priv fn build_payload_direct(
         head_snapshot: move snapshot_id,
         tree_hash: move tree_hash,
     }
-    (std.bytes.Bytes.into_vec(move payload), st)
-}
-
-/// Streams all `.rs` files under `dir` directly into a `QCDB` snapshot file on disk.
-/// Avoids materializing an in-memory `CodeDb` map to stay well under 8 MB peak RSS on large repos.
-pub fn import_dir_to_snapshot(
-    dir: str,
-    view: ViewMode,
-    message: str,
-    out_path: str,
-) -> DbStats needs { std.sys.Fs } fails { DbError } {
-    let (payload, st) = build_payload_direct(dir, view, message)?
-    save_payload_snapshot(payload, out_path)?
-    st
+    (written, st)
 }
 
 /// Reconstructs deterministic formatted `.rs` source text for one `FileEntry`.
@@ -793,4 +900,214 @@ pub fn query_stats(db: CodeDb) -> DbStats {
         head_snapshot: move head,
         tree_hash: move tree,
     }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            buf.push_byte(b + 32)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    let v = std.bytes.Bytes.into_vec(move buf)
+    std.text.from_utf8(v) catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn symbol_matches_query(item: ItemRecord, q_lower: str) -> bool {
+    if q_lower.is_empty() {
+        return true
+    }
+    let name_l = ascii_lower_str(item.name)
+    if name_l.contains(q_lower) {
+        return true
+    }
+    let sig_l = ascii_lower_str(item.signature)
+    sig_l.contains(q_lower)
+}
+
+/// Searches all items in `db` directly from the snapshot without writing files to disk.
+/// An empty `query` returns all items; a non-empty `query` matches name or signature
+/// case-insensitively (exact, prefix, or substring). Results are sorted by `(path, line, name)`.
+pub fn query_symbols(db: CodeDb, query: str) -> Vec<ItemRecord> {
+    let q_lower = ascii_lower_str(query.trim())
+    let out: Vec<ItemRecord> = []
+    for k in db.items.keys_view() {
+        let .Some(item) = db.items.get_view(k) else { continue }
+        if symbol_matches_query(item, q_lower) {
+            out.push(clone_item_record(item))
+        }
+    }
+    out.sort_by { a, b =>
+        let c1 = compare_str(a.path, b.path)
+        match c1 {
+            .Equal => {
+                if a.line < b.line {
+                    .Less
+                } else if a.line > b.line {
+                    .Greater
+                } else {
+                    compare_str(a.name, b.name)
+                }
+            }
+            other => other
+        }
+    }
+    out
+}
+
+priv fn normalize_db_path(p: str) -> str {
+    let s = p.trim()
+    while s.starts_with("./") {
+        s = s[2..s.len()].clone()
+    }
+    s
+}
+
+priv fn find_file_entry_idx(db: CodeDb, target_path: str) -> Option<u64> {
+    let norm = normalize_db_path(target_path)
+    for i in 0..db.files.len() {
+        if normalize_db_path(db.files[i].path) == norm {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn snapshot_contains_item_hash(db: CodeDb, target_path: str, item_hash: str) -> bool {
+    let .Some(fi) = find_file_entry_idx(db, target_path) else {
+        return false
+    }
+    let f = db.files[fi]
+    for i in 0..f.item_hashes.len() {
+        if f.item_hashes[i] == item_hash {
+            return true
+        }
+    }
+    false
+}
+
+priv fn snapshot_has_preamble_line(db: CodeDb, target_path: str, line_text: str) -> bool {
+    let .Some(fi) = find_file_entry_idx(db, target_path) else {
+        return false
+    }
+    let pre = db.files[fi].preamble
+    if pre.is_empty() {
+        return false
+    }
+    let lines = pre.lines()
+    for i in 0..lines.len() {
+        if lines[i] == line_text {
+            return true
+        }
+    }
+    false
+}
+
+priv fn snapshot_head_meta(db: CodeDb) -> (str, str) {
+    if db.history.len() > 0 {
+        let cm = db.history[db.history.len() - 1]
+        (cm.snapshot_id.clone(), cm.message.clone())
+    } else {
+        ("unknown", "")
+    }
+}
+
+priv fn blame_file_with_head(
+    head_db: CodeDb,
+    prior: [CodeDb],
+    path: str,
+) -> Vec<BlameLine> fails { DbError } {
+    let .Some(fi) = find_file_entry_idx(head_db, path) else {
+        fail .NotFound
+    }
+    let f = head_db.files[fi]
+    let out: Vec<BlameLine> = []
+    let line_no: u64 = 1
+    let (head_snap_id, head_msg) = snapshot_head_meta(head_db)
+
+    if !f.preamble.is_empty() {
+        let pre_lines = f.preamble.lines()
+        for li in 0..pre_lines.len() {
+            let text = pre_lines[li]
+            let snap_id = head_snap_id.clone()
+            let msg = head_msg.clone()
+            let k = prior.len()
+            while k > 0 {
+                let prev = k - 1
+                if snapshot_has_preamble_line(prior[prev], f.path, text) {
+                    let (psid, pmsg) = snapshot_head_meta(prior[prev])
+                    snap_id = move psid
+                    msg = move pmsg
+                    k = prev
+                } else {
+                    break
+                }
+            }
+            out.push(BlameLine {
+                line: line_no,
+                snapshot_id: move snap_id,
+                message: move msg,
+                item_kind: "preamble",
+                item_name: "",
+                item_hash: f.file_hash.clone(),
+                text: text.clone(),
+            })
+            line_no += 1
+        }
+    }
+
+    for ii in 0..f.item_hashes.len() {
+        let h = f.item_hashes[ii]
+        let .Some(item) = head_db.items.get_view(h) else { continue }
+        let snap_id = head_snap_id.clone()
+        let msg = head_msg.clone()
+        let k = prior.len()
+        while k > 0 {
+            let prev = k - 1
+            if snapshot_contains_item_hash(prior[prev], f.path, h) {
+                let (psid, pmsg) = snapshot_head_meta(prior[prev])
+                snap_id = move psid
+                msg = move pmsg
+                k = prev
+            } else {
+                break
+            }
+        }
+        let kname = item_kind_name(item.kind)
+        let ilines = item.source.lines()
+        for li in 0..ilines.len() {
+            out.push(BlameLine {
+                line: line_no,
+                snapshot_id: snap_id.clone(),
+                message: msg.clone(),
+                item_kind: kname.clone(),
+                item_name: item.name.clone(),
+                item_hash: h.clone(),
+                text: ilines[li].clone(),
+            })
+            line_no += 1
+        }
+    }
+
+    out
+}
+
+/// Attributes each line of `path` in the newest snapshot in `snapshots` (ordered oldest -> newest)
+/// back to the earliest consecutive snapshot where that semantic item hash (or preamble line) existed.
+/// Formatting/comment-only commits preserve item hashes, so blame traces straight through them.
+pub fn blame_file_in_snapshots(snapshots: [CodeDb], path: str) -> Vec<BlameLine> fails { DbError } {
+    if snapshots.len() == 0 {
+        fail .NotFound
+    }
+    let head_idx = snapshots.len() - 1
+    blame_file_with_head(snapshots[head_idx], snapshots[0..head_idx], path)?
+}
+
+/// Attributes each line of `path` within a single `CodeDb` snapshot.
+pub fn blame_file(db: CodeDb, path: str) -> Vec<BlameLine> fails { DbError } {
+    let empty: Vec<CodeDb> = []
+    blame_file_with_head(db, empty.view_of(), path)?
 }

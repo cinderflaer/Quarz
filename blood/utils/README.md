@@ -25,7 +25,7 @@ Every `.blood` file declares `namespace <pkg_name>` on line 1. All packages decl
 | `quarz_diag_parse` | Diagnostic line parser extracting inline Markdown spans (`MdInline`: text, code, bold, italic, link), line kinds, and source locations (`SourceLoc`) | `lib.blood` | — |
 | `quarz_diff` | Budget-bounded line diff engine and unified diff formatter (`UnifiedRequest`, `Op`, `Hunk`, `HunkLine`) with UTF-8 validation | `lib.blood` | — |
 | `quarz_find` | Filesystem search utility with entry kinds, match modes, ignore rules (`IgnoreRule`), and ASCII case sensitivity helpers | `lib.blood` | — |
-| `quarz_fmt` | Rust source formatter with configurable newline style (`Lf`/`Crlf`/`Auto`), edition (`2021`/`2024`), and parallel execution support | `lib.blood` | [`quarz_par`](/blood/libs/README.md) |
+| `quarz_fmt` | Rust source formatter (**0 diffs** across 175 files on `Alagaësia: World`) with configurable newline style (`Lf`/`Crlf`/`Auto`), edition (`2021`/`2024`), and parallel execution support | `lib.blood` | [`quarz_par`](/blood/libs/README.md) |
 | `quarz_lsp_core` | LSP 3.17 framing (`Content-Length` + JSON-RPC), incremental UTF-16/UTF-8 edit sync, lifecycle state machine, cancellation tracking, document symbols, hover, and diagnostics (`caps: [.Clock, .Env, .Fs, .Stdio, .Scheduler]`) | `lib.blood`, `index.blood`, `types.blood` | — |
 | `quarz_perf_suite` | Performance benchmark manifest parser, runner, `TimingStats`/`BenchResult` collector, and FNV-1a hashing (16 MiB capture cap per trial) | `lib.blood` | — |
 | `quarz_scaffold` | Project/package scaffolding helpers, package-name and path validation, and bounded iterative tree measurement (`MAX_TREE_DEPTH = 256`, `MAX_TREE_ENTRIES = 1_000_000`) | `lib.blood` | — |

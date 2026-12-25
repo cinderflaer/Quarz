@@ -2,7 +2,7 @@
 
 Pure Blood `0.0.23` Rust 2024 compiler pipeline modules: frontend and semantic analysis, IR and optimization passes, and native/WebAssembly object emission and code generation.
 
-All **20** packages are workspace members via `"compiler/*"` in [`/blood/workspace.blood`](/blood/workspace.blood).
+All **21** packages are workspace members via `"compiler/*"` in [`/blood/workspace.blood`](/blood/workspace.blood).
 
 ## Quickstart
 
@@ -22,10 +22,10 @@ Every `.blood` file declares `namespace <pkg_name>` on line 1, and every binary 
 |---|---:|---|
 | Frontend & Semantic | 10 | Parsing, flat-arena AST/HIR, built-in/derive macros, name resolution, type interning & unification, trait solving, borrow checking, const eval, ABI layout |
 | IR & Optimization | 4 | AST-to-MIR lowering, Cytron SSA construction, optimization passes, generic monomorphization |
-| Object Formats & Codegen | 6 | ELF64, Mach-O 64, PE32+/COFF 64, x86-64, AArch64, WebAssembly 1.0 |
-| **Total** | **20** | All packages declare `entry: "<pkg>.main"` |
+| Object Formats & Codegen | 7 | ELF64, Mach-O 64, PE32+/COFF 64, x86-64, AArch64, WebAssembly 1.0, runtime/archive/ThinLTO (`quarz_rust_rt`) |
+| **Total** | **21** | All packages declare `entry: "<pkg>.main"` |
 
-## Package Inventory (20 Packages)
+## Package Inventory (21 Packages)
 
 ### Frontend & Semantic (10)
 
@@ -51,10 +51,11 @@ Every `.blood` file declares `namespace <pkg_name>` on line 1, and every binary 
 | `quarz_rust_opt` | SSA-like IR optimization pipeline: constant folding, algebraic/strength reduction, GVN/CSE, copy propagation, DCE, CFG simplification, and inlining cost model | `lib.blood`, `passes.blood`, `interp.blood` | — |
 | `quarz_rust_mono` | Monomorphizer for generic functions, structs, enums, and methods with recursive substitution, canonical mangling, deduplication, and cycle detection | `quarz_rust_mono.blood`, `mono_ext.blood` | — |
 
-### Object Formats & Codegen (6)
+### Object Formats, Runtime & Codegen (7)
 
 | Package | Role | Key Files | Deps |
 |---|---|---|---|
+| `quarz_rust_rt` | Runtime object emitter, static archive builder, and ThinLTO linker bridge (`emit_stdlib_object`, `build_static_archive`, `link_with_external_deps`, `test_caps: [.Fs, .Env, .Process, .Stdio]`) | `lib.blood` | `quarz_x86_64`, `quarz_elf64`, [`quarz_elf_link`](/blood/libs/README.md), [`quarz_ar`](/blood/tools/README.md) |
 | `quarz_elf64` | ELF64 LE reader/writer and `ET_REL` emitter (`EM_X86_64`, `EM_AARCH64`) with ordered `.symtab`, `.strtab`, `.text`, `.rodata`, `.data`, `.bss`, `.rela.*` (`test_caps: [.Fs, .Env, .Process, .Stdio]`) | `elf64.blood`, `obj_emit.blood`, `main.blood` | [`quarz_elf_link`](/blood/libs/README.md) |
 | `quarz_macho64` | Bounds-checked Mach-O 64-bit reader, symbol table parser, and emitter | `macho64.blood`, `macho64_emit.blood` | — |
 | `quarz_pe64` | PE32+ executable emitter (`.text`/`.rdata`/`.data`/`.idata`) and COFF 64-bit `.obj` emitter for AMD64 and ARM64 | `quarz_pe64.blood`, `pe64_emit.blood` | — |

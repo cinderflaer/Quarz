@@ -47,7 +47,7 @@ Mandatory conventions:
 3. **Pure Blood only:** Zero `.zig`, `.py`, `.js`, `.c`, `.rs`, `.sh`, or `#!` files in the repository. CI enforces this gate in [`/.github/workflows/ci.yml`](/.github/workflows/ci.yml).
 4. **Markdown links:** Never use `..` segments in Markdown links. Always use repo-root paths starting with `/` (e.g., `/blood/workspace.blood`).
 5. **No wall-clock assertions in tests:** Assert exact functional equivalence in `*_tests.blood`; put timing in `bench` subcommands.
-6. **Current workspace baseline (`1ff7e752ba`):** **111** packages, **455** `.blood` files, **1,035** native tests passing, **0** lint findings.
+6. **Current workspace baseline (`ee2d0eb86b`, Wave 17):** **112** packages, **468** `.blood` files, **1,118/1,118** native tests passing, **0** lint findings, **50/50** master E2E suite passing.
 
 ## 3. Daily Commands
 
@@ -71,7 +71,13 @@ For isolated single-package checks while sibling packages are in flux, pass a fr
 blood --db /tmp/bs-my_pkg check
 ```
 
-Wave 17 Stream 6 adds `blood/tools/quarz_e2e_suite/` (in progress) to run end-to-end CLI checks against a compiled `quarz-blood` binary inside isolated `TempDir` directories without hardcoded binary paths or wall-clock assertions.
+Run the master end-to-end suite against a compiled `quarz-blood` binary inside isolated `TempDir` directories (no hardcoded paths or wall-clock assertions):
+
+```sh
+./quarz-blood e2e-test run ./quarz-blood
+```
+
+`blood/tools/quarz_e2e_suite/` ships **50** compiled-binary E2E checks in Wave 17 and is expanding to **100+** in Wave 18 Stream 6.
 
 ## 4. Adding a New Package
 

@@ -61,7 +61,7 @@ Every `.blood` file declares `namespace <pkg_name>` on line 1. All packages decl
 
 | Package | Role | Key Files | Deps |
 |---|---|---|---|
-| `quarz_watch` | Incremental filesystem snapshotter, diff detector, and Linux `inotify` watcher (`ffi: inotify_init1, inotify_add_watch, inotify_rm_watch, read, close, poll`) | `lib.blood`, `inotify.blood` | — |
+| `quarz_watch` | Incremental filesystem snapshotter, diff detector, and Linux `inotify` watcher supporting `--cmd check\|lint\|fmt\|test` triggers (`ffi: inotify_init1, inotify_add_watch, inotify_rm_watch, read, close, poll`) | `lib.blood`, `inotify.blood` | — |
 | `quarz_glob` | Glob pattern compiler and matcher with bounded token, branch, and nesting limits | `lib.blood` | — |
 | `quarz_diag_render` | Diagnostic severity (`Error`/`Warning`/`Note`/`Help`) and labeled source-span renderer with ANSI color and `std.Json` derive support | `lib.blood` | — |
 

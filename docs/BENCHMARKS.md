@@ -4,9 +4,28 @@ This guide summarizes verified `--release --opt 3` measurements recorded in [`/b
 
 **Host:** Linux 7.3.10 x86_64 · AMD Ryzen 5 7600 6-Core Processor (12 logical CPUs) · Blood `v0.0.23` (`#304e45c1`, store vintage `#ce5d0f30`).
 
+## Wave 17: Real Rust Compiler (74 Parity) + 0-Diff `fmt` + 105 Clippy Rules + Sub-13MB LSP + Master E2E Suite (`v0.0.23`)
+
+Binary: `quarz 0.1.0 (pure blood v0.0.23)`, `5.8 MB`, **1,118/1,118** native tests passing, **0** lint findings, **50/50** master E2E suite passing (`112` workspace packages, `468` `.blood` files).
+
+| Command / Benchmark | Target | Wave 16 Baseline | Wave 17 Unified |
+|---|---|---:|---:|
+| `quarz lsp bench` (12T, 33 routed methods) | `Alagaësia: World` (175f RO, 4,335 sym) | VmRSS `19,504 kB` (`16.0 MB` Δ), cold `34 ms` | **VmRSS `12,696 kB` (`9.05 MB` Δ, -34.9% vs W16 / -81.2% vs W15)**, **VmHWM `12,700 kB`**, cold **`26 ms`**, `docSym` **`1.29 µs`** |
+| `quarz fmt --check --json` | `Alagaësia: World` (175f RO) | `files_changed: 4` | **`files_checked: 175, files_changed: 0, files_preserved: 0`** (**0 diffs**) |
+| `quarz lint --list` | built-in Clippy rules | `82` rules | **`105` rules** (`0` lint findings across workspace) |
+| `quarz_blood_driver` parity suite | live x86-64 ELF64 == `quarz_wasm_vm` | `46` checks | **`74` live parity checks** (`Vec`, `String`, `Box`, `Option`/`Result`+`?`, `trait`, generic structs, capturing closures, `panic!`, virtual workspaces) |
+| `quarz_codedb` (`Alagaësia: World`, 175f RO) | Peak RSS | `15,216 kB` (`14.86 MB`) | **`8,044 kB` (`7.86 MB`, -47.1%)** + `git-import`/`git-diff` |
+| `quarz e2e-test run` (`quarz_e2e_suite`) | live compiled `/home/cinder/.local/bin/quarz` | — | **`50/50 passed`** (`0 failed`, `0 skipped`) |
+
+### Wave 18 Stream 6 Targets (In Progress — Not Yet Measured on `ee2d0eb86b`)
+
+- `quarz_doc_gen` (`rustdoc` HTML + `search-index.json` + doctests): `< 5 MB` Peak RSS target on read-only `ripgrep` and `Alagaësia: World`.
+- `quarz_codedb` (`db symbols` / `db blame` + streaming optimization): `< 6.5 MB` (`< 6,656 KB`) Peak RSS target on read-only `Alagaësia: World` (175f).
+- `quarz_e2e_suite`: expansion from `50` to **`100+`** live compiled-binary E2E tests.
+
 ## Wave 16: RAM-Efficient LSP/Daemon + Workspaces + Crates.io Registry + CodeDB + PE64 (`v0.0.23`)
 
-Binary: `quarz 0.1.0 (pure blood v0.0.23)`, `5.3 MB`, **1,033/1,033** native tests at Wave 16 merge (**1,035/1,035** at `1ff7e752ba` after follow-up fixes), **0** lint findings.
+Binary: `quarz 0.1.0 (pure blood v0.0.23)`, `5.3 MB`, **1,033/1,033** native tests at Wave 16 merge (**1,035/1,035** at `1ff7e752ba`), **0** lint findings.
 
 | Command / Benchmark | Target | Wave 15 Baseline | Wave 16 Unified |
 |---|---|---:|---:|
@@ -18,10 +37,6 @@ Binary: `quarz 0.1.0 (pure blood v0.0.23)`, `5.3 MB`, **1,033/1,033** native tes
 | `quarz fmt --check --json` | `Alagaësia: World` (175f RO) | — | **175 files checked**, `files_preserved: 0`, `files_changed: 4` |
 | `quarz db import` / `query stats` | content-addressed BLAKE3 `.qcdb` | — | snapshot + item/edge graph verified |
 | `quarz search cfg-if` | live `crates.io` RFC 2789 sparse client | — | live search + SHA-256 + pure-Blood gzip/tar unpack verified |
-
-### Wave 17 Targets (In Progress — Not Yet Measured)
-
-- `quarz_codedb` (`git-import` / `git-diff` streaming optimization): `<8 MB` Peak RSS target on 172-file `Alagaësia: World` (read-only).
 
 ## Wave 15 Unified CLI & LSP (Quiet Host, `loadavg 6.47`)
 
@@ -75,6 +90,7 @@ Measured with `rust_lex` + `rust_cst` + `rust_ast_items` (`--release --opt 3`) o
 ./quarz-blood lsp bench /path/to/rust-workspace
 ./quarz-blood daemon bench 200
 ./quarz-blood fuzz
+./quarz-blood e2e-test run ./quarz-blood
 
 # Isolated single-package benchmark (example: quarz_hash)
 cd blood/pkg/quarz_hash
@@ -83,4 +99,4 @@ blood --db /tmp/bs-quarz_hash build --release --opt 3 quarz_hash.main -o /tmp/qu
 rm -rf /tmp/bs-quarz_hash /tmp/quarz_hash
 ```
 
-For the full 100+ package tables and the historical Blood vs. Zig `0.17.1` parity matrix, see [`/blood/BENCHMARKS.md`](/blood/BENCHMARKS.md) and [`/blood/PARITY_VS_ZIG.md`](/blood/PARITY_VS_ZIG.md).
+For the full package tables and the historical Blood vs. Zig `0.17.1` parity matrix, see [`/blood/BENCHMARKS.md`](/blood/BENCHMARKS.md) and [`/blood/PARITY_VS_ZIG.md`](/blood/PARITY_VS_ZIG.md).

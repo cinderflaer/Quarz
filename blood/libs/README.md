@@ -85,11 +85,11 @@ Every `.blood` file declares `namespace <pkg_name>` on line 1. All packages decl
 | `quarz_sql` | In-memory SQL engine (`CREATE TABLE`, `INSERT INTO`, `SELECT`, hash equijoin `INNER JOIN`, `WHERE`, `GROUP BY`, aggregates, `DISTINCT`, `ORDER BY`, `LIMIT`/`OFFSET`, `NULL`) | `lib.blood`, `lexer.blood`, `parser.blood`, `engine.blood`, `types.blood` | — |
 | `quarz_wasm_vm` | Library-only (`src: "."`) WebAssembly 1.0 binary decoder and stack-machine interpreter (`i32`/`i64`, locals, globals, linear memory, structured control flow, `Trap` errors) | `lib.blood` | — |
 
-### Code-in-a-Database (1 — Wave 16)
+### Code-in-a-Database (1)
 
 | Package | Role | Status |
 |---|---|---|
-| [`quarz_codedb`](/blood/libs/quarz_codedb/) | Wave 16 Code-in-a-Database library: BLAKE3 content-addressed semantic store of Rust items, call-graph edges, LZ4-compressed binary snapshots, semantic diffing, and bidirectional import/export | Added in Wave 16 |
+| [`quarz_codedb`](/blood/libs/quarz_codedb/) | Code-in-a-Database library: BLAKE3 content-addressed semantic store of Rust items, call-graph edges, LZ4-compressed binary snapshots, semantic diffing, bidirectional import/export, and Wave 17 `git-import`/`git-diff` (**`8,044 kB` / `7.86 MB`** Peak RSS on `Alagaësia: World` 175f RO). Wave 18 Stream 6 adds `db symbols` and `db blame` (targeting `< 6.5 MB` Peak RSS). | Shipped (W16–W17); W18 in progress |
 
 ## Related Documentation
 
