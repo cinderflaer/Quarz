@@ -5,6 +5,23 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ---
 
+## Wave 17 — Real Rust Compiler + 0-Diff `fmt` + 105 Clippy Rules + Sub-13MB LSP + Master E2E (`feat/w17-unified`, Blood `v0.0.23`)
+
+- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **1,118/1,118 passed (0 failed)** · `quarz e2e-test run` **50/50 passed (0 failed)**.
+- **Binary:** `/home/cinder/.local/bin/{quarz,quarz-blood}` (`5.8 MB`, `--release --opt 3`).
+- **New unified CLI commands:** `vendor` (`quarz_registry`), `add` auto-version resolution, `fetch`/`update --manifest-path`, `watch --cmd check|lint|fmt|test` (`quarz_watch`), `db git-import|git-diff` (`quarz_codedb`), virtual Cargo workspace `build`/`run` (`build_cargo_workspace_multi_obj`), and `e2e-test` (`quarz_e2e_suite`).
+
+| Metric | Wave 16 (`1ff7e752ba`) | Wave 17 (`feat/w17-unified`) | Delta |
+|---|---:|---:|---:|
+| LSP `VmRSS` / `VmHWM` (`Alagaësia: World`, 175f RO) | `19,504 kB` / `19,508 kB` (`16.0 MB` Δ) | **`12,696 kB` / `12,700 kB`** (`9.05 MB` Δ) | **-34.9% RAM (-81.2% vs W15)**, cold **`26 ms`** |
+| `quarz fmt --check` (`Alagaësia: World`, 175f RO) | `4` diffs | **`0` diffs** (`175/175` unchanged) | **100% zero-diff parity** |
+| `quarz lint` built-in Clippy rules | `82` | **`105`** | **+23 rules** |
+| Live ELF64 == `quarz_wasm_vm` parity checks | `46` | **`74`** | **+28 checks** (heap, stdlib, traits, closures, workspaces) |
+| `quarz_codedb` Peak RSS (`Alagaësia: World`, 175f RO) | `15,216 kB` (`14.86 MB`) | **`8,044 kB` (`7.86 MB`)** | **-47.1% RAM** |
+| Native workspace test suite (`--all-reaching --engine native`) | `1,035/1,035` | **`1,118/1,118`** | **+83 tests** (0 failed, 0 lint) |
+
+---
+
 ## Wave 16 — RAM-Efficient LSP/Daemon + Workspaces + Crates.io Registry + CodeDB + PE64 (`feat/w16-unified`, Blood `v0.0.23`)
 
 - **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **1,033/1,033 passed (0 failed)**.
