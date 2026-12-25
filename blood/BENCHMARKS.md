@@ -172,6 +172,21 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 | `quarz_cas` | v1 get / v2-raw get / v2-zstd get | `903 / 238 / 240 MB/s` | **`3,356 / 511 / 534 MB/s`** | **3.72× / 2.15× / 2.23×** |
 | `quarz_daemon_server` | `unix-socket` warm p50 / splice p50 | `14–16 µs / 162–193 µs` | **`7.6 µs / 65.1 µs`** | **2.0× / 2.5–3.0×** |
 
+## Wave 16: RAM-Efficient LSP/Daemon + Workspaces + Crates.io Registry + CodeDB + PE64 (`v0.0.23`)
+
+Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 logical CPUs), **Blood `0.0.23` (`#304e45c1`, store vintage `#ce5d0f30`)**, unified `--release --opt 3` binary (`quarz 0.1.0 (pure blood v0.0.23)`, `5.3 MB`, **1,033/1,033 native tests passing, 0 lint findings**).
+
+| Command / Benchmark | Target | Wave 15 Baseline | Wave 16 Unified |
+|---|---|---:|---:|
+| `quarz lsp bench` (12T) | `Alagaësia: World` (175f RO, 4,335 sym) | VmRSS `67,676 kB` (`64.3 MB` Δ) | **VmRSS `19,504 kB` (`16.0 MB` Δ, -71.2%)**, **VmHWM `19,508 kB`**, cold **`34 ms`** |
+| `quarz lsp bench` (12T, Stream 1) | `ripgrep` (105f, 5,201 sym) | VmRSS `55,380 kB` | **VmRSS `25,668 kB` (-53.7%)**, **VmHWM `25,668 kB`**, cold **`29 ms`** |
+| `quarz mem-profile` | self (baseline driver) | — | **VmRSS `3,320 kB`**, **VmHWM `3,320 kB`**, `proc_macro_derives: 22` |
+| `quarz plan --workspace` | `ripgrep` (RO, 10 crates) | — | **10-crate topological DAG** (`globset` → `grep-*` → `ignore` → `ripgrep`) |
+| `quarz build --emit pe64` | `hello.rs` → `hello.exe` | — | **`2,048 B` validated PE32+ x86-64 Windows console executable** (3 sections) |
+| `quarz fmt --check --json` | `Alagaësia: World` (175f RO) | — | **175 files checked**, `files_preserved: 0`, `files_changed: 4` |
+| `quarz db import` / `query stats` | content-addressed BLAKE3 `.qcdb` | — | snapshot + item/edge graph verified |
+| `quarz search cfg-if` | live `crates.io` RFC 2789 sparse client | — | live search + SHA-256 + pure-Blood gzip/tar unpack verified |
+
 ## Reproducing a Benchmark
 
 In `/nix/blood.nix`, `build-quarz-blood [OUT] [BLOOD_DIR]` builds `quarz_blood_driver` cleanly inside `nix develop` using an isolated temp `--db` and `--release --opt 3` (pure Nix build sandboxes without `nix-ld` cannot invoke `blood` through `ld-linux-x86-64.so.2`, because `/proc/self/exe` points to the loader and fails Blood's `std-store` K2 sysroot check).

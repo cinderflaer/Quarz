@@ -5,6 +5,21 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ---
 
+## Wave 16 — RAM-Efficient LSP/Daemon + Workspaces + Crates.io Registry + CodeDB + PE64 (`feat/w16-unified`, Blood `v0.0.23`)
+
+- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **1,033/1,033 passed (0 failed)**.
+- **Binary:** `/home/cinder/.local/bin/{quarz,quarz-blood}` (`5.3 MB`, `--release --opt 3`).
+- **New unified CLI commands:** `fetch`, `update`, `search` (`quarz_registry`), `db` (`quarz_codedb`), `plan` (`quarz_build_host`), `--emit pe64` / `--target x86_64-pc-windows-msvc` (`quarz_pe64`), `test --no-skip|--all` (`quarz_test_runner` skip cache), `mem-profile` (live `VmRSS`/`VmHWM`), plus 22 built-in Bevy/Serde/Encase/Clap/Thiserror/std derives (`quarz_proc_macro_host`).
+
+| Metric | Wave 15 (`65a6ec937f`) | Wave 16 (`feat/w16-unified`) | Delta |
+|---|---:|---:|---:|
+| LSP `VmRSS` / `VmHWM` (`Alagaësia: World`, 175f RO) | `67,676 kB` (`64.3 MB` Δ) | **`19,504 kB` / `19,508 kB`** (`16.0 MB` Δ) | **-71.2% RAM** (`cold 34 ms`) |
+| LSP `VmRSS` / `VmHWM` (`ripgrep`, 105f) | `55,380 kB` | **`25,668 kB` / `25,668 kB`** | **-53.7% RAM** (`cold 29 ms`) |
+| Driver baseline `mem-profile` (`VmRSS` / `VmHWM`) | — | **`3,320 kB` / `3,320 kB`** | `proc_macro_derives: 22` |
+| Native workspace test suite (`--all-reaching --engine native`) | `931/931` | **`1,033/1,033`** | **+102 tests** (0 failed, 0 lint) |
+
+---
+
 ## Wave 15 — Every Nanosecond Counts + 100% Real Pure-Blood E2E Wiring (`feat/w15-unified`, Blood `v0.0.23`)
 
 - **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching` **930/930 passed (0 failed)**.

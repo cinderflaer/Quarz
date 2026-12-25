@@ -11,10 +11,10 @@ quarz-blood <command> [args...]
 | Command | Usage & Flags |
 |---|---|
 | `run` | `quarz-blood run <file.rs\|dir\|Cargo.toml>` — expands `mod` declarations, compiles to ELF64 in a temp path, executes, and forwards stdout/stderr/exit code. |
-| `build` | `quarz-blood build <file.rs\|dir\|Cargo.toml> [-o <out>] [--emit elf64\|wasm\|aarch64\|mir\|ssa\|ast] [--link-mode single\|multi-obj]` — defaults to `--emit elf64` and `--link-mode single`. `--link-mode=multi-obj` only supports `--emit elf64`. |
-| `test` | `quarz-blood test <file.rs\|dir\|Cargo.toml>` — extracts `#[test] fn` items, generates a harness per test, compiles to ELF64, and reports `passed` / `failed`. |
+| `build` | `quarz-blood build <file.rs\|dir\|Cargo.toml> [-o <out>] [--emit elf64\|wasm\|aarch64\|pe64\|mir\|ssa\|ast] [--target TRIPLE] [--link-mode single\|multi-obj]` — defaults to `--emit elf64` and `--link-mode single`. `--emit pe64` / `--target x86_64-pc-windows-msvc` emits a validated standalone Windows x86-64 PE32+ executable (`quarz_pe64`). `--link-mode=multi-obj` only supports `--emit elf64`. |
+| `test` | `quarz-blood test [--no-skip\|--all] <file.rs\|dir\|Cargo.toml>` — extracts `#[test] fn` items, uses `quarz_test_runner` transitive BLAKE3 skip cache (bypass with `--no-skip` or `--all`), compiles to ELF64, and reports `passed` / `failed` / `skipped`. |
 | `check` | `quarz-blood check [path] [--no-daemon] [--socket PATH]` — defaults to `.`. Attempts the resident `QRZD` daemon unless `--no-daemon` is set; otherwise runs the compiler frontend/borrow check and `quarz_lint_cli` across up to 10,000 `.rs` files (max depth 32, skipping `.git`, `target`, `.blood`, `.quarz`). |
-| `compile` | `quarz-blood compile <file.rs> [--emit ast\|mir\|ssa\|elf64\|wasm\|aarch64] [-o out]` — defaults to `--emit ast`. Binary targets (`elf64`, `wasm`, `aarch64`) require `-o <output-path>`. |
+| `compile` | `quarz-blood compile <file.rs> [--emit ast\|mir\|ssa\|elf64\|wasm\|aarch64\|pe64] [--target TRIPLE] [-o out]` — defaults to `--emit ast`. Binary targets (`elf64`, `wasm`, `aarch64`, `pe64`) require `-o <output-path>`. |
 
 ## LSP, Daemon & File Watcher
 
@@ -39,6 +39,10 @@ quarz-blood <command> [args...]
 |---|---|---|
 | `tree`, `add`, `remove`, `expand`, `audit`, `bloat` | `quarz_cargo_ops` | Forwarded directly with remaining arguments. |
 | `metadata` | `quarz_build_host` | Forwarded as `quarz-build-host metadata [args...]`. |
+| `plan` | `quarz_build_host` | Virtual workspace topological build DAG (`--root DIR`, `-p PKG`, `--workspace`, `--features F`, `--release`, `--json`). |
+| `fetch`, `update`, `search` | `quarz_registry` | RFC 2789 Crates.io sparse registry client, SHA-256 + gzip/tar safe unpacker, and crates.io search. |
+| `db` | `quarz_codedb` | Content-addressed AST/call-graph code database (`db import\|query\|diff\|export`). |
+| `mem-profile` | `quarz_blood_driver` | Reports live Linux `VmRSS` / `VmHWM` from `/proc/self/status` (`--json`, optional LSP dir workload) and proc-macro derive count. |
 
 ## Store, Scaffolding & Diagnostics
 
