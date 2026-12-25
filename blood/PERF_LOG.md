@@ -5,6 +5,23 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ---
 
+## Wave 30: `6/12` Canonical (`7/18` Extended) Full-Green `RUN_PARITY`, 6 Real-Compiler Engine Packages, 2,352 Tests & 918/918 E2E (`feat/w30-unified`, Blood `v0.0.23`)
+
+- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,352/2,352 passed (0 failed)** · `quarz e2e-test run` **918/918 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs** (`753 ms`).
+- **Binary:** `quarz` (`13 MB`, `--release --opt 3`).
+- **Key Wave 30 breakthroughs:** **`6/12` canonical (`7/18` extended) full-green `NATIVE_BUILD + RUN_PARITY`** (`bitflags 2.9.0` `17/253 ms` `14.9x`, `once_cell 1.21.3` `10/199 ms` `19.9x`, `byteorder 1.5.0` `32/214 ms` `6.7x`; canonical `17.04x` mean speedup / `81.49x` smaller; extended `15.77x` / `71.50x`), 6 new real-compiler engine packages (`quarz_cargo_graph`, `quarz_rust_typeck`, `quarz_proc_macro_host`, `quarz_std_catalog`, `quarz_crate_cache`, `quarz_hir_mir`), and clean pure-vector SVG logo (`docs/assets/quarz-header.svg`).
+
+| Metric | Wave 29 (`6ccdb7fd0d`) | Wave 30 (`feat/w30-unified`) | Delta / Milestone |
+|---|---:|---:|---|
+| **Canonical 12-Crate `NATIVE_BUILD` / `RUN_PARITY`** | `5/12` / `4/12` (`18.09x`) | **`6/12` / `6/12`** (`17.04x` speedup, `81.49x` smaller) | **`+2` full-green canonical crates (`bitflags`, `once_cell`)!** |
+| **Extended 18-Crate Scoreboard (`--extended`)** | `6/18` BUILD, `4/18` PARITY | **`18/18` CHECK · `18/18` LINT · `0 FMT_MISMATCH` · `7/18` BUILD · `7/18` PARITY · `18/18` ORACLE** | **`+3` full-green `RUN_PARITY` crates (`+byteorder`)!** |
+| **`quarz fmt bench 1024`** / 488 RO `--check` | `356.60 MB/s` | **`348.61 MB/s`** (`28 ms`) · **`0/488` RO diffs** (`753 ms`) | `0/488` RO diffs + `0` `FMT_MISMATCH` on 18 crates |
+| **`quarz lint --bench 500`** (300 Clippy rules) | `117.5 MB/s` | **`125.6 MB/s`** (`93 ms`, `18/18` crates.io `PASS`) | **+6.9% faster**, 0 workspace lint findings |
+| Master E2E suite (`quarz e2e-test run`) | `918/918` | **`918/918`** | 100% live E2E pass |
+| Native workspace test suite (`--all-reaching --engine native`) | `2,252/2,252` | **`2,352/2,352`** | **+100 native tests (0 failed, 0 lint)** |
+
+---
+
 ## Wave 29: `18/18` `CHECK`, `0 FMT_MISMATCH` Across 18 Crates, `5/12` (`6/18`) Live `NATIVE_BUILD`, 2,252 Tests & 918/918 E2E (`feat/w29-unified`, Blood `v0.0.23`)
 
 - **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,252/2,252 passed (0 failed)** · `quarz e2e-test run` **918/918 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs**.

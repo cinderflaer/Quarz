@@ -13,25 +13,25 @@ Quarz is an experimental, ultra-fast Rust compiler, formatter, linter, LSP serve
 
 > **Status note:** Quarz is an active engineering project, not yet a drop-in replacement for `rustc`/`cargo` on arbitrary Rust workspaces. Standalone tooling (`fmt`, `lint`, `check`, `lsp`, `loc`, `doc`, `audit`, `sbom`, `daemon`) works on real corpora today, while full multi-crate dependency graphs, proc-macros, and complex generics remain in progress.
 
-## Verified Benchmarks (Wave 29)
+## Verified Benchmarks (Wave 30)
 
 Interactive charts and scoreboard: **[quarz.xenoo.dev](https://quarz.xenoo.dev)** · Full breakdown: [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md) · Raw tables: [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) and [`/blood/BENCHMARKS.md`](/blood/BENCHMARKS.md).
 
-Host: Linux 7.3.10 x86-64 (AMD Ryzen 5 7600, 12 logical CPUs) · `quarz 0.1.0 (pure blood v0.0.23)` (`13 MB`, `--release --opt 3`, **2,252/2,252** native tests, **918/918** live E2E, **0** lint findings) vs `rustc 1.95.0` / `rustfmt 1.9.0`.
+Host: Linux 7.3.10 x86-64 (AMD Ryzen 5 7600, 12 logical CPUs) · `quarz 0.1.0 (pure blood v0.0.23)` (`13 MB`, `--release --opt 3`, **2,352/2,352** native tests, **918/918** live E2E, **0** lint findings) vs `rustc 1.95.0` / `rustfmt 1.9.0`.
 
 | Task | Quarz | Upstream Tool | Result |
 | :--- | :--- | :--- | :--- |
-| **Build unmodified crates.io crate** (`cfg-if 1.0.0`) | **`6 ms`** | `rustc 1.95.0`: `136 ms` | **`22.7x faster`** |
+| **Build unmodified crates.io crate** (`cfg-if 1.0.0`) | **`6 ms`** | `rustc 1.95.0`: `137 ms` | **`22.8x faster`** |
 | **Binary size** (`cfg-if 1.0.0` ELF64) | **`4.6 KB`** (`4,616 B`) | `rustc 1.95.0`: `545 KB` (`545,200 B`) | **`118.1x smaller`** |
 | **Code formatting** (`ripgrep` / `serde` / `Alagaësia`) | **`5.71-12.19 ms`** (`0/488` diffs) | `rustfmt`: `441.75-1,180.39 ms` | **`67-97x faster`** |
-| **Standalone linting** (`300` rules) | **`1.05 ms`** (`117.5-128.4 MB/s`) | `cargo clippy` cold: `269.86 ms` | **`257x faster`** |
+| **Standalone linting** (`300` rules) | **`1.05 ms`** (`125.6 MB/s`) | `cargo clippy` cold: `269.86 ms` | **`257x faster`** |
 | **LSP server memory** (`ripgrep` / `Alagaësia`, 62 methods) | **`10.09-10.80 MB` RSS** | `rust-analyzer`: `~1,200 MB` | **`~100x less RAM`** |
 | **Native execution** (`3D physics 10k ticks`, `-O3`) | **`0.243 ms`** | `rustc -O`: `0.598 ms` | **`2.46x faster`** |
 
 ```text
 Quarz vs Upstream Baseline  (█ = Quarz, ░ = baseline 100%, min 1 block)
 
-crates.io build (cfg-if)     █░░░░░░░░░░░░░░░░░░░░░░░   22.7x faster   (6 ms vs 136 ms)
+crates.io build (cfg-if)     █░░░░░░░░░░░░░░░░░░░░░░░   22.8x faster   (6 ms vs 137 ms)
 ELF64 binary size (cfg-if)   █░░░░░░░░░░░░░░░░░░░░░░░  118.1x smaller  (4.6 KB vs 545 KB)
 fmt check (Alagaësia 175f)   █░░░░░░░░░░░░░░░░░░░░░░░   96.8x faster   (12.19 ms vs 1,180 ms)
 lint cold (standalone)       █░░░░░░░░░░░░░░░░░░░░░░░  257.0x faster   (1.05 ms vs 269.86 ms)
@@ -39,18 +39,19 @@ LSP RAM (ripgrep 105f)       █░░░░░░░░░░░░░░░░
 runtime -O3 (3D physics)     ██████████░░░░░░░░░░░░░░    2.46x faster  (0.243 ms vs 0.598 ms)
 ```
 
-Canonical 12-crate scoreboard: `FETCH 12/12`, `CHECK 12/12`, `LINT 12/12`, `FMT 10/12` (`0 FMT_MISMATCH`), `NATIVE_BUILD 5/12`, `RUN_PARITY 4/12`, `RUSTC_ORACLE 12/12` (**`18.09x`** mean speedup, **`82.95x`** smaller). Extended 18-crate: `CHECK 18/18`, `LINT 18/18`, `FMT 16/18` (`0 FMT_MISMATCH`), `NATIVE_BUILD 6/18`, `RUN_PARITY 4/18`, `RUSTC_ORACLE 18/18` (**`16.78x`** mean speedup, **`71.07x`** smaller).
+Canonical 12-crate scoreboard: `FETCH 12/12`, `CHECK 12/12`, `LINT 12/12`, `FMT 10/12` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 6/12`**, **`RUN_PARITY 6/12`**, `RUSTC_ORACLE 12/12` (**`17.04x`** mean speedup, **`81.49x`** smaller). Extended 18-crate: `CHECK 18/18`, `LINT 18/18`, `FMT 16/18` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 7/18`**, **`RUN_PARITY 7/18`**, `RUSTC_ORACLE 18/18` (**`15.77x`** mean speedup, **`71.50x`** smaller).
 
-### Live Crates.io Head-to-Head (`4/12` Full `RUN_PARITY`, `6/18` `NATIVE_BUILD`)
+### Live Crates.io Head-to-Head (`6/12` Canonical / `7/18` Extended Full `RUN_PARITY`)
 
 | Crate | Version | Tier | Build (Quarz / `rustc` ms) | Speedup | Binary (Quarz / `rustc` B) | Parity |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `cfg-if` | `1.0.0` | 1 | `6 / 136` | `22.7x` | `4,616 / 545,200` | PASS |
-| `fnv` | `1.0.7` | 1 | `7 / 144` | `20.6x` | `5,160 / 545,880` | PASS |
-| `adler2` | `2.0.0` | 1 | `10 / 173` | `17.3x` | `9,152 / 557,008` | PASS |
-| `unicode-ident` | `1.0.18` | 2 | `22 / 187` | `8.5x` | `26,960 / 559,080` | PASS |
-| `once_cell` | `1.21.3` | 2 | `10 / 214` | `21.4x` | `5,056 / 552,336` | BUILD PASS (runtime in progress) |
-| `byteorder` | `1.5.0` | 4 | `30 / 213` | `7.1x` | `47,304 / 551,904` | BUILD PASS (runtime in progress) |
+| `cfg-if` | `1.0.0` | 1 | `6 / 137` | `22.8x` | `4,616 / 545,200` | PASS |
+| `fnv` | `1.0.7` | 1 | `8 / 147` | `18.4x` | `5,160 / 545,880` | PASS |
+| `adler2` | `2.0.0` | 1 | `9 / 164` | `18.2x` | `9,152 / 557,008` | PASS |
+| `bitflags` | `2.9.0` | 2 | `17 / 253` | `14.9x` | `7,200 / 546,264` | PASS |
+| `unicode-ident` | `1.0.18` | 2 | `20 / 161` | `8.1x` | `26,960 / 559,080` | PASS |
+| `once_cell` | `1.21.3` | 2 | `10 / 199` | `19.9x` | `5,136 / 552,336` | PASS |
+| `byteorder` | `1.5.0` | 4 | `32 / 214` | `6.7x` | `47,704 / 551,904` | PASS |
 
 ## Current Status & What Works Today
 
@@ -59,13 +60,13 @@ Canonical 12-crate scoreboard: `FETCH 12/12`, `CHECK 12/12`, `LINT 12/12`, `FMT 
 - **Formatting (`quarz fmt`):** `rustfmt.toml` + `reorder_imports`, `0/488` false diffs on `ripgrep`, `serde`, and `Alagaësia: World`.
 - **Linting (`quarz lint` / `quarz clippy`):** 300 built-in AST/token rules with `clippy.toml` and autofix (`--fix` / `--dry-run`).
 - **Checking & LSP (`quarz check`, `quarz lsp serve`):** `12/12` canonical crates.io `CHECK` (`18/18` extended), 62 routed LSP 3.17 methods plus `rust-analyzer/ssr` in ~10-13 MB RSS.
-- **Native builds (supported subset):** 4 native targets (`x86-64` ELF64 static + dynamic `libc`/`libm`, `AArch64` ELF64, `WASM 1.0`, `Win64` PE32+), multi-file module resolution, basic `build.rs` + `$OUT_DIR`, and `4/12` unmodified crates.io crates passing native build and bit-exact runtime parity.
+- **Native builds (supported subset):** 4 native targets (`x86-64` ELF64 static + dynamic `libc`/`libm`, `AArch64` ELF64, `WASM 1.0`, `Win64` PE32+), multi-file module resolution, basic `build.rs` + `$OUT_DIR`, and `6/12` canonical (`7/18` extended) unmodified crates.io crates passing native build and bit-exact runtime parity.
 - **Workspace & ecosystem tooling:** `loc`, `doc`, `audit`, `deny`, `license`, `sbom`, `udeps`, `deadcode`, `tree`, `ws`, `task`, `watch`, `daemon`, `db` (BLAKE3+LZ4 CodeDB), `bloat`, `asm`, `profile`, `package`, `fuzz`, `scoreboard`, and sparse crates.io registry ops (`fetch`, `add`, `remove`, `vendor`, `update`).
 
 ### Still in Progress (Not Yet Full `rustc`/`cargo` Replacement)
 
-- **Remaining `8/12` canonical crates.io `NATIVE_BUILD` failures:** `itoa`, `hex`, and `ryu` hit non-integer const/static initializer limits; `fastrand`, `once_cell`, and `serde` hit parser gaps; `bitflags` and `memchr` hit missing type/method lowering.
-- **Full Cargo workspaces & proc-macros:** Arbitrary multi-crate `[dependencies]` graph compilation, full trait solver with lifetimes/HRTBs, hygienic `macro_rules!`, and proc-macro host execution are active work toward `ripgrep` and `Alagaësia: World` (Bevy 0.19).
+- **Remaining `6/12` canonical crates.io `NATIVE_BUILD` failures:** `itoa`, `fastrand`, `hex`, `ryu`, `memchr`, and `serde` hit remaining method/trait/receiver lowering and parser gaps (tracked in [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md)).
+- **Full Cargo workspaces & proc-macros:** The 6 Wave 30 core real-compiler engine packages (`quarz_cargo_graph`, `quarz_rust_typeck`, `quarz_proc_macro_host`, `quarz_std_catalog`, `quarz_crate_cache`, `quarz_hir_mir`) are implemented and tested in-workspace; end-to-end driver wiring for arbitrary multi-crate `[dependencies]` graphs, `ripgrep`, and `Alagaësia: World` (Bevy 0.19) is active work.
 - **Deep semantic analysis:** Type-directed Clippy rules across external crates, cross-crate trait inference in LSP, and full UB/Stacked-Borrows interpretation in `quarz miri`.
 
 See [`/docs/ROADMAP_TO_100_PERCENT.md`](/docs/ROADMAP_TO_100_PERCENT.md) for the exact gap breakdown and 6-milestone plan.
