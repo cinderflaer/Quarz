@@ -1,0 +1,982 @@
+namespace quarz_llvm_backend
+
+// Live end-to-end LLVM IR compilation and native execution tests across BOTH
+// -O0 and -O3 for real Rust programs, multi-crate lld linking, shared .so
+// emission, live libm.so.6 FFI, and Rust 1.98-1.101 IR features.
+
+priv struct ExecResult {
+    exit_code: u8
+    stdout: str
+    stderr: str
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn run_binary(bin_path: str) -> ExecResult needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command(bin_path)
+    let code: u8 = 248
+    let stdout = ""
+    let stderr = ""
+    try {
+        let out = std.sys.Process.run(cmd)?
+        code = match out.status {
+            .Code { code } => code
+            _ => 247
+        }
+        stdout = out.stdout
+        stderr = out.stderr
+    } catch {
+        std.sys.Nonzero { output } => {
+            code = match output.status {
+                .Code { code } => code
+                _ => 246
+            }
+            stdout = output.stdout
+            stderr = output.stderr
+        }
+        std.sys.IoError { .. } => {
+            code = 245
+        }
+    }
+    remove_quiet(bin_path)
+    ExecResult { exit_code: code, stdout: stdout, stderr: stderr }
+}
+
+priv fn assert_elf64_magic(bytes: [u8], expected_type_lo: u8) {
+    assert bytes.len() >= 64
+    assert bytes[0] == 127
+    assert bytes[1] == 69
+    assert bytes[2] == 76
+    assert bytes[3] == 70
+    assert bytes[4] == 2
+    assert bytes[5] == 1
+    assert bytes[6] == 1
+    assert bytes[16] == expected_type_lo
+    assert bytes[17] == 0
+    assert bytes[18] == 62
+    assert bytes[19] == 0
+}
+
+priv fn opt_tag(level: LlvmOptLevel) -> str {
+    match level {
+        .O0 => "o0"
+        .O1 => "o1"
+        .O2 => "o2"
+        .O3 => "o3"
+        .Os => "os"
+        .Oz => "oz"
+    }
+}
+
+priv fn compile_and_run_at(
+    name: str,
+    src: str,
+    level: LlvmOptLevel,
+    link_libs: Vec<str>,
+) -> ExecResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let tag = opt_tag(level)
+    let pid = std.sys.Process.pid()
+    let bin_path = "/tmp/quarz-llvm-$name-$tag-$pid"
+    let opts = default_compile_options(bin_path)
+    opts.opt_level = level
+    opts.link_libs = link_libs.clone()
+
+    let out = match compile_rust_via_llvm(src, opts) {
+        .Ok(o) => o
+        .Err(err) => {
+            dbg("compile_rust_via_llvm($name, $tag) failed: $err")
+            remove_quiet(bin_path)
+            assert false
+            return ExecResult { exit_code: 250, stdout: "", stderr: err }
+        }
+    }
+    if !out.compile_result.ok {
+        dbg("clang($name, $tag) failed: ${out.compile_result.stderr}\nIR:\n${out.ir_text}")
+        remove_quiet(bin_path)
+        assert false
+        return ExecResult { exit_code: 249, stdout: "", stderr: out.compile_result.stderr }
+    }
+    run_binary(bin_path)
+}
+
+priv fn verify_o0_and_o3(
+    name: str,
+    src: str,
+    expected_exit: u8,
+    expected_stdout: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let r0 = compile_and_run_at(name, src, .O0, [])
+    if r0.exit_code != expected_exit || r0.stdout != expected_stdout {
+        dbg("[$name O0] exit=${r0.exit_code} (exp $expected_exit) stdout=${r0.stdout} stderr=${r0.stderr}")
+    }
+    assert r0.exit_code == expected_exit
+    assert r0.stdout == expected_stdout
+
+    let r3 = compile_and_run_at(name, src, .O3, [])
+    if r3.exit_code != expected_exit || r3.stdout != expected_stdout {
+        dbg("[$name O3] exit=${r3.exit_code} (exp $expected_exit) stdout=${r3.stdout} stderr=${r3.stderr}")
+    }
+    assert r3.exit_code == expected_exit
+    assert r3.stdout == expected_stdout
+}
+
+// ---------------------------------------------------------------------------
+// 1. Generic Structs & Generic Functions (-O0 & -O3)
+// ---------------------------------------------------------------------------
+
+test "live_llvm_o0_o3_generic_structs_and_functions" {
+    let src = """
+struct Pair<T> {
+    first: T,
+    second: T,
+}
+
+fn id<T>(x: T) -> T {
+    x
+}
+
+fn main() -> i64 {
+    let p = Pair { first: id(19), second: id(23) };
+    let sum = p.first + p.second;
+    println!("pair={}", sum);
+    sum
+}
+"""
+    provide { std.sys.Host } {
+        verify_o0_and_o3("generics", src, 42, "pair=42\n")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Trait Impl + Default Methods + Blanket Impls (-O0 & -O3)
+// ---------------------------------------------------------------------------
+
+test "live_llvm_o0_o3_trait_default_and_blanket_impls" {
+    let src = """
+trait Hasher {
+    fn write(&mut self, v: i64);
+    fn write_u8(&mut self, b: i64) {
+        self.write(b);
+    }
+}
+
+trait Double {
+    fn doubled(x: i64) -> i64;
+}
+
+struct Acc {
+    total: i64,
+}
+
+impl Hasher for Acc {
+    fn write(&mut self, v: i64) {
+        self.total = self.total + v;
+    }
+}
+
+impl<T> Double for T {
+    fn doubled(x: i64) -> i64 {
+        x * 2
+    }
+}
+
+fn main() -> i64 {
+    let mut a = Acc { total: 10 };
+    a.write_u8(5);
+    let d = Acc::doubled(a.total);
+    println!("acc={}", d);
+    d
+}
+"""
+    provide { std.sys.Host } {
+        verify_o0_and_o3("traits", src, 30, "acc=30\n")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Closures Capturing Outer Locals (-O0 & -O3)
+// ---------------------------------------------------------------------------
+
+test "live_llvm_o0_o3_closures_capturing_outer_locals" {
+    let src = """
+fn main() -> i64 {
+    let base = 40;
+    let add_base = |x: i64| x + base;
+    let r = add_base(2);
+    println!("clos={}", r);
+    r
+}
+"""
+    provide { std.sys.Host } {
+        verify_o0_and_o3("closures", src, 42, "clos=42\n")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Payload Enums + Match Ranges, OR, Guards, Destructuring (-O0 & -O3)
+// ---------------------------------------------------------------------------
+
+test "live_llvm_o0_o3_payload_enums_and_match_patterns" {
+    let src = """
+enum Msg {
+    Empty,
+    Num(i64),
+    Add(i64, i64),
+}
+
+fn classify(n: i64) -> i64 {
+    match n {
+        1..=5 => 10,
+        10 | 20 => 20,
+        x if x > 0 => 30,
+        _ => 0,
+    }
+}
+
+fn eval(m: Msg) -> i64 {
+    match m {
+        Msg::Add(a, b) => a + b,
+        Msg::Num(v) => v,
+        Msg::Empty => 0,
+    }
+}
+
+fn main() -> i64 {
+    let c1 = classify(3);
+    let c2 = classify(20);
+    let c3 = classify(99);
+    let c4 = classify(-5);
+    let e1 = eval(Msg::Add(7, 8));
+    let total = c1 + c2 + c3 + c4 + e1;
+    println!("match={}", total);
+    total
+}
+"""
+    provide { std.sys.Host } {
+        verify_o0_and_o3("match_enum", src, 75, "match=75\n")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Reverse-Order RAII Drop Glue (-O0 & -O3)
+// ---------------------------------------------------------------------------
+
+test "live_llvm_o0_o3_reverse_order_raii_drop" {
+    let src = """
+struct Guard {
+    id: i64,
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        println!("drop:{}", self.id);
+    }
+}
+
+fn main() -> i64 {
+    let a = Guard { id: 1 };
+    let b = Guard { id: 2 };
+    println!("body");
+    0
+}
+"""
+    provide { std.sys.Host } {
+        verify_o0_and_o3("raii_drop", src, 0, "body\ndrop:2\ndrop:1\n")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Associated Consts & Associated Types (-O0 & -O3)
+// ---------------------------------------------------------------------------
+
+test "live_llvm_o0_o3_associated_consts_and_types" {
+    let src = """
+trait HasItem {
+    type Item;
+    fn get_val(&self) -> i64;
+}
+
+struct Holder {
+    val: i64,
+}
+
+impl Holder {
+    const EMPTY: i64 = 7;
+}
+
+impl HasItem for Holder {
+    type Item = i64;
+    fn get_val(&self) -> i64 {
+        self.val
+    }
+}
+
+fn use_assoc<T: HasItem>(h: T) -> <T as HasItem>::Item {
+    let _m = u64::MAX;
+    let _s = i128::MAX_STR_LEN;
+    h.get_val()
+}
+
+fn main() -> i64 {
+    let h = Holder { val: Holder::EMPTY };
+    let s = i128::MAX_STR_LEN;
+    let v = use_assoc(h);
+    let total = v + s;
+    println!("assoc={}", total);
+    total
+}
+"""
+    provide { std.sys.Host } {
+        verify_o0_and_o3("assoc", src, 47, "assoc=47\n")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. FNV-1a 64-bit Hasher (-O0 & -O3)
+// ---------------------------------------------------------------------------
+
+test "live_llvm_o0_o3_fnv1a_64bit_hasher" {
+    let src = """
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let prime: u64 = 0x100000001b3;
+    for i in 0..bytes.len() {
+        h = h ^ (bytes[i] as u64);
+        h = h.wrapping_mul(prime);
+    }
+    h
+}
+
+fn main() -> i64 {
+    let h1 = fnv1a(b"hello");
+    let h2 = fnv1a(b"foobar");
+    let exp1: u64 = 0xa430d84680aabd0b;
+    let exp2: u64 = 0x85944171f73967e8;
+    let ok1: i64 = if h1 == exp1 { 1 } else { 0 };
+    let ok2: i64 = if h2 == exp2 { 1 } else { 0 };
+    println!("fnv={}:{}", ok1, ok2);
+    ok1 + ok2
+}
+"""
+    provide { std.sys.Host } {
+        verify_o0_and_o3("fnv1a", src, 2, "fnv=1:1\n")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Multi-Module Adler32 Checksum (-O0 & -O3)
+// ---------------------------------------------------------------------------
+
+test "live_llvm_o0_o3_adler32_multimodule" {
+    let src = """
+mod algo {
+    pub struct Adler32 {
+        pub s1: u64,
+        pub s2: u64,
+    }
+
+    impl Adler32 {
+        pub fn new() -> Adler32 {
+            Adler32 { s1: 1, s2: 0 }
+        }
+
+        pub fn write(&mut self, data: &[u8]) {
+            let mut s1 = self.s1;
+            let mut s2 = self.s2;
+            for i in 0..data.len() {
+                s1 = (s1 + (data[i] as u64)) % 65521;
+                s2 = (s2 + s1) % 65521;
+            }
+            self.s1 = s1;
+            self.s2 = s2;
+        }
+
+        pub fn finish(&self) -> u64 {
+            (self.s2 << 16) | self.s1
+        }
+    }
+}
+
+use crate::algo::Adler32;
+
+fn main() -> i64 {
+    let mut a1 = Adler32::new();
+    let w = b"Wikipedia";
+    a1.write(&w[0..4]);
+    a1.write(&w[4..9]);
+    let c1 = a1.finish();
+
+    let mut a2 = Adler32::new();
+    a2.write(b"hello");
+    let c2 = a2.finish();
+
+    println!("wiki={}", c1);
+    println!("hello={}", c2);
+    if c1 == 0x11e60398 && c2 == 0x062c0215 { 0 } else { 1 }
+}
+"""
+    provide { std.sys.Host } {
+        verify_o0_and_o3("adler32", src, 0, "wiki=300286872\nhello=103547413\n")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Bitflags Bitmask Ops + Self::EMPTY (-O0 & -O3)
+// ---------------------------------------------------------------------------
+
+test "live_llvm_o0_o3_bitflags_ops" {
+    let src = """
+struct Flags {
+    bits: u64,
+}
+
+impl Flags {
+    const EMPTY: Flags = Flags { bits: 0 };
+    const READ: u64 = 1;
+    const WRITE: u64 = 2;
+    const EXEC: u64 = 4;
+
+    const fn from_bits(bits: u64) -> Flags {
+        Flags { bits: bits }
+    }
+
+    const fn contains(&self, other: u64) -> bool {
+        (self.bits & other) == other
+    }
+
+    const fn intersects(&self, other: u64) -> bool {
+        (self.bits & other) != 0
+    }
+
+    fn insert(&mut self, other: u64) {
+        self.bits = self.bits | other;
+    }
+
+    fn remove(&mut self, other: u64) {
+        self.bits = self.bits & (!other);
+    }
+}
+
+fn main() -> i64 {
+    let mut f = Flags::EMPTY;
+    f.insert(Flags::READ | Flags::WRITE);
+    f.insert(Flags::EXEC);
+    f.remove(Flags::WRITE);
+    let xor_val = (f.bits ^ Flags::EXEC) & 7;
+    let c_read: i64 = if f.contains(Flags::READ) { 1 } else { 0 };
+    let c_write: i64 = if f.contains(Flags::WRITE) { 1 } else { 0 };
+    let i_exec: i64 = if f.intersects(Flags::EXEC) { 1 } else { 0 };
+    let total = (f.bits as i64) + (xor_val as i64) + c_read + c_write + i_exec;
+    println!("flags={} c={} i={} x={}", f.bits, c_read, i_exec, xor_val);
+    total
+}
+"""
+    provide { std.sys.Host } {
+        verify_o0_and_o3("bitflags", src, 8, "flags=5 c=1 i=1 x=1\n")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Byteorder + LLVM Intrinsics + Option/Result ? (-O0 & -O3)
+// ---------------------------------------------------------------------------
+
+test "live_llvm_o0_o3_byteorder_intrinsics_and_try" {
+    let src = """
+fn read_u32_be(b: &[u8]) -> u64 {
+    let b0 = b[0] as u64;
+    let b1 = b[1] as u64;
+    let b2 = b[2] as u64;
+    let b3 = b[3] as u64;
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+fn read_u32_le(b: &[u8]) -> u64 {
+    let b0 = b[0] as u64;
+    let b1 = b[1] as u64;
+    let b2 = b[2] as u64;
+    let b3 = b[3] as u64;
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn checked_sum(a: i64, b: i64, c: i64) -> Option<i64> {
+    let ab = a.checked_add(b)?;
+    let abc = ab.checked_add(c)?;
+    Some(abc)
+}
+
+fn main() -> i64 {
+    let buf: [u8; 8] = [0x12, 0x34, 0x56, 0x78, 0x00, 0x00, 0x00, 0x01];
+    let be = read_u32_be(&buf[0..4]);
+    let le = read_u32_le(&buf[0..4]);
+    let swapped = (be as u32).swap_bytes() as u64;
+    let sw_ok: i64 = if swapped == le { 1 } else { 0 };
+
+    let x: u64 = 0x000000000000000F;
+    let rl = x.rotate_left(4);
+    let rr = rl.rotate_right(4);
+    let rot_ok: i64 = if rr == x && rl == 0xF0 { 1 } else { 0 };
+
+    let c_ones = x.count_ones() as i64;
+    let l_zeros = (1u64).leading_zeros() as i64;
+    let t_zeros = (8u64).trailing_zeros() as i64;
+
+    let ok_opt = checked_sum(10, 20, 12);
+    let ok_val = ok_opt.unwrap_or(-1);
+    let ov_opt = checked_sum(9223372036854775800, 100, 1);
+    let ov_none: i64 = if ov_opt.is_none() { 1 } else { 0 };
+
+    println!("sw={} rot={} ones={} lz={} tz={} ok={} ov={}", sw_ok, rot_ok, c_ones, l_zeros, t_zeros, ok_val, ov_none);
+    ok_val
+}
+"""
+    provide { std.sys.Host } {
+        verify_o0_and_o3("byteorder", src, 42, "sw=1 rot=1 ones=4 lz=63 tz=3 ok=42 ov=1\n")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. Slices, Vec<T>, and String (-O0 & -O3)
+// ---------------------------------------------------------------------------
+
+test "live_llvm_o0_o3_vec_and_string" {
+    let src = """
+fn main() -> i64 {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(10);
+    v.push(20);
+    v.push(12);
+    let vlen = v.len() as i64;
+    let vsum = v[0] + v[1] + v[2];
+
+    let mut s = String::from("qua");
+    s.push_str("rz");
+    let slen = s.len() as i64;
+
+    println!("vlen={} vsum={} slen={}", vlen, vsum, slen);
+    vsum + vlen + slen
+}
+"""
+    provide { std.sys.Host } {
+        verify_o0_and_o3("vec_str", src, 50, "vlen=3 vsum=42 slen=5\n")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. 3D Vec3/Mat4 f32/f64 Math (-O0 & -O3)
+// ---------------------------------------------------------------------------
+
+test "live_llvm_o0_o3_vec3_mat4_f32_f64_math" {
+    let src = """
+#[repr(C)]
+struct Vec3 {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+#[repr(C)]
+struct Mat4 {
+    m00: f64, m01: f64, m02: f64, m03: f64,
+    m10: f64, m11: f64, m12: f64, m13: f64,
+    m20: f64, m21: f64, m22: f64, m23: f64,
+    m30: f64, m31: f64, m32: f64, m33: f64,
+}
+
+impl Vec3 {
+    fn new(x: f64, y: f64, z: f64) -> Vec3 {
+        Vec3 { x: x, y: y, z: z }
+    }
+
+    fn dot(self, other: Vec3) -> f64 {
+        self.x * other.x + self.y * other.y + self.z * other.z
+    }
+
+    fn cross(self, other: Vec3) -> Vec3 {
+        Vec3 {
+            x: self.y * other.z - self.z * other.y,
+            y: self.z * other.x - self.x * other.z,
+            z: self.x * other.y - self.y * other.x,
+        }
+    }
+
+    fn length(self) -> f64 {
+        self.dot(self).sqrt()
+    }
+}
+
+impl Mat4 {
+    fn mul_vec3(self, v: Vec3) -> Vec3 {
+        Vec3 {
+            x: self.m00 * v.x + self.m01 * v.y + self.m02 * v.z + self.m03,
+            y: self.m10 * v.x + self.m11 * v.y + self.m12 * v.z + self.m13,
+            z: self.m20 * v.x + self.m21 * v.y + self.m22 * v.z + self.m23,
+        }
+    }
+}
+
+fn main() -> i64 {
+    let a = Vec3::new(3.0, 4.0, 0.0);
+    let b = Vec3::new(1.0, 2.0, 0.0);
+    let d = a.dot(b);
+    let c = a.cross(b);
+    let len = a.length();
+
+    let m = Mat4 {
+        m00: 2.0, m01: 0.0, m02: 0.0, m03: 1.0,
+        m10: 0.0, m11: 3.0, m12: 0.0, m13: 2.0,
+        m20: 0.0, m21: 0.0, m22: 1.0, m23: 5.0,
+        m30: 0.0, m31: 0.0, m32: 0.0, m33: 1.0,
+    };
+    let tv = m.mul_vec3(a);
+
+    let f1: f32 = 1.5;
+    let f2: f32 = 2.5;
+    let fsum = f1 + f2;
+    let fdiff = f2 - f1;
+    let fprod = fsum * 2.0;
+    let fquot = fprod / 2.0;
+    let fneg = -fdiff;
+    let cmp_ok: i64 = if f1 < f2 && f2 <= 2.5 && fsum > 3.0 && fquot >= 4.0 && fsum == 4.0 && f1 != f2 && fneg < 0.0 {
+        1
+    } else {
+        0
+    };
+
+    let b64 = f64::to_bits(len);
+    let r64 = f64::from_bits(b64);
+    let b32 = f32::to_bits(fsum);
+    let r32 = f32::from_bits(b32);
+    let bits_ok: i64 = if r64 == 5.0 && (r32 as f64) == 4.0 { 1 } else { 0 };
+
+    let di = d as i64;
+    let czi = c.z as i64;
+    let li = len as i64;
+    let txi = tv.x as i64;
+    let tyi = tv.y as i64;
+    let tzi = tv.z as i64;
+    let fsi = fsum as i64;
+    println!("dot={} cz={} len={} tv={},{},{} fs={} cmp={} bits={}", di, czi, li, txi, tyi, tzi, fsi, cmp_ok, bits_ok);
+    di + czi + li + txi + tyi + tzi + fsi + cmp_ok + bits_ok
+}
+"""
+    provide { std.sys.Host } {
+        verify_o0_and_o3("vec3_mat4", src, 50, "dot=11 cz=2 len=5 tv=7,14,5 fs=4 cmp=1 bits=1\n")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13. Tuples, #[repr(transparent)], &mut [T], Generic impl<T> (-O0 & -O3)
+// ---------------------------------------------------------------------------
+
+test "live_llvm_o0_o3_tuples_transparent_mut_slice_generics" {
+    let src = """
+#[repr(transparent)]
+struct Meters(i64);
+
+trait Scaled {
+    fn scaled_val(&self) -> i64;
+}
+
+struct Wrapper<T> {
+    inner: T,
+}
+
+impl Scaled for Meters {
+    fn scaled_val(&self) -> i64 {
+        self.0 * 3
+    }
+}
+
+impl<T: Scaled> Wrapper<T> {
+    fn read_scaled(&self) -> i64 {
+        self.inner.scaled_val()
+    }
+}
+
+fn make_triple(x: i64) -> (i64, i64, i64) {
+    (x, x + 2, x + 5)
+}
+
+fn bump_slice(s: &mut [i64]) {
+    s[0] = s[0] + 10;
+    s[1] = s[1] + 20;
+}
+
+fn main() -> i64 {
+    let t = make_triple(3);
+    let sum_dot = t.0 + t.1 + t.2;
+    let (a, b, c) = t;
+    let sum_destr = a + b + c;
+
+    let mut arr: [i64; 3] = [1, 2, 3];
+    bump_slice(&mut arr[0..3]);
+    let arr_sum = arr[0] + arr[1] + arr[2];
+
+    let w = Wrapper { inner: Meters(4) };
+    let sc = w.read_scaled();
+
+    println!("td={} ts={} arr={} sc={}", sum_dot, sum_destr, arr_sum, sc);
+    sum_dot + arr_sum + sc
+}
+"""
+    provide { std.sys.Host } {
+        verify_o0_and_o3("tuples_slice_gen", src, 64, "td=16 ts=16 arr=36 sc=12\n")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 14. Two-Crate .o + .o lld Linking (-O0 & -O3)
+// ---------------------------------------------------------------------------
+
+test "live_llvm_o0_o3_two_crate_lld_linking" {
+    let lib_src = """
+pub fn rq_double(x: i64) -> i64 {
+    x * 2
+}
+
+#[no_mangle]
+pub extern "C" fn add_mul(a: i64, b: i64, c: i64) -> i64 {
+    rq_double(a + b) * c
+}
+"""
+    let bin_src = """
+extern "C" {
+    fn add_mul(a: i64, b: i64, c: i64) -> i64;
+}
+
+fn main() -> i64 {
+    let r = add_mul(4, 3, 3);
+    println!("linked={}", r);
+    r
+}
+"""
+    provide { std.sys.Host } {
+        let levels: Vec<LlvmOptLevel> = [.O0, .O3]
+        let pid = std.sys.Process.pid()
+        for level in levels {
+            let tag = opt_tag(level)
+            let lib_obj = "/tmp/quarz-llvm-lib-$tag-$pid.o"
+            let bin_obj = "/tmp/quarz-llvm-bin-$tag-$pid.o"
+            let out_bin = "/tmp/quarz-llvm-linked-$tag-$pid"
+
+            let lib_opts = default_compile_options(lib_obj)
+            lib_opts.opt_level = level
+            lib_opts.emit_obj_only = true
+            let lib_res = match compile_rust_lib_via_llvm(lib_src, "mathlib", lib_opts) {
+                .Ok(o) => o
+                .Err(err) => {
+                    dbg("compile_rust_lib_via_llvm($tag) failed: $err")
+                    remove_quiet(lib_obj)
+                    assert false
+                    return
+                }
+            }
+            assert lib_res.compile_result.ok
+            assert lib_res.entry_symbol.is_empty()
+            assert !lib_res.ir_text.contains("define i32 @main(")
+
+            let bin_opts = default_compile_options(bin_obj)
+            bin_opts.opt_level = level
+            bin_opts.emit_obj_only = true
+            let bin_res = match compile_rust_via_llvm(bin_src, bin_opts) {
+                .Ok(o) => o
+                .Err(err) => {
+                    dbg("compile_rust_via_llvm(bin, $tag) failed: $err")
+                    remove_quiet(lib_obj)
+                    remove_quiet(bin_obj)
+                    assert false
+                    return
+                }
+            }
+            assert bin_res.compile_result.ok
+
+            let link_opts = default_compile_options(out_bin)
+            link_opts.opt_level = level
+            link_opts.use_lld = true
+            let link_res = match link_llvm_objects_to_exec([bin_obj.clone(), lib_obj.clone()], link_opts) {
+                .Ok(r) => r
+                .Err(err) => {
+                    dbg("link_llvm_objects_to_exec($tag) failed: $err")
+                    remove_quiet(lib_obj)
+                    remove_quiet(bin_obj)
+                    remove_quiet(out_bin)
+                    assert false
+                    return
+                }
+            }
+            remove_quiet(lib_obj)
+            remove_quiet(bin_obj)
+            if !link_res.ok {
+                dbg("lld link($tag) failed: ${link_res.stderr}")
+                remove_quiet(out_bin)
+                assert false
+                return
+            }
+
+            let exec = run_binary(out_bin)
+            assert exec.exit_code == 42
+            assert exec.stdout == "linked=42\n"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 15. Rust 1.98-1.101 IR Verification: optimize(none|size|speed), fast math, C varargs
+// ---------------------------------------------------------------------------
+
+test "live_llvm_rust_1_101_attrs_fast_math_and_varargs_ir" {
+    let src = """
+fn main() -> i64 {
+    let a: f64 = 1.5;
+    let b: f64 = 2.5;
+    let c = a + b;
+    let ci = c as i64;
+    println!("fm={}", ci);
+    ci
+}
+"""
+    provide { std.sys.Host } {
+        let pid = std.sys.Process.pid()
+        let out_none = "/tmp/quarz-llvm-optnone-$pid"
+        let opts_none = default_compile_options(out_none)
+        let mir_none = default_mir_to_llvm_options()
+        mir_none.opt_mode = "none"
+        let res_none = match compile_rust_via_llvm_with_mir_opts(src, mir_none, opts_none) {
+            .Ok(o) => o
+            .Err(err) => {
+                dbg("optnone failed: $err")
+                assert false
+                return
+            }
+        }
+        assert res_none.compile_result.ok
+        assert res_none.ir_text.contains("noinline optnone")
+        let e_none = run_binary(out_none)
+        assert e_none.exit_code == 4
+        assert e_none.stdout == "fm=4\n"
+
+        let out_size = "/tmp/quarz-llvm-optsize-$pid"
+        let opts_size = default_compile_options(out_size)
+        let mir_size = default_mir_to_llvm_options()
+        mir_size.opt_mode = "size"
+        mir_size.algebraic_fast_math = true
+        let res_size = match compile_rust_via_llvm_with_mir_opts(src, mir_size, opts_size) {
+            .Ok(o) => o
+            .Err(err) => {
+                dbg("optsize failed: $err")
+                assert false
+                return
+            }
+        }
+        assert res_size.compile_result.ok
+        assert res_size.ir_text.contains("optsize")
+        assert res_size.ir_text.contains("fadd fast double")
+        assert res_size.ir_text.contains("declare i32 @printf(ptr, ...)")
+        assert res_size.ir_text.contains("call i32 (ptr, ...) @printf(")
+        let e_size = run_binary(out_size)
+        assert e_size.exit_code == 4
+        assert e_size.stdout == "fm=4\n"
+
+        let out_speed = "/tmp/quarz-llvm-optspeed-$pid"
+        let opts_speed = default_compile_options(out_speed)
+        opts_speed.opt_level = .O3
+        let mir_speed = default_mir_to_llvm_options()
+        mir_speed.opt_mode = "speed"
+        mir_speed.algebraic_fast_math = true
+        mir_speed.always_inline = true
+        let res_speed = match compile_rust_via_llvm_with_mir_opts(src, mir_speed, opts_speed) {
+            .Ok(o) => o
+            .Err(err) => {
+                dbg("optspeed failed: $err")
+                assert false
+                return
+            }
+        }
+        assert res_speed.compile_result.ok
+        assert res_speed.ir_text.contains("alwaysinline")
+        let e_speed = run_binary(out_speed)
+        assert e_speed.exit_code == 4
+        assert e_speed.stdout == "fm=4\n"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 16. Shared Library (-shared -fPIC) .so Emission
+// ---------------------------------------------------------------------------
+
+test "live_llvm_shared_pic_so_emission" {
+    let lib_src = """
+#[no_mangle]
+pub extern "C" fn triple_val(x: i64) -> i64 {
+    x * 3
+}
+"""
+    provide { std.sys.Host } {
+        let pid = std.sys.Process.pid()
+        let so_path = "/tmp/quarz-llvm-shared-$pid.so"
+        let opts = default_compile_options(so_path)
+        opts.opt_level = .O2
+        opts.shared_pic = true
+
+        let res = match compile_rust_lib_via_llvm(lib_src, "sharedlib", opts) {
+            .Ok(o) => o
+            .Err(err) => {
+                dbg("shared .so compile failed: $err")
+                remove_quiet(so_path)
+                assert false
+                return
+            }
+        }
+        if !res.compile_result.ok {
+            dbg("clang -shared -fPIC failed: ${res.compile_result.stderr}")
+            remove_quiet(so_path)
+            assert false
+            return
+        }
+        let so_bytes = std.sys.Fs.read(so_path) catch { _ => {
+            remove_quiet(so_path)
+            assert false
+            return
+        } }
+        remove_quiet(so_path)
+        // ET_DYN = 3
+        assert_elf64_magic(so_bytes.view_of(), 3)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 17. Live libm.so.6 sqrt/floor FFI (-O0 & -O3)
+// ---------------------------------------------------------------------------
+
+test "live_llvm_o0_o3_dynamic_libm_ffi" {
+    let src = """
+#[link(name = "m")]
+extern "C" {
+    fn sqrt(x: f64) -> f64;
+    fn floor(x: f64) -> f64;
+}
+
+fn main() -> i64 {
+    let r1 = sqrt(144.0) as i64;
+    let r2 = floor(3.9) as i64;
+    println!("sqrt={} floor={}", r1, r2);
+    r1 + r2
+}
+"""
+    provide { std.sys.Host } {
+        let r0 = compile_and_run_at("libm_ffi", src, .O0, ["libm.so.6"])
+        assert r0.exit_code == 15
+        assert r0.stdout == "sqrt=12 floor=3\n"
+
+        let r3 = compile_and_run_at("libm_ffi", src, .O3, ["libm.so.6"])
+        assert r3.exit_code == 15
+        assert r3.stdout == "sqrt=12 floor=3\n"
+    }
+}
