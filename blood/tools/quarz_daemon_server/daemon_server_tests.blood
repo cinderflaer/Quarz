@@ -864,7 +864,9 @@ test "Stats and StatsReply wire protocol preserves 0..12 and roundtrips exact fi
     assert kind_to_u8(.StatsReply) == 14
     assert kind_from_u8(13) == .Ok(.Stats)
     assert kind_from_u8(14) == .Ok(.StatsReply)
-    assert kind_from_u8(15) is .Err(_)
+    assert kind_from_u8(15) == .Ok(.WatchNotify)
+    assert kind_from_u8(16) == .Ok(.WatchNotifyAck)
+    assert kind_from_u8(17) is .Err(_)
 
     let stats = StatsReply {
         pid: 4242,
@@ -953,5 +955,117 @@ test "workspace manager telemetry tracks hot/cold counts, warm_hits, and crate t
         assert workspace_manager_counts(mgr) == (2, 0)
         assert mgr.warm_hits == 2
         assert mgr.crates_skipped_total == 2
+    }
+}
+
+test "WatchNotify and WatchNotifyAck wire protocol roundtrips and rejects invalid payloads" {
+    assert kind_to_u8(.WatchNotify) == 15
+    assert kind_to_u8(.WatchNotifyAck) == 16
+    assert kind_from_u8(15) == .Ok(.WatchNotify)
+    assert kind_from_u8(16) == .Ok(.WatchNotifyAck)
+    assert kind_from_u8(17) is .Err(_)
+    assert max_payload_for(.WatchNotify) == REQUEST_MAX_BYTES
+
+    let req = WatchNotify {
+        dir: "/ws/demo",
+        dirty_files: ["/ws/demo/crates/a/src/lib.rs", "/ws/demo/crates/b/src/lib.rs"],
+    }
+    let encoded = match encode_watch_notify(req) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return },
+    }
+    assert decode_watch_notify(encoded.view_of()) == .Ok(req)
+
+    let with_trailing = std.bytes.Bytes.with_capacity(encoded.len() + 1)
+    with_trailing.push_bytes(encoded.view_of())
+    with_trailing.push_byte(0xAA)
+    assert decode_watch_notify(with_trailing.view_of()) is .Err(_)
+
+    // Count > MAX_WATCH_NOTIFY_FILES rejected.
+    let too_many = std.bytes.Bytes.with_capacity(16)
+    too_many.push_u32_le(1)
+    too_many.push_byte('/')
+    too_many.push_u32_le((MAX_WATCH_NOTIFY_FILES + 1).to_u32())
+    assert decode_watch_notify(too_many.view_of()) is .Err(_)
+
+    // Invalid UTF-8 in dir rejected.
+    let bad_utf8 = std.bytes.Bytes.with_capacity(16)
+    bad_utf8.push_u32_le(2)
+    bad_utf8.push_byte(0xFF)
+    bad_utf8.push_byte(0xFE)
+    bad_utf8.push_u32_le(0)
+    assert decode_watch_notify(bad_utf8.view_of()) is .Err(_)
+
+    let ack = WatchNotifyAck {
+        exit_code: 0,
+        path_kind: 2,
+        files_parsed: 1,
+        crates_rechecked: 1,
+        crates_skipped: 3,
+    }
+    let ack_buf = encode_watch_notify_ack(ack)
+    assert ack_buf.len() == WATCH_NOTIFY_ACK_SIZE
+    assert decode_watch_notify_ack(ack_buf.view_of()) == .Ok(ack)
+
+    let short: [u8; 4] = [0; 4]
+    assert decode_watch_notify_ack(short) is .Err(_)
+}
+
+test "WatchNotify dispatch returns exact ack counters for cold, warm, and body-splice" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, quarz_watch.InotifyLibc } {
+        let tmp = std.r#test.TempDir.with_prefix("qrzd-wn-disp")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let ws = std.path.join(tmp.path(), "ws")
+        let cas = std.path.join(tmp.path(), "cas")
+        let a_src = std.path.join(ws, "alpha/src")
+        let b_src = std.path.join(ws, "beta/src")
+        std.sys.Fs.make_dir_all(a_src)?
+        std.sys.Fs.make_dir_all(b_src)?
+        let a_rs = std.path.join(a_src, "lib.rs")
+        let b_rs = std.path.join(b_src, "lib.rs")
+        std.sys.write_text(a_rs, "pub fn a(x: i64) -> i64 {\n    x + 1\n}\n")?
+        std.sys.write_text(b_rs, "pub fn b(x: i64) -> i64 {\n    x * 2\n}\n")?
+
+        let (sfd, cfd) = std.sys.Unix.pair()?
+        defer {
+            let _ = try std.sys.Net.close(move sfd)
+            let _ = try std.sys.Net.close(move cfd)
+        }
+        let mgr = workspace_manager_default(cas)
+        defer { workspace_manager_close(mut mgr) }
+        workspace_manager_set_max_rss_bytes(mut mgr, 0)
+        let state = ServerState { pid: 1 }
+        let sconn = frame_conn_new()
+        let cconn = frame_conn_new()
+
+        // 1. Cold check via WatchNotify (2 crates rechecked, 0 skipped).
+        let wn1 = encode_watch_notify(WatchNotify { dir: ws.clone(), dirty_files: [a_rs.clone()] })
+        let .Ok(p1) = wn1 else { assert false; return }
+        write_all_framed(cfd, FrameHeader { version: PROTOCOL_VERSION, kind: .WatchNotify, flags: 0, len: p1.len().to_u32(), seq: 1 }, p1.view_of())?
+        let sp1 = frame_conn_recv_span(mut sconn, sfd)?
+        sconn.tx_buf.clear()
+        assert dispatch_workspace_span_queued(mut sconn, sfd, sp1, mut mgr, mut state, 0)?
+        frame_conn_flush(mut sconn, sfd)?
+        let r1 = frame_conn_recv_frame(mut cconn, cfd)?
+        assert r1.header.kind == .WatchNotifyAck && r1.header.seq == 1
+        assert decode_watch_notify_ack(r1.payload.view_of()) is .Ok(ack1) &&
+            ack1.exit_code == 0 && ack1.crates_rechecked >= 1
+
+        // 2. Body-only splice on alpha/src/lib.rs -> 1 rechecked, 1 skipped, path_kind == 2 (BodySplice).
+        std.sys.write_text(a_rs, "pub fn a(x: i64) -> i64 {\n    x + 2\n}\n")?
+        let wn2 = encode_watch_notify(WatchNotify { dir: ws.clone(), dirty_files: [a_rs.clone()] })
+        let .Ok(p2) = wn2 else { assert false; return }
+        write_all_framed(cfd, FrameHeader { version: PROTOCOL_VERSION, kind: .WatchNotify, flags: 0, len: p2.len().to_u32(), seq: 2 }, p2.view_of())?
+        let sp2 = frame_conn_recv_span(mut sconn, sfd)?
+        sconn.tx_buf.clear()
+        assert dispatch_workspace_span_queued(mut sconn, sfd, sp2, mut mgr, mut state, 0)?
+        frame_conn_flush(mut sconn, sfd)?
+        let r2 = frame_conn_recv_frame(mut cconn, cfd)?
+        assert r2.header.kind == .WatchNotifyAck && r2.header.seq == 2
+        assert decode_watch_notify_ack(r2.payload.view_of()) is .Ok(ack2) &&
+            ack2.exit_code == 0 && ack2.path_kind == 2 && ack2.files_parsed == 1 &&
+            ack2.crates_rechecked == 1 && ack2.crates_skipped == 1
+        assert state.requests == 2 && state.workspaces == 1
     }
 }

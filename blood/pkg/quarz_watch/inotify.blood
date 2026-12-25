@@ -1059,6 +1059,10 @@ priv const QRZD_KIND_STDOUT: u8 = 8
 priv const QRZD_KIND_STDERR: u8 = 9
 priv const QRZD_KIND_DONE: u8 = 10
 priv const QRZD_KIND_ERR: u8 = 12
+priv const QRZD_KIND_WATCH_NOTIFY: u8 = 15
+priv const QRZD_KIND_WATCH_NOTIFY_ACK: u8 = 16
+priv const QRZD_WATCH_NOTIFY_ACK_SIZE: u64 = 26
+priv const QRZD_MAX_WATCH_NOTIFY_FILES: u64 = 1_024
 priv const QRZD_MAX_FRAME_LEN: u64 = 1_048_576
 priv const QRZD_MAX_PATH_BYTES: u64 = 4_096
 priv const QRZD_MAX_FRAMES: u64 = 256
@@ -1072,6 +1076,16 @@ pub struct DaemonTriggerResult {
     pub elapsed_us: u64
     pub stdout: str
     pub stderr: str
+}
+
+/// Result decoded from a QRZD v1 `.WatchNotifyAck` reply.
+@derive(Copy, Eq, Show)
+pub struct WatchNotifyResult {
+    pub exit_code: u8
+    pub path_kind: u8
+    pub files_parsed: u64
+    pub crates_rechecked: u64
+    pub crates_skipped: u64
 }
 
 priv fn qrzd_send_all(fd: std.os.Fd, buf: std.bytes.Bytes) -> bool needs { std.sys.Net } {
@@ -1268,6 +1282,95 @@ pub fn try_daemon_run(
     .None
 }
 
+/// Pushes a debounced batch of dirty file paths to a resident QRZD v1 daemon via
+/// frame kind `15` (`WatchNotify`), returning the decoded `WatchNotifyAck` on success
+/// or `.None` when the socket is absent, busy, or rejects the request.
+pub fn try_daemon_watch_notify(
+    sock_path: str,
+    dir: str,
+    dirty_files: Vec<str>,
+) -> Option<WatchNotifyResult> needs { std.sys.Unix, std.sys.Net } {
+    if sock_path.is_empty() || dir.len() > QRZD_MAX_PATH_BYTES {
+        return .None
+    }
+    if dirty_files.len() > QRZD_MAX_WATCH_NOTIFY_FILES {
+        return .None
+    }
+    let payload_cap: u64 = 8 + dir.len()
+    for i in 0..dirty_files.len() {
+        let p = dirty_files[i]
+        if p.len() > QRZD_MAX_PATH_BYTES {
+            return .None
+        }
+        payload_cap += 4 + p.len()
+        if payload_cap > QRZD_MAX_FRAME_LEN {
+            return .None
+        }
+    }
+    let fd = std.sys.Unix.connect(sock_path) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    defer {
+        let _ = try std.sys.Net.close(move fd)
+    }
+
+    let payload = std.bytes.Bytes.with_capacity(payload_cap)
+    payload.push_u32_le(dir.len().to_u32())
+    payload.push_str(dir)
+    payload.push_u32_le(dirty_files.len().to_u32())
+    for i in 0..dirty_files.len() {
+        let p = dirty_files[i]
+        payload.push_u32_le(p.len().to_u32())
+        payload.push_str(p)
+    }
+
+    let frame = std.bytes.Bytes.with_capacity(QRZD_HEADER_SIZE + payload.len())
+    frame.push_u32_le(QRZD_MAGIC_LE)
+    frame.push_u16_le(QRZD_VERSION)
+    frame.push_byte(QRZD_KIND_WATCH_NOTIFY)
+    frame.push_byte(0)
+    frame.push_u32_le(payload.len().to_u32())
+    frame.push_u32_le(1)
+    frame.push_bytes(payload.view_of())
+
+    if !qrzd_send_all(fd, frame) {
+        return .None
+    }
+
+    let .Some(hdr_bytes) = qrzd_recv_exact(fd, QRZD_HEADER_SIZE) else {
+        return .None
+    }
+    let hview = hdr_bytes.view_of()
+    let magic = std.bytes.load_u32_le(hview, 0)
+    if magic != QRZD_MAGIC_LE && magic != BLZD_MAGIC_LE {
+        return .None
+    }
+    let version = std.bytes.load_u16_le(hview, 4)
+    if version != QRZD_VERSION {
+        return .None
+    }
+    let kind = hview[6]
+    let flags = hview[7]
+    if flags != 0 || kind != QRZD_KIND_WATCH_NOTIFY_ACK {
+        return .None
+    }
+    let plen = std.bytes.load_u32_le(hview, 8).to_u64()
+    if plen != QRZD_WATCH_NOTIFY_ACK_SIZE {
+        return .None
+    }
+    let .Some(pbuf) = qrzd_recv_exact(fd, plen) else {
+        return .None
+    }
+    let pv = pbuf.view_of()
+    .Some(WatchNotifyResult {
+        exit_code: pv[0],
+        path_kind: pv[1],
+        files_parsed: std.bytes.load_u64_le(pv, 2),
+        crates_rechecked: std.bytes.load_u64_le(pv, 10),
+        crates_skipped: std.bytes.load_u64_le(pv, 18),
+    })
+}
+
 /// Scans `.rs` files under `dir` (skipping hidden/ignored directories), analyzes their
 /// call graph with `quarz_test_runner.analyze_sources`, and executes `cases` via
 /// `quarz_test_runner.run_suite_smart` using `cache_dir` (unless `no_skip` is true).
@@ -1360,9 +1463,17 @@ pub fn run_watch_cmd_cli_with_daemon(
         let exit_code: u8 = 0
         if !config.no_daemon && (config.cmd == .Check || config.cmd == .Test) {
             if resolve_daemon_socket_path(config) is .Some(sock) {
-                if try_daemon_run(sock, config.cmd, config.dir) is .Some(dres) {
-                    via_daemon = true
-                    exit_code = dres.exit_code
+                if config.cmd == .Check && !files.is_empty() {
+                    if try_daemon_watch_notify(sock, config.dir, files) is .Some(nres) {
+                        via_daemon = true
+                        exit_code = nres.exit_code
+                    }
+                }
+                if !via_daemon {
+                    if try_daemon_run(sock, config.cmd, config.dir) is .Some(dres) {
+                        via_daemon = true
+                        exit_code = dres.exit_code
+                    }
                 }
             }
         }

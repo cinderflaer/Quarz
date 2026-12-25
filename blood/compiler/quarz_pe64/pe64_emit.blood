@@ -1238,3 +1238,513 @@ pub fn read_coff_symbol_name(data: [u8], sym_index: u32) -> str fails { PeValida
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Full Windows x86-64 PE32+ executable emitter (.text + .rdata w/ imports + optional .data)
+// ---------------------------------------------------------------------------
+
+/// Emit `add rsp, frame_size` (frameless epilogue helper).
+pub fn win64_emit_add_rsp(mut code: Vec<u8>, frame_size: u32) {
+    if frame_size == 0u32 {
+        return
+    }
+    if frame_size <= 127u32 {
+        code.push(0x48u8)
+        code.push(0x83u8)
+        code.push(0xC4u8)
+        code.push(frame_size.to_u8())
+    } else {
+        code.push(0x48u8)
+        code.push(0x81u8)
+        code.push(0xC4u8)
+        push_u32_le(mut code, frame_size)
+    }
+}
+
+/// Emit direct relative call `call rel32` (5 bytes).
+pub fn win64_emit_call_rel32(mut code: Vec<u8>, insn_rva: u32, target_rva: u32) {
+    let next_rip = insn_rva.to_i64() + 5i64
+    let disp = (target_rva.to_i64() - next_rip).to_u32()
+    code.push(0xE8u8)
+    push_u32_le(mut code, disp)
+}
+
+/// Emit a 28-byte Win64 x86-64 function `compute_sum_mul(rcx=n, rdx=mul) -> rax`
+/// that loops `i = 1..=n`, accumulates `sum += i`, and returns `sum * mul`.
+pub fn win64_emit_compute_sum_mul(mut code: Vec<u8>) {
+    code.push(0x55u8) // push rbp
+    code.push(0x48u8)
+    code.push(0x89u8)
+    code.push(0xE5u8) // mov rbp, rsp
+    code.push(0x31u8)
+    code.push(0xC0u8) // xor eax, eax (sum = 0)
+    code.push(0x41u8)
+    code.push(0xB8u8)
+    push_u32_le(mut code, 1u32) // mov r8d, 1 (i = 1)
+    // loop_top (offset 0 within loop):
+    code.push(0x49u8)
+    code.push(0x39u8)
+    code.push(0xC8u8) // cmp r8, rcx (3B)
+    code.push(0x77u8)
+    code.push(0x08u8) // ja loop_done (2B, skips add+inc+jmp = 8B)
+    code.push(0x4Cu8)
+    code.push(0x01u8)
+    code.push(0xC0u8) // add rax, r8 (3B)
+    code.push(0x49u8)
+    code.push(0xFFu8)
+    code.push(0xC0u8) // inc r8 (3B)
+    code.push(0xEBu8)
+    code.push(0xF3u8) // jmp loop_top (2B, -13)
+    // loop_done:
+    code.push(0x48u8)
+    code.push(0x0Fu8)
+    code.push(0xAFu8)
+    code.push(0xC2u8) // imul rax, rdx
+    code.push(0x5Du8) // pop rbp
+    code.push(0xC3u8) // ret
+}
+
+/// Emit a Win64 helper `write_stdout(rcx=handle, rdx=buf, r8d=len, r9=written_ptr)`
+/// with 32-byte shadow space, 16-byte stack alignment, and `lpOverlapped = NULL`.
+pub fn win64_emit_write_stdout_fn(mut code: Vec<u8>, fn_rva: u32, iat_write_file: u32) {
+    let start_len = code.len().to_u32()
+    // At entry rsp % 16 == 8; sub rsp, 0x38 (56B) -> rsp % 16 == 0
+    win64_emit_sub_rsp(mut code, 0x38u32)
+    // mov qword ptr [rsp + 0x20], 0 (5th arg: lpOverlapped = NULL)
+    code.push(0x48u8)
+    code.push(0xC7u8)
+    code.push(0x44u8)
+    code.push(0x24u8)
+    code.push(0x20u8)
+    push_u32_le(mut code, 0u32)
+    // call [rip + WriteFile]
+    let call_rva = fn_rva + (code.len().to_u32() - start_len)
+    win64_emit_call_iat(mut code, call_rva, iat_write_file)
+    win64_emit_add_rsp(mut code, 0x38u32)
+    code.push(0xC3u8) // ret
+}
+
+priv fn emit_pe64_exe_impl(banner: str, loop_count: u32, mul: u32, init_data: [u8]) -> Vec<u8> {
+    let msg_bytes = std.bytes.of_str(banner)
+    let msg_len = msg_bytes.len().to_u32()
+    let has_data = init_data.len() > 0
+
+    // Reserve at least 1 byte for .rdata string payload so banner_rva is deterministic.
+    let str_len = if msg_bytes.len() > 0 { msg_bytes.len() } else { 1u64 }
+    let idata_rel = align_up(str_len, 8u64)
+
+    let text_va: u32 = PE_SEC_ALIGN.to_u32()
+    // Text fits comfortably within a single 0x1000 page.
+    let rdata_va: u32 = text_va + PE_SEC_ALIGN.to_u32()
+    let import_dir_rva = rdata_va.to_u64() + idata_rel
+
+    let funcs: Vec<str> = ["GetStdHandle", "WriteFile", "ExitProcess"]
+    let spec = PeImportSpec {
+        dll_name: "KERNEL32.dll"
+        functions: move funcs
+    }
+    let idata_layout = build_idata_with_layout(import_dir_rva, [spec])
+    let idata_size = idata_layout.bytes.len()
+    let iat_gsh = idata_layout.slots[0].iat_rva
+    let iat_wf = idata_layout.slots[1].iat_rva
+    let iat_ep = idata_layout.slots[2].iat_rva
+    let iat_dir_rva = idata_layout.iat_dir_rva
+    let iat_dir_size = idata_layout.iat_dir_size
+
+    // Build .text: [compute_sum_mul][write_stdout][entry_point]
+    let code: Vec<u8> = []
+    let fn_sum_rva = text_va
+    win64_emit_compute_sum_mul(mut code)
+    let fn_write_rva = text_va + code.len().to_u32()
+    win64_emit_write_stdout_fn(mut code, fn_write_rva, iat_wf)
+    let entry_off = code.len().to_u32()
+
+    // Entry point: push rbx; sub rsp, 0x40 (1 push = 8B + ret 8B = 16B; frame 64B -> rsp % 16 == 0)
+    code.push(0x53u8) // push rbx
+    win64_emit_sub_rsp(mut code, 0x40u32)
+
+    // GetStdHandle(STD_OUTPUT_HANDLE)
+    win64_emit_mov_arg_imm32(mut code, 0u8, WIN64_STD_OUTPUT_HANDLE)
+    win64_emit_call_iat(mut code, text_va + code.len().to_u32(), iat_gsh)
+    // mov rbx, rax
+    code.push(0x48u8)
+    code.push(0x89u8)
+    code.push(0xC3u8)
+
+    // write_stdout(rbx, banner_rva, msg_len, &written)
+    code.push(0x48u8)
+    code.push(0x89u8)
+    code.push(0xD9u8) // mov rcx, rbx
+    win64_emit_lea_arg_rip(mut code, 1u8, text_va + code.len().to_u32(), rdata_va)
+    win64_emit_mov_arg_imm32(mut code, 2u8, msg_len)
+    // lea r9, [rsp + 0x28]
+    code.push(0x4Cu8)
+    code.push(0x8Du8)
+    code.push(0x4Cu8)
+    code.push(0x24u8)
+    code.push(0x28u8)
+    win64_emit_call_rel32(mut code, text_va + code.len().to_u32(), fn_write_rva)
+
+    // compute_sum_mul(loop_count, mul)
+    win64_emit_mov_arg_imm32(mut code, 0u8, loop_count)
+    win64_emit_mov_arg_imm32(mut code, 1u8, mul)
+    win64_emit_call_rel32(mut code, text_va + code.len().to_u32(), fn_sum_rva)
+
+    // ExitProcess(eax)
+    code.push(0x89u8)
+    code.push(0xC1u8) // mov ecx, eax
+    win64_emit_call_iat(mut code, text_va + code.len().to_u32(), iat_ep)
+    code.push(0xCCu8) // int3 (unreachable)
+
+    // Build .rdata: [banner string][align 8][IMAGE_IMPORT_DESCRIPTOR + IAT + ILT + names]
+    let rdata_len = idata_rel + idata_size
+    let rdata = Vec.filled<u8>(rdata_len, 0u8)
+    for i in 0u64..msg_bytes.len() {
+        rdata[i] = msg_bytes[i]
+    }
+    for i in 0u64..idata_size {
+        rdata[idata_rel + i] = idata_layout.bytes[i]
+    }
+
+    let sec_align = PE_SEC_ALIGN
+    let file_align = PE_FILE_ALIGN
+    let n_secs: u64 = if has_data { 3u64 } else { 2u64 }
+    let hdr_size = align_up(PE_OPT_HEADER_OFFSET + 240 + n_secs * 40, file_align)
+
+    let text_len = code.len()
+    let text_raw_sz = align_up(text_len, file_align)
+    let rdata_raw_sz = align_up(rdata_len, file_align)
+
+    let secs: Vec<PeSecOut> = []
+    secs.push(PeSecOut {
+        name: ".text"
+        va: text_va.to_u64()
+        vsize: text_len
+        raw_off: hdr_size
+        raw_sz: text_raw_sz
+        chars: SCN_CNT_CODE | SCN_MEM_EXECUTE | SCN_MEM_READ
+        payload: move code
+    })
+    let next_va = rdata_va.to_u64() + align_up(rdata_len, sec_align)
+    let next_raw = hdr_size + text_raw_sz
+    secs.push(PeSecOut {
+        name: ".rdata"
+        va: rdata_va.to_u64()
+        vsize: rdata_len
+        raw_off: next_raw
+        raw_sz: rdata_raw_sz
+        chars: SCN_CNT_INIT_DATA | SCN_MEM_READ
+        payload: move rdata
+    })
+    next_raw += rdata_raw_sz
+    let init_data_sz = rdata_raw_sz
+
+    if has_data {
+        let dlen = init_data.len()
+        let draw = align_up(dlen, file_align)
+        let dcopy: Vec<u8> = Vec.with_capacity(dlen)
+        for i in 0u64..dlen {
+            dcopy.push(init_data[i])
+        }
+        secs.push(PeSecOut {
+            name: ".data"
+            va: next_va
+            vsize: dlen
+            raw_off: next_raw
+            raw_sz: draw
+            chars: SCN_CNT_INIT_DATA | SCN_MEM_READ | SCN_MEM_WRITE
+            payload: move dcopy
+        })
+        init_data_sz += draw
+        next_va += align_up(dlen, sec_align)
+        next_raw += draw
+    }
+
+    let out = Vec.filled<u8>(next_raw, 0u8)
+
+    // DOS header
+    put_u16_at(mut out, 0, DOS_MAGIC_MZ)
+    put_u32_at(mut out, 60, 0x80u32)
+
+    // PE signature + COFF header
+    put_u32_at(mut out, 0x80, PE_SIGNATURE)
+    put_u16_at(mut out, 0x84, MACHINE_AMD64)
+    put_u16_at(mut out, 0x86, secs.len().to_u16())
+    put_u16_at(mut out, 0x94, 240u16)
+    put_u16_at(mut out, 0x96, 0x0022u16) // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+    // Optional Header PE32+
+    let opt = PE_OPT_HEADER_OFFSET
+    put_u16_at(mut out, opt, PE32_PLUS_MAGIC)
+    out[opt + 2] = 14u8 // MajorLinkerVersion
+    put_u32_at(mut out, opt + 4, text_raw_sz.to_u32())
+    put_u32_at(mut out, opt + 8, init_data_sz.to_u32())
+    put_u32_at(mut out, opt + 16, text_va + entry_off)
+    put_u32_at(mut out, opt + 20, text_va)
+    put_u64_at(mut out, opt + 24, 0x140000000u64)
+    put_u32_at(mut out, opt + 32, sec_align.to_u32())
+    put_u32_at(mut out, opt + 36, file_align.to_u32())
+    put_u16_at(mut out, opt + 40, 6u16) // MajorOperatingSystemVersion
+    put_u16_at(mut out, opt + 48, 6u16) // MajorSubsystemVersion
+    put_u32_at(mut out, opt + 56, next_va.to_u32())
+    put_u32_at(mut out, opt + 60, hdr_size.to_u32())
+    put_u16_at(mut out, opt + 68, IMAGE_SUBSYSTEM_WINDOWS_CUI)
+    put_u16_at(mut out, opt + 70, IMAGE_DLLCHAR_NX_COMPAT | IMAGE_DLLCHAR_TERMINAL_SERVER_AWARE)
+    put_u64_at(mut out, opt + 72, 0x100000u64)
+    put_u64_at(mut out, opt + 80, 0x1000u64)
+    put_u64_at(mut out, opt + 88, 0x100000u64)
+    put_u64_at(mut out, opt + 96, 0x1000u64)
+    put_u32_at(mut out, opt + 108, 16u32)
+    // DIR_IMPORT (index 1) -> points directly into .rdata
+    put_u32_at(mut out, opt + 120, import_dir_rva.to_u32())
+    put_u32_at(mut out, opt + 124, idata_size.to_u32())
+    // DIR_IAT (index 12) -> points directly into .rdata IAT array
+    put_u32_at(mut out, opt + 112 + DIR_IAT * 8, iat_dir_rva)
+    put_u32_at(mut out, opt + 112 + DIR_IAT * 8 + 4, iat_dir_size)
+
+    // Section headers + payloads
+    let st_off = opt + 240
+    for i in 0u64..secs.len() {
+        let s = secs[i]
+        let so = st_off + i * 40
+        put_str_at(mut out, so, s.name)
+        put_u32_at(mut out, so + 8, s.vsize.to_u32())
+        put_u32_at(mut out, so + 12, s.va.to_u32())
+        put_u32_at(mut out, so + 16, s.raw_sz.to_u32())
+        put_u32_at(mut out, so + 20, s.raw_off.to_u32())
+        put_u32_at(mut out, so + 36, s.chars)
+        for b in 0u64..s.payload.len() {
+            out[s.raw_off + b] = s.payload[b]
+        }
+    }
+
+    let checksum = compute_pe_checksum(out.view_of())
+    put_u32_at(mut out, opt + PE_CHECKSUM_OPT_OFFSET, checksum)
+    out
+}
+
+/// Emit a complete standalone Windows x86-64 PE32+ console `.exe` containing:
+/// - `.text`: `compute_sum_mul` loop function, `write_stdout` Win64 helper, and
+///   entry point calling `GetStdHandle(-11)`, `WriteFile`, `compute_sum_mul`,
+///   and `ExitProcess(result)`.
+/// - `.rdata`: banner string plus embedded `IMAGE_IMPORT_DESCRIPTOR`, IAT, ILT,
+///   and Hint/Name table for `KERNEL32.dll`.
+pub fn emit_pe64_println_arith_exe(banner: str, loop_count: u32, mul: u32) -> Vec<u8> {
+    emit_pe64_exe_impl(banner, loop_count, mul, [])
+}
+
+/// Same as `emit_pe64_println_arith_exe` with an additional initialized `.data` section.
+pub fn emit_pe64_println_arith_exe_with_data(
+    banner: str,
+    loop_count: u32,
+    mul: u32,
+    init_data: [u8],
+) -> Vec<u8> {
+    emit_pe64_exe_impl(banner, loop_count, mul, init_data)
+}
+
+// ---------------------------------------------------------------------------
+// High-level PE32+ executable validator (`Result<Pe64ValidationReport, str>`)
+// ---------------------------------------------------------------------------
+
+pub struct Pe64ValidationReport {
+    pub machine: u16
+    pub subsystem: u16
+    pub entry_point_rva: u32
+    pub image_base: u64
+    pub size_of_image: u32
+    pub size_of_headers: u32
+    pub file_alignment: u32
+    pub section_alignment: u32
+    pub section_count: u64
+    pub import_section: str
+    pub has_kernel32: bool
+    pub import_modules: u64
+    pub import_thunks: u64
+    pub iat_dir_rva: u32
+    pub iat_dir_size: u32
+    pub checksum: u32
+    pub checksum_valid: bool
+}
+
+priv fn ascii_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rva_section_name(img: Pe64Image, rva: u32) -> Option<str> {
+    let r = rva.to_u64()
+    for i in 0u64..img.sections.len() {
+        let s = img.sections[i]
+        let va = s.virtual_addr.to_u64()
+        let span = if s.virtual_size > s.size_of_raw_data {
+            s.virtual_size.to_u64()
+        } else {
+            s.size_of_raw_data.to_u64()
+        }
+        if r >= va && r - va < span {
+            return .Some(s.name.clone())
+        }
+    }
+    .None
+}
+
+/// Strictly validate a standalone Windows x86-64 PE32+ executable and return a
+/// structured report. Checks DOS MZ + `e_lfanew` bounds, `PE\0\0`, `AMD64`,
+/// `0x20B` PE32+ magic, `FileAlignment == 0x200`, `SectionAlignment == 0x1000`,
+/// aligned `SizeOfHeaders`/`SizeOfImage`, section raw/RVA bounds, executable
+/// `.text` entry point, Import Directory in `.rdata`/`.idata`, `KERNEL32.dll`,
+/// and ILT/IAT Hint/Name resolution.
+pub fn validate_pe64_exe(bytes: [u8]) -> Result<Pe64ValidationReport, str> {
+    let img = validate_pe64_strict(bytes) catch {
+        err => return .Err(std.text.show(err))
+    }
+    if img.pe_offset.to_u64() < 64 || img.pe_offset.to_u64() + 24 > bytes.len() {
+        return .Err("e_lfanew out of bounds")
+    }
+    if img.coff.machine != MACHINE_AMD64 {
+        return .Err("expected IMAGE_FILE_MACHINE_AMD64 (0x8664)")
+    }
+    if img.opt.magic != PE32_PLUS_MAGIC {
+        return .Err("expected PE32+ optional header magic (0x020B)")
+    }
+    if img.opt.file_alignment != 0x200u32 {
+        return .Err("expected FileAlignment == 0x200")
+    }
+    if img.opt.section_alignment != 0x1000u32 {
+        return .Err("expected SectionAlignment == 0x1000")
+    }
+    if img.opt.entry_point_rva == 0u32 {
+        return .Err("AddressOfEntryPoint must be nonzero")
+    }
+
+    // Entry point must fall inside an executable .text section
+    let ep_in_text = for i in 0u64..img.sections.len() {
+        let s = img.sections[i]
+        let va = s.virtual_addr.to_u64()
+        let span = if s.virtual_size > s.size_of_raw_data {
+            s.virtual_size.to_u64()
+        } else {
+            s.size_of_raw_data.to_u64()
+        }
+        let ep = img.opt.entry_point_rva.to_u64()
+        if s.name == ".text"
+            && ep >= va
+            && ep < va + span
+            && (s.characteristics & SCN_MEM_EXECUTE) != 0u32
+        {
+            break true
+        }
+    } else {
+        false
+    }
+    if !ep_in_text {
+        return .Err("AddressOfEntryPoint must fall inside an executable .text section")
+    }
+
+    // Import Directory must exist and map into .rdata or .idata
+    let imp_dir = data_dir(img.opt, DIR_IMPORT)
+    let imp_sec_name = ""
+    if imp_dir is .Some(id) {
+        let _ = rva_to_offset(img.sections.view_of(), id.rva, id.size) catch {
+            err => return .Err(pe_err_to_str(err))
+        }
+        let sn = rva_section_name(img, id.rva)
+        if sn is .Some(name) {
+            if name != ".rdata" && name != ".idata" {
+                return .Err("Import Directory must reside in .rdata or .idata")
+            }
+            imp_sec_name = name
+        } else {
+            return .Err("Import Directory RVA does not map to any section")
+        }
+    } else {
+        return .Err("missing Import Directory (DataDirectory[1])")
+    }
+
+    // IAT Directory must exist and map cleanly
+    let iat_dir_rva: u32 = 0u32
+    let iat_dir_size: u32 = 0u32
+    let iat_dir = data_dir(img.opt, DIR_IAT)
+    if iat_dir is .Some(d) {
+        let _ = rva_to_offset(img.sections.view_of(), d.rva, d.size) catch {
+            err => return .Err(pe_err_to_str(err))
+        }
+        iat_dir_rva = d.rva
+        iat_dir_size = d.size
+    } else {
+        return .Err("missing IAT Directory (DataDirectory[12])")
+    }
+
+    // Verify KERNEL32.dll resolves and all ILT/IAT thunks point to valid entries
+    let has_k32 = false
+    let total_thunks: u64 = 0
+    for i in 0u64..img.imports.len() {
+        let im = img.imports[i]
+        if ascii_eq_ci(im.dll_name, "KERNEL32.dll") {
+            has_k32 = true
+        }
+        if im.ilt_rva != 0u32 {
+            let _ = rva_to_offset(img.sections.view_of(), im.ilt_rva, 8u32) catch {
+                err => return .Err(pe_err_to_str(err))
+            }
+        }
+        let _ = rva_to_offset(img.sections.view_of(), im.iat_rva, 8u32) catch {
+            err => return .Err(pe_err_to_str(err))
+        }
+        for j in 0u64..im.thunks.len() {
+            let t = im.thunks[j]
+            let iat_off = rva_to_offset(img.sections.view_of(), t.iat_rva, 8u32) catch {
+                err => return .Err(pe_err_to_str(err))
+            }
+            let iat_val = read_u64_le(bytes, iat_off) catch {
+                err => return .Err(pe_err_to_str(err))
+            }
+            if iat_val == 0u64 {
+                return .Err("IAT thunk slot is zero")
+            }
+            if !t.by_ordinal {
+                let hn_rva = (iat_val & 0x7FFFFFFFu64).to_u32()
+                let _ = rva_to_offset(img.sections.view_of(), hn_rva, 3u32) catch {
+                    err => return .Err(pe_err_to_str(err))
+                }
+            }
+            total_thunks += 1
+        }
+    }
+    if !has_k32 {
+        return .Err("missing required KERNEL32.dll import descriptor")
+    }
+
+    let csum_valid = img.opt.checksum != 0u32 && verify_pe_checksum(bytes)
+    .Ok(Pe64ValidationReport {
+        machine: img.coff.machine
+        subsystem: img.opt.subsystem
+        entry_point_rva: img.opt.entry_point_rva
+        image_base: img.opt.image_base
+        size_of_image: img.opt.size_of_image
+        size_of_headers: img.opt.size_of_headers
+        file_alignment: img.opt.file_alignment
+        section_alignment: img.opt.section_alignment
+        section_count: img.sections.len()
+        import_section: imp_sec_name
+        has_kernel32: has_k32
+        import_modules: img.imports.len()
+        import_thunks: total_thunks
+        iat_dir_rva: iat_dir_rva
+        iat_dir_size: iat_dir_size
+        checksum: img.opt.checksum
+        checksum_valid: csum_valid
+    })
+}
