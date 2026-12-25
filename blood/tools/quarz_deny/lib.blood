@@ -1,0 +1,1561 @@
+namespace quarz_deny
+
+// Pure-Blood `cargo-deny` replacement.
+// Checks `licenses`, `bans`, `sources`, and `advisories` against `deny.toml` (or defaults).
+
+priv const MAX_SPDX_DEPTH: u64 = 32
+priv const MAX_SPDX_TOKENS: u64 = 256
+priv const MAX_TOML_LINES: u64 = 65536
+priv const MAX_TOML_LINE_BYTES: u64 = 65536
+priv const DEFAULT_CRATES_IO_GIT: str = "https://github.com/rust-lang/crates.io-index"
+priv const DEFAULT_CRATES_IO_SPARSE: str = "sparse+https://index.crates.io/"
+
+/// Errors returned by `quarz_deny` parsing and validation.
+@derive(Copy, Eq, Show)
+pub enum DenyError {
+    InvalidConfig
+    InvalidLock
+    InvalidSpdx
+    InvalidArg
+    IoError
+}
+
+/// Policy severity for a deny check.
+@derive(Copy, Eq, Show)
+pub enum Severity {
+    Allow
+    Warn
+    Deny
+}
+
+/// Selector for which policy checks to execute.
+@derive(Copy, Eq, Show)
+pub enum CheckKind {
+    All
+    Licenses
+    Bans
+    Sources
+    Advisories
+}
+
+/// Crate name with an optional SemVer requirement selector.
+@derive(Eq, Show)
+pub struct BanSpec {
+    pub name: str
+    pub version: Option<str>
+}
+
+/// `[licenses]` section of `deny.toml`.
+pub struct LicenseConfig {
+    pub allow: Vec<str>
+    pub deny: Vec<str>
+    pub copyleft: Severity
+    pub unlicensed: Severity
+    pub confidence_threshold: f64
+}
+
+/// `[bans]` section of `deny.toml`.
+pub struct BansConfig {
+    pub multiple_versions: Severity
+    pub wildcards: Severity
+    pub deny: Vec<BanSpec>
+    pub skip: Vec<BanSpec>
+    pub allow: Vec<BanSpec>
+}
+
+/// `[sources]` section of `deny.toml`.
+pub struct SourcesConfig {
+    pub unknown_registry: Severity
+    pub unknown_git: Severity
+    pub allow_registry: Vec<str>
+    pub allow_git: Vec<str>
+}
+
+/// Local/offline RustSec advisory rule (`[[advisories.rules]]`).
+pub struct AdvisoryRule {
+    pub id: str
+    pub pkg: str
+    pub patched: Vec<str>
+    pub affected: Vec<str>
+    pub yanked_versions: Vec<str>
+    pub title: str
+    pub severity: str
+}
+
+/// `[advisories]` section of `deny.toml`.
+pub struct AdvisoriesConfig {
+    pub yanked: Severity
+    pub vulnerability: Severity
+    pub ignore: Vec<str>
+    pub rules: Vec<AdvisoryRule>
+    pub yanked_crates: Vec<BanSpec>
+}
+
+/// Complete parsed `deny.toml` policy configuration.
+pub struct DenyConfig {
+    pub licenses: LicenseConfig
+    pub bans: BansConfig
+    pub sources: SourcesConfig
+    pub advisories: AdvisoriesConfig
+}
+
+/// Dependency metadata extracted from `Cargo.toml`.
+pub struct CargoDepSpec {
+    pub name: str
+    pub version: str
+    pub is_wildcard: bool
+    pub source_git: Option<str>
+    pub source_registry: Option<str>
+}
+
+/// Minimal package/workspace metadata extracted from `Cargo.toml`.
+pub struct CargoManifestInfo {
+    pub name: str
+    pub version: str
+    pub license: Option<str>
+    pub workspace_license: Option<str>
+    pub deps: Vec<CargoDepSpec>
+}
+
+/// Single diagnostic finding produced by any deny check.
+pub struct DenyFinding {
+    pub check: str
+    pub code: str
+    pub severity: str
+    pub crate_name: str
+    pub version: str
+    pub message: str
+}
+
+/// Combined report across all executed deny checks.
+pub struct DenyReport {
+    pub manifest_path: str
+    pub lock_packages: u64
+    pub errors: u64
+    pub warnings: u64
+    pub findings: Vec<DenyFinding>
+}
+
+/// Returns the severity string used in text and JSON output.
+pub fn severity_str(s: Severity) -> str {
+    match s {
+        .Allow => "allow",
+        .Warn => "warn",
+        .Deny => "deny",
+    }
+}
+
+/// Parses a `deny.toml` severity literal (`"allow"`, `"warn"`, `"deny"`).
+pub fn parse_severity(s: str) -> Severity fails { DenyError } {
+    let t = s.trim()
+    if t == "allow" || t == "Allow" { .Allow }
+    else if t == "warn" || t == "Warn" || t == "warning" { .Warn }
+    else if t == "deny" || t == "Deny" || t == "error" { .Deny }
+    else { fail .InvalidConfig }
+}
+
+/// Returns default policy configuration used when `deny.toml` is absent.
+pub fn default_config() -> DenyConfig {
+    let allow_lic: Vec<str> = [
+        "MIT",
+        "Apache-2.0",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "ISC",
+        "Zlib",
+        "MPL-2.0",
+        "Unlicense",
+        "CC0-1.0",
+        "BSL-1.0",
+        "Unicode-3.0",
+        "Unicode-DFS-2016",
+        "MIT-0",
+        "0BSD",
+        "NCSA",
+        "OpenSSL",
+    ]
+    let allow_reg: Vec<str> = [
+        DEFAULT_CRATES_IO_GIT,
+        DEFAULT_CRATES_IO_SPARSE,
+    ]
+    DenyConfig {
+        licenses: LicenseConfig {
+            allow: allow_lic,
+            deny: [],
+            copyleft: .Warn,
+            unlicensed: .Warn,
+            confidence_threshold: 0.8,
+        },
+        bans: BansConfig {
+            multiple_versions: .Warn,
+            wildcards: .Deny,
+            deny: [],
+            skip: [],
+            allow: [],
+        },
+        sources: SourcesConfig {
+            unknown_registry: .Deny,
+            unknown_git: .Deny,
+            allow_registry: allow_reg,
+            allow_git: [],
+        },
+        advisories: AdvisoriesConfig {
+            yanked: .Warn,
+            vulnerability: .Deny,
+            ignore: [],
+            rules: [],
+            yanked_crates: [],
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small string / TOML helpers
+// ---------------------------------------------------------------------------
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    out.to_str() catch { Malformed => s.clone() }
+}
+
+priv fn strip_toml_comment(line: str) -> str {
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if escaped {
+            escaped = false
+        } else if in_double {
+            if b == '\\' { escaped = true }
+            else if b == '"' { in_double = false }
+        } else if in_single {
+            if b == '\'' { in_single = false }
+        } else if b == '"' {
+            in_double = true
+        } else if b == '\'' {
+            in_single = true
+        } else if b == '#' {
+            return line[0..i].clone()
+        }
+    }
+    line.clone()
+}
+
+priv fn unquote_toml_str(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.len() < 2 { return .None }
+    let first = t.byte(0)
+    let last = t.byte(t.len() - 1)
+    if first == '\'' && last == '\'' {
+        return .Some(t[1..(t.len() - 1)].clone())
+    }
+    if first == '"' && last == '"' {
+        let out = std.bytes.Bytes.with_capacity(t.len())
+        let i: u64 = 1
+        let end = t.len() - 1
+        while i < end {
+            let b = t.byte(i)
+            if b == '\\' && i + 1 < end {
+                let n = t.byte(i + 1)
+                if n == 'n' { out.push_byte('\n') }
+                else if n == 'r' { out.push_byte('\r') }
+                else if n == 't' { out.push_byte('\t') }
+                else if n == '"' { out.push_byte('"') }
+                else if n == '\\' { out.push_byte('\\') }
+                else { out.push_byte(n) }
+                i += 2
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        }
+        let s = out.to_str() catch { Malformed => return .None }
+        return .Some(s)
+    }
+    .None
+}
+
+priv fn find_top_level_eq(line: str) -> Option<u64> {
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if escaped {
+            escaped = false
+        } else if in_double {
+            if b == '\\' { escaped = true }
+            else if b == '"' { in_double = false }
+        } else if in_single {
+            if b == '\'' { in_single = false }
+        } else if b == '"' {
+            in_double = true
+        } else if b == '\'' {
+            in_single = true
+        } else if b == '=' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn bracket_delta(s: str) -> i64 {
+    let delta: i64 = 0
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if escaped {
+            escaped = false
+        } else if in_double {
+            if b == '\\' { escaped = true }
+            else if b == '"' { in_double = false }
+        } else if in_single {
+            if b == '\'' { in_single = false }
+        } else if b == '"' {
+            in_double = true
+        } else if b == '\'' {
+            in_single = true
+        } else if b == '[' {
+            delta += 1
+        } else if b == ']' {
+            delta -= 1
+        }
+    }
+    delta
+}
+
+priv fn split_top_level(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    let depth_brace: i64 = 0
+    let depth_bracket: i64 = 0
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if escaped {
+            escaped = false
+        } else if in_double {
+            if b == '\\' { escaped = true }
+            else if b == '"' { in_double = false }
+        } else if in_single {
+            if b == '\'' { in_single = false }
+        } else if b == '"' {
+            in_double = true
+        } else if b == '\'' {
+            in_single = true
+        } else if b == '{' {
+            depth_brace += 1
+        } else if b == '}' {
+            depth_brace -= 1
+        } else if b == '[' {
+            depth_bracket += 1
+        } else if b == ']' {
+            depth_bracket -= 1
+        } else if b == sep && depth_brace == 0 && depth_bracket == 0 {
+            let piece = s[start..i].trim()
+            if !piece.is_empty() {
+                out.push(piece)
+            }
+            start = i + 1
+        }
+    }
+    if start < s.len() {
+        let piece = s[start..s.len()].trim()
+        if !piece.is_empty() {
+            out.push(piece)
+        }
+    }
+    out
+}
+
+priv fn parse_toml_str_array(raw: str) -> Vec<str> fails { DenyError } {
+    let t = raw.trim()
+    if !t.starts_with("[") || !t.ends_with("]") {
+        fail .InvalidConfig
+    }
+    let inner = t[1..(t.len() - 1)].trim()
+    let out: Vec<str> = []
+    if inner.is_empty() { return out }
+    let parts = split_top_level(inner, ',')
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.is_empty() { continue }
+        let .Some(s) = unquote_toml_str(p) else { fail .InvalidConfig }
+        out.push(s)
+    }
+    out
+}
+
+priv fn parse_inline_table_kv(raw: str) -> Vec<(str, str)> fails { DenyError } {
+    let t = raw.trim()
+    if !t.starts_with("{") || !t.ends_with("}") {
+        fail .InvalidConfig
+    }
+    let inner = t[1..(t.len() - 1)].trim()
+    let pairs: Vec<(str, str)> = []
+    if inner.is_empty() { return pairs }
+    let parts = split_top_level(inner, ',')
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.is_empty() { continue }
+        let .Some(eq) = find_top_level_eq(p) else { fail .InvalidConfig }
+        let k = p[0..eq].trim()
+        let v = p[(eq + 1)..p.len()].trim()
+        if k.is_empty() { fail .InvalidConfig }
+        pairs.push((k, v))
+    }
+    pairs
+}
+
+priv fn parse_ban_spec_array(raw: str) -> Vec<BanSpec> fails { DenyError } {
+    let t = raw.trim()
+    if !t.starts_with("[") || !t.ends_with("]") {
+        fail .InvalidConfig
+    }
+    let inner = t[1..(t.len() - 1)].trim()
+    let out: Vec<BanSpec> = []
+    if inner.is_empty() { return out }
+    let parts = split_top_level(inner, ',')
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.is_empty() { continue }
+        if p.starts_with("{") {
+            let kvs = parse_inline_table_kv(p)?
+            let name = ""
+            let version: Option<str> = .None
+            for j in 0..kvs.len() {
+                let (k, v) = kvs[j]
+                if k == "name" || k == "crate" {
+                    let .Some(sv) = unquote_toml_str(v) else { fail .InvalidConfig }
+                    name = sv
+                } else if k == "version" || k == "versions" {
+                    let .Some(sv) = unquote_toml_str(v) else { fail .InvalidConfig }
+                    version = .Some(sv)
+                }
+            }
+            if name.is_empty() { fail .InvalidConfig }
+            out.push(BanSpec { name, version })
+        } else {
+            let .Some(name) = unquote_toml_str(p) else { fail .InvalidConfig }
+            out.push(BanSpec { name, version: .None })
+        }
+    }
+    out
+}
+
+/// Parses a `deny.toml` document into `DenyConfig`, starting from `default_config()`.
+pub fn parse_deny_toml(raw: str) -> DenyConfig fails { DenyError } {
+    let cfg = default_config()
+    let lines = raw.lines()
+    if lines.len() > MAX_TOML_LINES { fail .InvalidConfig }
+    let section = ""
+    let has_rule = false
+    let cur_rule = AdvisoryRule {
+        id: "",
+        pkg: "",
+        patched: [],
+        affected: [],
+        yanked_versions: [],
+        title: "",
+        severity: "high",
+    }
+
+    let i: u64 = 0
+    while i < lines.len() {
+        let raw_line = lines[i]
+        if raw_line.len() > MAX_TOML_LINE_BYTES { fail .InvalidConfig }
+        let clean = strip_toml_comment(raw_line).trim()
+        i += 1
+        if clean.is_empty() { continue }
+
+        if clean.starts_with("[[") && clean.ends_with("]]") {
+            if has_rule && !cur_rule.pkg.is_empty() {
+                cfg.advisories.rules.push(cur_rule)
+                cur_rule = AdvisoryRule {
+                    id: "",
+                    pkg: "",
+                    patched: [],
+                    affected: [],
+                    yanked_versions: [],
+                    title: "",
+                    severity: "high",
+                }
+            }
+            has_rule = false
+            let name = clean[2..(clean.len() - 2)].trim().clone()
+            section = name.clone()
+            if name == "advisories.rules" {
+                has_rule = true
+            }
+            continue
+        }
+
+        if clean.starts_with("[") && clean.ends_with("]") {
+            if has_rule && !cur_rule.pkg.is_empty() {
+                cfg.advisories.rules.push(cur_rule)
+                cur_rule = AdvisoryRule {
+                    id: "",
+                    pkg: "",
+                    patched: [],
+                    affected: [],
+                    yanked_versions: [],
+                    title: "",
+                    severity: "high",
+                }
+            }
+            has_rule = false
+            section = clean[1..(clean.len() - 1)].trim().clone()
+            continue
+        }
+
+        let .Some(eq) = find_top_level_eq(clean) else { fail .InvalidConfig }
+        let key = clean[0..eq].trim()
+        let val = clean[(eq + 1)..clean.len()].trim()
+        if key.is_empty() { fail .InvalidConfig }
+
+        // Accumulate multi-line arrays `[ ... ]`.
+        if val.starts_with("[") {
+            let depth = bracket_delta(val)
+            let buf = val.clone()
+            while depth > 0 {
+                if i >= lines.len() { fail .InvalidConfig }
+                let next_clean = strip_toml_comment(lines[i]).trim()
+                i += 1
+                if !next_clean.is_empty() {
+                    buf.push(" ")
+                    buf.push(next_clean)
+                    depth += bracket_delta(next_clean)
+                }
+            }
+            if depth < 0 { fail .InvalidConfig }
+            val = buf
+        }
+
+        if section == "licenses" {
+            if key == "allow" {
+                cfg.licenses.allow = parse_toml_str_array(val)?
+            } else if key == "deny" {
+                cfg.licenses.deny = parse_toml_str_array(val)?
+            } else if key == "copyleft" {
+                let .Some(sv) = unquote_toml_str(val) else { fail .InvalidConfig }
+                cfg.licenses.copyleft = parse_severity(sv)?
+            } else if key == "unlicensed" {
+                let .Some(sv) = unquote_toml_str(val) else { fail .InvalidConfig }
+                cfg.licenses.unlicensed = parse_severity(sv)?
+            } else if key == "confidence-threshold" || key == "confidence_threshold" {
+                let f = std.num.parse_f64(val) catch { Malformed => fail .InvalidConfig }
+                if f < 0.0 || f > 1.0 { fail .InvalidConfig }
+                cfg.licenses.confidence_threshold = f
+            }
+        } else if section == "bans" {
+            if key == "multiple-versions" || key == "multiple_versions" {
+                let .Some(sv) = unquote_toml_str(val) else { fail .InvalidConfig }
+                cfg.bans.multiple_versions = parse_severity(sv)?
+            } else if key == "wildcards" {
+                let .Some(sv) = unquote_toml_str(val) else { fail .InvalidConfig }
+                cfg.bans.wildcards = parse_severity(sv)?
+            } else if key == "deny" {
+                cfg.bans.deny = parse_ban_spec_array(val)?
+            } else if key == "skip" {
+                cfg.bans.skip = parse_ban_spec_array(val)?
+            } else if key == "allow" {
+                cfg.bans.allow = parse_ban_spec_array(val)?
+            }
+        } else if section == "sources" {
+            if key == "unknown-registry" || key == "unknown_registry" {
+                let .Some(sv) = unquote_toml_str(val) else { fail .InvalidConfig }
+                cfg.sources.unknown_registry = parse_severity(sv)?
+            } else if key == "unknown-git" || key == "unknown_git" {
+                let .Some(sv) = unquote_toml_str(val) else { fail .InvalidConfig }
+                cfg.sources.unknown_git = parse_severity(sv)?
+            } else if key == "allow-registry" || key == "allow_registry" {
+                cfg.sources.allow_registry = parse_toml_str_array(val)?
+            } else if key == "allow-git" || key == "allow_git" {
+                cfg.sources.allow_git = parse_toml_str_array(val)?
+            }
+        } else if section == "advisories" {
+            if key == "yanked" {
+                let .Some(sv) = unquote_toml_str(val) else { fail .InvalidConfig }
+                cfg.advisories.yanked = parse_severity(sv)?
+            } else if key == "vulnerability" {
+                let .Some(sv) = unquote_toml_str(val) else { fail .InvalidConfig }
+                cfg.advisories.vulnerability = parse_severity(sv)?
+            } else if key == "ignore" {
+                cfg.advisories.ignore = parse_toml_str_array(val)?
+            } else if key == "yanked-crates" || key == "yanked_crates" {
+                cfg.advisories.yanked_crates = parse_ban_spec_array(val)?
+            }
+        } else if section == "advisories.rules" && has_rule {
+            if key == "id" {
+                let .Some(sv) = unquote_toml_str(val) else { fail .InvalidConfig }
+                cur_rule.id = sv
+            } else if key == "crate" || key == "package" || key == "pkg" {
+                let .Some(sv) = unquote_toml_str(val) else { fail .InvalidConfig }
+                cur_rule.pkg = sv
+            } else if key == "patched" || key == "versions" {
+                cur_rule.patched = parse_toml_str_array(val)?
+            } else if key == "affected" {
+                cur_rule.affected = parse_toml_str_array(val)?
+            } else if key == "yanked" || key == "yanked-versions" || key == "yanked_versions" {
+                cur_rule.yanked_versions = parse_toml_str_array(val)?
+            } else if key == "title" {
+                let .Some(sv) = unquote_toml_str(val) else { fail .InvalidConfig }
+                cur_rule.title = sv
+            } else if key == "severity" {
+                let .Some(sv) = unquote_toml_str(val) else { fail .InvalidConfig }
+                cur_rule.severity = sv
+            }
+        }
+    }
+
+    if has_rule && !cur_rule.pkg.is_empty() {
+        cfg.advisories.rules.push(cur_rule)
+    }
+    cfg
+}
+
+// ---------------------------------------------------------------------------
+// SPDX License Expression Parser & Policy Evaluator
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum SpdxTokKind {
+    Ident
+    Or
+    And
+    With
+    LParen
+    RParen
+}
+
+priv struct SpdxTok {
+    kind: SpdxTokKind
+    text: str
+}
+
+priv fn is_spdx_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '-' || b == '.' || b == '+' || b == '_' || b == ':'
+}
+
+priv fn tokenize_spdx(expr: str) -> Vec<SpdxTok> fails { DenyError } {
+    let toks: Vec<SpdxTok> = []
+    let n = expr.len()
+    let i: u64 = 0
+    while i < n {
+        let b = expr.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            i += 1
+        } else if b == '(' {
+            toks.push(SpdxTok { kind: .LParen, text: "(" })
+            i += 1
+        } else if b == ')' {
+            toks.push(SpdxTok { kind: .RParen, text: ")" })
+            i += 1
+        } else if b == '/' {
+            toks.push(SpdxTok { kind: .Or, text: "/" })
+            i += 1
+        } else if is_spdx_ident_byte(b) {
+            let start = i
+            while i < n && is_spdx_ident_byte(expr.byte(i)) {
+                i += 1
+            }
+            let word = expr[start..i].clone()
+            let kind: SpdxTokKind = if word == "OR" {
+                .Or
+            } else if word == "AND" {
+                .And
+            } else if word == "WITH" {
+                .With
+            } else {
+                .Ident
+            }
+            toks.push(SpdxTok { kind, text: word })
+        } else {
+            fail .InvalidSpdx
+        }
+        if toks.len() > MAX_SPDX_TOKENS {
+            fail .InvalidSpdx
+        }
+    }
+    toks
+}
+
+/// Returns `true` if the SPDX identifier is a known copyleft license (`GPL`/`AGPL`/`LGPL`/`SSPL`).
+pub fn is_copyleft(id: str) -> bool {
+    let low = ascii_lower(id.trim())
+    low.starts_with("gpl")
+        || low.starts_with("agpl")
+        || low.starts_with("lgpl")
+        || low.starts_with("sspl")
+        || low.starts_with("eupl")
+}
+
+priv struct SpdxEval {
+    ok: bool
+    is_copyleft_hit: bool
+    reason: str
+}
+
+priv struct SpdxParser {
+    toks: Vec<SpdxTok>
+    pos: u64
+    depth: u64
+}
+
+priv fn eval_license_atom(license: str, exception: Option<str>, cfg: LicenseConfig) -> SpdxEval {
+    let full = match exception {
+        .Some(exc) => "$license WITH $exc",
+        .None => license.clone(),
+    }
+    // Explicit deny beats allow.
+    if cfg.deny.contains(full) || cfg.deny.contains(license) {
+        return SpdxEval {
+            ok: false,
+            is_copyleft_hit: false,
+            reason: "denied license '$full'",
+        }
+    }
+    // Explicit allowlist match (including exact `ID WITH EXC` or base `ID`).
+    let explicitly_allowed = cfg.allow.contains(full) || cfg.allow.contains(license)
+    if explicitly_allowed {
+        return SpdxEval { ok: true, is_copyleft_hit: false, reason: "" }
+    }
+    if is_copyleft(license) && cfg.copyleft != .Allow {
+        return SpdxEval {
+            ok: false,
+            is_copyleft_hit: true,
+            reason: "copyleft license '$full'",
+        }
+    }
+    if cfg.allow.len() > 0 {
+        return SpdxEval {
+            ok: false,
+            is_copyleft_hit: false,
+            reason: "license '$full' not in allowlist",
+        }
+    }
+    SpdxEval { ok: true, is_copyleft_hit: false, reason: "" }
+}
+
+priv fn spdx_parse_primary(mut p: SpdxParser, cfg: LicenseConfig) -> SpdxEval fails { DenyError } {
+    p.depth += 1
+    if p.depth > MAX_SPDX_DEPTH { fail .InvalidSpdx }
+    if p.pos >= p.toks.len() { fail .InvalidSpdx }
+
+    let tok_kind = p.toks[p.pos].kind
+    let tok_text = p.toks[p.pos].text.clone()
+    let res = if tok_kind == .LParen {
+        p.pos += 1
+        let inner = spdx_parse_or(mut p, cfg)?
+        if p.pos >= p.toks.len() || p.toks[p.pos].kind != .RParen {
+            fail .InvalidSpdx
+        }
+        p.pos += 1
+        inner
+    } else if tok_kind == .Ident {
+        p.pos += 1
+        let exc: Option<str> = .None
+        if p.pos < p.toks.len() && p.toks[p.pos].kind == .With {
+            p.pos += 1
+            if p.pos >= p.toks.len() || p.toks[p.pos].kind != .Ident {
+                fail .InvalidSpdx
+            }
+            exc = .Some(p.toks[p.pos].text.clone())
+            p.pos += 1
+        }
+        eval_license_atom(tok_text, exc, cfg)
+    } else {
+        fail .InvalidSpdx
+    }
+    p.depth -= 1
+    res
+}
+
+priv fn spdx_parse_and(mut p: SpdxParser, cfg: LicenseConfig) -> SpdxEval fails { DenyError } {
+    let acc = spdx_parse_primary(mut p, cfg)?
+    while p.pos < p.toks.len() && p.toks[p.pos].kind == .And {
+        p.pos += 1
+        let rhs = spdx_parse_primary(mut p, cfg)?
+        if acc.ok && rhs.ok {
+            acc = SpdxEval { ok: true, is_copyleft_hit: false, reason: "" }
+        } else if !acc.ok {
+            // Keep first failing reason; propagate copyleft severity if either hit it.
+            acc.is_copyleft_hit = acc.is_copyleft_hit || rhs.is_copyleft_hit
+        } else {
+            acc = rhs
+        }
+    }
+    acc
+}
+
+priv fn spdx_parse_or(mut p: SpdxParser, cfg: LicenseConfig) -> SpdxEval fails { DenyError } {
+    let acc = spdx_parse_and(mut p, cfg)?
+    while p.pos < p.toks.len() && p.toks[p.pos].kind == .Or {
+        p.pos += 1
+        let rhs = spdx_parse_and(mut p, cfg)?
+        if acc.ok || rhs.ok {
+            acc = SpdxEval { ok: true, is_copyleft_hit: false, reason: "" }
+        } else {
+            let reason = if acc.reason.is_empty() { rhs.reason } else { acc.reason }
+            acc = SpdxEval {
+                ok: false,
+                is_copyleft_hit: acc.is_copyleft_hit || rhs.is_copyleft_hit,
+                reason,
+            }
+        }
+    }
+    acc
+}
+
+/// Evaluates an SPDX license expression against `LicenseConfig`.
+pub fn check_license_expr(
+    crate_name: str,
+    version: str,
+    expr: str,
+    cfg: LicenseConfig,
+) -> Vec<DenyFinding> {
+    let findings: Vec<DenyFinding> = []
+    let trimmed = expr.trim()
+    if trimmed.is_empty() {
+        if cfg.unlicensed != .Allow {
+            findings.push(DenyFinding {
+                check: "licenses",
+                code: "unlicensed",
+                severity: severity_str(cfg.unlicensed),
+                crate_name: crate_name.clone(),
+                version: version.clone(),
+                message: "crate has no SPDX license field",
+            })
+        }
+        return findings
+    }
+    let toks = tokenize_spdx(trimmed) catch {
+        DenyError.InvalidSpdx | DenyError.InvalidConfig | DenyError.InvalidLock | DenyError.InvalidArg | DenyError.IoError => {
+            findings.push(DenyFinding {
+                check: "licenses",
+                code: "invalid-spdx",
+                severity: "deny",
+                crate_name: crate_name.clone(),
+                version: version.clone(),
+                message: "invalid SPDX expression '$trimmed'",
+            })
+            return findings
+        }
+    }
+    if toks.len() == 0 {
+        return findings
+    }
+    let p = SpdxParser { toks, pos: 0, depth: 0 }
+    let eval = spdx_parse_or(mut p, cfg) catch {
+        DenyError.InvalidSpdx | DenyError.InvalidConfig | DenyError.InvalidLock | DenyError.InvalidArg | DenyError.IoError => {
+            findings.push(DenyFinding {
+                check: "licenses",
+                code: "invalid-spdx",
+                severity: "deny",
+                crate_name: crate_name.clone(),
+                version: version.clone(),
+                message: "malformed SPDX expression '$trimmed'",
+            })
+            return findings
+        }
+    }
+    if p.pos != p.toks.len() {
+        findings.push(DenyFinding {
+            check: "licenses",
+            code: "invalid-spdx",
+            severity: "deny",
+            crate_name: crate_name.clone(),
+            version: version.clone(),
+            message: "trailing tokens in SPDX expression '$trimmed'",
+        })
+        return findings
+    }
+    if !eval.ok {
+        let code = if eval.is_copyleft_hit { "copyleft" } else { "license-not-allowed" }
+        let sev = if eval.is_copyleft_hit { severity_str(cfg.copyleft) } else { "deny" }
+        findings.push(DenyFinding {
+            check: "licenses",
+            code,
+            severity: sev,
+            crate_name: crate_name.clone(),
+            version: version.clone(),
+            message: "${eval.reason} in '$trimmed'",
+        })
+    }
+    findings
+}
+
+// ---------------------------------------------------------------------------
+// Cargo.toml Extractor (package/workspace license + wildcard/source deps)
+// ---------------------------------------------------------------------------
+
+priv fn is_dep_section(section: str) -> bool {
+    section == "dependencies"
+        || section == "dev-dependencies"
+        || section == "build-dependencies"
+        || section == "workspace.dependencies"
+        || section.ends_with(".dependencies")
+        || section.ends_with(".dev-dependencies")
+        || section.ends_with(".build-dependencies")
+}
+
+/// Extracts package/workspace license and dependency requirements from `Cargo.toml`.
+pub fn parse_cargo_manifest(raw: str) -> CargoManifestInfo {
+    let info = CargoManifestInfo {
+        name: "",
+        version: "",
+        license: .None,
+        workspace_license: .None,
+        deps: [],
+    }
+    let lines = raw.lines()
+    let section = ""
+    let i: u64 = 0
+    while i < lines.len() && i < MAX_TOML_LINES {
+        let clean = strip_toml_comment(lines[i]).trim()
+        i += 1
+        if clean.is_empty() { continue }
+        if clean.starts_with("[[") && clean.ends_with("]]") {
+            section = clean[2..(clean.len() - 2)].trim()
+            continue
+        }
+        if clean.starts_with("[") && clean.ends_with("]") {
+            section = clean[1..(clean.len() - 1)].trim().clone()
+            continue
+        }
+        let .Some(eq) = find_top_level_eq(clean) else { continue }
+        let key = clean[0..eq].trim()
+        let val = clean[(eq + 1)..clean.len()].trim()
+        if section == "package" {
+            if key == "name" {
+                if unquote_toml_str(val) is .Some(sv) { info.name = sv }
+            } else if key == "version" {
+                if unquote_toml_str(val) is .Some(sv) { info.version = sv }
+            } else if key == "license" {
+                if unquote_toml_str(val) is .Some(sv) { info.license = .Some(sv) }
+            }
+        } else if section == "workspace.package" {
+            if key == "license" {
+                if unquote_toml_str(val) is .Some(sv) { info.workspace_license = .Some(sv) }
+            }
+        } else if is_dep_section(section) {
+            if unquote_toml_str(val) is .Some(ver) {
+                let is_wc = ver.trim() == "*"
+                info.deps.push(CargoDepSpec {
+                    name: key,
+                    version: ver,
+                    is_wildcard: is_wc,
+                    source_git: .None,
+                    source_registry: .None,
+                })
+            } else if val.starts_with("{") && val.ends_with("}") {
+                let kvs = parse_inline_table_kv(val) catch {
+                    DenyError.InvalidConfig | DenyError.InvalidLock | DenyError.InvalidSpdx | DenyError.InvalidArg | DenyError.IoError => continue,
+                }
+                let ver = ""
+                let git: Option<str> = .None
+                let reg: Option<str> = .None
+                for j in 0..kvs.len() {
+                    let (k, v) = kvs[j]
+                    if k == "version" {
+                        if unquote_toml_str(v) is .Some(sv) { ver = sv }
+                    } else if k == "git" {
+                        if unquote_toml_str(v) is .Some(sv) { git = .Some(sv) }
+                    } else if k == "registry" {
+                        if unquote_toml_str(v) is .Some(sv) { reg = .Some(sv) }
+                    }
+                }
+                let is_wc = ver.trim() == "*"
+                info.deps.push(CargoDepSpec {
+                    name: key,
+                    version: ver,
+                    is_wildcard: is_wc,
+                    source_git: git,
+                    source_registry: reg,
+                })
+            }
+        }
+    }
+    info
+}
+
+// ---------------------------------------------------------------------------
+// Policy Checks: Licenses, Bans, Sources, Advisories
+// ---------------------------------------------------------------------------
+
+priv fn ban_spec_matches(spec: BanSpec, pkg_name: str, pkg_ver: str) -> bool {
+    if spec.name != pkg_name { return false }
+    let .Some(req_str) = spec.version else { return true }
+    if req_str == "*" || req_str == pkg_ver { return true }
+    let req = quarz_semver.parse_req(req_str) catch {
+        quarz_semver.SemverError.Empty | quarz_semver.SemverError.InvalidVersion | quarz_semver.SemverError.InvalidReq | quarz_semver.SemverError.Overflow | quarz_semver.SemverError.TooManyIds | quarz_semver.SemverError.TooManyComparators => return false,
+    }
+    let ver = quarz_semver.parse_version(pkg_ver) catch {
+        quarz_semver.SemverError.Empty | quarz_semver.SemverError.InvalidVersion | quarz_semver.SemverError.InvalidReq | quarz_semver.SemverError.Overflow | quarz_semver.SemverError.TooManyIds | quarz_semver.SemverError.TooManyComparators => return false,
+    }
+    quarz_semver.matches(req, ver)
+}
+
+priv fn is_skipped(specs: [BanSpec], pkg_name: str, pkg_ver: str) -> bool {
+    for i in 0..specs.len() {
+        if ban_spec_matches(specs[i], pkg_name, pkg_ver) { return true }
+    }
+    false
+}
+
+/// Runs the `licenses` check on manifest license metadata.
+pub fn check_licenses(manifest: CargoManifestInfo, cfg: LicenseConfig) -> Vec<DenyFinding> {
+    let eff = match manifest.license {
+        .Some(l) => l,
+        .None => match manifest.workspace_license {
+            .Some(wl) => wl,
+            .None => "",
+        },
+    }
+    let cname = if manifest.name.is_empty() { "workspace" } else { manifest.name }
+    let cver = if manifest.version.is_empty() { "0.0.0" } else { manifest.version }
+    check_license_expr(cname, cver, eff, cfg)
+}
+
+/// Runs the `bans` check (duplicates in `Cargo.lock`, deny list, wildcard deps).
+pub fn check_bans(
+    lock: quarz_lock.Lockfile,
+    manifest: CargoManifestInfo,
+    cfg: BansConfig,
+) -> Vec<DenyFinding> {
+    let findings: Vec<DenyFinding> = []
+    let seen: Map<str, Vec<str>> = Map.new()
+
+    for i in 0..lock.packages.len() {
+        let pkg = lock.packages[i]
+        // Explicit deny list.
+        if is_skipped(cfg.deny.view_of(), pkg.name, pkg.version) {
+            findings.push(DenyFinding {
+                check: "bans",
+                code: "deny",
+                severity: "deny",
+                crate_name: pkg.name.clone(),
+                version: pkg.version.clone(),
+                message: "crate '${pkg.name}' ${pkg.version} is explicitly banned",
+            })
+        }
+        // Track versions for duplicate detection (honoring skip list).
+        if !is_skipped(cfg.skip.view_of(), pkg.name, pkg.version) {
+            let vers = seen.lookup(pkg.name) ?? []
+            if !vers.contains(pkg.version) {
+                vers.push(pkg.version.clone())
+                seen.insert(pkg.name.clone(), vers)
+            }
+        }
+    }
+
+    if cfg.multiple_versions != .Allow {
+        let keys = seen.keys_view()
+        for i in 0..keys.len() {
+            let name = keys[i]
+            let vers = seen.lookup(name) ?? []
+            if vers.len() > 1 {
+                let joined = std.text.join(vers, ", ")
+                findings.push(DenyFinding {
+                    check: "bans",
+                    code: "duplicate",
+                    severity: severity_str(cfg.multiple_versions),
+                    crate_name: name.clone(),
+                    version: joined.clone(),
+                    message: "found ${vers.len()} duplicate versions of '$name': $joined",
+                })
+            }
+        }
+    }
+
+    if cfg.wildcards != .Allow {
+        for i in 0..manifest.deps.len() {
+            let dep = manifest.deps[i]
+            if dep.is_wildcard {
+                findings.push(DenyFinding {
+                    check: "bans",
+                    code: "wildcard",
+                    severity: severity_str(cfg.wildcards),
+                    crate_name: dep.name.clone(),
+                    version: "*",
+                    message: "wildcard version requirement '*' for dependency '${dep.name}'",
+                })
+            }
+        }
+    }
+    findings
+}
+
+priv fn normalize_git_url(raw: str) -> str {
+    let s = raw.trim().clone()
+    if s.starts_with("git+") {
+        s = s[4..s.len()].clone()
+    }
+    let hash_opt: Option<u64> = try { .Some(s.find("#")?) } catch { NotFound => .None }
+    if hash_opt is .Some(hash) {
+        s = s[0..hash].clone()
+    }
+    let q_opt: Option<u64> = try { .Some(s.find("?")?) } catch { NotFound => .None }
+    if q_opt is .Some(q) {
+        s = s[0..q].clone()
+    }
+    if s.ends_with(".git") {
+        s = s[0..(s.len() - 4)].clone()
+    }
+    if s.ends_with("/") {
+        s = s[0..(s.len() - 1)].clone()
+    }
+    s
+}
+
+priv fn is_registry_allowed(url: str, allow_list: [str]) -> bool {
+    let norm = url.trim().clone()
+    if norm.starts_with("registry+") {
+        norm = norm[9..norm.len()].clone()
+    }
+    let norm_no_sparse = if norm.starts_with("sparse+") { norm[7..norm.len()].clone() } else { norm.clone() }
+    for i in 0..allow_list.len() {
+        let a = allow_list[i].trim().clone()
+        if a.starts_with("registry+") {
+            a = a[9..a.len()].clone()
+        }
+        let a_no_sparse = if a.starts_with("sparse+") { a[7..a.len()].clone() } else { a.clone() }
+        if norm == a || norm_no_sparse == a_no_sparse {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_git_allowed(url: str, allow_list: [str]) -> bool {
+    let norm = normalize_git_url(url)
+    for i in 0..allow_list.len() {
+        if norm == normalize_git_url(allow_list[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Runs the `sources` check across `Cargo.lock` packages and `Cargo.toml` deps.
+pub fn check_sources(
+    lock: quarz_lock.Lockfile,
+    manifest: CargoManifestInfo,
+    cfg: SourcesConfig,
+) -> Vec<DenyFinding> {
+    let findings: Vec<DenyFinding> = []
+    for i in 0..lock.packages.len() {
+        let pkg = lock.packages[i]
+        let .Some(src) = pkg.source else { continue }
+        if src.starts_with("registry+") || src.starts_with("sparse+") {
+            if cfg.unknown_registry != .Allow && !is_registry_allowed(src, cfg.allow_registry.view_of()) {
+                findings.push(DenyFinding {
+                    check: "sources",
+                    code: "unknown-registry",
+                    severity: severity_str(cfg.unknown_registry),
+                    crate_name: pkg.name.clone(),
+                    version: pkg.version.clone(),
+                    message: "unapproved registry source '$src'",
+                })
+            }
+        } else if src.starts_with("git+") {
+            if cfg.unknown_git != .Allow && !is_git_allowed(src, cfg.allow_git.view_of()) {
+                findings.push(DenyFinding {
+                    check: "sources",
+                    code: "unknown-git",
+                    severity: severity_str(cfg.unknown_git),
+                    crate_name: pkg.name.clone(),
+                    version: pkg.version.clone(),
+                    message: "unapproved git source '$src'",
+                })
+            }
+        } else if cfg.unknown_registry != .Allow {
+            findings.push(DenyFinding {
+                check: "sources",
+                code: "unknown-source",
+                severity: severity_str(cfg.unknown_registry),
+                crate_name: pkg.name.clone(),
+                version: pkg.version.clone(),
+                message: "unknown source scheme '$src'",
+            })
+        }
+    }
+
+    for i in 0..manifest.deps.len() {
+        let dep = manifest.deps[i]
+        if dep.source_git is .Some(g) {
+            if cfg.unknown_git != .Allow && !is_git_allowed(g, cfg.allow_git.view_of()) {
+                findings.push(DenyFinding {
+                    check: "sources",
+                    code: "unknown-git",
+                    severity: severity_str(cfg.unknown_git),
+                    crate_name: dep.name.clone(),
+                    version: dep.version.clone(),
+                    message: "unapproved git dependency '$g'",
+                })
+            }
+        }
+        if dep.source_registry is .Some(r) {
+            if cfg.unknown_registry != .Allow && !is_registry_allowed(r, cfg.allow_registry.view_of()) {
+                findings.push(DenyFinding {
+                    check: "sources",
+                    code: "unknown-registry",
+                    severity: severity_str(cfg.unknown_registry),
+                    crate_name: dep.name.clone(),
+                    version: dep.version.clone(),
+                    message: "unapproved registry dependency '$r'",
+                })
+            }
+        }
+    }
+    findings
+}
+
+priv fn version_matches_any_req(ver_str: str, reqs: [str]) -> bool {
+    let ver = quarz_semver.parse_version(ver_str) catch {
+        quarz_semver.SemverError.Empty | quarz_semver.SemverError.InvalidVersion | quarz_semver.SemverError.InvalidReq | quarz_semver.SemverError.Overflow | quarz_semver.SemverError.TooManyIds | quarz_semver.SemverError.TooManyComparators => return false,
+    }
+    for i in 0..reqs.len() {
+        let r = reqs[i].trim()
+        if r == ver_str { return true }
+        let req = quarz_semver.parse_req(r) catch {
+            quarz_semver.SemverError.Empty | quarz_semver.SemverError.InvalidVersion | quarz_semver.SemverError.InvalidReq | quarz_semver.SemverError.Overflow | quarz_semver.SemverError.TooManyIds | quarz_semver.SemverError.TooManyComparators => continue,
+        }
+        if quarz_semver.matches(req, ver) { return true }
+    }
+    false
+}
+
+/// Runs the `advisories` check (yanked crates + local RustSec SemVer rule matching).
+pub fn check_advisories(lock: quarz_lock.Lockfile, cfg: AdvisoriesConfig) -> Vec<DenyFinding> {
+    let findings: Vec<DenyFinding> = []
+    for i in 0..lock.packages.len() {
+        let pkg = lock.packages[i]
+        // Explicit yanked crate list.
+        if cfg.yanked != .Allow && is_skipped(cfg.yanked_crates.view_of(), pkg.name, pkg.version) {
+            findings.push(DenyFinding {
+                check: "advisories",
+                code: "yanked",
+                severity: severity_str(cfg.yanked),
+                crate_name: pkg.name.clone(),
+                version: pkg.version.clone(),
+                message: "crate '${pkg.name}' ${pkg.version} is yanked",
+            })
+        }
+        // Local RustSec advisory rules.
+        for j in 0..cfg.rules.len() {
+            let rule = cfg.rules[j]
+            if rule.pkg != pkg.name { continue }
+            if !rule.id.is_empty() && cfg.ignore.contains(rule.id) { continue }
+            // Yanked versions in rule.
+            if cfg.yanked != .Allow && rule.yanked_versions.len() > 0 {
+                if version_matches_any_req(pkg.version, rule.yanked_versions.view_of()) {
+                    findings.push(DenyFinding {
+                        check: "advisories",
+                        code: if rule.id.is_empty() { "yanked" } else { rule.id.clone() },
+                        severity: severity_str(cfg.yanked),
+                        crate_name: pkg.name.clone(),
+                        version: pkg.version.clone(),
+                        message: "yanked version ${pkg.version} of '${pkg.name}'",
+                    })
+                }
+            }
+            if cfg.vulnerability == .Allow { continue }
+            let vulnerable = false
+            if rule.affected.len() > 0 {
+                vulnerable = version_matches_any_req(pkg.version, rule.affected.view_of())
+            } else if rule.patched.len() > 0 {
+                vulnerable = !version_matches_any_req(pkg.version, rule.patched.view_of())
+            }
+            if vulnerable {
+                let title = if rule.title.is_empty() { "security advisory" } else { rule.title }
+                let id_str = if rule.id.is_empty() { "RUSTSEC-LOCAL" } else { rule.id }
+                findings.push(DenyFinding {
+                    check: "advisories",
+                    code: id_str.clone(),
+                    severity: severity_str(cfg.vulnerability),
+                    crate_name: pkg.name.clone(),
+                    version: pkg.version.clone(),
+                    message: "$id_str: $title (${pkg.name} ${pkg.version})",
+                })
+            }
+        }
+    }
+    findings
+}
+
+priv fn append_findings(mut dst: Vec<DenyFinding>, src: [DenyFinding]) {
+    for i in 0..src.len() {
+        let f = src[i]
+        dst.push(DenyFinding {
+            check: f.check.clone(),
+            code: f.code.clone(),
+            severity: f.severity.clone(),
+            crate_name: f.crate_name.clone(),
+            version: f.version.clone(),
+            message: f.message.clone(),
+        })
+    }
+}
+
+/// Runs the requested check suite and aggregates counts into `DenyReport`.
+pub fn run_checks(
+    kind: CheckKind,
+    manifest_path: str,
+    manifest: CargoManifestInfo,
+    lock: quarz_lock.Lockfile,
+    cfg: DenyConfig,
+) -> DenyReport {
+    let all: Vec<DenyFinding> = []
+    if kind == .All || kind == .Licenses {
+        let fs = check_licenses(manifest, cfg.licenses)
+        append_findings(mut all, fs.view_of())
+    }
+    if kind == .All || kind == .Bans {
+        let fs = check_bans(lock, manifest, cfg.bans)
+        append_findings(mut all, fs.view_of())
+    }
+    if kind == .All || kind == .Sources {
+        let fs = check_sources(lock, manifest, cfg.sources)
+        append_findings(mut all, fs.view_of())
+    }
+    if kind == .All || kind == .Advisories {
+        let fs = check_advisories(lock, cfg.advisories)
+        append_findings(mut all, fs.view_of())
+    }
+    let errors: u64 = 0
+    let warnings: u64 = 0
+    for i in 0..all.len() {
+        if all[i].severity == "deny" { errors += 1 }
+        else if all[i].severity == "warn" { warnings += 1 }
+    }
+    DenyReport {
+        manifest_path: manifest_path.clone(),
+        lock_packages: lock.packages.len(),
+        errors,
+        warnings,
+        findings: all,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Formatting (Text & JSON)
+// ---------------------------------------------------------------------------
+
+priv fn json_esc(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b < 32 { out.push_byte(' ') }
+        else { out.push_byte(b) }
+    }
+    out.to_str() catch { Malformed => s.clone() }
+}
+
+/// Renders `DenyReport` as compact human-readable text.
+pub fn render_text(report: DenyReport) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..report.findings.len() {
+        let f = report.findings[i]
+        let tag = if f.severity == "deny" { "error" } else { "warning" }
+        out.push_str("$tag[${f.check}:${f.code}]: ${f.crate_name} ${f.version} - ${f.message}\n")
+    }
+    let status = if report.errors == 0 { "ok" } else { "FAILED" }
+    out.push_str("quarz deny: $status (${report.lock_packages} packages, ${report.errors} errors, ${report.warnings} warnings)\n")
+    out.to_str() catch { Malformed => "quarz deny: output encoding error\n" }
+}
+
+/// Renders `DenyReport` as a JSON object string.
+pub fn render_json(report: DenyReport) -> str {
+    let out = std.bytes.Bytes.new()
+    let ok = if report.errors == 0 { "true" } else { "false" }
+    out.push_str("{\"ok\":$ok,\"manifest\":\"")
+    out.push_str(json_esc(report.manifest_path))
+    out.push_str("\",\"lock_packages\":${report.lock_packages},\"errors\":${report.errors},\"warnings\":${report.warnings},\"findings\":[")
+    for i in 0..report.findings.len() {
+        if i > 0 { out.push_byte(',') }
+        let f = report.findings[i]
+        out.push_str("{\"check\":\"")
+        out.push_str(json_esc(f.check))
+        out.push_str("\",\"code\":\"")
+        out.push_str(json_esc(f.code))
+        out.push_str("\",\"severity\":\"")
+        out.push_str(json_esc(f.severity))
+        out.push_str("\",\"crate\":\"")
+        out.push_str(json_esc(f.crate_name))
+        out.push_str("\",\"version\":\"")
+        out.push_str(json_esc(f.version))
+        out.push_str("\",\"message\":\"")
+        out.push_str(json_esc(f.message))
+        out.push_str("\"}")
+    }
+    out.push_str("]}\n")
+    out.to_str() catch { Malformed => "{}\n" }
+}
+
+// ---------------------------------------------------------------------------
+// CLI Driver
+// ---------------------------------------------------------------------------
+
+priv fn usage_text() -> str {
+    "quarz deny check [licenses|bans|sources|advisories|all] [--manifest-path <p>] [--config <p>] [--json]\n"
+}
+
+priv fn parse_check_kind(s: str) -> Option<CheckKind> {
+    if s == "all" { .Some(.All) }
+    else if s == "licenses" { .Some(.Licenses) }
+    else if s == "bans" { .Some(.Bans) }
+    else if s == "sources" { .Some(.Sources) }
+    else if s == "advisories" { .Some(.Advisories) }
+    else { .None }
+}
+
+priv fn resolve_manifest_and_dir(path_arg: str) -> (str, str) {
+    let p = path_arg.trim()
+    if p.is_empty() { return ("Cargo.toml", ".") }
+    if p.ends_with("Cargo.toml") {
+        let dir = std.path.parent(p) catch { NotFound => "." }
+        if dir.is_empty() { dir = "." }
+        return (p.clone(), dir)
+    }
+    let dir = p.clone()
+    if dir.ends_with("/") && dir.len() > 1 {
+        dir = dir[0..(dir.len() - 1)].clone()
+    }
+    (std.path.join(dir, "Cargo.toml"), dir)
+}
+
+/// Entrypoint for `quarz deny` CLI routing.
+pub fn run_deny_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln(usage_text())
+        return 2
+    }
+    let idx: u64 = 0
+    if args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+        std.sys.Stdio.write_out(usage_text()) catch {
+            std.sys.IoError { .. } => return 2,
+        }
+        return 0
+    }
+    if args[0] != "check" {
+        std.sys.Stdio.eprintln("error: unknown subcommand '${args[0]}'\n${usage_text()}")
+        return 2
+    }
+    idx = 1
+
+    let kind = CheckKind.All
+    let manifest_arg = "Cargo.toml"
+    let config_arg = ""
+    let as_json = false
+
+    while idx < args.len() {
+        let a = args[idx]
+        if a == "--help" || a == "-h" {
+            std.sys.Stdio.write_out(usage_text()) catch {
+                std.sys.IoError { .. } => return 2,
+            }
+            return 0
+        } else if a == "--json" {
+            as_json = true
+            idx += 1
+        } else if a == "--manifest-path" {
+            if idx + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: missing value for --manifest-path")
+                return 2
+            }
+            manifest_arg = args[idx + 1].clone()
+            idx += 2
+        } else if a.starts_with("--manifest-path=") {
+            manifest_arg = a[16..a.len()].clone()
+            idx += 1
+        } else if a == "--config" {
+            if idx + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: missing value for --config")
+                return 2
+            }
+            config_arg = args[idx + 1].clone()
+            idx += 2
+        } else if a.starts_with("--config=") {
+            config_arg = a[9..a.len()].clone()
+            idx += 1
+        } else if parse_check_kind(a) is .Some(k) {
+            kind = k
+            idx += 1
+        } else {
+            std.sys.Stdio.eprintln("error: unknown argument '$a'")
+            return 2
+        }
+    }
+
+    let (manifest_path, root_dir) = resolve_manifest_and_dir(manifest_arg)
+    let lock_path = std.path.join(root_dir, "Cargo.lock")
+    let cfg_path = if config_arg.is_empty() { std.path.join(root_dir, "deny.toml") } else { config_arg }
+
+    let manifest_raw = std.sys.Fs.read_text(manifest_path) catch {
+        std.sys.IoError { .. } | Malformed => {
+            std.sys.Stdio.eprintln("error: failed to read $manifest_path")
+            return 2
+        }
+    }
+    let manifest = parse_cargo_manifest(manifest_raw)
+
+    let lock = quarz_lock.Lockfile { version: 4, packages: [] }
+    let lock_exists = std.sys.Fs.exists(lock_path) catch { std.sys.IoError { .. } => false }
+    if lock_exists {
+        let lock_raw = std.sys.Fs.read_text(lock_path) catch {
+            std.sys.IoError { .. } | Malformed => {
+                std.sys.Stdio.eprintln("error: failed to read $lock_path")
+                return 2
+            }
+        }
+        lock = quarz_lock.parse_lock(lock_raw) catch {
+            _ => {
+                std.sys.Stdio.eprintln("error: failed to parse $lock_path")
+                return 2
+            }
+        }
+    }
+
+    let cfg = default_config()
+    let cfg_exists = std.sys.Fs.exists(cfg_path) catch { std.sys.IoError { .. } => false }
+    if !config_arg.is_empty() || cfg_exists {
+        let cfg_raw = std.sys.Fs.read_text(cfg_path) catch {
+            std.sys.IoError { .. } | Malformed => {
+                std.sys.Stdio.eprintln("error: failed to read $cfg_path")
+                return 2
+            }
+        }
+        cfg = parse_deny_toml(cfg_raw) catch {
+            _ => {
+                std.sys.Stdio.eprintln("error: failed to parse $cfg_path")
+                return 2
+            }
+        }
+    }
+
+    let report = run_checks(kind, manifest_path, manifest, lock, cfg)
+    let rendered = if as_json { render_json(report) } else { render_text(report) }
+    std.sys.Stdio.write_out(rendered) catch {
+        std.sys.IoError { .. } => return 2
+    }
+    if report.errors > 0 { 1 } else { 0 }
+}

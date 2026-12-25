@@ -1,0 +1,935 @@
+namespace quarz_cargo_ops
+
+/// Binary container format detected by `analyze_binary_bloat`.
+@derive(Copy, Eq)
+pub enum BinaryFormat {
+    Elf64
+    Pe64
+    Wasm
+}
+
+/// Errors produced when parsing untrusted binary headers.
+@derive(Copy, Eq)
+pub enum BloatProError {
+    UnsupportedFormat
+    Truncated
+}
+
+/// Display options for `format_bloat_pro_report`.
+@derive(Copy)
+pub struct BloatProOptions {
+    pub limit: u64 = 20
+    pub crates_only: bool = false
+    pub sections_only: bool = false
+    pub json: bool = false
+}
+
+/// Detailed section entry for ELF64, PE64, or WASM binaries.
+pub struct ProSectionEntry {
+    pub name: str
+    pub kind: str
+    pub size: u64
+    pub file_pct: f64
+}
+
+/// Detailed symbol entry with demangled name and attributed crate prefix.
+pub struct ProSymbolEntry {
+    pub raw_name: str
+    pub name: str
+    pub crate_name: str
+    pub sym_type: str
+    pub size: u64
+    pub file_pct: f64
+    pub code_pct: f64
+}
+
+/// Aggregated size entry grouped by crate or module prefix.
+pub struct ProCrateEntry {
+    pub name: str
+    pub size: u64
+    pub symbol_count: u64
+    pub file_pct: f64
+    pub code_pct: f64
+}
+
+/// Rich binary size analysis result replacing `cargo-bloat`.
+pub struct BloatProReport {
+    pub format: BinaryFormat
+    pub total_bytes: u64
+    pub code_bytes: u64
+    pub sections: Vec<ProSectionEntry>
+    pub symbols: Vec<ProSymbolEntry>
+    pub crates: Vec<ProCrateEntry>
+}
+
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+priv fn calc_pct(part: u64, total: u64) -> f64 {
+    if total == 0 { 0.0 } else { (part.to_f64() * 100.0) / total.to_f64() }
+}
+
+priv fn bloat_json_esc(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b < 0x20 {
+            out.push_str("\\u00")
+            let hi = (b >> 4) & 0x0f
+            let lo = b & 0x0f
+            out.push_byte(if hi < 10 { '0' + hi } else { 'a' + (hi - 10) })
+            out.push_byte(if lo < 10 { '0' + lo } else { 'a' + (lo - 10) })
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { Malformed => "<invalid-utf8>" }
+}
+
+priv fn pro_read_u16_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64() | (data[off + 1].to_u64() << 8)
+}
+
+priv fn pro_read_u32_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64()
+        | (data[off + 1].to_u64() << 8)
+        | (data[off + 2].to_u64() << 16)
+        | (data[off + 3].to_u64() << 24)
+}
+
+priv fn pro_read_u64_le(data: [u8], off: u64) -> u64 {
+    pro_read_u32_le(data, off) | (pro_read_u32_le(data, off + 4) << 32)
+}
+
+priv fn pro_read_cstr(data: [u8], table_off: u64, table_size: u64, name_off: u64) -> str {
+    if table_off > data.len() { return "" }
+    let rem = data.len() - table_off
+    if name_off >= table_size || name_off >= rem { return "" }
+    let start = table_off + name_off
+    let max_end = if table_size > rem { data.len() } else { table_off + table_size }
+    let end = start
+    while end < max_end && data[end] != 0 {
+        end += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(data[i])
+    }
+    out.to_str() catch { Malformed => "<non-utf8>" }
+}
+
+priv fn read_ascii_fixed(data: [u8], off: u64, max_len: u64) -> str {
+    if off > data.len() { return "" }
+    let rem = data.len() - off
+    let bound = if max_len > rem { rem } else { max_len }
+    let end = off
+    while end < off + bound && data[end] != 0 {
+        end += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(end - off)
+    for i in off..end {
+        let b = data[i]
+        if b >= 0x20 && b < 0x7f {
+            out.push_byte(b)
+        } else {
+            out.push_byte('?')
+        }
+    }
+    out.to_str() catch { Malformed => "<non-utf8>" }
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_rust_hash_segment(seg: str) -> bool {
+    if seg.len() != 17 || seg.byte(0) != 'h' { return false }
+    for i in 1..17 {
+        if !is_hex_byte(seg.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn unescape_legacy_segment(seg: str) -> str {
+    if !seg.contains("$") && !seg.contains("..") {
+        return seg.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(seg.len())
+    let n = seg.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = seg.byte(i)
+        if b == '.' && i + 1 < n && seg.byte(i + 1) == '.' {
+            out.push_str("::")
+            continue(i + 2)
+        }
+        if b == '$' {
+            let rest = seg[i..n]
+            if rest.starts_with("$$SP$$") { out.push_byte('@'); continue(i + 4) }
+            if rest.starts_with("$$BP$$") { out.push_byte('*'); continue(i + 4) }
+            if rest.starts_with("$$RF$$") { out.push_byte('&'); continue(i + 4) }
+            if rest.starts_with("$$LT$$") { out.push_byte('<'); continue(i + 4) }
+            if rest.starts_with("$$GT$$") { out.push_byte('>'); continue(i + 4) }
+            if rest.starts_with("$$LP$$") { out.push_byte('('); continue(i + 4) }
+            if rest.starts_with("$$RP$$") { out.push_byte(')'); continue(i + 4) }
+            if rest.starts_with("$$C$$") { out.push_byte(','); continue(i + 3) }
+            if rest.starts_with("$$u20$$") { out.push_byte(' '); continue(i + 5) }
+            if rest.starts_with("$$u27$$") { out.push_byte('\''); continue(i + 5) }
+            if rest.starts_with("$$u5b$$") { out.push_byte('['); continue(i + 5) }
+            if rest.starts_with("$$u5d$$") { out.push_byte(']'); continue(i + 5) }
+            if rest.starts_with("$$u7b$$") { out.push_byte('{'); continue(i + 5) }
+            if rest.starts_with("$$u7d$$") { out.push_byte('}'); continue(i + 5) }
+            if rest.starts_with("$$u3b$$") { out.push_byte(';'); continue(i + 5) }
+            if rest.starts_with("$$u7e$$") { out.push_byte('~'); continue(i + 5) }
+            if rest.starts_with("$$u2b$$") { out.push_byte('+'); continue(i + 5) }
+            if rest.starts_with("$$u3d$$") { out.push_byte('='); continue(i + 5) }
+            if rest.starts_with("$$u21$$") { out.push_byte('!'); continue(i + 5) }
+        }
+        out.push_byte(b)
+        continue(i + 1)
+    }
+    out.to_str() catch { Malformed => seg.clone() }
+}
+
+priv fn demangle_legacy_zn(raw: str, start_off: u64) -> Option<str> {
+    let n = raw.len()
+    let pos = start_off
+    let parts: Vec<str> = []
+    loop (steps: u64 = 0) {
+        if steps >= 128 || pos >= n { return .None }
+        let b = raw.byte(pos)
+        if b == 'E' { break }
+        if !is_digit_byte(b) { return .None }
+        let seg_len: u64 = 0
+        while pos < n && is_digit_byte(raw.byte(pos)) {
+            let d = (raw.byte(pos) - '0').to_u64()
+            if seg_len > (n - pos) { return .None }
+            seg_len = seg_len * 10 + d
+            pos += 1
+        }
+        if seg_len == 0 || seg_len > n - pos { return .None }
+        let seg = raw[pos..pos + seg_len].clone()
+        pos += seg_len
+        parts.push(unescape_legacy_segment(seg))
+        continue(steps + 1)
+    }
+    if parts.is_empty() { return .None }
+    let count = parts.len()
+    if count > 1 && is_rust_hash_segment(parts[count - 1]) {
+        count -= 1
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..count {
+        if i > 0 { out.push_str("::") }
+        out.push_str(parts[i])
+    }
+    let s = out.to_str() catch { Malformed => return .None }
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+priv fn skip_v0_disambiguator(raw: str, pos: u64) -> u64 {
+    let n = raw.len()
+    if pos < n && raw.byte(pos) == 's' {
+        let p = pos + 1
+        while p < n {
+            let c = raw.byte(p)
+            if c == '_' { return p + 1 }
+            if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+                p += 1
+            } else {
+                return pos
+            }
+        }
+    }
+    pos
+}
+
+priv fn read_v0_ident(raw: str, pos: u64) -> Option<(str, u64)> {
+    let n = raw.len()
+    let p = pos
+    if p < n && raw.byte(p) == 'u' {
+        p += 1
+    }
+    if p >= n || !is_digit_byte(raw.byte(p)) { return .None }
+    let seg_len: u64 = 0
+    while p < n && is_digit_byte(raw.byte(p)) {
+        let d = (raw.byte(p) - '0').to_u64()
+        if seg_len > n { return .None }
+        seg_len = seg_len * 10 + d
+        p += 1
+    }
+    if p < n && raw.byte(p) == '_' {
+        p += 1
+    }
+    if seg_len > n - p { return .None }
+    let seg = raw[p..p + seg_len].clone()
+    .Some((seg, p + seg_len))
+}
+
+priv fn parse_v0_path(raw: str, pos: u64, depth: u64) -> Option<(str, u64)> {
+    let n = raw.len()
+    if depth > 24 || pos >= n { return .None }
+    let tag = raw.byte(pos)
+    if tag == 'C' {
+        let p = skip_v0_disambiguator(raw, pos + 1)
+        return read_v0_ident(raw, p)
+    }
+    if tag == 'N' {
+        if pos + 1 >= n { return .None }
+        let ns = raw.byte(pos + 1)
+        let .Some((parent, p1)) = parse_v0_path(raw, pos + 2, depth + 1) else { return .None }
+        let p2 = skip_v0_disambiguator(raw, p1)
+        let .Some((ident, p3)) = read_v0_ident(raw, p2) else { return .None }
+        if ns == 'C' && ident.is_empty() {
+            return .Some((parent, p3))
+        }
+        let label = if ident.is_empty() { "{closure}" } else { ident }
+        return .Some(("${parent}::${label}", p3))
+    }
+    if tag == 'M' {
+        let p = skip_v0_disambiguator(raw, pos + 1)
+        let .Some((impl_path, p1)) = parse_v0_path(raw, p, depth + 1) else { return .None }
+        let .Some((self_ty, p2)) = parse_v0_type_hint(raw, p1, depth + 1) else {
+            return .Some((impl_path, p1))
+        }
+        if !self_ty.is_empty() {
+            return .Some((self_ty, p2))
+        }
+        return .Some((impl_path, p2))
+    }
+    if tag == 'X' {
+        let p = skip_v0_disambiguator(raw, pos + 1)
+        let .Some((impl_path, p1)) = parse_v0_path(raw, p, depth + 1) else { return .None }
+        let .Some((self_ty, p2)) = parse_v0_type_hint(raw, p1, depth + 1) else {
+            return .Some((impl_path, p1))
+        }
+        let .Some((trait_path, p3)) = parse_v0_path(raw, p2, depth + 1) else {
+            return .Some((if self_ty.is_empty() { impl_path } else { self_ty }, p2))
+        }
+        let target = if self_ty.is_empty() { impl_path } else { self_ty }
+        return .Some(("<${target} as ${trait_path}>", p3))
+    }
+    if tag == 'I' {
+        return parse_v0_path(raw, pos + 1, depth + 1)
+    }
+    if tag == 'B' {
+        return .None
+    }
+    .None
+}
+
+priv fn parse_v0_type_hint(raw: str, pos: u64, depth: u64) -> Option<(str, u64)> {
+    let n = raw.len()
+    if depth > 24 || pos >= n { return .None }
+    let b = raw.byte(pos)
+    if b == 'C' || b == 'N' || b == 'M' || b == 'X' || b == 'I' {
+        return parse_v0_path(raw, pos, depth + 1)
+    }
+    if b == 'R' || b == 'Q' {
+        return parse_v0_type_hint(raw, pos + 1, depth + 1)
+    }
+    if b == 'P' || b == 'O' || b == 'S' {
+        return parse_v0_type_hint(raw, pos + 1, depth + 1)
+    }
+    .None
+}
+
+priv fn demangle_rust_v0(raw: str) -> Option<str> {
+    if !raw.starts_with("_R") || raw.len() < 4 { return .None }
+    let start: u64 = 2
+    if raw.starts_with("_RNv") || raw.starts_with("_RNC") || raw.starts_with("_RMs") || raw.starts_with("_RXs") {
+        start = 2
+    }
+    let .Some((path, _)) = parse_v0_path(raw, start, 0) else { return .None }
+    if path.is_empty() { .None } else { .Some(path) }
+}
+
+/// Demangles legacy Rust/Itanium (`_ZN...E`) and Rust v0 (`_R...`) symbol names.
+pub fn demangle_symbol(raw: str) -> str {
+    if raw.starts_with("_ZN") {
+        if demangle_legacy_zn(raw, 3) is .Some(d) { return d }
+    } else if raw.starts_with("__ZN") {
+        if demangle_legacy_zn(raw, 4) is .Some(d) { return d }
+    } else if raw.starts_with("_R") {
+        if demangle_rust_v0(raw) is .Some(d) { return d }
+    }
+    raw.clone()
+}
+
+/// Extracts the leading crate or module prefix from a demangled symbol name.
+pub fn extract_crate_name(demangled: str) -> str {
+    if demangled.is_empty() { return "[unknown]" }
+    let s = demangled
+    if s.starts_with("<") {
+        s = s[1..s.len()]
+    }
+    while s.starts_with("&") || s.starts_with("*") || s.starts_with("(") {
+        s = s[1..s.len()]
+    }
+    let sep = s.find("::") catch {
+        NotFound => {
+            if demangled.starts_with("blood_") || demangled.starts_with("rt_") {
+                return "blood_rt"
+            }
+            return "[unknown]"
+        }
+    }
+    if sep == 0 { return "[unknown]" }
+    let prefix = s[0..sep]
+    let sp = prefix.find(" ") catch { NotFound => return prefix.clone() }
+    if sp == 0 { "[unknown]" } else { prefix[0..sp].clone() }
+}
+
+priv fn aggregate_crates(symbols: [ProSymbolEntry], total_bytes: u64, code_bytes: u64) -> Vec<ProCrateEntry> {
+    let sizes: Map<str, u64> = Map.new()
+    let counts: Map<str, u64> = Map.new()
+    for i in 0..symbols.len() {
+        let sym = symbols[i]
+        let prev_sz = sizes.lookup(sym.crate_name) ?? 0
+        let prev_cnt = counts.lookup(sym.crate_name) ?? 0
+        sizes.insert(sym.crate_name.clone(), sat_add(prev_sz, sym.size))
+        counts.insert(sym.crate_name.clone(), prev_cnt + 1)
+    }
+    let crates: Vec<ProCrateEntry> = []
+    let keys = sizes.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let sz = sizes.lookup(k) ?? 0
+        let cnt = counts.lookup(k) ?? 0
+        let denom = if code_bytes > 0 { code_bytes } else { total_bytes }
+        crates.push(ProCrateEntry {
+            name: k.clone(),
+            size: sz,
+            symbol_count: cnt,
+            file_pct: calc_pct(sz, total_bytes),
+            code_pct: calc_pct(sz, denom),
+        })
+    }
+    crates.sort_by { a, b =>
+        if a.size > b.size { .Less }
+        else if a.size < b.size { .Greater }
+        else { .Equal }
+    }
+    crates
+}
+
+priv fn parse_elf64_pro(data: [u8]) -> BloatProReport fails { BloatProError } {
+    if data.len() < 64 { fail .Truncated }
+    if data[0] != 0x7f || data[1] != 'E' || data[2] != 'L' || data[3] != 'F' || data[4] != 2 || data[5] != 1 {
+        fail .UnsupportedFormat
+    }
+    let e_shoff = pro_read_u64_le(data, 40)
+    let e_shentsize = pro_read_u16_le(data, 58)
+    let e_shnum = pro_read_u16_le(data, 60)
+    let e_shstrndx = pro_read_u16_le(data, 62)
+
+    let total_size = data.len()
+    if e_shnum == 0 || e_shentsize < 64 {
+        return BloatProReport {
+            format: .Elf64,
+            total_bytes: total_size,
+            code_bytes: 0,
+            sections: [],
+            symbols: [],
+            crates: [],
+        }
+    }
+    if e_shoff > total_size || e_shnum > (total_size - e_shoff) / e_shentsize {
+        fail .Truncated
+    }
+
+    let shstr_off: u64 = 0
+    let shstr_size: u64 = 0
+    if e_shstrndx < e_shnum {
+        let sh = e_shoff + e_shstrndx * e_shentsize
+        shstr_off = pro_read_u64_le(data, sh + 24)
+        shstr_size = pro_read_u64_le(data, sh + 32)
+    }
+
+    let sections: Vec<ProSectionEntry> = []
+    let symtab_idxs: Vec<u64> = []
+    let dynsym_idxs: Vec<u64> = []
+    let code_bytes: u64 = 0
+
+    for i in 0..e_shnum {
+        let sh = e_shoff + i * e_shentsize
+        let sh_name = pro_read_u32_le(data, sh)
+        let sh_type = pro_read_u32_le(data, sh + 4)
+        let sh_flags = pro_read_u64_le(data, sh + 8)
+        let sh_size = pro_read_u64_le(data, sh + 32)
+        let name = pro_read_cstr(data, shstr_off, shstr_size, sh_name)
+        if (sh_flags & 0x4) != 0 {
+            code_bytes = sat_add(code_bytes, sh_size)
+        }
+        if sh_type == 2 { symtab_idxs.push(i) }
+        else if sh_type == 11 { dynsym_idxs.push(i) }
+
+        if sh_size > 0 && !name.is_empty() {
+            let kind = if sh_type == 1 { "PROGBITS" }
+                else if sh_type == 2 { "SYMTAB" }
+                else if sh_type == 3 { "STRTAB" }
+                else if sh_type == 4 { "RELA" }
+                else if sh_type == 6 { "DYNAMIC" }
+                else if sh_type == 7 { "NOTE" }
+                else if sh_type == 8 { "NOBITS" }
+                else if sh_type == 11 { "DYNSYM" }
+                else { "OTHER" }
+            sections.push(ProSectionEntry {
+                name: name,
+                kind: kind,
+                size: sh_size,
+                file_pct: calc_pct(sh_size, total_size),
+            })
+        }
+    }
+
+    // Prefer SHT_SYMTAB when present; fall back to SHT_DYNSYM for stripped binaries.
+    let active_tabs = if !symtab_idxs.is_empty() { symtab_idxs } else { dynsym_idxs }
+    let symbols: Vec<ProSymbolEntry> = []
+    let denom = if code_bytes > 0 { code_bytes } else { total_size }
+
+    for t in 0..active_tabs.len() {
+        let sh = e_shoff + active_tabs[t] * e_shentsize
+        let sym_off = pro_read_u64_le(data, sh + 24)
+        let sym_size = pro_read_u64_le(data, sh + 32)
+        let sym_link = pro_read_u32_le(data, sh + 40)
+        let sym_entsize = pro_read_u64_le(data, sh + 56)
+        if sym_entsize < 24 || sym_link >= e_shnum { continue }
+        if sym_off > total_size || sym_size > total_size - sym_off { continue }
+        let str_sh = e_shoff + sym_link * e_shentsize
+        let str_off = pro_read_u64_le(data, str_sh + 24)
+        let str_size = pro_read_u64_le(data, str_sh + 32)
+        let count = sym_size / sym_entsize
+        for k in 0..count {
+            let entry = sym_off + k * sym_entsize
+            let st_name = pro_read_u32_le(data, entry)
+            let st_info = data[entry + 4]
+            let st_shndx = pro_read_u16_le(data, entry + 6)
+            let st_size = pro_read_u64_le(data, entry + 16)
+            let st_type = st_info & 0x0f
+            if st_size == 0 || st_shndx == 0 { continue }
+            if st_type != 1 && st_type != 2 { continue }
+            let raw = pro_read_cstr(data, str_off, str_size, st_name)
+            if raw.is_empty() { continue }
+            let demangled = demangle_symbol(raw)
+            let crate_name = extract_crate_name(demangled)
+            let sym_kind = if st_type == 2 { "FUNC" } else { "OBJECT" }
+            symbols.push(ProSymbolEntry {
+                raw_name: raw,
+                name: demangled,
+                crate_name: crate_name,
+                sym_type: sym_kind,
+                size: st_size,
+                file_pct: calc_pct(st_size, total_size),
+                code_pct: calc_pct(st_size, denom),
+            })
+        }
+    }
+
+    sections.sort_by { a, b =>
+        if a.size > b.size { .Less }
+        else if a.size < b.size { .Greater }
+        else { .Equal }
+    }
+    symbols.sort_by { a, b =>
+        if a.size > b.size { .Less }
+        else if a.size < b.size { .Greater }
+        else { .Equal }
+    }
+    let crates = aggregate_crates(symbols.view_of(), total_size, code_bytes)
+
+    BloatProReport {
+        format: .Elf64,
+        total_bytes: total_size,
+        code_bytes: code_bytes,
+        sections: sections,
+        symbols: symbols,
+        crates: crates,
+    }
+}
+
+priv fn parse_pe64_pro(data: [u8]) -> BloatProReport fails { BloatProError } {
+    let total_size = data.len()
+    if total_size < 64 { fail .Truncated }
+    if data[0] != 'M' || data[1] != 'Z' { fail .UnsupportedFormat }
+    let e_lfanew = pro_read_u32_le(data, 60)
+    if e_lfanew > total_size || total_size - e_lfanew < 24 { fail .Truncated }
+    if data[e_lfanew] != 'P' || data[e_lfanew + 1] != 'E' || data[e_lfanew + 2] != 0 || data[e_lfanew + 3] != 0 {
+        fail .UnsupportedFormat
+    }
+    let coff_off = e_lfanew + 4
+    let num_sections = pro_read_u16_le(data, coff_off + 2)
+    let opt_size = pro_read_u16_le(data, coff_off + 16)
+    let opt_off = coff_off + 20
+    if opt_size < 2 || opt_off > total_size || opt_size > total_size - opt_off {
+        fail .Truncated
+    }
+    let opt_magic = pro_read_u16_le(data, opt_off)
+    if opt_magic != 0x020b {
+        // Not PE32+ (PE64).
+        fail .UnsupportedFormat
+    }
+    let sec_table_off = opt_off + opt_size
+    if sec_table_off > total_size || num_sections > (total_size - sec_table_off) / 40 {
+        fail .Truncated
+    }
+
+    let sections: Vec<ProSectionEntry> = []
+    let code_bytes: u64 = 0
+    for i in 0..num_sections {
+        let off = sec_table_off + i * 40
+        let name = read_ascii_fixed(data, off, 8)
+        let virt_size = pro_read_u32_le(data, off + 8)
+        let raw_size = pro_read_u32_le(data, off + 16)
+        let chars = pro_read_u32_le(data, off + 36)
+        let sz = if raw_size > 0 { raw_size } else { virt_size }
+        let is_code = (chars & 0x20) != 0 || (chars & 0x20000000) != 0
+        if is_code {
+            code_bytes = sat_add(code_bytes, sz)
+        }
+        let kind = if is_code { "CODE" }
+            else if (chars & 0x40) != 0 { "DATA" }
+            else if (chars & 0x80) != 0 { "BSS" }
+            else { "OTHER" }
+        if sz > 0 && !name.is_empty() {
+            sections.push(ProSectionEntry {
+                name: name,
+                kind: kind,
+                size: sz,
+                file_pct: calc_pct(sz, total_size),
+            })
+        }
+    }
+    sections.sort_by { a, b =>
+        if a.size > b.size { .Less }
+        else if a.size < b.size { .Greater }
+        else { .Equal }
+    }
+
+    BloatProReport {
+        format: .Pe64,
+        total_bytes: total_size,
+        code_bytes: code_bytes,
+        sections: sections,
+        symbols: [],
+        crates: [],
+    }
+}
+
+priv fn read_uleb128(data: [u8], pos: u64) -> Option<(u64, u64)> {
+    let n = data.len()
+    let val: u64 = 0
+    let shift: u64 = 0
+    loop (p: u64 = pos, i: u64 = 0) {
+        if p >= n || i >= 10 { return .None }
+        let b = data[p]
+        let low = (b & 0x7f).to_u64()
+        if shift == 63 && low > 1 { return .None }
+        val = val | (low << shift)
+        if (b & 0x80) == 0 {
+            return .Some((val, p + 1))
+        }
+        shift += 7
+        continue(p + 1, i + 1)
+    }
+    .None
+}
+
+priv fn wasm_section_name(id: u8) -> str {
+    if id == 1 { "type" }
+    else if id == 2 { "import" }
+    else if id == 3 { "function" }
+    else if id == 4 { "table" }
+    else if id == 5 { "memory" }
+    else if id == 6 { "global" }
+    else if id == 7 { "export" }
+    else if id == 8 { "start" }
+    else if id == 9 { "element" }
+    else if id == 10 { "code" }
+    else if id == 11 { "data" }
+    else if id == 12 { "data_count" }
+    else if id == 13 { "tag" }
+    else { "section_${id.to_u64()}" }
+}
+
+priv fn parse_wasm_pro(data: [u8]) -> BloatProReport fails { BloatProError } {
+    let total_size = data.len()
+    if total_size < 8 { fail .Truncated }
+    if data[0] != 0x00 || data[1] != 'a' || data[2] != 's' || data[3] != 'm' {
+        fail .UnsupportedFormat
+    }
+    if data[4] != 0x01 || data[5] != 0x00 || data[6] != 0x00 || data[7] != 0x00 {
+        fail .UnsupportedFormat
+    }
+    let sections: Vec<ProSectionEntry> = []
+    let code_bytes: u64 = 0
+    loop (pos: u64 = 8) {
+        if pos >= total_size { break }
+        let sec_id = data[pos]
+        let .Some((sec_size, payload_off)) = read_uleb128(data, pos + 1) else { fail .Truncated }
+        if payload_off > total_size || sec_size > total_size - payload_off { fail .Truncated }
+        let name = if sec_id == 0 {
+            match read_uleb128(data, payload_off) {
+                .Some((name_len, name_off)) => {
+                    if name_len <= sec_size && name_off <= total_size && name_len <= total_size - name_off {
+                        let custom = read_ascii_fixed(data, name_off, name_len)
+                        if custom.is_empty() { "custom" } else { "custom:$custom" }
+                    } else {
+                        "custom"
+                    }
+                }
+                .None => "custom"
+            }
+        } else {
+            wasm_section_name(sec_id)
+        }
+        let kind = if sec_id == 0 { "CUSTOM" }
+            else if sec_id == 10 { "CODE" }
+            else if sec_id == 11 { "DATA" }
+            else { "META" }
+        if sec_id == 10 {
+            code_bytes = sat_add(code_bytes, sec_size)
+        }
+        sections.push(ProSectionEntry {
+            name: name,
+            kind: kind,
+            size: sec_size,
+            file_pct: calc_pct(sec_size, total_size),
+        })
+        continue(payload_off + sec_size)
+    }
+    sections.sort_by { a, b =>
+        if a.size > b.size { .Less }
+        else if a.size < b.size { .Greater }
+        else { .Equal }
+    }
+    BloatProReport {
+        format: .Wasm,
+        total_bytes: total_size,
+        code_bytes: code_bytes,
+        sections: sections,
+        symbols: [],
+        crates: [],
+    }
+}
+
+/// Auto-detects and analyzes an ELF64, PE64 (`PE32+`), or WASM binary.
+pub fn analyze_binary_bloat(data: [u8]) -> BloatProReport fails { BloatProError } {
+    if data.len() < 4 { fail .Truncated }
+    if data[0] == 0x7f && data[1] == 'E' && data[2] == 'L' && data[3] == 'F' {
+        return parse_elf64_pro(data)?
+    }
+    if data[0] == 'M' && data[1] == 'Z' {
+        return parse_pe64_pro(data)?
+    }
+    if data[0] == 0x00 && data[1] == 'a' && data[2] == 's' && data[3] == 'm' {
+        return parse_wasm_pro(data)?
+    }
+    fail .UnsupportedFormat
+}
+
+priv fn format_name(fmt: BinaryFormat) -> str {
+    match fmt {
+        .Elf64 => "ELF64"
+        .Pe64 => "PE64"
+        .Wasm => "WASM"
+    }
+}
+
+priv fn push_pct(mut out: std.bytes.Bytes, pct: f64) {
+    let scaled = (pct * 10.0 + 0.5).to_u64()
+    let whole = scaled / 10
+    let frac = scaled % 10
+    if whole < 10 { out.push_str("  ") }
+    else if whole < 100 { out.push_str(" ") }
+    out.push_u64(whole)
+    out.push_byte('.')
+    out.push_u64(frac)
+    out.push_byte('%')
+}
+
+priv fn push_human_size(mut out: std.bytes.Bytes, bytes: u64) {
+    if bytes >= 1048576 {
+        let scaled = (bytes.to_f64() * 10.0 / 1048576.0 + 0.5).to_u64()
+        out.push_u64(scaled / 10)
+        out.push_byte('.')
+        out.push_u64(scaled % 10)
+        out.push_str("MiB")
+    } else if bytes >= 1024 {
+        let scaled = (bytes.to_f64() * 10.0 / 1024.0 + 0.5).to_u64()
+        out.push_u64(scaled / 10)
+        out.push_byte('.')
+        out.push_u64(scaled % 10)
+        out.push_str("KiB")
+    } else {
+        out.push_u64(bytes)
+        out.push_byte('B')
+    }
+}
+
+priv fn push_padded_right(mut out: std.bytes.Bytes, text: str, width: u64) {
+    if text.len() < width {
+        for _ in 0..(width - text.len()) { out.push_byte(' ') }
+    }
+    out.push_str(text)
+}
+
+priv fn push_padded_left(mut out: std.bytes.Bytes, text: str, width: u64) {
+    out.push_str(text)
+    if text.len() < width {
+        for _ in 0..(width - text.len()) { out.push_byte(' ') }
+    }
+}
+
+/// Formats a `BloatProReport` as a `cargo-bloat` table or structured JSON.
+pub fn format_bloat_pro_report(report: BloatProReport, opts: BloatProOptions) -> str {
+    let out = std.bytes.Bytes.new()
+    let fmt = format_name(report.format)
+    let sym_limit = if opts.limit > 0 && opts.limit < report.symbols.len() {
+        opts.limit
+    } else {
+        report.symbols.len()
+    }
+    let crate_limit = if opts.limit > 0 && opts.limit < report.crates.len() {
+        opts.limit
+    } else {
+        report.crates.len()
+    }
+    let sec_limit = if opts.limit > 0 && opts.limit < report.sections.len() {
+        opts.limit
+    } else {
+        report.sections.len()
+    }
+
+    if opts.json {
+        out.push_str("{\"format\":\"")
+        out.push_str(fmt)
+        out.push_str("\",\"total_bytes\":")
+        out.push_u64(report.total_bytes)
+        out.push_str(",\"code_bytes\":")
+        out.push_u64(report.code_bytes)
+        out.push_str(",\"sections\":[")
+        for i in 0..report.sections.len() {
+            if i > 0 { out.push_byte(',') }
+            let s = report.sections[i]
+            out.push_str("{\"name\":\"")
+            out.push_str(bloat_json_esc(s.name))
+            out.push_str("\",\"kind\":\"")
+            out.push_str(s.kind)
+            out.push_str("\",\"size\":")
+            out.push_u64(s.size)
+            out.push_byte('}')
+        }
+        out.push_str("],\"crates\":[")
+        for i in 0..crate_limit {
+            if i > 0 { out.push_byte(',') }
+            let c = report.crates[i]
+            out.push_str("{\"name\":\"")
+            out.push_str(bloat_json_esc(c.name))
+            out.push_str("\",\"size\":")
+            out.push_u64(c.size)
+            out.push_str(",\"symbols\":")
+            out.push_u64(c.symbol_count)
+            out.push_byte('}')
+        }
+        out.push_str("],\"symbols\":[")
+        for i in 0..sym_limit {
+            if i > 0 { out.push_byte(',') }
+            let sym = report.symbols[i]
+            out.push_str("{\"name\":\"")
+            out.push_str(bloat_json_esc(sym.name))
+            out.push_str("\",\"crate\":\"")
+            out.push_str(bloat_json_esc(sym.crate_name))
+            out.push_str("\",\"type\":\"")
+            out.push_str(sym.sym_type)
+            out.push_str("\",\"size\":")
+            out.push_u64(sym.size)
+            out.push_byte('}')
+        }
+        out.push_str("]}\n")
+        return out.to_str() catch { Malformed => "<invalid-utf8>" }
+    }
+
+    out.push_str("Format: ")
+    out.push_str(fmt)
+    out.push_str(" | File: ")
+    push_human_size(mut out, report.total_bytes)
+    out.push_str(" (")
+    out.push_u64(report.total_bytes)
+    out.push_str(" B) | .text/Code: ")
+    push_human_size(mut out, report.code_bytes)
+    out.push_str(" (")
+    out.push_u64(report.code_bytes)
+    out.push_str(" B)\n")
+
+    if opts.sections_only || report.symbols.is_empty() {
+        out.push_str("File % |     Size | Type     | Name\n")
+        out.push_str("-------+----------+----------+--------------------\n")
+        for i in 0..sec_limit {
+            let s = report.sections[i]
+            push_pct(mut out, s.file_pct)
+            out.push_str(" | ")
+            let sz_buf = std.bytes.Bytes.new()
+            push_human_size(mut sz_buf, s.size)
+            let sz_str = sz_buf.to_str() catch { Malformed => "?" }
+            push_padded_right(mut out, sz_str, 8)
+            out.push_str(" | ")
+            push_padded_left(mut out, s.kind, 8)
+            out.push_str(" | ")
+            out.push_str(s.name)
+            out.push_byte('\n')
+        }
+    } else if opts.crates_only {
+        out.push_str("File % | .text % |     Size | Symbols | Crate\n")
+        out.push_str("-------+---------+----------+---------+--------------------\n")
+        for i in 0..crate_limit {
+            let c = report.crates[i]
+            push_pct(mut out, c.file_pct)
+            out.push_str(" |  ")
+            push_pct(mut out, c.code_pct)
+            out.push_str(" | ")
+            let sz_buf = std.bytes.Bytes.new()
+            push_human_size(mut sz_buf, c.size)
+            let sz_str = sz_buf.to_str() catch { Malformed => "?" }
+            push_padded_right(mut out, sz_str, 8)
+            out.push_str(" | ")
+            let cnt_buf = std.bytes.Bytes.new()
+            cnt_buf.push_u64(c.symbol_count)
+            let cnt_str = cnt_buf.to_str() catch { Malformed => "?" }
+            push_padded_right(mut out, cnt_str, 7)
+            out.push_str(" | ")
+            out.push_str(c.name)
+            out.push_byte('\n')
+        }
+    } else {
+        out.push_str("File % | .text % |     Size | Crate            | Name\n")
+        out.push_str("-------+---------+----------+------------------+--------------------\n")
+        for i in 0..sym_limit {
+            let sym = report.symbols[i]
+            push_pct(mut out, sym.file_pct)
+            out.push_str(" |  ")
+            push_pct(mut out, sym.code_pct)
+            out.push_str(" | ")
+            let sz_buf = std.bytes.Bytes.new()
+            push_human_size(mut sz_buf, sym.size)
+            let sz_str = sz_buf.to_str() catch { Malformed => "?" }
+            push_padded_right(mut out, sz_str, 8)
+            out.push_str(" | ")
+            push_padded_left(mut out, sym.crate_name, 16)
+            out.push_str(" | ")
+            out.push_str(sym.name)
+            out.push_byte('\n')
+        }
+    }
+    out.to_str() catch { Malformed => "<invalid-utf8>" }
+}

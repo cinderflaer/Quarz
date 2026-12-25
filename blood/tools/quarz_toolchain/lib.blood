@@ -1,0 +1,1327 @@
+namespace quarz_toolchain
+
+// Pure-Blood `rustup` replacement: manages Quarz's self-contained Rust
+// compilation targets, backends, profiles, and `rust-toolchain[.toml]` config.
+
+pub const TOOLCHAIN_NAME: str = "quarz-pure-blood"
+pub const TOOLCHAIN_VERSION: str = "0.0.23"
+pub const DEFAULT_CHANNEL: str = "stable"
+pub const DEFAULT_EDITION: str = "2024"
+pub const DEFAULT_PROFILE: str = "default"
+pub const DEFAULT_HOST_TRIPLE: str = "x86_64-unknown-linux-gnu"
+pub const CONFIG_FILE_NAME: str = "toolchains.toml"
+
+priv const MAX_TRIPLE_LEN: u64 = 128
+priv const MAX_CHANNEL_LEN: u64 = 128
+priv const MAX_DISCOVERY_DEPTH: u64 = 64
+priv const MAX_DISK_DEPTH: u64 = 32
+priv const MAX_DISK_ENTRIES: u64 = 100000
+
+pub enum ToolchainError {
+    InvalidTarget { triple: str, detail: str }
+    InvalidChannel { channel: str, detail: str }
+    InvalidPath { path: str, detail: str }
+    ParseError { path: str, detail: str }
+    IoError { path: str, detail: str }
+    NotFound { item: str }
+}
+
+pub fn format_error(err: ToolchainError) -> str {
+    match err {
+        .InvalidTarget { triple, detail } => "invalid target '$triple': $detail",
+        .InvalidChannel { channel, detail } => "invalid channel '$channel': $detail",
+        .InvalidPath { path, detail } => "invalid path '$path': $detail",
+        .ParseError { path, detail } => "parse error in '$path': $detail",
+        .IoError { path, detail } => "I/O error at '$path': $detail",
+        .NotFound { item } => "not found: $item",
+    }
+}
+
+pub struct ToolchainSpec {
+    pub channel: str
+    pub edition: str
+    pub targets: Vec<str>
+    pub components: Vec<str>
+    pub profile: str
+    pub source_path: str
+    pub is_toml: bool
+}
+
+pub struct ToolchainConfig {
+    pub default_channel: str
+    pub targets: Vec<str>
+}
+
+pub struct BackendInfo {
+    pub name: str
+    pub format: str
+    pub arch: str
+    pub available: bool
+}
+
+pub struct TargetInfo {
+    pub triple: str
+    pub backend: str
+    pub installed: bool
+    pub is_host: bool
+}
+
+pub struct ProfileSpec {
+    pub name: str
+    pub opt_level: str
+    pub debug_info: bool
+    pub lto: str
+    pub codegen_units: u64
+    pub strip: bool
+    pub panic: str
+    pub overflow_checks: bool
+    pub flags: Vec<str>
+    pub description: str
+}
+
+@derive(Copy)
+pub struct DiskUsage {
+    pub bytes: u64
+    pub files: u64
+    pub exists: bool
+    pub truncated: bool
+}
+
+pub struct ToolchainSummary {
+    pub toolchain_name: str
+    pub toolchain_version: str
+    pub host_triple: str
+    pub active_channel: str
+    pub active_edition: str
+    pub active_profile: str
+    pub source_path: str
+    pub backends: Vec<BackendInfo>
+    pub installed_targets: Vec<str>
+    pub components: Vec<str>
+    pub quarz_home: str
+    pub cache_dir: str
+    pub registry_dir: str
+    pub cache_usage: DiskUsage
+    pub registry_usage: DiskUsage
+}
+
+// --- Validation helpers ---
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn has_control_or_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates a Rust target triple strictly (e.g. `x86_64-unknown-linux-gnu`).
+/// Rejects path traversal, separators, whitespace, control bytes, empty segments.
+pub fn validate_target_triple(triple: str) -> bool {
+    let n = triple.len()
+    if n == 0 || n > MAX_TRIPLE_LEN {
+        return false
+    }
+    let first = triple.byte(0)
+    let last = triple.byte(n - 1)
+    if first == '-' || first == '.' || last == '-' || last == '.' {
+        return false
+    }
+    let segments: u64 = 1
+    let seg_len: u64 = 0
+    for i in 0..n {
+        let b = triple.byte(i)
+        if b == '-' {
+            if seg_len == 0 {
+                return false
+            }
+            segments += 1
+            seg_len = 0
+        } else if is_ascii_alnum(b) || b == '_' || b == '.' {
+            if b == '.' && i + 1 < n && triple.byte(i + 1) == '.' {
+                return false
+            }
+            seg_len += 1
+        } else {
+            return false
+        }
+    }
+    if seg_len == 0 {
+        return false
+    }
+    segments >= 2
+}
+
+/// Validates a channel name strictly (no separators, traversal, whitespace, or control bytes).
+pub fn validate_channel_name(channel: str) -> bool {
+    let n = channel.len()
+    if n == 0 || n > MAX_CHANNEL_LEN {
+        return false
+    }
+    let first = channel.byte(0)
+    let last = channel.byte(n - 1)
+    if first == '.' || last == '.' || first == '-' {
+        return false
+    }
+    for i in 0..n {
+        let b = channel.byte(i)
+        if b == '.' && i + 1 < n && channel.byte(i + 1) == '.' {
+            return false
+        }
+        if !(is_ascii_alnum(b) || b == '-' || b == '_' || b == '.') {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a filesystem directory or file path against control chars and `..` traversal.
+pub fn validate_safe_dir_path(path: str) -> bool {
+    let n = path.len()
+    if n == 0 || has_control_or_nul(path) {
+        return false
+    }
+    let seg_start: u64 = 0
+    for i in 0..=n {
+        let at_sep = if i == n { true } else { path.byte(i) == '/' || path.byte(i) == '\\' }
+        if at_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2 && path.byte(seg_start) == '.' && path.byte(seg_start + 1) == '.' {
+                return false
+            }
+            seg_start = i + 1
+        }
+    }
+    true
+}
+
+// --- Built-in backends, targets, and profiles ---
+
+pub fn detect_host_triple() -> str {
+    DEFAULT_HOST_TRIPLE
+}
+
+pub fn builtin_backends() -> Vec<BackendInfo> {
+    [
+        BackendInfo { name: "ELF64", format: "elf64", arch: "x86_64/aarch64", available: true },
+        BackendInfo { name: "PE64", format: "pe32+", arch: "x86_64", available: true },
+        BackendInfo { name: "WASM32", format: "wasm32", arch: "wasm32", available: true },
+    ]
+}
+
+priv fn known_supported_targets() -> Vec<TargetInfo> {
+    let host = detect_host_triple()
+    [
+        TargetInfo { triple: "x86_64-unknown-linux-gnu", backend: "ELF64", installed: host == "x86_64-unknown-linux-gnu", is_host: host == "x86_64-unknown-linux-gnu" },
+        TargetInfo { triple: "x86_64-unknown-linux-musl", backend: "ELF64", installed: false, is_host: false },
+        TargetInfo { triple: "aarch64-unknown-linux-gnu", backend: "ELF64", installed: host == "aarch64-unknown-linux-gnu", is_host: host == "aarch64-unknown-linux-gnu" },
+        TargetInfo { triple: "x86_64-pc-windows-msvc", backend: "PE64", installed: false, is_host: false },
+        TargetInfo { triple: "x86_64-pc-windows-gnu", backend: "PE64", installed: false, is_host: false },
+        TargetInfo { triple: "wasm32-unknown-unknown", backend: "WASM32", installed: false, is_host: false },
+        TargetInfo { triple: "wasm32-wasip1", backend: "WASM32", installed: false, is_host: false },
+    ]
+}
+
+pub fn infer_backend_for_target(triple: str) -> str {
+    if triple.starts_with("wasm32") || triple.starts_with("wasm64") {
+        "WASM32"
+    } else if triple.contains("windows") {
+        "PE64"
+    } else {
+        "ELF64"
+    }
+}
+
+pub fn default_targets() -> Vec<str> {
+    [detect_host_triple().clone()]
+}
+
+pub fn builtin_profiles() -> Vec<ProfileSpec> {
+    [
+        ProfileSpec {
+            name: "debug",
+            opt_level: "0",
+            debug_info: true,
+            lto: "none",
+            codegen_units: 16,
+            strip: false,
+            panic: "unwind",
+            overflow_checks: true,
+            flags: ["-O0", "-g", "-C", "overflow-checks=yes", "-C", "codegen-units=16"],
+            description: "Fast incremental builds with full debug symbols and overflow checks",
+        },
+        ProfileSpec {
+            name: "release",
+            opt_level: "3",
+            debug_info: false,
+            lto: "thin",
+            codegen_units: 1,
+            strip: false,
+            panic: "unwind",
+            overflow_checks: false,
+            flags: ["-O3", "-C", "lto=thin", "-C", "codegen-units=1", "-C", "overflow-checks=no"],
+            description: "Optimized production builds with thin LTO",
+        },
+        ProfileSpec {
+            name: "size",
+            opt_level: "z",
+            debug_info: false,
+            lto: "fat",
+            codegen_units: 1,
+            strip: true,
+            panic: "abort",
+            overflow_checks: false,
+            flags: ["-Oz", "-C", "lto=fat", "-C", "codegen-units=1", "-C", "panic=abort", "-C", "strip=symbols"],
+            description: "Minimal binary size builds with fat LTO, panic=abort, and stripped symbols",
+        },
+        ProfileSpec {
+            name: "bench",
+            opt_level: "3",
+            debug_info: true,
+            lto: "fat",
+            codegen_units: 1,
+            strip: false,
+            panic: "unwind",
+            overflow_checks: false,
+            flags: ["-O3", "-g", "-C", "lto=fat", "-C", "codegen-units=1", "-C", "overflow-checks=no"],
+            description: "Peak-performance benchmark builds with fat LTO and profiling symbols",
+        },
+    ]
+}
+
+pub fn find_profile(name: str) -> Option<ProfileSpec> {
+    let profiles = builtin_profiles()
+    for p in move profiles {
+        if p.name == name {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+// --- rust-toolchain.toml & rust-toolchain parsers ---
+
+priv fn default_toolchain_spec(source_path: str, is_toml: bool) -> ToolchainSpec {
+    ToolchainSpec {
+        channel: DEFAULT_CHANNEL.clone(),
+        edition: DEFAULT_EDITION.clone(),
+        targets: [],
+        components: [],
+        profile: DEFAULT_PROFILE.clone(),
+        source_path: source_path.clone(),
+        is_toml,
+    }
+}
+
+priv fn read_opt_str_field(doc: quarz_toml.TomlDoc, table_name: str, key: str) -> Option<str> {
+    let path: Vec<str> = [table_name.clone(), key.clone()]
+    if quarz_toml.lookup_path(doc, path) is .Some(id) {
+        return quarz_toml.get_str(doc, id)
+    }
+    .None
+}
+
+priv fn read_opt_str_array_field(doc: quarz_toml.TomlDoc, table_name: str, key: str, source_path: str) -> Vec<str> fails { ToolchainError } {
+    let out: Vec<str> = []
+    let path: Vec<str> = [table_name.clone(), key.clone()]
+    let .Some(id) = quarz_toml.lookup_path(doc, path) else {
+        return out
+    }
+    let .Some(items) = quarz_toml.get_array_items(doc, id) else {
+        fail .ParseError { path: source_path.clone(), detail: "expected array for '$table_name.$key'" }
+    }
+    for i in 0..items.len() {
+        let item_id = items[i]
+        let .Some(s) = quarz_toml.get_str(doc, item_id) else {
+            fail .ParseError { path: source_path.clone(), detail: "expected string element in '$table_name.$key'" }
+        }
+        out.push(s)
+    }
+    out
+}
+
+/// Parses a `rust-toolchain.toml` document using `quarz_toml`.
+pub fn parse_toolchain_toml(src: str, source_path: str) -> ToolchainSpec fails { ToolchainError } {
+    let doc = quarz_toml.parse_toml(src) catch {
+        e => fail .ParseError { path: source_path.clone(), detail: quarz_toml.format_error(e) },
+    }
+    let spec = default_toolchain_spec(source_path, true)
+
+    if read_opt_str_field(doc, "toolchain", "channel") is .Some(ch) {
+        let trimmed = ch.trim()
+        if !validate_channel_name(trimmed) {
+            fail .InvalidChannel { channel: trimmed, detail: "must match [A-Za-z0-9._-] without traversal" }
+        }
+        spec.channel = trimmed
+    }
+
+    if read_opt_str_field(doc, "toolchain", "edition") is .Some(ed) {
+        let trimmed = ed.trim()
+        if trimmed.is_empty() || has_control_or_nul(trimmed) {
+            fail .ParseError { path: source_path.clone(), detail: "invalid edition value" }
+        }
+        spec.edition = trimmed
+    }
+
+    if read_opt_str_field(doc, "toolchain", "profile") is .Some(prof) {
+        let trimmed = prof.trim()
+        if trimmed.is_empty() || has_control_or_nul(trimmed) {
+            fail .ParseError { path: source_path.clone(), detail: "invalid profile value" }
+        }
+        spec.profile = trimmed
+    }
+
+    let targets = read_opt_str_array_field(doc, "toolchain", "targets", source_path)?
+    for i in 0..targets.len() {
+        let t = targets[i].trim()
+        if !validate_target_triple(t) {
+            fail .InvalidTarget { triple: t, detail: "invalid target triple in rust-toolchain.toml" }
+        }
+        spec.targets.push(t)
+    }
+
+    let components = read_opt_str_array_field(doc, "toolchain", "components", source_path)?
+    for i in 0..components.len() {
+        let c = components[i].trim()
+        if c.is_empty() || has_control_or_nul(c) {
+            fail .ParseError { path: source_path.clone(), detail: "invalid component name in rust-toolchain.toml" }
+        }
+        spec.components.push(c)
+    }
+
+    spec
+}
+
+/// Parses a plain single-line `rust-toolchain` file (ignoring blank lines and `#` comments).
+pub fn parse_toolchain_plain(src: str, source_path: str) -> ToolchainSpec fails { ToolchainError } {
+    if has_control_or_nul(src.replace("\n", "").replace("\r", "").replace("\t", "")) {
+        fail .ParseError { path: source_path.clone(), detail: "control character in rust-toolchain" }
+    }
+    let lines = src.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if !validate_channel_name(line) {
+            fail .InvalidChannel { channel: line, detail: "must match [A-Za-z0-9._-] without traversal" }
+        }
+        let spec = default_toolchain_spec(source_path, false)
+        spec.channel = line
+        return spec
+    }
+    fail .ParseError { path: source_path.clone(), detail: "empty rust-toolchain file" }
+}
+
+/// Searches upward from `start_dir` for `rust-toolchain.toml` or `rust-toolchain`.
+pub fn discover_toolchain_file(start_dir: str) -> Option<ToolchainSpec> needs { std.sys.Fs } fails { ToolchainError } {
+    if start_dir.is_empty() || !validate_safe_dir_path(start_dir) {
+        return .None
+    }
+    let cur = std.path.normalize(start_dir)
+    for _depth in 0..MAX_DISCOVERY_DEPTH {
+        let toml_path = std.path.join(cur, "rust-toolchain.toml")
+        let toml_exists = std.sys.Fs.exists(toml_path) catch { std.sys.IoError { .. } => false }
+        if toml_exists {
+            let content = std.sys.Fs.read_text(toml_path) catch {
+                std.sys.IoError { kind, path } => fail .IoError { path, detail: std.text.show(kind) },
+                std.Malformed { at } => fail .ParseError { path: toml_path, detail: "invalid utf-8 at byte $at" },
+            }
+            return .Some(parse_toolchain_toml(content, toml_path)?)
+        }
+        let plain_path = std.path.join(cur, "rust-toolchain")
+        let plain_exists = std.sys.Fs.exists(plain_path) catch { std.sys.IoError { .. } => false }
+        if plain_exists {
+            let content = std.sys.Fs.read_text(plain_path) catch {
+                std.sys.IoError { kind, path } => fail .IoError { path, detail: std.text.show(kind) },
+                std.Malformed { at } => fail .ParseError { path: plain_path, detail: "invalid utf-8 at byte $at" },
+            }
+            return .Some(parse_toolchain_plain(content, plain_path)?)
+        }
+        let next = std.path.parent(cur) catch { NotFound {} => break }
+        if next == cur || next.is_empty() {
+            break
+        }
+        cur = next
+    }
+    .None
+}
+
+// --- Persistent config ($QUARZ_HOME/toolchains.toml) ---
+
+pub fn resolve_quarz_home() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("QUARZ_HOME") is .Some(v) {
+        let trimmed = v.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        let trimmed = h.trim()
+        if !trimmed.is_empty() {
+            return std.path.join(trimmed, ".quarz")
+        }
+    }
+    ".quarz"
+}
+
+pub fn resolve_cache_dir(quarz_home: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("QUARZ_CACHE_DIR") is .Some(v) {
+        let trimmed = v.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(x) {
+        let trimmed = x.trim()
+        if !trimmed.is_empty() {
+            return std.path.join(trimmed, "quarz")
+        }
+    }
+    std.path.join(quarz_home, "cache")
+}
+
+pub fn resolve_registry_dir(quarz_home: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("CARGO_HOME") is .Some(v) {
+        let trimmed = v.trim()
+        if !trimmed.is_empty() {
+            return std.path.join(trimmed, "registry")
+        }
+    }
+    std.path.join(quarz_home, "registry")
+}
+
+pub fn config_path_for_home(quarz_home: str) -> str fails { ToolchainError } {
+    if !validate_safe_dir_path(quarz_home) {
+        fail .InvalidPath { path: quarz_home.clone(), detail: "path contains traversal or control characters" }
+    }
+    std.path.join(quarz_home, CONFIG_FILE_NAME)
+}
+
+pub fn default_config() -> ToolchainConfig {
+    ToolchainConfig {
+        default_channel: DEFAULT_CHANNEL.clone(),
+        targets: default_targets(),
+    }
+}
+
+priv fn dedup_push(mut vec: Vec<str>, item: str) {
+    if !vec.contains(item) {
+        vec.push(item.clone())
+    }
+}
+
+pub fn parse_config_toml(src: str, source_path: str) -> ToolchainConfig fails { ToolchainError } {
+    let doc = quarz_toml.parse_toml(src) catch {
+        e => fail .ParseError { path: source_path.clone(), detail: quarz_toml.format_error(e) },
+    }
+    let cfg = ToolchainConfig {
+        default_channel: DEFAULT_CHANNEL.clone(),
+        targets: [],
+    }
+    if read_opt_str_field(doc, "toolchain", "default_channel") is .Some(ch) {
+        let trimmed = ch.trim()
+        if !validate_channel_name(trimmed) {
+            fail .InvalidChannel { channel: trimmed, detail: "invalid default_channel in toolchains.toml" }
+        }
+        cfg.default_channel = trimmed
+    } else if read_opt_str_field(doc, "toolchain", "channel") is .Some(ch) {
+        let trimmed = ch.trim()
+        if !validate_channel_name(trimmed) {
+            fail .InvalidChannel { channel: trimmed, detail: "invalid channel in toolchains.toml" }
+        }
+        cfg.default_channel = trimmed
+    }
+
+    let targets = read_opt_str_array_field(doc, "toolchain", "targets", source_path)?
+    for i in 0..targets.len() {
+        let t = targets[i].trim()
+        if !validate_target_triple(t) {
+            fail .InvalidTarget { triple: t, detail: "invalid target triple in toolchains.toml" }
+        }
+        dedup_push(mut cfg.targets, t)
+    }
+    if cfg.targets.is_empty() {
+        cfg.targets = default_targets()
+    }
+    cfg
+}
+
+pub fn serialize_config_toml(cfg: ToolchainConfig) -> str fails { ToolchainError } {
+    if !validate_channel_name(cfg.default_channel) {
+        fail .InvalidChannel { channel: cfg.default_channel.clone(), detail: "invalid default_channel" }
+    }
+    let buf = std.bytes.Bytes.with_capacity(256)
+    buf.push_str("[toolchain]\n")
+    buf.push_str("default_channel = \"")
+    buf.push_str(cfg.default_channel)
+    buf.push_str("\"\n")
+    buf.push_str("targets = [")
+    for i in 0..cfg.targets.len() {
+        let t = cfg.targets[i]
+        if !validate_target_triple(t) {
+            fail .InvalidTarget { triple: t.clone(), detail: "refusing to persist invalid target triple" }
+        }
+        if i > 0 {
+            buf.push_str(", ")
+        }
+        buf.push_str("\"")
+        buf.push_str(t)
+        buf.push_str("\"")
+    }
+    buf.push_str("]\n")
+    buf.to_str() catch {
+        std.Malformed { at } => fail .ParseError { path: CONFIG_FILE_NAME, detail: "invalid utf-8 at byte $at" },
+    }
+}
+
+pub fn load_config(path: str) -> ToolchainConfig needs { std.sys.Fs } fails { ToolchainError } {
+    if !validate_safe_dir_path(path) {
+        fail .InvalidPath { path: path.clone(), detail: "unsafe config path" }
+    }
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return default_config()
+    }
+    let content = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, detail: std.text.show(kind) },
+        std.Malformed { at } => fail .ParseError { path: path.clone(), detail: "invalid utf-8 at byte $at" },
+    }
+    parse_config_toml(content, path)?
+}
+
+pub fn save_config(path: str, cfg: ToolchainConfig) needs { std.sys.Fs } fails { ToolchainError } {
+    if !validate_safe_dir_path(path) {
+        fail .InvalidPath { path: path.clone(), detail: "unsafe config path" }
+    }
+    let parent = (try std.path.parent(path)).ok() ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, detail: std.text.show(kind) },
+        }
+    }
+    let content = serialize_config_toml(cfg)?
+    let bytes = std.bytes.of_str(content)
+    std.sys.Fs.write_atomic(path, bytes.view_of()) catch {
+        std.sys.IoError { kind, path: ep } => fail .IoError { path: ep, detail: std.text.show(kind) },
+    }
+}
+
+pub fn add_target(mut cfg: ToolchainConfig, triple: str) -> bool fails { ToolchainError } {
+    let trimmed = triple.trim()
+    if !validate_target_triple(trimmed) {
+        fail .InvalidTarget { triple: trimmed, detail: "must match arch-vendor-os[-env] without traversal or separators" }
+    }
+    if cfg.targets.contains(trimmed) {
+        return false
+    }
+    cfg.targets.push(trimmed)
+    true
+}
+
+pub fn remove_target(mut cfg: ToolchainConfig, triple: str) -> bool fails { ToolchainError } {
+    let trimmed = triple.trim()
+    if !validate_target_triple(trimmed) {
+        fail .InvalidTarget { triple: trimmed, detail: "must match arch-vendor-os[-env] without traversal or separators" }
+    }
+    let next: Vec<str> = []
+    let removed = false
+    for i in 0..cfg.targets.len() {
+        let t = cfg.targets[i]
+        if t == trimmed {
+            removed = true
+        } else {
+            next.push(t.clone())
+        }
+    }
+    if removed {
+        cfg.targets = next
+    }
+    removed
+}
+
+pub fn merge_target_catalog(installed: [str]) -> Vec<TargetInfo> {
+    let out = known_supported_targets()
+    let host = detect_host_triple()
+    for elem in mut out {
+        let t = elem.triple
+        let is_inst = for j in 0..installed.len() {
+            if installed[j] == t {
+                break true
+            }
+        } else {
+            false
+        }
+        elem.installed = is_inst
+    }
+    for j in 0..installed.len() {
+        let t = installed[j]
+        let found = for i in 0..out.len() {
+            if out[i].triple == t {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            out.push(TargetInfo {
+                triple: t.clone(),
+                backend: infer_backend_for_target(t),
+                installed: true,
+                is_host: t == host,
+            })
+        }
+    }
+    out
+}
+
+// --- Disk usage (iterative, bounded, symlink-safe, overflow-safe) ---
+
+priv fn saturating_add(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b { std.u64.MAX } else { a + b }
+}
+
+priv struct WalkDir {
+    pub path: str
+    pub depth: u64
+}
+
+pub fn dir_disk_usage(root: str) -> DiskUsage needs { std.sys.Fs } {
+    if root.is_empty() || !validate_safe_dir_path(root) {
+        return DiskUsage { bytes: 0, files: 0, exists: false, truncated: false }
+    }
+    let exists = std.sys.Fs.exists(root) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return DiskUsage { bytes: 0, files: 0, exists: false, truncated: false }
+    }
+    let total_bytes: u64 = 0
+    let total_files: u64 = 0
+    let seen_entries: u64 = 0
+    let truncated = false
+
+    let stack: Vec<WalkDir> = [WalkDir { path: root.clone(), depth: 0 }]
+    while (try stack.pop()).ok() is .Some(cur) {
+        let entries = std.sys.Fs.list(cur.path) catch { std.sys.IoError { .. } => continue }
+        for entry in move entries {
+            if entry.name == "." || entry.name == ".." {
+                continue
+            }
+            seen_entries += 1
+            if seen_entries > MAX_DISK_ENTRIES {
+                truncated = true
+                return DiskUsage { bytes: total_bytes, files: total_files, exists: true, truncated }
+            }
+            let full = std.path.join(cur.path, entry.name)
+            match entry.kind {
+                .Dir => {
+                    if cur.depth < MAX_DISK_DEPTH {
+                        stack.push(WalkDir { path: full, depth: cur.depth + 1 })
+                    } else {
+                        truncated = true
+                    }
+                },
+                .File => {
+                    let st = (try std.sys.Fs.stat(full)).ok()
+                    if st is .Some(info) {
+                        total_bytes = saturating_add(total_bytes, info.len)
+                        total_files += 1
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    DiskUsage { bytes: total_bytes, files: total_files, exists: true, truncated }
+}
+
+pub fn format_bytes_human(bytes: u64) -> str {
+    if bytes < 1024 {
+        "$bytes B"
+    } else if bytes < 1024 * 1024 {
+        let kb = bytes / 1024
+        let tenths = ((bytes % 1024) * 10) / 1024
+        "$kb.$tenths KiB"
+    } else if bytes < 1024 * 1024 * 1024 {
+        let mb = bytes / (1024 * 1024)
+        let tenths = ((bytes % (1024 * 1024)) * 10) / (1024 * 1024)
+        "$mb.$tenths MiB"
+    } else {
+        let gb = bytes / (1024 * 1024 * 1024)
+        let tenths = ((bytes % (1024 * 1024 * 1024)) * 10) / (1024 * 1024 * 1024)
+        "$gb.$tenths GiB"
+    }
+}
+
+// --- JSON & text formatting ---
+
+priv fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' {
+            b.push_str("\\\"")
+        } else if c == '\\' {
+            b.push_str("\\\\")
+        } else if c == '\n' {
+            b.push_str("\\n")
+        } else if c == '\r' {
+            b.push_str("\\r")
+        } else if c == '\t' {
+            b.push_str("\\t")
+        } else if c < 0x20 {
+            let hex = "0123456789abcdef"
+            b.push_str("\\u00")
+            b.push_byte(hex.byte((c >> 4).to_u64()))
+            b.push_byte(hex.byte((c & 0x0f).to_u64()))
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.push_byte('"')
+}
+
+priv fn push_json_str_array(mut b: std.bytes.Bytes, items: [str]) {
+    b.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { b.push_byte(',') }
+        push_json_str(mut b, items[i])
+    }
+    b.push_byte(']')
+}
+
+priv fn bytes_to_str_lossless(b: std.bytes.Bytes) -> str {
+    (try b.to_str()).ok() ?? ""
+}
+
+pub fn format_summary_json(s: ToolchainSummary) -> str {
+    let b = std.bytes.Bytes.with_capacity(512)
+    b.push_str("{\"toolchain\":")
+    push_json_str(mut b, s.toolchain_name)
+    b.push_str(",\"version\":")
+    push_json_str(mut b, s.toolchain_version)
+    b.push_str(",\"host\":")
+    push_json_str(mut b, s.host_triple)
+    b.push_str(",\"channel\":")
+    push_json_str(mut b, s.active_channel)
+    b.push_str(",\"edition\":")
+    push_json_str(mut b, s.active_edition)
+    b.push_str(",\"profile\":")
+    push_json_str(mut b, s.active_profile)
+    b.push_str(",\"source\":")
+    push_json_str(mut b, s.source_path)
+    b.push_str(",\"backends\":[")
+    for i in 0..s.backends.len() {
+        if i > 0 { b.push_byte(',') }
+        let bk = s.backends[i]
+        b.push_str("{\"name\":")
+        push_json_str(mut b, bk.name)
+        b.push_str(",\"format\":")
+        push_json_str(mut b, bk.format)
+        b.push_str(",\"arch\":")
+        push_json_str(mut b, bk.arch)
+        b.push_str(",\"available\":")
+        b.push_str(if bk.available { "true" } else { "false" })
+        b.push_byte('}')
+    }
+    b.push_str("],\"targets\":")
+    push_json_str_array(mut b, s.installed_targets.view_of())
+    b.push_str(",\"components\":")
+    push_json_str_array(mut b, s.components.view_of())
+    b.push_str(",\"quarz_home\":")
+    push_json_str(mut b, s.quarz_home)
+    b.push_str(",\"cache_dir\":")
+    push_json_str(mut b, s.cache_dir)
+    b.push_str(",\"registry_dir\":")
+    push_json_str(mut b, s.registry_dir)
+    b.push_str(",\"cache_usage\":{\"bytes\":")
+    b.push_u64(s.cache_usage.bytes)
+    b.push_str(",\"files\":")
+    b.push_u64(s.cache_usage.files)
+    b.push_str(",\"exists\":")
+    b.push_str(if s.cache_usage.exists { "true" } else { "false" })
+    b.push_str(",\"truncated\":")
+    b.push_str(if s.cache_usage.truncated { "true" } else { "false" })
+    b.push_str("},\"registry_usage\":{\"bytes\":")
+    b.push_u64(s.registry_usage.bytes)
+    b.push_str(",\"files\":")
+    b.push_u64(s.registry_usage.files)
+    b.push_str(",\"exists\":")
+    b.push_str(if s.registry_usage.exists { "true" } else { "false" })
+    b.push_str(",\"truncated\":")
+    b.push_str(if s.registry_usage.truncated { "true" } else { "false" })
+    b.push_str("}}\n")
+    bytes_to_str_lossless(b)
+}
+
+pub fn format_summary_text(s: ToolchainSummary) -> str {
+    let b = std.bytes.Bytes.with_capacity(512)
+    b.push_str("Active toolchain: ")
+    b.push_str(s.toolchain_name)
+    b.push_str(" ")
+    b.push_str(s.toolchain_version)
+    b.push_str("\nHost triple:      ")
+    b.push_str(s.host_triple)
+    b.push_str("\nChannel:          ")
+    b.push_str(s.active_channel)
+    b.push_str("\nEdition:          ")
+    b.push_str(s.active_edition)
+    b.push_str("\nProfile:          ")
+    b.push_str(s.active_profile)
+    if !s.source_path.is_empty() {
+        b.push_str("\nToolchain file:   ")
+        b.push_str(s.source_path)
+    }
+    b.push_str("\nBackends:         ")
+    for i in 0..s.backends.len() {
+        if i > 0 { b.push_str(", ") }
+        b.push_str(s.backends[i].name)
+    }
+    b.push_str("\nTargets:\n")
+    for i in 0..s.installed_targets.len() {
+        b.push_str("  - ")
+        b.push_str(s.installed_targets[i])
+        b.push_byte('\n')
+    }
+    if !s.components.is_empty() {
+        b.push_str("Components:       ")
+        for i in 0..s.components.len() {
+            if i > 0 { b.push_str(", ") }
+            b.push_str(s.components[i])
+        }
+        b.push_byte('\n')
+    }
+    b.push_str("Quarz home:       ")
+    b.push_str(s.quarz_home)
+    b.push_str("\nCache dir:        ")
+    b.push_str(s.cache_dir)
+    b.push_str(" (")
+    b.push_str(format_bytes_human(s.cache_usage.bytes))
+    b.push_str(", ")
+    b.push_u64(s.cache_usage.files)
+    b.push_str(" files")
+    if s.cache_usage.truncated { b.push_str(", truncated") }
+    b.push_str(")\nRegistry dir:     ")
+    b.push_str(s.registry_dir)
+    b.push_str(" (")
+    b.push_str(format_bytes_human(s.registry_usage.bytes))
+    b.push_str(", ")
+    b.push_u64(s.registry_usage.files)
+    b.push_str(" files")
+    if s.registry_usage.truncated { b.push_str(", truncated") }
+    b.push_str(")\n")
+    bytes_to_str_lossless(b)
+}
+
+pub fn format_targets_json(targets: [TargetInfo]) -> str {
+    let b = std.bytes.Bytes.with_capacity(512)
+    b.push_byte('[')
+    for i in 0..targets.len() {
+        if i > 0 { b.push_byte(',') }
+        let t = targets[i]
+        b.push_str("{\"triple\":")
+        push_json_str(mut b, t.triple)
+        b.push_str(",\"backend\":")
+        push_json_str(mut b, t.backend)
+        b.push_str(",\"installed\":")
+        b.push_str(if t.installed { "true" } else { "false" })
+        b.push_str(",\"host\":")
+        b.push_str(if t.is_host { "true" } else { "false" })
+        b.push_byte('}')
+    }
+    b.push_str("]\n")
+    bytes_to_str_lossless(b)
+}
+
+pub fn format_targets_text(targets: [TargetInfo]) -> str {
+    let b = std.bytes.Bytes.with_capacity(512)
+    for i in 0..targets.len() {
+        let t = targets[i]
+        b.push_str(t.triple)
+        b.push_str(" [")
+        b.push_str(t.backend)
+        b.push_byte(']')
+        if t.installed {
+            b.push_str(" (installed)")
+        }
+        if t.is_host {
+            b.push_str(" (host)")
+        }
+        b.push_byte('\n')
+    }
+    bytes_to_str_lossless(b)
+}
+
+pub fn format_profile_json(p: ProfileSpec) -> str {
+    let b = std.bytes.Bytes.with_capacity(384)
+    b.push_str("{\"name\":")
+    push_json_str(mut b, p.name)
+    b.push_str(",\"opt_level\":")
+    push_json_str(mut b, p.opt_level)
+    b.push_str(",\"debug_info\":")
+    b.push_str(if p.debug_info { "true" } else { "false" })
+    b.push_str(",\"lto\":")
+    push_json_str(mut b, p.lto)
+    b.push_str(",\"codegen_units\":")
+    b.push_u64(p.codegen_units)
+    b.push_str(",\"strip\":")
+    b.push_str(if p.strip { "true" } else { "false" })
+    b.push_str(",\"panic\":")
+    push_json_str(mut b, p.panic)
+    b.push_str(",\"overflow_checks\":")
+    b.push_str(if p.overflow_checks { "true" } else { "false" })
+    b.push_str(",\"flags\":")
+    push_json_str_array(mut b, p.flags.view_of())
+    b.push_str(",\"description\":")
+    push_json_str(mut b, p.description)
+    b.push_str("}\n")
+    bytes_to_str_lossless(b)
+}
+
+pub fn format_profiles_json(profiles: [ProfileSpec]) -> str {
+    let b = std.bytes.Bytes.with_capacity(768)
+    b.push_byte('[')
+    for i in 0..profiles.len() {
+        if i > 0 { b.push_byte(',') }
+        let single = format_profile_json(profiles[i])
+        let trimmed = single.trim()
+        b.push_str(trimmed)
+    }
+    b.push_str("]\n")
+    bytes_to_str_lossless(b)
+}
+
+pub fn format_profile_text(p: ProfileSpec) -> str {
+    let b = std.bytes.Bytes.with_capacity(384)
+    b.push_str("Profile:         ")
+    b.push_str(p.name)
+    b.push_str("\nDescription:     ")
+    b.push_str(p.description)
+    b.push_str("\nopt-level:       ")
+    b.push_str(p.opt_level)
+    b.push_str("\ndebug:           ")
+    b.push_str(if p.debug_info { "true" } else { "false" })
+    b.push_str("\nlto:             ")
+    b.push_str(p.lto)
+    b.push_str("\ncodegen-units:   ")
+    b.push_u64(p.codegen_units)
+    b.push_str("\nstrip:           ")
+    b.push_str(if p.strip { "true" } else { "false" })
+    b.push_str("\npanic:           ")
+    b.push_str(p.panic)
+    b.push_str("\noverflow-checks: ")
+    b.push_str(if p.overflow_checks { "true" } else { "false" })
+    b.push_str("\nflags:           ")
+    for i in 0..p.flags.len() {
+        if i > 0 { b.push_byte(' ') }
+        b.push_str(p.flags[i])
+    }
+    b.push_byte('\n')
+    bytes_to_str_lossless(b)
+}
+
+pub fn format_profiles_text(profiles: [ProfileSpec]) -> str {
+    let b = std.bytes.Bytes.with_capacity(512)
+    for i in 0..profiles.len() {
+        let p = profiles[i]
+        b.push_str(p.name)
+        b.push_str(" (-O")
+        b.push_str(p.opt_level)
+        b.push_str(", lto=")
+        b.push_str(p.lto)
+        if p.strip { b.push_str(", strip") }
+        b.push_str(") - ")
+        b.push_str(p.description)
+        b.push_byte('\n')
+    }
+    bytes_to_str_lossless(b)
+}
+
+// --- High-level summary builder ---
+
+pub fn build_summary(manifest_dir: str) -> ToolchainSummary needs { std.sys.Env, std.sys.Fs } fails { ToolchainError } {
+    let qhome = resolve_quarz_home()
+    let cache_dir = resolve_cache_dir(qhome)
+    let registry_dir = resolve_registry_dir(qhome)
+    let cfg_path = config_path_for_home(qhome)?
+    let cfg = load_config(cfg_path)?
+
+    let search_dir = if !manifest_dir.is_empty() {
+        manifest_dir
+    } else {
+        std.sys.Env.var("PWD") ?? "."
+    }
+    let discovered = discover_toolchain_file(search_dir)?
+
+    let active_channel = cfg.default_channel.clone()
+    let active_edition = DEFAULT_EDITION.clone()
+    let active_profile = DEFAULT_PROFILE.clone()
+    let source_path = ""
+    let components: Vec<str> = []
+    let installed = cfg.targets
+
+    if discovered is .Some(spec) {
+        active_channel = spec.channel
+        active_edition = spec.edition
+        active_profile = spec.profile
+        source_path = spec.source_path
+        components = spec.components
+        for i in 0..spec.targets.len() {
+            dedup_push(mut installed, spec.targets[i].clone())
+        }
+    }
+
+    ToolchainSummary {
+        toolchain_name: TOOLCHAIN_NAME,
+        toolchain_version: TOOLCHAIN_VERSION,
+        host_triple: detect_host_triple(),
+        active_channel,
+        active_edition,
+        active_profile,
+        source_path,
+        backends: builtin_backends(),
+        installed_targets: installed,
+        components,
+        quarz_home: qhome,
+        cache_dir: cache_dir.clone(),
+        registry_dir: registry_dir.clone(),
+        cache_usage: dir_disk_usage(cache_dir),
+        registry_usage: dir_disk_usage(registry_dir),
+    }
+}
+
+// --- CLI ---
+
+priv fn write_stdout(s: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}
+
+priv fn usage_text() -> str {
+    "usage: quarz toolchain <command>\n\ncommands:\n  show [--json] [--manifest-dir <dir>]     Show active pure-Blood toolchain, backends, targets, and disk usage\n  target list [--installed] [--json]       List supported and installed target triples\n  target add <triple> [--json]             Enable and persist a target triple in $$QUARZ_HOME/toolchains.toml\n  target remove <triple> [--json]          Remove a target triple from $$QUARZ_HOME/toolchains.toml\n  profile list [--json]                    List built-in compilation profiles (debug, release, size, bench)\n  profile show <name> [--json]             Show flags and settings for a compilation profile\n"
+}
+
+priv fn run_show_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let as_json = false
+    let manifest_dir = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+            i += 1
+        } else if a == "--manifest-dir" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("quarz toolchain show: missing value for --manifest-dir")
+                return 2
+            }
+            manifest_dir = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--manifest-dir=") {
+            manifest_dir = a[15..a.len()].trim()
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("quarz toolchain show: unknown flag '$a'")
+            return 2
+        }
+    }
+    let summary = build_summary(manifest_dir) catch {
+        e => {
+            std.sys.Stdio.eprintln("quarz toolchain show: ${format_error(e)}")
+            return 1
+        },
+    }
+    let out = if as_json { format_summary_json(summary) } else { format_summary_text(summary) }
+    write_stdout(out)
+}
+
+priv fn run_target_cmd(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln("usage: quarz toolchain target <list|add|remove> ...")
+        return 2
+    }
+    let sub = args[0]
+    let rest = args[1..args.len()]
+    let as_json = false
+    let installed_only = false
+    let positional: Vec<str> = []
+    for i in 0..rest.len() {
+        let a = rest[i]
+        if a == "--json" {
+            as_json = true
+        } else if a == "--installed" {
+            installed_only = true
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("quarz toolchain target $sub: unknown flag '$a'")
+            return 2
+        } else {
+            positional.push(a.clone())
+        }
+    }
+
+    let qhome = resolve_quarz_home()
+    let cfg_path = config_path_for_home(qhome) catch {
+        e => {
+            std.sys.Stdio.eprintln("quarz toolchain target: ${format_error(e)}")
+            return 1
+        },
+    }
+
+    if sub == "list" {
+        if !positional.is_empty() {
+            std.sys.Stdio.eprintln("quarz toolchain target list: unexpected argument '${positional[0]}'")
+            return 2
+        }
+        let cfg = load_config(cfg_path) catch {
+            e => {
+                std.sys.Stdio.eprintln("quarz toolchain target list: ${format_error(e)}")
+                return 1
+            },
+        }
+        let all = merge_target_catalog(cfg.targets.view_of())
+        let shown: Vec<TargetInfo> = []
+        for t in move all {
+            if !installed_only || t.installed {
+                shown.push(t)
+            }
+        }
+        let out = if as_json { format_targets_json(shown.view_of()) } else { format_targets_text(shown.view_of()) }
+        return write_stdout(out)
+    }
+
+    if sub == "add" || sub == "remove" {
+        if positional.len() != 1 {
+            std.sys.Stdio.eprintln("usage: quarz toolchain target $sub <triple> [--json]")
+            return 2
+        }
+        let triple = positional[0]
+        let cfg = load_config(cfg_path) catch {
+            e => {
+                std.sys.Stdio.eprintln("quarz toolchain target $sub: ${format_error(e)}")
+                return 1
+            },
+        }
+        let changed = if sub == "add" {
+            add_target(mut cfg, triple) catch {
+                e => {
+                    std.sys.Stdio.eprintln("quarz toolchain target add: ${format_error(e)}")
+                    return 1
+                },
+            }
+        } else {
+            remove_target(mut cfg, triple) catch {
+                e => {
+                    std.sys.Stdio.eprintln("quarz toolchain target remove: ${format_error(e)}")
+                    return 1
+                },
+            }
+        }
+        if changed {
+            save_config(cfg_path, cfg) catch {
+                e => {
+                    std.sys.Stdio.eprintln("quarz toolchain target $sub: ${format_error(e)}")
+                    return 1
+                },
+            }
+        }
+        if as_json {
+            let b = std.bytes.Bytes.with_capacity(128)
+            b.push_str("{\"action\":")
+            push_json_str(mut b, sub)
+            b.push_str(",\"target\":")
+            push_json_str(mut b, triple.trim())
+            b.push_str(",\"changed\":")
+            b.push_str(if changed { "true" } else { "false" })
+            b.push_str(",\"config_path\":")
+            push_json_str(mut b, cfg_path)
+            b.push_str("}\n")
+            return write_stdout(bytes_to_str_lossless(b))
+        }
+        let msg = if sub == "add" {
+            if changed { "added target '${triple.trim()}'\n" } else { "target '${triple.trim()}' already installed\n" }
+        } else {
+            if changed { "removed target '${triple.trim()}'\n" } else { "target '${triple.trim()}' not installed\n" }
+        }
+        return write_stdout(msg)
+    }
+
+    std.sys.Stdio.eprintln("quarz toolchain target: unknown subcommand '$sub'")
+    2
+}
+
+priv fn run_profile_cmd(args: [str]) -> u8 needs { std.sys.Stdio } {
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln("usage: quarz toolchain profile <list|show <name>> [--json]")
+        return 2
+    }
+    let sub = args[0]
+    let rest = args[1..args.len()]
+    let as_json = false
+    let positional: Vec<str> = []
+    for i in 0..rest.len() {
+        let a = rest[i]
+        if a == "--json" {
+            as_json = true
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("quarz toolchain profile $sub: unknown flag '$a'")
+            return 2
+        } else {
+            positional.push(a.clone())
+        }
+    }
+
+    if sub == "list" {
+        if !positional.is_empty() {
+            std.sys.Stdio.eprintln("quarz toolchain profile list: unexpected argument '${positional[0]}'")
+            return 2
+        }
+        let profiles = builtin_profiles()
+        let out = if as_json { format_profiles_json(profiles.view_of()) } else { format_profiles_text(profiles.view_of()) }
+        return write_stdout(out)
+    }
+    if sub == "show" {
+        if positional.len() != 1 {
+            std.sys.Stdio.eprintln("usage: quarz toolchain profile show <name> [--json]")
+            return 2
+        }
+        let name = positional[0]
+        let .Some(p) = find_profile(name) else {
+            std.sys.Stdio.eprintln("quarz toolchain profile show: unknown profile '$name'")
+            return 1
+        }
+        let out = if as_json { format_profile_json(p) } else { format_profile_text(p) }
+        return write_stdout(out)
+    }
+
+    std.sys.Stdio.eprintln("quarz toolchain profile: unknown subcommand '$sub'")
+    2
+}
+
+/// CLI entrypoint for `quarz toolchain`.
+pub fn run_toolchain_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() == 0 {
+        return run_show_cmd([])
+    }
+    let cmd = args[0]
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        return write_stdout(usage_text())
+    }
+    if cmd == "show" {
+        return run_show_cmd(args[1..args.len()])
+    }
+    if cmd == "target" {
+        return run_target_cmd(args[1..args.len()])
+    }
+    if cmd == "profile" {
+        return run_profile_cmd(args[1..args.len()])
+    }
+    std.sys.Stdio.eprintln("quarz toolchain: unknown command '$cmd'")
+    2
+}
