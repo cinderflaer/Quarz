@@ -1,0 +1,1499 @@
+namespace quarz_hack
+
+// Pure Blood `cargo-hack` feature-powerset engine.
+//
+// Features:
+// - Reuses `quarz_pkg_workspace.load_workspace_fs` for virtual & root-package workspaces
+//   with a single-crate `Cargo.toml` fallback.
+// - Deterministic feature combination generation: `--each-feature`, `--feature-powerset`,
+//   `--depth <N>` (capped at `MAX_COMBOS = 256` to prevent `2^N` explosion DoS),
+//   `--no-dev-deps`, `--skip <f1,f2>`, `--exclude-features <f1,f2>`, `--group-features <a,b>`.
+// - Feature graph integrity validation: detects self-cycles, transitive cycles, and
+//   references to undeclared features while recognizing `dep:pkg`, `pkg/feat`, `pkg?/feat`,
+//   and implicit optional dependency features.
+// - Safe-argv command execution (`std.sys.command` + `std.sys.arg`, no shell) or
+//   `--dry-run` plan table with RFC 8259 `--json` output.
+
+pub const MAX_COMBOS: u64 = 256
+
+pub struct HackOptions {
+    pub subcommand: str
+    pub extra_args: Vec<str>
+    pub manifest_path: str
+    pub package_filter: Vec<str>
+    pub each_feature: bool
+    pub feature_powerset: bool
+    pub depth: u64
+    pub no_dev_deps: bool
+    pub skip: Vec<str>
+    pub exclude_features: Vec<str>
+    pub group_features: Vec<Vec<str>>
+    pub dry_run: bool
+    pub json: bool
+    pub help: bool
+}
+
+pub struct FeatureGraphIssue {
+    pub pkg_name: str
+    pub kind: str
+    pub feature: str
+    pub target: str
+    pub detail: str
+}
+
+pub struct FeatureCombo {
+    pub pkg_name: str
+    pub rel_path: str
+    pub features: Vec<str>
+    pub no_default_features: bool
+    pub no_dev_deps: bool
+    pub argv: Vec<str>
+}
+
+pub struct HackPlan {
+    pub workspace_kind: str
+    pub manifest_path: str
+    pub packages: Vec<quarz_pkg_workspace.ResolvedPackage>
+    pub combos: Vec<FeatureCombo>
+    pub truncated: bool
+    pub max_combos: u64
+    pub issues: Vec<FeatureGraphIssue>
+}
+
+pub struct ComboResult {
+    pub pkg_name: str
+    pub features: Vec<str>
+    pub exit_code: i32
+    pub ok: bool
+    pub error: str
+}
+
+pub struct HackReport {
+    pub plan: HackPlan
+    pub results: Vec<ComboResult>
+    pub executed: bool
+    pub all_ok: bool
+}
+
+pub struct HackError {
+    pub code: str
+    pub message: str
+}
+
+pub fn default_hack_options() -> HackOptions {
+    HackOptions {
+        subcommand: "check",
+        extra_args: [],
+        manifest_path: "Cargo.toml",
+        package_filter: [],
+        each_feature: false,
+        feature_powerset: false,
+        depth: 0,
+        no_dev_deps: false,
+        skip: [],
+        exclude_features: [],
+        group_features: [],
+        dry_run: false,
+        json: false,
+        help: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small pure helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+pub fn is_safe_subcommand(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 {
+        return false
+    }
+    let first = s.byte(0)
+    if !is_ascii_alpha(first) {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !is_ascii_alpha(b) && !is_ascii_digit(b) && b != '-' && b != '_' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn split_csv_trimmed(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = raw.split(",")
+    for i in 0..parts.len() {
+        let item = parts[i].trim()
+        if !item.is_empty() && !vec_contains(out, item) {
+            out.push(item)
+        }
+    }
+    out
+}
+
+priv fn vec_contains(xs: Vec<str>, needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn clone_str_vec(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+priv fn sort_unique_strs(xs: Vec<str>) -> Vec<str> {
+    let out = clone_str_vec(xs)
+    out.sort()
+    let dedup: Vec<str> = Vec.with_capacity(out.len())
+    for i in 0..out.len() {
+        if i == 0 || out[i] != out[i - 1] {
+            dedup.push(out[i].clone())
+        }
+    }
+    dedup
+}
+
+priv fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    let opts = std.json.PutStrOptions { escape_del: true, escape_non_ascii: false }
+    std.json.push_str_with(mut b, s, opts)
+}
+
+priv fn push_json_str_array(mut b: std.bytes.Bytes, xs: Vec<str>) {
+    b.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 {
+            b.push_byte(',')
+        }
+        push_json_str(mut b, xs[i])
+    }
+    b.push_byte(']')
+}
+
+// ---------------------------------------------------------------------------
+// CLI argument parser
+// ---------------------------------------------------------------------------
+
+priv fn consume_flag_value(args: [str], i: u64, flag: str) -> Result<(str, u64), HackError> {
+    let cur = args[i]
+    let eq_prefix = "$flag="
+    if cur.starts_with(eq_prefix) {
+        let v: view str = cur[eq_prefix.len()..cur.len()]
+        return .Ok(("$v", i + 1))
+    }
+    if i + 1 >= args.len() {
+        return .Err(HackError { code: "missing_value", message: "flag `$flag` requires a value" })
+    }
+    .Ok((args[i + 1].clone(), i + 2))
+}
+
+priv fn parse_depth_value(raw: str) -> Result<u64, HackError> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err(HackError { code: "invalid_depth", message: "--depth requires a non-negative integer" })
+    }
+    let val = std.num.parse_u64(trimmed) catch {
+        std.Malformed { .. } => return .Err(HackError { code: "invalid_depth", message: "invalid --depth value `$raw`" }),
+        std.Overflow { .. } => return .Err(HackError { code: "invalid_depth", message: "--depth value overflows u64: `$raw`" }),
+    }
+    .Ok(val)
+}
+
+pub fn parse_hack_args(args: [str]) -> Result<HackOptions, HackError> {
+    let opts = default_hack_options()
+    let seen_subcmd = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" {
+            for j in (i + 1)..args.len() {
+                opts.extra_args.push(args[j].clone())
+            }
+            break
+        }
+        if a == "-h" || a == "--help" {
+            opts.help = true
+            i = i + 1
+            continue
+        }
+        if a == "--each-feature" {
+            opts.each_feature = true
+            i = i + 1
+            continue
+        }
+        if a == "--feature-powerset" {
+            opts.feature_powerset = true
+            i = i + 1
+            continue
+        }
+        if a == "--no-dev-deps" {
+            opts.no_dev_deps = true
+            i = i + 1
+            continue
+        }
+        if a == "--dry-run" {
+            opts.dry_run = true
+            i = i + 1
+            continue
+        }
+        if a == "--json" {
+            opts.json = true
+            i = i + 1
+            continue
+        }
+        if a == "--depth" || a.starts_with("--depth=") {
+            let (raw, next_i) = consume_flag_value(args, i, "--depth")?
+            opts.depth = parse_depth_value(raw)?
+            i = next_i
+            continue
+        }
+        if a == "--skip" || a.starts_with("--skip=") {
+            let (raw, next_i) = consume_flag_value(args, i, "--skip")?
+            let items = split_csv_trimmed(raw)
+            for k in 0..items.len() {
+                if !vec_contains(opts.skip, items[k]) {
+                    opts.skip.push(items[k].clone())
+                }
+            }
+            i = next_i
+            continue
+        }
+        if a == "--exclude-features" || a.starts_with("--exclude-features=") {
+            let (raw, next_i) = consume_flag_value(args, i, "--exclude-features")?
+            let items = split_csv_trimmed(raw)
+            for k in 0..items.len() {
+                if !vec_contains(opts.exclude_features, items[k]) {
+                    opts.exclude_features.push(items[k].clone())
+                }
+            }
+            i = next_i
+            continue
+        }
+        if a == "--group-features" || a.starts_with("--group-features=") {
+            let (raw, next_i) = consume_flag_value(args, i, "--group-features")?
+            let items = sort_unique_strs(split_csv_trimmed(raw))
+            if items.is_empty() {
+                return .Err(HackError { code: "invalid_group", message: "--group-features requires at least one feature name" })
+            }
+            opts.group_features.push(items)
+            i = next_i
+            continue
+        }
+        if a == "--manifest-path" || a.starts_with("--manifest-path=") {
+            let (raw, next_i) = consume_flag_value(args, i, "--manifest-path")?
+            if raw.trim().is_empty() {
+                return .Err(HackError { code: "invalid_manifest", message: "--manifest-path cannot be empty" })
+            }
+            opts.manifest_path = raw
+            i = next_i
+            continue
+        }
+        if a == "-p" {
+            if i + 1 >= args.len() {
+                return .Err(HackError { code: "missing_value", message: "flag `-p` requires a package name" })
+            }
+            let name = args[i + 1].trim()
+            if !name.is_empty() && !vec_contains(opts.package_filter, name) {
+                opts.package_filter.push(name)
+            }
+            i = i + 2
+            continue
+        }
+        if a == "--package" || a.starts_with("--package=") {
+            let (raw, next_i) = consume_flag_value(args, i, "--package")?
+            let name = raw.trim()
+            if !name.is_empty() && !vec_contains(opts.package_filter, name) {
+                opts.package_filter.push(name)
+            }
+            i = next_i
+            continue
+        }
+        if a.starts_with("-") {
+            return .Err(HackError { code: "unknown_flag", message: "unknown flag `$a`" })
+        }
+        if !seen_subcmd {
+            if !is_safe_subcommand(a) {
+                return .Err(HackError { code: "unsafe_subcommand", message: "invalid or unsafe subcommand `$a`" })
+            }
+            opts.subcommand = a.clone()
+            seen_subcmd = true
+            i = i + 1
+            continue
+        }
+        return .Err(HackError { code: "unexpected_arg", message: "unexpected positional argument `$a` (pass command args after `--`)" })
+    }
+    .Ok(opts)
+}
+
+// ---------------------------------------------------------------------------
+// Single-crate Cargo.toml fallback parser
+// ---------------------------------------------------------------------------
+
+priv fn strip_inline_comment(line: str) -> str {
+    let in_dq = false
+    let in_sq = false
+    let esc = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if in_dq {
+            if esc {
+                esc = false
+            } else if b == '\\' {
+                esc = true
+            } else if b == '"' {
+                in_dq = false
+            }
+        } else if in_sq {
+            if b == '\'' {
+                in_sq = false
+            }
+        } else {
+            if b == '"' {
+                in_dq = true
+            } else if b == '\'' {
+                in_sq = true
+            } else if b == '#' {
+                let s: view str = line[0..i]
+                return "$s"
+            }
+        }
+    }
+    line.clone()
+}
+
+priv fn unquote_str(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 2 {
+        let f = t.byte(0)
+        let l = t.byte(t.len() - 1)
+        if (f == '"' && l == '"') || (f == '\'' && l == '\'') {
+            let inner: view str = t[1..(t.len() - 1)]
+            return "$inner"
+        }
+    }
+    t
+}
+
+priv fn parse_str_array(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let t = raw.trim()
+    let start_opt: Option<u64> = try t.find("[")
+    let end_opt: Option<u64> = .None
+    let j = t.len()
+    while j > 0 {
+        j = j - 1
+        if t.byte(j) == ']' {
+            end_opt = .Some(j)
+            break
+        }
+    }
+    let .Some(s_idx) = start_opt else { return out }
+    let .Some(e_idx) = end_opt else { return out }
+    if e_idx <= s_idx {
+        return out
+    }
+    let body: view str = t[(s_idx + 1)..e_idx]
+    let i: u64 = 0
+    while i < body.len() {
+        let b = body.byte(i)
+        if b == '"' || b == '\'' {
+            let q = b
+            let k = i + 1
+            let buf = ""
+            while k < body.len() {
+                let ch = body.byte(k)
+                if ch == '\\' && q == '"' && k + 1 < body.len() {
+                    let next_v: view str = body[(k + 1)..(k + 2)]
+                    buf.push(next_v)
+                    k = k + 2
+                    continue
+                }
+                if ch == q {
+                    break
+                }
+                let next_s = body.floor_char_boundary(k + 1)
+                let end_s = if next_s <= k { k + 1 } else { next_s }
+                let seg: view str = body[k..end_s]
+                buf.push(seg)
+                k = end_s
+            }
+            if !buf.is_empty() {
+                out.push(buf)
+            }
+            i = k + 1
+        } else {
+            i = i + 1
+        }
+    }
+    out
+}
+
+priv fn split_kv(stmt: str) -> Option<(str, str)> {
+    let in_dq = false
+    let in_sq = false
+    let esc = false
+    for i in 0..stmt.len() {
+        let b = stmt.byte(i)
+        if in_dq {
+            if esc {
+                esc = false
+            } else if b == '\\' {
+                esc = true
+            } else if b == '"' {
+                in_dq = false
+            }
+        } else if in_sq {
+            if b == '\'' {
+                in_sq = false
+            }
+        } else {
+            if b == '"' {
+                in_dq = true
+            } else if b == '\'' {
+                in_sq = true
+            } else if b == '=' {
+                let k: view str = stmt[0..i]
+                let v: view str = stmt[(i + 1)..stmt.len()]
+                return .Some((k.trim(), v.trim()))
+            }
+        }
+    }
+    .None
+}
+
+priv fn inline_table_is_optional(val: str) -> bool {
+    let t = val.trim()
+    if !t.starts_with("{") {
+        return false
+    }
+    let inner_end = t.len()
+    if t.ends_with("}") && t.len() >= 2 {
+        inner_end = t.len() - 1
+    }
+    let inner_v: view str = t[1..inner_end]
+    let inner = "$inner_v"
+    let parts = inner.split(",")
+    for i in 0..parts.len() {
+        if split_kv(parts[i]) is .Some((k, v)) {
+            if k == "optional" && v.trim() == "true" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn collect_statements(toml: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let lines = toml.lines()
+    let section = ""
+    let buf = ""
+    let bracket_depth: i64 = 0
+    let brace_depth: i64 = 0
+    for i in 0..lines.len() {
+        let clean = strip_inline_comment(lines[i])
+        let trimmed = clean.trim()
+        if bracket_depth > 0 || brace_depth > 0 {
+            if !trimmed.is_empty() {
+                buf.push(" ")
+                buf.push(trimmed)
+                for j in 0..trimmed.len() {
+                    let b = trimmed.byte(j)
+                    if b == '[' { bracket_depth = bracket_depth + 1 }
+                    else if b == ']' && bracket_depth > 0 { bracket_depth = bracket_depth - 1 }
+                    else if b == '{' { brace_depth = brace_depth + 1 }
+                    else if b == '}' && brace_depth > 0 { brace_depth = brace_depth - 1 }
+                }
+            }
+            if bracket_depth == 0 && brace_depth == 0 {
+                out.push((section.clone(), buf.clone()))
+                buf = ""
+            }
+            continue
+        }
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed.starts_with("[") && trimmed.ends_with("]") && !trimmed.starts_with("[[") {
+            let hdr: view str = trimmed[1..(trimmed.len() - 1)]
+            section = hdr.trim()
+            continue
+        }
+        if trimmed.starts_with("[[") {
+            section = "__array_table__"
+            continue
+        }
+        let bd: i64 = 0
+        let cr: i64 = 0
+        let in_dq = false
+        let in_sq = false
+        let esc = false
+        for j in 0..trimmed.len() {
+            let b = trimmed.byte(j)
+            if in_dq {
+                if esc { esc = false }
+                else if b == '\\' { esc = true }
+                else if b == '"' { in_dq = false }
+            } else if in_sq {
+                if b == '\'' { in_sq = false }
+            } else {
+                if b == '"' { in_dq = true }
+                else if b == '\'' { in_sq = true }
+                else if b == '[' { bd = bd + 1 }
+                else if b == ']' && bd > 0 { bd = bd - 1 }
+                else if b == '{' { cr = cr + 1 }
+                else if b == '}' && cr > 0 { cr = cr - 1 }
+            }
+        }
+        if bd > 0 || cr > 0 {
+            buf = trimmed
+            bracket_depth = bd
+            brace_depth = cr
+        } else {
+            out.push((section.clone(), trimmed))
+        }
+    }
+    if !buf.is_empty() {
+        out.push((section, buf))
+    }
+    out
+}
+
+priv fn mark_dep_optional(mut deps: Vec<quarz_pkg_workspace.PkgDep>, dep_name: str, sec: quarz_pkg_workspace.DepSection, is_opt: bool) {
+    for i in 0..deps.len() {
+        if deps[i].name == dep_name {
+            if is_opt {
+                deps[i].optional = true
+            }
+            return
+        }
+    }
+    deps.push(quarz_pkg_workspace.PkgDep {
+        name: dep_name.clone(),
+        section: sec,
+        from_workspace: false,
+        version: "",
+        path: "",
+        features: [],
+        optional: is_opt,
+        default_features: true,
+    })
+}
+
+pub fn parse_single_crate_manifest(toml: str) -> Result<quarz_pkg_workspace.ResolvedPackage, HackError> {
+    let name = ""
+    let version = ""
+    let edition = "2021"
+    let deps: Vec<quarz_pkg_workspace.PkgDep> = []
+    let features: Map<str, Vec<str>> = Map.new()
+    let stmts = collect_statements(toml)
+    for i in 0..stmts.len() {
+        let sec = stmts[i].0
+        let stmt = stmts[i].1
+        let .Some((k, v)) = split_kv(stmt) else {
+            continue
+        }
+        if sec == "package" {
+            if k == "name" {
+                name = unquote_str(v)
+            } else if k == "version" {
+                version = unquote_str(v)
+            } else if k == "edition" {
+                edition = unquote_str(v)
+            }
+        } else if sec == "features" {
+            let fname = unquote_str(k)
+            features.insert(fname, parse_str_array(v))
+        } else if sec == "dependencies" || sec == "dev-dependencies" || sec == "build-dependencies" {
+            let dep_sec = if sec == "dev-dependencies" {
+                quarz_pkg_workspace.DepSection.Dev
+            } else if sec == "build-dependencies" {
+                quarz_pkg_workspace.DepSection.Build
+            } else {
+                quarz_pkg_workspace.DepSection.Normal
+            }
+            let dname = unquote_str(k)
+            let is_opt = inline_table_is_optional(v)
+            mark_dep_optional(mut deps, dname, dep_sec, is_opt)
+        } else if sec.starts_with("dependencies.") {
+            let dname_v: view str = sec[13..sec.len()]
+            let dname = unquote_str("$dname_v")
+            mark_dep_optional(mut deps, dname, quarz_pkg_workspace.DepSection.Normal, k == "optional" && v == "true")
+        } else if sec.starts_with("dev-dependencies.") {
+            let dname_v: view str = sec[17..sec.len()]
+            let dname = unquote_str("$dname_v")
+            mark_dep_optional(mut deps, dname, quarz_pkg_workspace.DepSection.Dev, k == "optional" && v == "true")
+        } else if sec.starts_with("build-dependencies.") {
+            let dname_v: view str = sec[19..sec.len()]
+            let dname = unquote_str("$dname_v")
+            mark_dep_optional(mut deps, dname, quarz_pkg_workspace.DepSection.Build, k == "optional" && v == "true")
+        }
+    }
+    if name.is_empty() {
+        return .Err(HackError { code: "missing_package", message: "Cargo.toml lacks `[package].name` and `[workspace]`" })
+    }
+    .Ok(quarz_pkg_workspace.ResolvedPackage {
+        name,
+        rel_path: ".",
+        version,
+        edition,
+        license: "",
+        repository: "",
+        description: "",
+        homepage: "",
+        documentation: "",
+        rust_version: "",
+        authors: [],
+        deps,
+        features,
+        is_default: true,
+        is_root: true,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Feature graph integrity validation
+// ---------------------------------------------------------------------------
+
+priv fn has_dep(pkg: quarz_pkg_workspace.ResolvedPackage, name: str) -> bool {
+    for i in 0..pkg.deps.len() {
+        if pkg.deps[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_sorted_feature_names(pkg: quarz_pkg_workspace.ResolvedPackage) -> Vec<str> {
+    let out: Vec<str> = []
+    let keys = pkg.features.keys_view()
+    for i in 0..keys.len() {
+        out.push(keys[i].clone())
+    }
+    out.sort()
+    out
+}
+
+priv struct DfsFrame {
+    node: str
+    next_edge: u64
+}
+
+pub fn validate_feature_graph(pkg: quarz_pkg_workspace.ResolvedPackage) -> Vec<FeatureGraphIssue> {
+    let issues: Vec<FeatureGraphIssue> = []
+    let feat_names = collect_sorted_feature_names(pkg)
+    let declared: Set<str> = Set.new()
+    for i in 0..feat_names.len() {
+        declared.insert(feat_names[i].clone())
+    }
+
+    // Track optional deps explicitly referenced with `dep:<name>` (which suppress implicit features).
+    let dep_suppressed: Set<str> = Set.new()
+    for i in 0..feat_names.len() {
+        let fname = feat_names[i]
+        if pkg.features.get_view(fname) is .Some(entries) {
+            for j in 0..entries.len() {
+                let e = entries[j]
+                if e.starts_with("dep:") && e.len() > 4 {
+                    let dname: view str = e[4..e.len()]
+                    dep_suppressed.insert("$dname")
+                }
+            }
+        }
+    }
+
+    // Implicit features created by optional dependencies not suppressed by `dep:<name>`.
+    let implicit_opt_deps: Set<str> = Set.new()
+    for i in 0..pkg.deps.len() {
+        let d = pkg.deps[i]
+        if d.optional && !dep_suppressed.contains(d.name) {
+            implicit_opt_deps.insert(d.name.clone())
+        }
+    }
+
+    // Validate references and collect feature->feature edges for cycle detection.
+    let adj: Map<str, Vec<str>> = Map.new()
+    for i in 0..feat_names.len() {
+        let fname = feat_names[i]
+        let edges: Vec<str> = []
+        if pkg.features.get_view(fname) is .Some(entries) {
+            for j in 0..entries.len() {
+                let entry = entries[j].trim()
+                if entry.is_empty() {
+                    continue
+                }
+                if entry.starts_with("dep:") {
+                    let dname_v: view str = entry[4..entry.len()]
+                    let dname = "$dname_v"
+                    if dname.is_empty() || (!has_dep(pkg, dname) && !declared.contains(dname)) {
+                        issues.push(FeatureGraphIssue {
+                            pkg_name: pkg.name.clone(),
+                            kind: "undeclared_dep",
+                            feature: fname.clone(),
+                            target: entry.clone(),
+                            detail: "feature `$fname` references undeclared dependency `$dname`",
+                        })
+                    }
+                    continue
+                }
+                if entry.contains("/") {
+                    let slash_opt: Option<u64> = try entry.find("/")
+                    if slash_opt is .Some(sl) {
+                        let prefix_v: view str = entry[0..sl]
+                        let dep_name: str = if prefix_v.ends_with("?") && prefix_v.len() > 1 {
+                            let tv: view str = prefix_v[0..(prefix_v.len() - 1)]
+                            "$tv"
+                        } else {
+                            "$prefix_v"
+                        }
+                        if dep_name.is_empty() {
+                            issues.push(FeatureGraphIssue {
+                                pkg_name: pkg.name.clone(),
+                                kind: "undeclared_dep",
+                                feature: fname.clone(),
+                                target: entry.clone(),
+                                detail: "feature `$fname` has malformed dependency reference `$entry`",
+                            })
+                        } else if !has_dep(pkg, dep_name) {
+                            issues.push(FeatureGraphIssue {
+                                pkg_name: pkg.name.clone(),
+                                kind: "undeclared_dep",
+                                feature: fname.clone(),
+                                target: entry.clone(),
+                                detail: "feature `$fname` enables feature on undeclared dependency `$dep_name`",
+                            })
+                        }
+                    }
+                    continue
+                }
+                if entry == fname {
+                    issues.push(FeatureGraphIssue {
+                        pkg_name: pkg.name.clone(),
+                        kind: "self_cycle",
+                        feature: fname.clone(),
+                        target: entry.clone(),
+                        detail: "feature `$fname` references itself",
+                    })
+                    continue
+                }
+                if declared.contains(entry) {
+                    if !vec_contains(edges, entry) {
+                        edges.push(entry.clone())
+                    }
+                } else if !implicit_opt_deps.contains(entry) {
+                    issues.push(FeatureGraphIssue {
+                        pkg_name: pkg.name.clone(),
+                        kind: "undeclared_feature",
+                        feature: fname.clone(),
+                        target: entry.clone(),
+                        detail: "feature `$fname` references undeclared feature `$entry`",
+                    })
+                }
+            }
+        }
+        edges.sort()
+        adj.insert(fname.clone(), edges)
+    }
+
+    // Iterative 3-color DFS cycle detection (0=unvisited, 1=visiting, 2=done).
+    let color: Map<str, u8> = Map.new()
+    let reported_cycles: Set<str> = Set.new()
+    for i in 0..feat_names.len() {
+        color.insert(feat_names[i].clone(), 0)
+    }
+
+    for i in 0..feat_names.len() {
+        let start = feat_names[i]
+        let st = color.lookup(start) ?? 0
+        if st != 0 {
+            continue
+        }
+        let stack: Vec<DfsFrame> = [DfsFrame { node: start.clone(), next_edge: 0 }]
+        color.insert(start.clone(), 1)
+        while stack.len() > 0 {
+            let top_idx = stack.len() - 1
+            let cur_node = stack[top_idx].node.clone()
+            let cur_edge = stack[top_idx].next_edge
+            let edge_count: u64 = match adj.get_view(cur_node) {
+                .Some(es) => es.len(),
+                .None => 0,
+            }
+            if cur_edge >= edge_count {
+                color.insert(cur_node, 2)
+                let popped = stack.pop() catch {
+                    NotFound { .. } => DfsFrame { node: "", next_edge: 0 },
+                }
+                if popped.node.is_empty() {
+                    break
+                }
+                continue
+            }
+            let target: str = match adj.get_view(cur_node) {
+                .Some(es) => es[cur_edge].clone(),
+                .None => "",
+            }
+            stack[top_idx].next_edge = cur_edge + 1
+            let t_color = color.lookup(target) ?? 2
+            if t_color == 1 {
+                let ckey = "$cur_node->$target"
+                if reported_cycles.insert(ckey) {
+                    issues.push(FeatureGraphIssue {
+                        pkg_name: pkg.name.clone(),
+                        kind: "cycle",
+                        feature: cur_node.clone(),
+                        target: target.clone(),
+                        detail: "cyclic feature dependency: `$cur_node` -> `$target`",
+                    })
+                }
+            } else if t_color == 0 {
+                color.insert(target.clone(), 1)
+                stack.push(DfsFrame { node: target, next_edge: 0 })
+            }
+        }
+    }
+
+    issues
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic feature combination generator (capped at MAX_COMBOS)
+// ---------------------------------------------------------------------------
+
+priv struct FeatureUnit {
+    key: str
+    members: Vec<str>
+}
+
+priv fn build_feature_units(pkg: quarz_pkg_workspace.ResolvedPackage, opts: HackOptions) -> Vec<FeatureUnit> {
+    let excluded: Set<str> = Set.new()
+    for i in 0..opts.skip.len() {
+        excluded.insert(opts.skip[i].clone())
+    }
+    for i in 0..opts.exclude_features.len() {
+        excluded.insert(opts.exclude_features[i].clone())
+    }
+
+    let grouped: Set<str> = Set.new()
+    let units: Vec<FeatureUnit> = []
+
+    // Add declared feature groups first (filtering out skipped/excluded members).
+    for g in 0..opts.group_features.len() {
+        let members: Vec<str> = []
+        let grp = opts.group_features[g]
+        for m in 0..grp.len() {
+            let fname = grp[m]
+            if !excluded.contains(fname) {
+                grouped.insert(fname.clone())
+                if !vec_contains(members, fname) {
+                    members.push(fname.clone())
+                }
+            }
+        }
+        if members.len() > 0 {
+            members.sort()
+            let key = std.text.join(members, ",")
+            units.push(FeatureUnit { key, members })
+        }
+    }
+
+    // Add remaining singleton features.
+    let feat_names = collect_sorted_feature_names(pkg)
+    for i in 0..feat_names.len() {
+        let fname = feat_names[i]
+        if excluded.contains(fname) || grouped.contains(fname) {
+            continue
+        }
+        units.push(FeatureUnit { key: fname.clone(), members: [fname.clone()] })
+    }
+
+    // Deterministic sort by unit key.
+    units.sort_by { a, b =>
+        if a.key < b.key {
+            .Less
+        } else if a.key > b.key {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    units
+}
+
+priv fn build_combo_argv(
+    pkg: quarz_pkg_workspace.ResolvedPackage,
+    manifest_path: str,
+    is_workspace: bool,
+    no_default_features: bool,
+    features: Vec<str>,
+    opts: HackOptions,
+) -> Vec<str> {
+    let argv: Vec<str> = ["cargo", opts.subcommand.clone(), "--manifest-path", manifest_path.clone()]
+    if is_workspace || opts.package_filter.len() > 0 {
+        argv.push("-p")
+        argv.push(pkg.name.clone())
+    }
+    if opts.no_dev_deps {
+        argv.push("--no-dev-deps")
+    }
+    if no_default_features {
+        argv.push("--no-default-features")
+    }
+    if features.len() > 0 {
+        argv.push("--features")
+        argv.push(std.text.join(features, ","))
+    }
+    for i in 0..opts.extra_args.len() {
+        argv.push(opts.extra_args[i].clone())
+    }
+    argv
+}
+
+priv fn push_combo(
+    mut out: Vec<FeatureCombo>,
+    pkg: quarz_pkg_workspace.ResolvedPackage,
+    manifest_path: str,
+    is_workspace: bool,
+    no_default_features: bool,
+    raw_features: Vec<str>,
+    opts: HackOptions,
+    max_combos: u64,
+) -> bool {
+    if out.len() >= max_combos {
+        return false
+    }
+    let features = sort_unique_strs(raw_features)
+    let argv = build_combo_argv(pkg, manifest_path, is_workspace, no_default_features, features, opts)
+    out.push(FeatureCombo {
+        pkg_name: pkg.name.clone(),
+        rel_path: pkg.rel_path.clone(),
+        features,
+        no_default_features,
+        no_dev_deps: opts.no_dev_deps,
+        argv,
+    })
+    true
+}
+
+priv fn generate_k_combinations(
+    units: Vec<FeatureUnit>,
+    k: u64,
+    mut out: Vec<FeatureCombo>,
+    pkg: quarz_pkg_workspace.ResolvedPackage,
+    manifest_path: str,
+    is_workspace: bool,
+    opts: HackOptions,
+    max_combos: u64,
+) -> bool {
+    let n = units.len()
+    if k == 0 {
+        return push_combo(mut out, pkg, manifest_path, is_workspace, true, [], opts, max_combos)
+    }
+    if k > n {
+        return true
+    }
+    let idx: Vec<u64> = Vec.with_capacity(k)
+    for i in 0..k {
+        idx.push(i)
+    }
+    loop {
+        let feat_list: Vec<str> = []
+        for i in 0..k {
+            let ms = units[idx[i]].members
+            for m in 0..ms.len() {
+                feat_list.push(ms[m].clone())
+            }
+        }
+        if !push_combo(mut out, pkg, manifest_path, is_workspace, true, feat_list, opts, max_combos) {
+            return false
+        }
+        // Advance to next lexicographical k-combination.
+        let found = false
+        let pos = k
+        while pos > 0 {
+            pos = pos - 1
+            if idx[pos] != pos + n - k {
+                idx[pos] = idx[pos] + 1
+                for j in (pos + 1)..k {
+                    idx[j] = idx[j - 1] + 1
+                }
+                found = true
+                break
+            }
+        }
+        if !found {
+            break
+        }
+    }
+    true
+}
+
+pub fn generate_combos_for_package(
+    pkg: quarz_pkg_workspace.ResolvedPackage,
+    manifest_path: str,
+    is_workspace: bool,
+    opts: HackOptions,
+) -> (Vec<FeatureCombo>, bool) {
+    let out: Vec<FeatureCombo> = []
+    let truncated = false
+    let units = build_feature_units(pkg, opts)
+
+    if opts.feature_powerset {
+        let max_k = if opts.depth == 0 {
+            units.len()
+        } else {
+            std.num.min(opts.depth, units.len())
+        }
+        for k in 0..=max_k {
+            let ok = generate_k_combinations(units, k, mut out, pkg, manifest_path, is_workspace, opts, MAX_COMBOS)
+            if !ok {
+                truncated = true
+                break
+            }
+        }
+    } else if opts.each_feature {
+        if !push_combo(mut out, pkg, manifest_path, is_workspace, true, [], opts, MAX_COMBOS) {
+            return (out, true)
+        }
+        for i in 0..units.len() {
+            if !push_combo(mut out, pkg, manifest_path, is_workspace, true, units[i].members, opts, MAX_COMBOS) {
+                truncated = true
+                break
+            }
+        }
+    } else {
+        // Default single check with default features enabled.
+        if !push_combo(mut out, pkg, manifest_path, is_workspace, false, [], opts, MAX_COMBOS) {
+            truncated = true
+        }
+    }
+    (out, truncated)
+}
+
+// ---------------------------------------------------------------------------
+// Workspace loading & plan builder
+// ---------------------------------------------------------------------------
+
+pub fn build_hack_plan_from_packages(
+    workspace_kind: str,
+    manifest_path: str,
+    packages: Vec<quarz_pkg_workspace.ResolvedPackage>,
+    opts: HackOptions,
+) -> HackPlan {
+    let sorted = packages.clone()
+    sorted.sort_by { a, b =>
+        if a.rel_path < b.rel_path {
+            .Less
+        } else if a.rel_path > b.rel_path {
+            .Greater
+        } else if a.name < b.name {
+            .Less
+        } else if a.name > b.name {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let selected: Vec<quarz_pkg_workspace.ResolvedPackage> = []
+    for i in 0..sorted.len() {
+        if opts.package_filter.len() == 0 || vec_contains(opts.package_filter, sorted[i].name) {
+            selected.push(sorted[i].clone())
+        }
+    }
+
+    let is_workspace = workspace_kind != "single"
+    let all_combos: Vec<FeatureCombo> = []
+    let all_issues: Vec<FeatureGraphIssue> = []
+    let truncated = false
+
+    for i in 0..selected.len() {
+        let pkg = selected[i]
+        let pkg_issues = validate_feature_graph(pkg)
+        for j in 0..pkg_issues.len() {
+            all_issues.push(pkg_issues[j].clone())
+        }
+        if all_combos.len() >= MAX_COMBOS {
+            truncated = true
+            continue
+        }
+        let (pkg_combos, pkg_trunc) = generate_combos_for_package(pkg, manifest_path, is_workspace, opts)
+        if pkg_trunc {
+            truncated = true
+        }
+        for j in 0..pkg_combos.len() {
+            if all_combos.len() >= MAX_COMBOS {
+                truncated = true
+                break
+            }
+            all_combos.push(pkg_combos[j].clone())
+        }
+    }
+
+    HackPlan {
+        workspace_kind: workspace_kind.clone(),
+        manifest_path: manifest_path.clone(),
+        packages: selected,
+        combos: all_combos,
+        truncated,
+        max_combos: MAX_COMBOS,
+        issues: all_issues,
+    }
+}
+
+priv fn resolve_manifest_and_root(raw_path: str) -> (str, str) {
+    let p = raw_path.trim()
+    if p == "Cargo.toml" {
+        return ("Cargo.toml", ".")
+    }
+    if p.ends_with("/Cargo.toml") {
+        let root_opt: Option<str> = try std.path.parent(p)
+        let root = match root_opt {
+            .Some(r) => if r.is_empty() { "." } else { r },
+            .None => ".",
+        }
+        return (p, root)
+    }
+    (std.path.join(p, "Cargo.toml"), p)
+}
+
+pub fn plan_hack_fs(opts: HackOptions) -> Result<HackPlan, HackError> needs { std.sys.Fs } {
+    let (manifest_path, root_dir) = resolve_manifest_and_root(opts.manifest_path)
+    match quarz_pkg_workspace.load_workspace_fs(root_dir) {
+        .Ok(ws) => {
+            let kind = match ws.kind {
+                .Virtual => "virtual",
+                .RootPackage => "root_package",
+            }
+            .Ok(build_hack_plan_from_packages(kind, manifest_path, ws.members, opts))
+        },
+        .Err(we) => {
+            if we.code == "missing_workspace" {
+                let toml = std.sys.Fs.read_text(manifest_path) catch {
+                    std.sys.IoError { .. } => return .Err(HackError { code: "io_error", message: "failed reading `$manifest_path`" }),
+                    std.Malformed { .. } => return .Err(HackError { code: "invalid_utf8", message: "invalid UTF-8 in `$manifest_path`" }),
+                }
+                let pkg = parse_single_crate_manifest(toml)?
+                return .Ok(build_hack_plan_from_packages("single", manifest_path, [pkg], opts))
+            }
+            .Err(HackError { code: we.code, message: we.message })
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Safe-argv executor (NO shell!)
+// ---------------------------------------------------------------------------
+
+priv fn has_cyclic_issue(issues: Vec<FeatureGraphIssue>) -> bool {
+    for i in 0..issues.len() {
+        let k = issues[i].kind
+        if k == "self_cycle" || k == "cycle" {
+            return true
+        }
+    }
+    false
+}
+
+pub fn execute_hack_plan(move plan: HackPlan) -> HackReport needs { std.sys.Process } {
+    let results: Vec<ComboResult> = []
+    let all_ok = true
+    if has_cyclic_issue(plan.issues) {
+        return HackReport {
+            plan,
+            results,
+            executed: false,
+            all_ok: false,
+        }
+    }
+    for i in 0..plan.combos.len() {
+        let combo = plan.combos[i]
+        if combo.argv.is_empty() {
+            results.push(ComboResult {
+                pkg_name: combo.pkg_name.clone(),
+                features: clone_str_vec(combo.features),
+                exit_code: -1,
+                ok: false,
+                error: "empty argv",
+            })
+            all_ok = false
+            continue
+        }
+        let bin = combo.argv[0]
+        let cmd = std.sys.command(bin)
+        for j in 1..combo.argv.len() {
+            std.sys.arg(mut cmd, combo.argv[j])
+        }
+        match try std.sys.Process.run_status(cmd) {
+            .Ok(res) => {
+                let code: i32 = match res.status {
+                    .Code { code } => code.to_i32(),
+                    .Signal { number } => 0i32 - number.to_i32(),
+                    .Unknown => -1,
+                }
+                let ok = code == 0
+                if !ok {
+                    all_ok = false
+                }
+                results.push(ComboResult {
+                    pkg_name: combo.pkg_name.clone(),
+                    features: clone_str_vec(combo.features),
+                    exit_code: code,
+                    ok,
+                    error: if ok { "" } else { res.stderr },
+                })
+            },
+            .Err(e) => {
+                all_ok = false
+                results.push(ComboResult {
+                    pkg_name: combo.pkg_name.clone(),
+                    features: clone_str_vec(combo.features),
+                    exit_code: -1,
+                    ok: false,
+                    error: "${e.path}: ${e.kind}",
+                })
+            },
+        }
+    }
+    HackReport {
+        plan,
+        results,
+        executed: true,
+        all_ok,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text & RFC 8259 JSON formatters
+// ---------------------------------------------------------------------------
+
+pub fn format_plan_text(plan: HackPlan) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("quarz hack plan (")
+    b.push_str(plan.workspace_kind)
+    b.push_str("): ")
+    b.push_str(plan.manifest_path)
+    b.push_str(" (")
+    b.push_u64(plan.packages.len())
+    b.push_str(" packages, ")
+    b.push_u64(plan.combos.len())
+    b.push_str(" combinations")
+    if plan.truncated {
+        b.push_str(", truncated at ")
+        b.push_u64(plan.max_combos)
+    }
+    b.push_str(")\n")
+
+    if plan.issues.len() > 0 {
+        b.push_str("issues (")
+        b.push_u64(plan.issues.len())
+        b.push_str("):\n")
+        for i in 0..plan.issues.len() {
+            let iss = plan.issues[i]
+            b.push_str("  [")
+            b.push_str(iss.kind)
+            b.push_str("] ")
+            b.push_str(iss.pkg_name)
+            b.push_str(": ")
+            b.push_str(iss.detail)
+            b.push_byte('\n')
+        }
+    }
+
+    b.push_str("#\tPACKAGE\tFEATURES\tARGV\n")
+    for i in 0..plan.combos.len() {
+        let c = plan.combos[i]
+        b.push_u64(i + 1)
+        b.push_byte('\t')
+        b.push_str(c.pkg_name)
+        b.push_byte('\t')
+        if c.features.is_empty() {
+            if c.no_default_features {
+                b.push_str("(none)")
+            } else {
+                b.push_str("(default)")
+            }
+        } else {
+            b.push_str(std.text.join(c.features, ","))
+        }
+        b.push_byte('\t')
+        b.push_str(std.text.join(c.argv, " "))
+        b.push_byte('\n')
+    }
+    b.to_str() ?? ""
+}
+
+priv fn push_plan_json_fields(mut b: std.bytes.Bytes, plan: HackPlan) {
+    b.push_str("\"workspace_kind\":")
+    push_json_str(mut b, plan.workspace_kind)
+    b.push_str(",\"manifest_path\":")
+    push_json_str(mut b, plan.manifest_path)
+    b.push_str(",\"package_count\":")
+    b.push_u64(plan.packages.len())
+    b.push_str(",\"max_combos\":")
+    b.push_u64(plan.max_combos)
+    b.push_str(",\"truncated\":")
+    b.push_str(if plan.truncated { "true" } else { "false" })
+    b.push_str(",\"combo_count\":")
+    b.push_u64(plan.combos.len())
+    b.push_str(",\"issue_count\":")
+    b.push_u64(plan.issues.len())
+
+    b.push_str(",\"issues\":[")
+    for i in 0..plan.issues.len() {
+        if i > 0 { b.push_byte(',') }
+        let iss = plan.issues[i]
+        b.push_str("{\"pkg_name\":")
+        push_json_str(mut b, iss.pkg_name)
+        b.push_str(",\"kind\":")
+        push_json_str(mut b, iss.kind)
+        b.push_str(",\"feature\":")
+        push_json_str(mut b, iss.feature)
+        b.push_str(",\"target\":")
+        push_json_str(mut b, iss.target)
+        b.push_str(",\"detail\":")
+        push_json_str(mut b, iss.detail)
+        b.push_byte('}')
+    }
+    b.push_byte(']')
+
+    b.push_str(",\"combos\":[")
+    for i in 0..plan.combos.len() {
+        if i > 0 { b.push_byte(',') }
+        let c = plan.combos[i]
+        b.push_str("{\"pkg_name\":")
+        push_json_str(mut b, c.pkg_name)
+        b.push_str(",\"rel_path\":")
+        push_json_str(mut b, c.rel_path)
+        b.push_str(",\"no_default_features\":")
+        b.push_str(if c.no_default_features { "true" } else { "false" })
+        b.push_str(",\"no_dev_deps\":")
+        b.push_str(if c.no_dev_deps { "true" } else { "false" })
+        b.push_str(",\"features\":")
+        push_json_str_array(mut b, c.features)
+        b.push_str(",\"argv\":")
+        push_json_str_array(mut b, c.argv)
+        b.push_byte('}')
+    }
+    b.push_byte(']')
+}
+
+pub fn format_plan_json(plan: HackPlan) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    push_plan_json_fields(mut b, plan)
+    b.push_str("}\n")
+    b.to_str() ?? "{}\n"
+}
+
+pub fn format_report_json(report: HackReport) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('{')
+    push_plan_json_fields(mut b, report.plan)
+    b.push_str(",\"executed\":")
+    b.push_str(if report.executed { "true" } else { "false" })
+    b.push_str(",\"all_ok\":")
+    b.push_str(if report.all_ok { "true" } else { "false" })
+    b.push_str(",\"results\":[")
+    for i in 0..report.results.len() {
+        if i > 0 { b.push_byte(',') }
+        let r = report.results[i]
+        b.push_str("{\"pkg_name\":")
+        push_json_str(mut b, r.pkg_name)
+        b.push_str(",\"features\":")
+        push_json_str_array(mut b, r.features)
+        b.push_str(",\"exit_code\":")
+        b.push_i64(r.exit_code.to_i64())
+        b.push_str(",\"ok\":")
+        b.push_str(if r.ok { "true" } else { "false" })
+        b.push_str(",\"error\":")
+        push_json_str(mut b, r.error)
+        b.push_byte('}')
+    }
+    b.push_str("]}\n")
+    b.to_str() ?? "{}\n"
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("error [io_error]: failed writing stdout"),
+    }
+}
+
+priv fn write_help() needs { std.sys.Stdio } {
+    let msg = """
+Usage: quarz hack [SUBCOMMAND] [OPTIONS] [-- ARGS...]
+
+Options:
+  --each-feature             Test no-default-features and each feature individually
+  --feature-powerset         Test deterministic feature powerset (capped at 256)
+  --depth <N>                Limit powerset subset size to <= N
+  --no-dev-deps              Pass --no-dev-deps in generated command argv
+  --skip <f1,f2>             Skip specified features from combinations
+  --exclude-features <f1,f2> Alias for --skip
+  --group-features <a,b>     Treat comma-separated features as a single unit
+  --manifest-path <PATH>     Path to Cargo.toml or workspace directory
+  -p, --package <NAME>       Filter to specified workspace member(s)
+  --dry-run                  Print execution plan without running commands
+  --json                     Emit RFC 8259 JSON output
+  -h, --help                 Show this help text
+"""
+    write_stdout(msg)
+}
+
+// ---------------------------------------------------------------------------
+// CLI entrypoint
+// ---------------------------------------------------------------------------
+
+pub fn run_hack_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let opts = match parse_hack_args(args) {
+        .Ok(o) => o,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+            return 2
+        },
+    }
+    if opts.help {
+        write_help()
+        return 0
+    }
+    let plan = match plan_hack_fs(opts) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error [${e.code}]: ${e.message}")
+            return 1
+        },
+    }
+    if opts.dry_run {
+        let out = if opts.json { format_plan_json(plan) } else { format_plan_text(plan) }
+        write_stdout(out)
+        return if has_cyclic_issue(plan.issues) { 1 } else { 0 }
+    }
+    let report = execute_hack_plan(move plan)
+    if opts.json {
+        write_stdout(format_report_json(report))
+    } else {
+        write_stdout(format_plan_text(report.plan))
+        for i in 0..report.results.len() {
+            let r = report.results[i]
+            let tag = if r.ok { "PASS" } else { "FAIL" }
+            let feats = if r.features.is_empty() { "(none)" } else { std.text.join(r.features, ",") }
+            write_stdout("$tag\t${r.pkg_name}\t$feats\texit=${r.exit_code}\n")
+        }
+    }
+    if report.all_ok { 0 } else { 1 }
+}
