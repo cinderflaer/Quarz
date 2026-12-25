@@ -1,0 +1,499 @@
+namespace quarz_crate_cache
+
+// Multi-crate workspace wave executor.
+// Orders crates topologically (dependencies first), computes transitive SHA-256
+// fingerprints including upstream .qmeta hashes, reuses cached .rlib archives
+// on fingerprint hits, rebuilds only invalidated crates on misses, and emits a
+// deterministic linked bundle.
+
+pub struct SourceFileEntry {
+    pub rel_path: str
+    pub content: str
+}
+
+pub struct WorkspaceCrateSpec {
+    pub crate_name: str
+    pub crate_version: str
+    pub is_bin: bool
+    pub sources: Vec<SourceFileEntry>
+    pub cfg_flags: Vec<str>
+    pub dep_names: Vec<str>
+    pub meta: CrateMeta
+}
+
+pub struct CacheBuildOptions {
+    pub cache_dir: str
+    pub target_triple: str
+    pub opt_level: i64
+    pub compiler_abi_version: str
+}
+
+pub struct CompiledCrateArtifact {
+    pub crate_name: str
+    pub fingerprint: str
+    pub rlib_path: str
+    pub cached: bool
+    pub meta: CrateMeta
+    pub extern_bindings: Vec<str>
+    pub obj_size: i64
+}
+
+pub struct WorkspaceBuildResult {
+    pub artifacts: Vec<CompiledCrateArtifact>
+    pub cache_hits: i64
+    pub rebuilt: i64
+    pub link_order: Vec<str>
+    pub final_bin_bundle_bytes: i64
+    pub final_bin_path: str
+}
+
+priv fn ex_clone_str_vec(items: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        out.push(items[i].clone())
+    }
+    out
+}
+
+priv fn ex_clone_meta(meta: CrateMeta) -> CrateMeta {
+    let fns: Vec<ExportFn> = Vec.with_capacity(meta.fns.len())
+    for i in 0..meta.fns.len() {
+        let f = meta.fns[i]
+        fns.push(ExportFn {
+            name: f.name.clone(),
+            symbol: f.symbol.clone(),
+            params: ex_clone_str_vec(f.params.view_of()),
+            ret_ty: f.ret_ty.clone(),
+        })
+    }
+
+    let structs: Vec<ExportStruct> = Vec.with_capacity(meta.structs.len())
+    for i in 0..meta.structs.len() {
+        let st = meta.structs[i]
+        let fields: Vec<ExportField> = Vec.with_capacity(st.fields.len())
+        for j in 0..st.fields.len() {
+            let fld = st.fields[j]
+            fields.push(ExportField {
+                name: fld.name.clone(),
+                ty: fld.ty.clone(),
+                offset: fld.offset,
+            })
+        }
+        structs.push(ExportStruct {
+            name: st.name.clone(),
+            size: st.size,
+            align: st.align,
+            fields: fields,
+        })
+    }
+
+    let enums: Vec<ExportEnum> = Vec.with_capacity(meta.enums.len())
+    for i in 0..meta.enums.len() {
+        let en = meta.enums[i]
+        let variants: Vec<ExportVariant> = Vec.with_capacity(en.variants.len())
+        for j in 0..en.variants.len() {
+            let vr = en.variants[j]
+            variants.push(ExportVariant {
+                name: vr.name.clone(),
+                tag: vr.tag,
+                payload_ty: vr.payload_ty.clone(),
+            })
+        }
+        enums.push(ExportEnum {
+            name: en.name.clone(),
+            variants: variants,
+        })
+    }
+
+    let consts: Vec<ExportConst> = Vec.with_capacity(meta.consts.len())
+    for i in 0..meta.consts.len() {
+        let c = meta.consts[i]
+        consts.push(ExportConst {
+            name: c.name.clone(),
+            ty: c.ty.clone(),
+            value: c.value.clone(),
+        })
+    }
+
+    let traits: Vec<ExportTrait> = Vec.with_capacity(meta.traits.len())
+    for i in 0..meta.traits.len() {
+        let tr = meta.traits[i]
+        traits.push(ExportTrait {
+            name: tr.name.clone(),
+            methods: ex_clone_str_vec(tr.methods.view_of()),
+            supertraits: ex_clone_str_vec(tr.supertraits.view_of()),
+        })
+    }
+
+    let macros: Vec<ExportMacro> = Vec.with_capacity(meta.macros.len())
+    for i in 0..meta.macros.len() {
+        let m = meta.macros[i]
+        macros.push(ExportMacro {
+            name: m.name.clone(),
+            rules: m.rules.clone(),
+        })
+    }
+
+    CrateMeta {
+        format_version: meta.format_version,
+        crate_name: meta.crate_name.clone(),
+        crate_version: meta.crate_version.clone(),
+        crate_hash: meta.crate_hash.clone(),
+        fns: fns,
+        structs: structs,
+        enums: enums,
+        consts: consts,
+        traits: traits,
+        macros: macros,
+    }
+}
+
+priv fn ex_validate_crates(crates: Vec<WorkspaceCrateSpec>) -> Result<Map<str, u64>, str> {
+    let index_by_name: Map<str, u64> = Map.new()
+    for i in 0..crates.len() {
+        let name = crates[i].crate_name
+        if name.len() == 0 {
+            return .Err("workspace crate name must not be empty")
+        }
+        if index_by_name.contains(name) {
+            return .Err("duplicate workspace crate name: ${name}")
+        }
+        index_by_name.insert(name.clone(), i)
+    }
+    .Ok(index_by_name)
+}
+
+priv fn ex_topo_visit(
+    idx: u64,
+    crates: Vec<WorkspaceCrateSpec>,
+    index_by_name: Map<str, u64>,
+    mut state: Vec<u8>,
+    mut order: Vec<u64>,
+) -> Result<(), str> {
+    if state[idx] == 2u8 {
+        return .Ok(())
+    }
+    if state[idx] == 1u8 {
+        let name = crates[idx].crate_name
+        return .Err("dependency cycle detected involving crate: ${name}")
+    }
+    state[idx] = 1u8
+    let deps = crates[idx].dep_names.view_of()
+    for i in 0..deps.len() {
+        let dep_name = deps[i]
+        let dep_idx = match index_by_name.lookup(dep_name) {
+            .Some(found) => found,
+            .None => return .Err("unknown dependency crate: ${dep_name}"),
+        }
+        ex_topo_visit(dep_idx, crates, index_by_name, mut state, mut order)?
+    }
+    state[idx] = 2u8
+    order.push(idx)
+    .Ok(())
+}
+
+priv fn ex_topo_sort(
+    crates: Vec<WorkspaceCrateSpec>,
+    index_by_name: Map<str, u64>,
+) -> Result<Vec<u64>, str> {
+    let count = crates.len()
+    let state: Vec<u8> = Vec.filled(count, 0u8)
+    let order: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count {
+        if state[i] == 0u8 {
+            ex_topo_visit(i, crates, index_by_name, mut state, mut order)?
+        }
+    }
+    .Ok(order)
+}
+
+priv fn ex_hash_sources(sources: Vec<SourceFileEntry>) -> Vec<SourceFileHash> {
+    let out: Vec<SourceFileHash> = Vec.with_capacity(sources.len())
+    for i in 0..sources.len() {
+        out.push(SourceFileHash {
+            rel_path: sources[i].rel_path.clone(),
+            content_sha256: sha256_str(sources[i].content),
+        })
+    }
+    out
+}
+
+priv fn ex_collect_extern_bindings(
+    dep_names: [str],
+    metas: Map<str, CrateMeta>,
+) -> Vec<str> {
+    let bindings: Vec<str> = []
+    for i in 0..dep_names.len() {
+        let dep = dep_names[i]
+        bindings.push("extern crate ${dep};")
+        let .Some(meta_view) = metas.get_view(dep) else {
+            continue
+        }
+        for j in 0..meta_view.fns.len() {
+            let item_name = meta_view.fns[j].name
+            bindings.push("use ${dep}::${item_name};")
+        }
+        for j in 0..meta_view.structs.len() {
+            let item_name = meta_view.structs[j].name
+            bindings.push("use ${dep}::${item_name};")
+        }
+        for j in 0..meta_view.enums.len() {
+            let item_name = meta_view.enums[j].name
+            bindings.push("use ${dep}::${item_name};")
+        }
+        for j in 0..meta_view.consts.len() {
+            let item_name = meta_view.consts[j].name
+            bindings.push("use ${dep}::${item_name};")
+        }
+        for j in 0..meta_view.traits.len() {
+            let item_name = meta_view.traits[j].name
+            bindings.push("use ${dep}::${item_name};")
+        }
+        for j in 0..meta_view.macros.len() {
+            let item_name = meta_view.macros[j].name
+            bindings.push("use ${dep}::${item_name}!;")
+        }
+    }
+    bindings
+}
+
+priv fn ex_fp_prefix16(fp: str) -> str {
+    if fp.len() <= 16 {
+        return fp.clone()
+    }
+    let end = fp.floor_char_boundary(16)
+    fp[0..end].clone()
+}
+
+priv fn ex_push_len_str(mut buf: std.bytes.Bytes, s: str) {
+    buf.push_u32_le(s.len().to_u32())
+    if s.len() > 0 {
+        buf.push_str(s)
+    }
+}
+
+priv fn ex_build_crate_meta(spec: WorkspaceCrateSpec, fp: str) -> CrateMeta {
+    let meta = ex_clone_meta(spec.meta)
+    meta.format_version = 1
+    if meta.crate_name.len() == 0 {
+        meta.crate_name = spec.crate_name.clone()
+    }
+    if meta.crate_version.len() == 0 {
+        meta.crate_version = spec.crate_version.clone()
+    }
+    meta.crate_hash = fp.clone()
+    meta
+}
+
+priv fn ex_clone_dep_hashes(items: [DepMetaHash]) -> Vec<DepMetaHash> {
+    let out: Vec<DepMetaHash> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        out.push(DepMetaHash {
+            crate_name: items[i].crate_name.clone(),
+            qmeta_sha256: items[i].qmeta_sha256.clone(),
+        })
+    }
+    out
+}
+
+priv fn ex_build_object_payload(
+    spec: WorkspaceCrateSpec,
+    fp: str,
+    dep_hashes: Vec<DepMetaHash>,
+    extern_bindings: Vec<str>,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("QUARZ_OBJ_V1")
+    out.push_byte(0u8)
+    ex_push_len_str(mut out, spec.crate_name)
+    ex_push_len_str(mut out, spec.crate_version)
+    out.push_byte(if spec.is_bin { 1u8 } else { 0u8 })
+    ex_push_len_str(mut out, fp)
+
+    out.push_u32_le(dep_hashes.len().to_u32())
+    for i in 0..dep_hashes.len() {
+        ex_push_len_str(mut out, dep_hashes[i].crate_name)
+        ex_push_len_str(mut out, dep_hashes[i].qmeta_sha256)
+    }
+
+    out.push_u32_le(extern_bindings.len().to_u32())
+    for i in 0..extern_bindings.len() {
+        ex_push_len_str(mut out, extern_bindings[i])
+    }
+
+    out.push_u32_le(spec.meta.fns.len().to_u32())
+    for i in 0..spec.meta.fns.len() {
+        let f = spec.meta.fns[i]
+        ex_push_len_str(mut out, f.symbol)
+        ex_push_len_str(mut out, f.name)
+    }
+
+    out.push_u32_le(spec.sources.len().to_u32())
+    for i in 0..spec.sources.len() {
+        ex_push_len_str(mut out, spec.sources[i].rel_path)
+        ex_push_len_str(mut out, sha256_str(spec.sources[i].content))
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ex_ensure_dir(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    if path.len() == 0 {
+        return .Err("cache directory path must not be empty")
+    }
+    std.sys.Fs.make_dir_all(path) catch {
+        std.sys.IoError { .. } => return .Err("failed to create cache directory: ${path}"),
+    }
+    .Ok(())
+}
+
+priv fn ex_read_bytes(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return .Err("failed to read artifact: ${path}"),
+    }
+    .Ok(data)
+}
+
+priv fn ex_write_bytes(path: str, data: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
+    std.sys.Fs.write(path, data) catch {
+        std.sys.IoError { .. } => return .Err("failed to write artifact: ${path}"),
+    }
+    .Ok(())
+}
+
+priv fn ex_bundle_append(mut bundle: std.bytes.Bytes, crate_name: str, obj_bytes: [u8]) {
+    ex_push_len_str(mut bundle, crate_name)
+    bundle.push_u64_le(obj_bytes.len())
+    if obj_bytes.len() > 0 {
+        bundle.push_bytes(obj_bytes)
+    }
+}
+
+pub fn execute_workspace_build(
+    crates: Vec<WorkspaceCrateSpec>,
+    opts: CacheBuildOptions,
+) -> Result<WorkspaceBuildResult, str> needs { std.sys.Fs } {
+    ex_ensure_dir(opts.cache_dir)?
+
+    let index_by_name = ex_validate_crates(crates)?
+    let order = ex_topo_sort(crates, index_by_name)?
+
+    let qmeta_hashes: Map<str, str> = Map.new()
+    let metas: Map<str, CrateMeta> = Map.new()
+    let artifacts: Vec<CompiledCrateArtifact> = Vec.with_capacity(order.len())
+    let link_order: Vec<str> = Vec.with_capacity(order.len())
+    let bundle = std.bytes.Bytes.with_capacity(512u64)
+    bundle.push_str("QUARZ_BIN_BUNDLE_V1")
+    bundle.push_byte(0u8)
+
+    let cache_hits: i64 = 0
+    let rebuilt: i64 = 0
+    let has_bin = false
+    let bin_name = ""
+
+    for k in 0..order.len() {
+        let idx = order[k]
+        let spec = crates[idx]
+
+        let source_hashes = ex_hash_sources(spec.sources)
+        let dep_hashes: Vec<DepMetaHash> = Vec.with_capacity(spec.dep_names.len())
+        for d in 0..spec.dep_names.len() {
+            let dep_name = spec.dep_names[d]
+            let dep_hash = match qmeta_hashes.lookup(dep_name) {
+                .Some(h) => h,
+                .None => return .Err("missing upstream qmeta hash for dependency: ${dep_name}"),
+            }
+            dep_hashes.push(DepMetaHash {
+                crate_name: dep_name.clone(),
+                qmeta_sha256: dep_hash,
+            })
+        }
+
+        let extern_bindings = ex_collect_extern_bindings(spec.dep_names.view_of(), metas)
+        let fp = compute_crate_fingerprint(CrateFingerprintInput {
+            crate_name: spec.crate_name.clone(),
+            crate_version: spec.crate_version.clone(),
+            target_triple: opts.target_triple.clone(),
+            opt_level: opts.opt_level,
+            compiler_abi_version: opts.compiler_abi_version.clone(),
+            cfg_flags: ex_clone_str_vec(spec.cfg_flags.view_of()),
+            sources: source_hashes,
+            dep_hashes: ex_clone_dep_hashes(dep_hashes.view_of()),
+        })
+
+        let fp16 = ex_fp_prefix16(fp)
+        let rlib_file = "${spec.crate_name}-${fp16}.rlib"
+        let rlib_path = std.path.join(opts.cache_dir, rlib_file)
+
+        let artifact_meta: CrateMeta = empty_crate_meta(spec.crate_name, spec.crate_version)
+        let qmeta_sha = ""
+        let obj_bytes: Vec<u8> = []
+        let was_cached = false
+
+        let exists = std.sys.Fs.exists(rlib_path) catch {
+            std.sys.IoError { .. } => return .Err("failed to stat cached artifact: ${rlib_path}"),
+        }
+        if exists {
+            let rlib_bytes = ex_read_bytes(rlib_path)?
+            let qmeta_bytes = extract_rlib_qmeta(rlib_bytes.view_of())?
+            let cached_obj = extract_rlib_object(rlib_bytes.view_of(), spec.crate_name)?
+            let decoded = decode_qmeta(qmeta_bytes.view_of())?
+            qmeta_sha = sha256_bytes(qmeta_bytes.view_of())
+            artifact_meta = decoded
+            obj_bytes = move cached_obj
+            cache_hits += 1
+            was_cached = true
+        } else {
+            let built_meta = ex_build_crate_meta(spec, fp)
+            let qmeta_bytes = encode_qmeta(built_meta)
+            let built_obj = ex_build_object_payload(spec, fp, dep_hashes, extern_bindings)
+            let rlib_bytes = build_rlib_bytes(spec.crate_name, built_obj, qmeta_bytes)?
+            ex_write_bytes(rlib_path, rlib_bytes)?
+            qmeta_sha = sha256_bytes(qmeta_bytes.view_of())
+            artifact_meta = built_meta
+            obj_bytes = move built_obj
+            rebuilt += 1
+            was_cached = false
+        }
+
+        let obj_size = obj_bytes.len().to_i64()
+        ex_bundle_append(mut bundle, spec.crate_name, obj_bytes.view_of())
+
+        qmeta_hashes.insert(spec.crate_name.clone(), qmeta_sha)
+        metas.insert(spec.crate_name.clone(), ex_clone_meta(artifact_meta))
+        link_order.push(spec.crate_name.clone())
+
+        if spec.is_bin {
+            has_bin = true
+            bin_name = spec.crate_name.clone()
+        }
+
+        artifacts.push(CompiledCrateArtifact {
+            crate_name: spec.crate_name.clone(),
+            fingerprint: fp,
+            rlib_path: rlib_path,
+            cached: was_cached,
+            meta: artifact_meta,
+            extern_bindings: extern_bindings,
+            obj_size: obj_size,
+        })
+    }
+
+    let final_bin_path = ""
+    let bundle_bytes = std.bytes.Bytes.into_vec(move bundle)
+    let final_bin_bundle_bytes = bundle_bytes.len().to_i64()
+    if has_bin {
+        let bin_file = "${bin_name}.qbin"
+        final_bin_path = std.path.join(opts.cache_dir, bin_file)
+        ex_write_bytes(final_bin_path, bundle_bytes)?
+    }
+
+    .Ok(WorkspaceBuildResult {
+        artifacts: artifacts,
+        cache_hits: cache_hits,
+        rebuilt: rebuilt,
+        link_order: link_order,
+        final_bin_bundle_bytes: final_bin_bundle_bytes,
+        final_bin_path: final_bin_path,
+    })
+}
