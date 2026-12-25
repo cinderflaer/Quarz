@@ -1,0 +1,1397 @@
+namespace quarz_blood_driver
+
+// Prepares Rust crate source for Blood/Quarz codegen in a UTF-8 safe,
+// string/raw-string/char-lit/nested-block-comment aware pipeline:
+//   1. Dead #[cfg(...)] item pruning (with default_cfg_context + target_pointer_width).
+//   2. Inner (#![...]) and non-codegen outer attribute stripping (keeping #[derive], #[link]).
+//   3. Inline `mod foo { ... }` unwrapping & `macro_rules! cfg_if` / `extern crate` / `use` stripping.
+//   4. Std-only trait `impl` dropping (Debug, Display, BuildHasher, Error, Write).
+//   5. Visibility & fn-qualifier normalization (pub(crate)->pub, const/unsafe fn->fn).
+//   6. Non-generic top-level `type Alias = Target;` collection, stripping, and substitution.
+
+priv struct CcpTypeAlias {
+    name: str
+    target: str
+}
+
+priv struct CcpCfgParser {
+    src: str
+    pos: u64
+}
+
+priv struct CcpAttrInfo {
+    start: u64
+    end: u64
+    inner_cfg: Option<str>
+    keep: bool
+}
+
+priv fn ccp_utf8_char_len(b: u8) -> u64 {
+    if b < 0x80 {
+        return 1
+    }
+    if (b & 0xE0) == 0xC0 {
+        return 2
+    }
+    if (b & 0xF0) == 0xE0 {
+        return 3
+    }
+    if (b & 0xF8) == 0xF0 {
+        return 4
+    }
+    1
+}
+
+priv fn ccp_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn ccp_is_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn ccp_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn ccp_bytes_match_at(src: str, pos: u64, pat: str) -> bool {
+    let ml = pat.len()
+    if pos + ml > src.len() {
+        return false
+    }
+    for k in 0..ml {
+        if src.byte(pos + k) != pat.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ccp_kw_match_at(src: str, pos: u64, kw: str) -> bool {
+    if pos > 0 && ccp_is_ident_char(src.byte(pos - 1)) {
+        return false
+    }
+    let kl = kw.len()
+    if pos + kl > src.len() {
+        return false
+    }
+    if !ccp_bytes_match_at(src, pos, kw) {
+        return false
+    }
+    if pos + kl < src.len() && ccp_is_ident_char(src.byte(pos + kl)) {
+        return false
+    }
+    true
+}
+
+priv fn ccp_push_range(mut out: std.bytes.Bytes, src: str, start: u64, end: u64) {
+    let n = src.len()
+    let hi = if end > n { n } else { end }
+    let i = start
+    while i < hi {
+        out.push_byte(src.byte(i))
+        i += 1
+    }
+}
+
+priv fn ccp_bytes_to_str_or(b: std.bytes.Bytes, fallback: str) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => fallback.clone(),
+    }
+}
+
+priv fn ccp_extract_str(src: str, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    ccp_push_range(mut out, src, start, end)
+    ccp_bytes_to_str_or(out, "")
+}
+
+priv fn ccp_skip_line_comment(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start
+    while i < n && s.byte(i) != '\n' {
+        i += 1
+    }
+    i
+}
+
+priv fn ccp_skip_block_comment(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start + 2
+    let depth: u64 = 1
+    while i < n && depth > 0 {
+        if i + 1 < n && s.byte(i) == '/' && s.byte(i + 1) == '*' {
+            depth += 1
+            i += 2
+            continue
+        }
+        if i + 1 < n && s.byte(i) == '*' && s.byte(i + 1) == '/' {
+            depth -= 1
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn ccp_skip_string(s: str, start: u64) -> u64 {
+    let n = s.len()
+    if start >= n || s.byte(start) != '"' {
+        return start
+    }
+    let i = start + 1
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' && i + 1 < n {
+            let next_b = s.byte(i + 1)
+            if next_b < 0x80 {
+                i += 2
+            } else {
+                i += 1 + ccp_utf8_char_len(next_b)
+            }
+            continue
+        }
+        if b == '"' {
+            return i + 1
+        }
+        i += ccp_utf8_char_len(b)
+    }
+    n
+}
+
+// Attempts to match a raw string starting at `start` (`r"..."`, `r#"..."#`, `br"..."`, `br#"..."#`).
+// Returns `.Some(end_pos)` if `start` begins a raw string literal, else `.None`.
+priv fn ccp_try_skip_raw_string(s: str, start: u64) -> Option<u64> {
+    let n = s.len()
+    if start >= n {
+        return .None
+    }
+    if start > 0 && ccp_is_ident_char(s.byte(start - 1)) {
+        return .None
+    }
+    let p = start
+    if s.byte(p) == 'b' && p + 1 < n && s.byte(p + 1) == 'r' {
+        p += 2
+    } else if s.byte(p) == 'r' {
+        p += 1
+    } else {
+        return .None
+    }
+    let hashes: u64 = 0
+    while p < n && s.byte(p) == '#' {
+        hashes += 1
+        p += 1
+    }
+    if p >= n || s.byte(p) != '"' {
+        return .None
+    }
+    p += 1
+    while p < n {
+        let b = s.byte(p)
+        if b == '"' {
+            let ok = true
+            if p + 1 + hashes > n {
+                return .Some(n)
+            }
+            for h in 0..hashes {
+                if s.byte(p + 1 + h) != '#' {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                return .Some(p + 1 + hashes)
+            }
+            p += 1
+            continue
+        }
+        p += ccp_utf8_char_len(b)
+    }
+    .Some(n)
+}
+
+// Skips a char literal (`'a'`, `'\n'`, `'\''`, `'é'`, `'\u{1234}'`) or advances 1 byte for a lifetime.
+priv fn ccp_skip_char_lit(s: str, start: u64) -> u64 {
+    let n = s.len()
+    if start >= n || s.byte(start) != '\'' {
+        return start
+    }
+    let i = start + 1
+    if i >= n {
+        return n
+    }
+    let b = s.byte(i)
+    if b == '\\' {
+        if i + 1 >= n {
+            return n
+        }
+        if s.byte(i + 1) == 'u' && i + 2 < n && s.byte(i + 2) == '{' {
+            let j = i + 3
+            while j < n && s.byte(j) != '}' && s.byte(j) != '\n' {
+                j += 1
+            }
+            if j + 1 < n && s.byte(j) == '}' && s.byte(j + 1) == '\'' {
+                return j + 2
+            }
+            return start + 1
+        }
+        if s.byte(i + 1) == 'x' && i + 4 < n && s.byte(i + 4) == '\'' {
+            return i + 5
+        }
+        let next_b = s.byte(i + 1)
+        let j = i + 1 + ccp_utf8_char_len(next_b)
+        if j < n && s.byte(j) == '\'' {
+            return j + 1
+        }
+        return start + 1
+    }
+    let clen = ccp_utf8_char_len(b)
+    if i + clen < n && s.byte(i + clen) == '\'' {
+        return i + clen + 1
+    }
+    start + 1
+}
+
+// If `pos` starts a comment, string, raw string, or char literal, returns its end (> pos).
+// Otherwise returns `pos`.
+priv fn ccp_skip_trivia_token(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    if pos >= n {
+        return n
+    }
+    let b = s.byte(pos)
+    if b == '/' && pos + 1 < n && s.byte(pos + 1) == '/' {
+        return ccp_skip_line_comment(s, pos + 2)
+    }
+    if b == '/' && pos + 1 < n && s.byte(pos + 1) == '*' {
+        return ccp_skip_block_comment(s, pos)
+    }
+    if b == 'r' || b == 'b' {
+        match ccp_try_skip_raw_string(s, pos) {
+            .Some(end_pos) => { return end_pos }
+            .None => {}
+        }
+    }
+    if b == '"' {
+        return ccp_skip_string(s, pos)
+    }
+    if b == '\'' {
+        return ccp_skip_char_lit(s, pos)
+    }
+    pos
+}
+
+priv fn ccp_skip_ws(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start
+    while i < n && ccp_is_ws(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn ccp_skip_ws_and_comments(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start
+    while i < n {
+        let b = s.byte(i)
+        if ccp_is_ws(b) {
+            i += 1
+        } else if b == '/' && i + 1 < n && s.byte(i + 1) == '/' {
+            i = ccp_skip_line_comment(s, i + 2)
+        } else if b == '/' && i + 1 < n && s.byte(i + 1) == '*' {
+            i = ccp_skip_block_comment(s, i)
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn ccp_read_ident_end(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start
+    while i < n && ccp_is_ident_char(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn ccp_find_matching_delim(s: str, open_pos: u64, open_ch: u8, close_ch: u8) -> Option<u64> {
+    let n = s.len()
+    if open_pos >= n || s.byte(open_pos) != open_ch {
+        return .None
+    }
+    let i = open_pos + 1
+    let depth: u64 = 1
+    while i < n && depth > 0 {
+        let next_t = ccp_skip_trivia_token(s, i)
+        if next_t > i {
+            i = next_t
+            continue
+        }
+        let b = s.byte(i)
+        if b == open_ch {
+            depth += 1
+        } else if b == close_ch {
+            depth -= 1
+            if depth == 0 {
+                return .Some(i + 1)
+            }
+        }
+        i += ccp_utf8_char_len(b)
+    }
+    .None
+}
+
+// Finds the end of a `#[...]` or `#![...]` attribute starting at `start`.
+priv fn ccp_find_attr_end(s: str, start: u64) -> Option<u64> {
+    let n = s.len()
+    if start + 2 > n || s.byte(start) != '#' {
+        return .None
+    }
+    let bopen = if s.byte(start + 1) == '[' {
+        start + 1
+    } else if s.byte(start + 1) == '!' && start + 2 < n && s.byte(start + 2) == '[' {
+        start + 2
+    } else {
+        return .None
+    }
+    ccp_find_matching_delim(s, bopen, '[', ']')
+}
+
+priv fn ccp_is_inner_attr(s: str, start: u64) -> bool {
+    start + 2 < s.len() && s.byte(start) == '#' && s.byte(start + 1) == '!' && s.byte(start + 2) == '['
+}
+
+// ---------------------------------------------------------------------------
+// Extended `#[cfg(...)]` evaluator (delegates to default_cfg_context + cfg_eval_expr_str)
+// ---------------------------------------------------------------------------
+
+priv fn ccp_p_skip_ws(mut p: CcpCfgParser) {
+    p.pos = ccp_skip_ws(p.src, p.pos)
+}
+
+priv fn ccp_p_read_ident(mut p: CcpCfgParser) -> str {
+    ccp_p_skip_ws(mut p)
+    let start = p.pos
+    p.pos = ccp_read_ident_end(p.src, p.pos)
+    ccp_extract_str(p.src, start, p.pos)
+}
+
+priv fn ccp_p_read_string(mut p: CcpCfgParser) -> Option<str> {
+    ccp_p_skip_ws(mut p)
+    let n = p.src.len()
+    if p.pos >= n || p.src.byte(p.pos) != '"' {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    p.pos += 1
+    while p.pos < n {
+        let b = p.src.byte(p.pos)
+        if b == '\\' && p.pos + 1 < n {
+            out.push_byte(p.src.byte(p.pos + 1))
+            p.pos += 2
+            continue
+        }
+        if b == '"' {
+            p.pos += 1
+            return try {
+                .Some(out.to_str()?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+        }
+        let clen = ccp_utf8_char_len(b)
+        ccp_push_range(mut out, p.src, p.pos, p.pos + clen)
+        p.pos += clen
+    }
+    .None
+}
+
+priv fn ccp_eval_cfg_pred(mut p: CcpCfgParser, ctx: CfgContext, depth: u64) -> bool {
+    if depth > 32 {
+        return false
+    }
+    ccp_p_skip_ws(mut p)
+    let name_start = p.pos
+    let name = ccp_p_read_ident(mut p)
+    if name.is_empty() {
+        return false
+    }
+    ccp_p_skip_ws(mut p)
+    let n = p.src.len()
+    if p.pos < n && p.src.byte(p.pos) == '(' {
+        p.pos += 1
+        if name == "all" {
+            let acc = true
+            while p.pos < n {
+                ccp_p_skip_ws(mut p)
+                if p.pos < n && p.src.byte(p.pos) == ')' {
+                    p.pos += 1
+                    break
+                }
+                let sub = ccp_eval_cfg_pred(mut p, ctx, depth + 1)
+                if !sub {
+                    acc = false
+                }
+                ccp_p_skip_ws(mut p)
+                if p.pos < n && p.src.byte(p.pos) == ',' {
+                    p.pos += 1
+                } else if p.pos < n && p.src.byte(p.pos) == ')' {
+                    p.pos += 1
+                    break
+                } else {
+                    break
+                }
+            }
+            return acc
+        }
+        if name == "any" {
+            let acc = false
+            while p.pos < n {
+                ccp_p_skip_ws(mut p)
+                if p.pos < n && p.src.byte(p.pos) == ')' {
+                    p.pos += 1
+                    break
+                }
+                let sub = ccp_eval_cfg_pred(mut p, ctx, depth + 1)
+                if sub {
+                    acc = true
+                }
+                ccp_p_skip_ws(mut p)
+                if p.pos < n && p.src.byte(p.pos) == ',' {
+                    p.pos += 1
+                } else if p.pos < n && p.src.byte(p.pos) == ')' {
+                    p.pos += 1
+                    break
+                } else {
+                    break
+                }
+            }
+            return acc
+        }
+        if name == "not" {
+            let inner = ccp_eval_cfg_pred(mut p, ctx, depth + 1)
+            ccp_p_skip_ws(mut p)
+            if p.pos < n && p.src.byte(p.pos) == ',' {
+                p.pos += 1
+                ccp_p_skip_ws(mut p)
+            }
+            if p.pos < n && p.src.byte(p.pos) == ')' {
+                p.pos += 1
+            }
+            return !inner
+        }
+        // Unknown combinator: skip balanced parens.
+        let pdepth: u64 = 1
+        while p.pos < n && pdepth > 0 {
+            let next_t = ccp_skip_trivia_token(p.src, p.pos)
+            if next_t > p.pos {
+                p.pos = next_t
+                continue
+            }
+            let b = p.src.byte(p.pos)
+            if b == '(' { pdepth += 1 }
+            if b == ')' { pdepth -= 1 }
+            p.pos += ccp_utf8_char_len(b)
+        }
+        return false
+    }
+    if p.pos < n && p.src.byte(p.pos) == '=' {
+        p.pos += 1
+        let val = ccp_p_read_string(mut p) ?? return false
+        if name == "target_pointer_width" {
+            return val == "64"
+        }
+        if name == "test" {
+            return false
+        }
+        if name == "feature" {
+            return false
+        }
+        let leaf = ccp_extract_str(p.src, name_start, p.pos)
+        return cfg_eval_expr_str(leaf, ctx)
+    }
+    if name == "test" {
+        return false
+    }
+    cfg_eval_expr_str(name, ctx)
+}
+
+priv fn ccp_eval_cfg_expr(expr: str, ctx: CfgContext) -> bool {
+    if expr.contains("target_pointer_width") {
+        let p = CcpCfgParser { src: expr.clone(), pos: 0 }
+        return ccp_eval_cfg_pred(mut p, ctx, 0)
+    }
+    cfg_eval_expr_str(expr, ctx)
+}
+
+priv fn ccp_classify_outer_attr(s: str, start: u64, end: u64) -> CcpAttrInfo {
+    let inner_start = ccp_skip_ws(s, start + 2)
+    let inner_end = end - 1
+    while inner_end > inner_start && ccp_is_ws(s.byte(inner_end - 1)) {
+        inner_end -= 1
+    }
+    let name_end = ccp_read_ident_end(s, inner_start)
+    let name = ccp_extract_str(s, inner_start, name_end)
+    if name == "cfg" {
+        let after = ccp_skip_ws(s, name_end)
+        if after < inner_end && s.byte(after) == '(' && s.byte(inner_end - 1) == ')' {
+            let expr = ccp_extract_str(s, after + 1, inner_end - 1)
+            return CcpAttrInfo {
+                start: start,
+                end: end,
+                inner_cfg: .Some(expr),
+                keep: false,
+            }
+        }
+    }
+    if name == "cfg_attr" || name == "macro_export" || name == "doc" || name == "inline" || name == "allow" || name == "deny" || name == "warn" || name == "must_use" || name == "cold" || name == "track_caller" || name == "repr" {
+        return CcpAttrInfo {
+            start: start,
+            end: end,
+            inner_cfg: .None,
+            keep: false,
+        }
+    }
+    CcpAttrInfo {
+        start: start,
+        end: end,
+        inner_cfg: .None,
+        keep: true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Item end scanner (balanced `{ ... }` or `;` at depth 0)
+// ---------------------------------------------------------------------------
+
+priv fn ccp_find_item_end(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start
+    let brace_depth: u64 = 0
+    let paren_depth: u64 = 0
+    let bracket_depth: u64 = 0
+    while i < n {
+        let next_t = ccp_skip_trivia_token(s, i)
+        if next_t > i {
+            i = next_t
+            continue
+        }
+        let b = s.byte(i)
+        if b == '(' {
+            paren_depth += 1
+        } else if b == ')' && paren_depth > 0 {
+            paren_depth -= 1
+        } else if b == '[' {
+            bracket_depth += 1
+        } else if b == ']' && bracket_depth > 0 {
+            bracket_depth -= 1
+        } else if b == '{' {
+            brace_depth += 1
+        } else if b == '}' {
+            if brace_depth > 0 {
+                brace_depth -= 1
+                if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+                    // Check for `macro_rules! foo { ... }` or normal braced item end.
+                    return i + 1
+                }
+            } else {
+                return i
+            }
+        } else if b == ';' && brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+            return i + 1
+        }
+        i += ccp_utf8_char_len(b)
+    }
+    n
+}
+
+priv fn ccp_consume_trailing_newline(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos
+    while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+        i += 1
+    }
+    if i < n && s.byte(i) == '\r' {
+        i += 1
+    }
+    if i < n && s.byte(i) == '\n' {
+        i += 1
+    }
+    i
+}
+
+// ---------------------------------------------------------------------------
+// Visibility prefix skipping (for item-level checks)
+// ---------------------------------------------------------------------------
+
+priv fn ccp_skip_vis_prefix(s: str, start: u64) -> u64 {
+    let p = ccp_skip_ws_and_comments(s, start)
+    if !ccp_kw_match_at(s, p, "pub") {
+        return p
+    }
+    let after = ccp_skip_ws_and_comments(s, p + 3)
+    if after < s.len() && s.byte(after) == '(' {
+        match ccp_find_matching_delim(s, after, '(', ')') {
+            .Some(end_p) => { return ccp_skip_ws_and_comments(s, end_p) }
+            .None => { return after }
+        }
+    }
+    after
+}
+
+// ---------------------------------------------------------------------------
+// Pass 1: Prune dead #[cfg(...)] items & strip non-codegen / inner attributes
+// ---------------------------------------------------------------------------
+
+priv fn ccp_strip_attrs_and_dead_cfg(src: str, ctx: CfgContext) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = src.len()
+    let i: u64 = 0
+    let brace_depth: u64 = 0
+
+    while i < n {
+        let next_t = ccp_skip_trivia_token(src, i)
+        if next_t > i {
+            ccp_push_range(mut out, src, i, next_t)
+            i = next_t
+            continue
+        }
+        let b = src.byte(i)
+        if b == '{' {
+            brace_depth += 1
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == '}' {
+            if brace_depth > 0 {
+                brace_depth -= 1
+            }
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+
+        // Inner crate/module attribute `#![...]` anywhere outside trivia.
+        if b == '#' && ccp_is_inner_attr(src, i) {
+            match ccp_find_attr_end(src, i) {
+                .Some(aend) => {
+                    i = ccp_consume_trailing_newline(src, aend)
+                    continue
+                }
+                .None => {}
+            }
+        }
+
+        // Outer attribute stack `#[...]` at top-level.
+        if b == '#' && brace_depth == 0 && i + 1 < n && src.byte(i + 1) == '[' {
+            let attrs: Vec<CcpAttrInfo> = []
+            let scan = i
+            let prune = false
+            while scan < n {
+                let ws_end = ccp_skip_ws_and_comments(src, scan)
+                if ws_end < n && src.byte(ws_end) == '#' && ws_end + 1 < n && src.byte(ws_end + 1) == '[' {
+                    match ccp_find_attr_end(src, ws_end) {
+                        .Some(aend) => {
+                            let info = ccp_classify_outer_attr(src, ws_end, aend)
+                            match info.inner_cfg {
+                                .Some(expr) => {
+                                    if !ccp_eval_cfg_expr(expr, ctx) {
+                                        prune = true
+                                    }
+                                }
+                                .None => {}
+                            }
+                            attrs.push(info)
+                            scan = aend
+                            continue
+                        }
+                        .None => {
+                            break
+                        }
+                    }
+                }
+                break
+            }
+
+            if attrs.is_empty() {
+                out.push_byte(b)
+                i += 1
+                continue
+            }
+
+            if prune {
+                let item_start = ccp_skip_ws_and_comments(src, scan)
+                let item_end = ccp_find_item_end(src, item_start)
+                i = ccp_consume_trailing_newline(src, item_end)
+                continue
+            }
+
+            // Emit only surviving outer attributes (e.g. #[derive(...)], #[link(...)]).
+            for a in 0..attrs.len() {
+                if attrs[a].keep {
+                    ccp_push_range(mut out, src, attrs[a].start, attrs[a].end)
+                    out.push_byte('\n')
+                }
+            }
+            let after_attrs = ccp_skip_ws_and_comments(src, scan)
+            i = after_attrs
+            continue
+        }
+
+        // Inside braces, keep #[cfg(...)] so it is evaluated after inline `mod` unwrapping,
+        // and strip other non-codegen outer attributes (keep #[derive], #[link]).
+        if b == '#' && brace_depth > 0 && i + 1 < n && src.byte(i + 1) == '[' {
+            match ccp_find_attr_end(src, i) {
+                .Some(aend) => {
+                    let info = ccp_classify_outer_attr(src, i, aend)
+                    if info.inner_cfg.is_some() || info.keep {
+                        ccp_push_range(mut out, src, i, aend)
+                        i = aend
+                        continue
+                    }
+                    i = ccp_consume_trailing_newline(src, aend)
+                    continue
+                }
+                .None => {}
+            }
+        }
+
+        let clen = ccp_utf8_char_len(b)
+        ccp_push_range(mut out, src, i, i + clen)
+        i += clen
+    }
+
+    ccp_bytes_to_str_or(out, src)
+}
+
+// ---------------------------------------------------------------------------
+// Top-level item helpers: std-trait impl detection, type alias parsing, mod unwrap
+// ---------------------------------------------------------------------------
+
+priv fn ccp_is_std_dropped_trait(name: str) -> bool {
+    name == "Debug" || name == "Display" || name == "BuildHasher" || name == "Error" || name == "Write"
+}
+
+priv fn ccp_skip_angle_generics(s: str, start: u64) -> u64 {
+    let n = s.len()
+    if start >= n || s.byte(start) != '<' {
+        return start
+    }
+    let i = start + 1
+    let depth: u64 = 1
+    while i < n && depth > 0 {
+        let next_t = ccp_skip_trivia_token(s, i)
+        if next_t > i {
+            i = next_t
+            continue
+        }
+        let b = s.byte(i)
+        if b == '<' {
+            depth += 1
+        } else if b == '>' {
+            depth -= 1
+            if depth == 0 {
+                return i + 1
+            }
+        }
+        i += ccp_utf8_char_len(b)
+    }
+    i
+}
+
+// Returns true if `pos` begins `impl ... (Debug|Display|BuildHasher|Error|Write) for ...`.
+priv fn ccp_is_dropped_std_impl(s: str, pos: u64) -> bool {
+    if !ccp_kw_match_at(s, pos, "impl") {
+        return false
+    }
+    let p = ccp_skip_ws_and_comments(s, pos + 4)
+    if p < s.len() && s.byte(p) == '<' {
+        p = ccp_skip_angle_generics(s, p)
+        p = ccp_skip_ws_and_comments(s, p)
+    }
+    // Optional `!` negative impl.
+    if p < s.len() && s.byte(p) == '!' {
+        p = ccp_skip_ws_and_comments(s, p + 1)
+    }
+    // Read trait path, keeping the final segment name before any `<...>`.
+    let n = s.len()
+    let last_seg = ""
+    let has_seg = false
+    while p < n {
+        if !ccp_is_ident_start(s.byte(p)) {
+            break
+        }
+        let seg_end = ccp_read_ident_end(s, p)
+        last_seg = ccp_extract_str(s, p, seg_end)
+        has_seg = true
+        p = ccp_skip_ws_and_comments(s, seg_end)
+        if p + 1 < n && s.byte(p) == ':' && s.byte(p + 1) == ':' {
+            p = ccp_skip_ws_and_comments(s, p + 2)
+            continue
+        }
+        if p < n && s.byte(p) == '<' {
+            p = ccp_skip_angle_generics(s, p)
+            p = ccp_skip_ws_and_comments(s, p)
+        }
+        break
+    }
+    if !has_seg {
+        return false
+    }
+    if !ccp_kw_match_at(s, p, "for") {
+        return false
+    }
+    ccp_is_std_dropped_trait(last_seg)
+}
+
+// If `pos` starts a top-level `macro_rules! cfg_if ...`, returns the end position past the macro.
+priv fn ccp_try_skip_cfg_if_macro(s: str, pos: u64) -> Option<u64> {
+    if !ccp_kw_match_at(s, pos, "macro_rules") {
+        return .None
+    }
+    let p = ccp_skip_ws_and_comments(s, pos + 11)
+    if p >= s.len() || s.byte(p) != '!' {
+        return .None
+    }
+    p = ccp_skip_ws_and_comments(s, p + 1)
+    if !ccp_kw_match_at(s, p, "cfg_if") {
+        return .None
+    }
+    p = ccp_skip_ws_and_comments(s, p + 6)
+    if p >= s.len() {
+        return .Some(p)
+    }
+    let b = s.byte(p)
+    if b == '{' {
+        match ccp_find_matching_delim(s, p, '{', '}') {
+            .Some(end_p) => { return .Some(end_p) }
+            .None => { return .Some(s.len()) }
+        }
+    }
+    if b == '(' {
+        match ccp_find_matching_delim(s, p, '(', ')') {
+            .Some(end_p) => {
+                let semi = ccp_skip_ws_and_comments(s, end_p)
+                if semi < s.len() && s.byte(semi) == ';' {
+                    return .Some(semi + 1)
+                }
+                return .Some(end_p)
+            }
+            .None => { return .Some(s.len()) }
+        }
+    }
+    if b == '[' {
+        match ccp_find_matching_delim(s, p, '[', ']') {
+            .Some(end_p) => {
+                let semi = ccp_skip_ws_and_comments(s, end_p)
+                if semi < s.len() && s.byte(semi) == ';' {
+                    return .Some(semi + 1)
+                }
+                return .Some(end_p)
+            }
+            .None => { return .Some(s.len()) }
+        }
+    }
+    .None
+}
+
+// If `pos` starts an inline `mod foo { body }`, returns `.Some((body_start, body_end, after_close))`.
+priv fn ccp_try_match_inline_mod(s: str, pos: u64) -> Option<(u64, u64, u64)> {
+    let p = ccp_skip_vis_prefix(s, pos)
+    if !ccp_kw_match_at(s, p, "mod") {
+        return .None
+    }
+    p = ccp_skip_ws_and_comments(s, p + 3)
+    if p >= s.len() || !ccp_is_ident_start(s.byte(p)) {
+        return .None
+    }
+    p = ccp_read_ident_end(s, p)
+    p = ccp_skip_ws_and_comments(s, p)
+    if p >= s.len() || s.byte(p) != '{' {
+        return .None
+    }
+    match ccp_find_matching_delim(s, p, '{', '}') {
+        .Some(end_p) => .Some((p + 1, end_p - 1, end_p)),
+        .None => .None,
+    }
+}
+
+// Attempts to parse a top-level non-generic `[pub(...)] type Alias = Target;`.
+// Returns `.Some((alias, target, after_semi))`.
+priv fn ccp_try_parse_type_alias(s: str, pos: u64) -> Option<(str, str, u64)> {
+    let p = ccp_skip_vis_prefix(s, pos)
+    if !ccp_kw_match_at(s, p, "type") {
+        return .None
+    }
+    p = ccp_skip_ws_and_comments(s, p + 4)
+    if p >= s.len() || !ccp_is_ident_start(s.byte(p)) {
+        return .None
+    }
+    let name_end = ccp_read_ident_end(s, p)
+    let name = ccp_extract_str(s, p, name_end)
+    p = ccp_skip_ws_and_comments(s, name_end)
+    // Skip generic type aliases (e.g. `type Result<T> = ...`).
+    if p >= s.len() || s.byte(p) != '=' {
+        return .None
+    }
+    p = ccp_skip_ws_and_comments(s, p + 1)
+    let target_start = p
+    let item_end = ccp_find_item_end(s, p)
+    if item_end == 0 || item_end > s.len() || s.byte(item_end - 1) != ';' {
+        return .None
+    }
+    let target_end = item_end - 1
+    while target_end > target_start && ccp_is_ws(s.byte(target_end - 1)) {
+        target_end -= 1
+    }
+    let target = ccp_extract_str(s, target_start, target_end)
+    if name.is_empty() || target.is_empty() || name == target {
+        return .None
+    }
+    .Some((name, target, item_end))
+}
+
+priv fn ccp_is_top_level_drop_item(s: str, pos: u64) -> bool {
+    let p = ccp_skip_vis_prefix(s, pos)
+    if ccp_kw_match_at(s, p, "use") {
+        return true
+    }
+    if ccp_kw_match_at(s, p, "extern") {
+        let after = ccp_skip_ws_and_comments(s, p + 6)
+        if ccp_kw_match_at(s, after, "crate") {
+            return true
+        }
+    }
+    false
+}
+
+// Evaluates a `cfg_if! { if #[cfg(...)] { ... } else if #[cfg(...)] { ... } else { ... } }`
+// invocation at `pos`, returning `.Some((winning_body, after_close))` where `winning_body` is empty
+// if no branch matched.
+priv fn ccp_try_expand_cfg_if_invocation(s: str, pos: u64, ctx: CfgContext) -> Option<(str, u64)> {
+    if !ccp_kw_match_at(s, pos, "cfg_if") {
+        return .None
+    }
+    let p = ccp_skip_ws_and_comments(s, pos + 6)
+    if p >= s.len() || s.byte(p) != '!' {
+        return .None
+    }
+    p = ccp_skip_ws_and_comments(s, p + 1)
+    if p >= s.len() {
+        return .None
+    }
+    let open_ch = s.byte(p)
+    let close_ch: u8 = if open_ch == '{' {
+        '}'
+    } else if open_ch == '(' {
+        ')'
+    } else if open_ch == '[' {
+        ']'
+    } else {
+        return .None
+    }
+    let close_end = ccp_find_matching_delim(s, p, open_ch, close_ch) ?? return .None
+    let after_macro = close_end
+    if open_ch != '{' {
+        let semi = ccp_skip_ws_and_comments(s, after_macro)
+        if semi < s.len() && s.byte(semi) == ';' {
+            after_macro = semi + 1
+        }
+    }
+
+    let body_end = close_end - 1
+    let cur = ccp_skip_ws_and_comments(s, p + 1)
+    let winner = ""
+    let found = false
+    let first = true
+
+    while cur < body_end {
+        if !first {
+            if !ccp_kw_match_at(s, cur, "else") {
+                break
+            }
+            cur = ccp_skip_ws_and_comments(s, cur + 4)
+            if cur < body_end && s.byte(cur) == '{' {
+                match ccp_find_matching_delim(s, cur, '{', '}') {
+                    .Some(b_end) => {
+                        if !found {
+                            winner = ccp_extract_str(s, cur + 1, b_end - 1)
+                            found = true
+                        }
+                        cur = ccp_skip_ws_and_comments(s, b_end)
+                        break
+                    }
+                    .None => { break }
+                }
+            }
+        }
+        first = false
+        if !ccp_kw_match_at(s, cur, "if") {
+            break
+        }
+        cur = ccp_skip_ws_and_comments(s, cur + 2)
+        if cur >= body_end || s.byte(cur) != '#' {
+            break
+        }
+        let aend = ccp_find_attr_end(s, cur) ?? break
+        let info = ccp_classify_outer_attr(s, cur, aend)
+        let matched = match info.inner_cfg {
+            .Some(expr) => ccp_eval_cfg_expr(expr, ctx),
+            .None => false,
+        }
+        cur = ccp_skip_ws_and_comments(s, aend)
+        if cur >= body_end || s.byte(cur) != '{' {
+            break
+        }
+        let b_end = ccp_find_matching_delim(s, cur, '{', '}') ?? break
+        if !found && matched {
+            winner = ccp_extract_str(s, cur + 1, b_end - 1)
+            found = true
+        }
+        cur = ccp_skip_ws_and_comments(s, b_end)
+    }
+
+    .Some((winner, after_macro))
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2: Normalize top-level items (unwrap inline mod, strip use/extern crate/cfg_if,
+// drop std-trait impls, collect & strip type aliases)
+// ---------------------------------------------------------------------------
+
+priv struct CcpItemPassResult {
+    src: str
+    unwrapped_mod: bool
+}
+
+priv fn ccp_normalize_top_level_items(src: str, ctx: CfgContext, mut aliases: Vec<CcpTypeAlias>) -> CcpItemPassResult {
+    let out = std.bytes.Bytes.new()
+    let n = src.len()
+    let i: u64 = 0
+    let brace_depth: u64 = 0
+    let unwrapped_mod = false
+
+    while i < n {
+        let next_t = ccp_skip_trivia_token(src, i)
+        if next_t > i {
+            ccp_push_range(mut out, src, i, next_t)
+            i = next_t
+            continue
+        }
+        let b = src.byte(i)
+        if b == '{' {
+            brace_depth += 1
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == '}' {
+            if brace_depth > 0 {
+                brace_depth -= 1
+            }
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+
+        if brace_depth == 0 && !ccp_is_ws(b) {
+            // 1. macro_rules! cfg_if { ... }
+            match ccp_try_skip_cfg_if_macro(src, i) {
+                .Some(end_p) => {
+                    i = ccp_consume_trailing_newline(src, end_p)
+                    continue
+                }
+                .None => {}
+            }
+
+            // 1b. cfg_if! { if #[cfg(...)] { ... } else { ... } } invocation
+            match ccp_try_expand_cfg_if_invocation(src, i, ctx) {
+                .Some((body, end_p)) => {
+                    if !body.is_empty() {
+                        out.push_str(body)
+                        out.push_byte('\n')
+                        unwrapped_mod = true
+                    }
+                    i = ccp_consume_trailing_newline(src, end_p)
+                    continue
+                }
+                .None => {}
+            }
+
+            // 2. extern crate ...; / [pub(...)] use ...;
+            if ccp_is_top_level_drop_item(src, i) {
+                let item_end = ccp_find_item_end(src, i)
+                i = ccp_consume_trailing_newline(src, item_end)
+                continue
+            }
+
+            // 3. inline mod foo { body } -> emit body directly
+            match ccp_try_match_inline_mod(src, i) {
+                .Some((body_start, body_end, after_close)) => {
+                    ccp_push_range(mut out, src, body_start, body_end)
+                    out.push_byte('\n')
+                    unwrapped_mod = true
+                    i = ccp_consume_trailing_newline(src, after_close)
+                    continue
+                }
+                .None => {}
+            }
+
+            // 4. Std-only impl Debug/Display/BuildHasher/Error/Write for ...
+            if ccp_is_dropped_std_impl(src, i) {
+                let item_end = ccp_find_item_end(src, i)
+                i = ccp_consume_trailing_newline(src, item_end)
+                continue
+            }
+
+            // 5. Non-generic top-level type Alias = Target;
+            match ccp_try_parse_type_alias(src, i) {
+                .Some((name, target, after_semi)) => {
+                    aliases.push(CcpTypeAlias { name: name, target: target })
+                    i = ccp_consume_trailing_newline(src, after_semi)
+                    continue
+                }
+                .None => {}
+            }
+        }
+
+        // Preserve any whole identifier token so keywords are only tested at token starts.
+        if ccp_is_ident_start(b) {
+            let ident_end = ccp_read_ident_end(src, i)
+            ccp_push_range(mut out, src, i, ident_end)
+            i = ident_end
+            continue
+        }
+
+        let clen = ccp_utf8_char_len(b)
+        ccp_push_range(mut out, src, i, i + clen)
+        i += clen
+    }
+
+    CcpItemPassResult {
+        src: ccp_bytes_to_str_or(out, src),
+        unwrapped_mod: unwrapped_mod,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 3: Rewrite `pub(crate|super|in ...)` -> `pub` and `const/unsafe fn` -> `fn`
+// ---------------------------------------------------------------------------
+
+priv fn ccp_rewrite_quals(src: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = src.len()
+    let i: u64 = 0
+
+    while i < n {
+        let next_t = ccp_skip_trivia_token(src, i)
+        if next_t > i {
+            ccp_push_range(mut out, src, i, next_t)
+            i = next_t
+            continue
+        }
+        let b = src.byte(i)
+
+        // pub(crate) / pub(super) / pub(in ...) -> pub
+        if ccp_kw_match_at(src, i, "pub") {
+            let after_pub = ccp_skip_ws_and_comments(src, i + 3)
+            if after_pub < n && src.byte(after_pub) == '(' {
+                let inner_p = ccp_skip_ws_and_comments(src, after_pub + 1)
+                if ccp_kw_match_at(src, inner_p, "crate") || ccp_kw_match_at(src, inner_p, "super") || ccp_kw_match_at(src, inner_p, "in") {
+                    match ccp_find_matching_delim(src, after_pub, '(', ')') {
+                        .Some(end_p) => {
+                            out.push_str("pub")
+                            i = end_p
+                            continue
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            out.push_str("pub")
+            i += 3
+            continue
+        }
+
+        // `const unsafe fn`, `unsafe const fn`, `const fn`, `unsafe fn` -> `fn`
+        if ccp_kw_match_at(src, i, "const") {
+            let p1 = ccp_skip_ws_and_comments(src, i + 5)
+            if ccp_kw_match_at(src, p1, "unsafe") {
+                let p2 = ccp_skip_ws_and_comments(src, p1 + 6)
+                if ccp_kw_match_at(src, p2, "fn") {
+                    out.push_str("fn")
+                    i = p2 + 2
+                    continue
+                }
+            } else if ccp_kw_match_at(src, p1, "fn") {
+                out.push_str("fn")
+                i = p1 + 2
+                continue
+            }
+            out.push_str("const")
+            i += 5
+            continue
+        }
+
+        if ccp_kw_match_at(src, i, "unsafe") {
+            let p1 = ccp_skip_ws_and_comments(src, i + 6)
+            if ccp_kw_match_at(src, p1, "const") {
+                let p2 = ccp_skip_ws_and_comments(src, p1 + 5)
+                if ccp_kw_match_at(src, p2, "fn") {
+                    out.push_str("fn")
+                    i = p2 + 2
+                    continue
+                }
+            } else if ccp_kw_match_at(src, p1, "fn") {
+                out.push_str("fn")
+                i = p1 + 2
+                continue
+            }
+            out.push_str("unsafe")
+            i += 6
+            continue
+        }
+
+        if ccp_is_ident_start(b) {
+            let ident_end = ccp_read_ident_end(src, i)
+            ccp_push_range(mut out, src, i, ident_end)
+            i = ident_end
+            continue
+        }
+
+        let clen = ccp_utf8_char_len(b)
+        ccp_push_range(mut out, src, i, i + clen)
+        i += clen
+    }
+
+    ccp_bytes_to_str_or(out, src)
+}
+
+// ---------------------------------------------------------------------------
+// Pass 4: Substitute collected type aliases outside trivia
+// ---------------------------------------------------------------------------
+
+priv fn ccp_target_contains_ident(target: str, ident: str) -> bool {
+    let n = target.len()
+    let i: u64 = 0
+    while i < n {
+        let next_t = ccp_skip_trivia_token(target, i)
+        if next_t > i {
+            i = next_t
+            continue
+        }
+        let b = target.byte(i)
+        if ccp_is_ident_start(b) {
+            let end_p = ccp_read_ident_end(target, i)
+            if ccp_extract_str(target, i, end_p) == ident {
+                return true
+            }
+            i = end_p
+            continue
+        }
+        i += ccp_utf8_char_len(b)
+    }
+    false
+}
+
+priv fn ccp_substitute_aliases_once(src: str, aliases: Vec<CcpTypeAlias>) -> (str, bool) {
+    let out = std.bytes.Bytes.new()
+    let n = src.len()
+    let i: u64 = 0
+    let changed = false
+
+    while i < n {
+        let next_t = ccp_skip_trivia_token(src, i)
+        if next_t > i {
+            ccp_push_range(mut out, src, i, next_t)
+            i = next_t
+            continue
+        }
+        let b = src.byte(i)
+        if ccp_is_ident_start(b) {
+            let ident_end = ccp_read_ident_end(src, i)
+            let preceded_by_dot = i > 0 && src.byte(i - 1) == '.'
+            let preceded_by_colons = i >= 2 && src.byte(i - 1) == ':' && src.byte(i - 2) == ':'
+            let replaced = false
+            if !preceded_by_dot && !preceded_by_colons {
+                let ident = ccp_extract_str(src, i, ident_end)
+                for a in 0..aliases.len() {
+                    if aliases[a].name == ident {
+                        out.push_str(aliases[a].target)
+                        replaced = true
+                        changed = true
+                        break
+                    }
+                }
+            }
+            if !replaced {
+                ccp_push_range(mut out, src, i, ident_end)
+            }
+            i = ident_end
+            continue
+        }
+        let clen = ccp_utf8_char_len(b)
+        ccp_push_range(mut out, src, i, i + clen)
+        i += clen
+    }
+
+    (ccp_bytes_to_str_or(out, src), changed)
+}
+
+priv fn ccp_substitute_type_aliases(src: str, aliases: Vec<CcpTypeAlias>) -> str {
+    if aliases.is_empty() {
+        return src.clone()
+    }
+    // Filter out directly self-referential aliases so substitution always terminates.
+    let safe_aliases: Vec<CcpTypeAlias> = []
+    for a in 0..aliases.len() {
+        if !ccp_target_contains_ident(aliases[a].target, aliases[a].name) {
+            safe_aliases.push(CcpTypeAlias {
+                name: aliases[a].name.clone(),
+                target: aliases[a].target.clone(),
+            })
+        }
+    }
+    if safe_aliases.is_empty() {
+        return src.clone()
+    }
+    let cur = src.clone()
+    for _iter in 0..8 {
+        let (next_src, changed) = ccp_substitute_aliases_once(cur, safe_aliases)
+        cur = next_src
+        if !changed {
+            break
+        }
+    }
+    cur
+}
+
+// ---------------------------------------------------------------------------
+// Public driver-internal entry point
+// ---------------------------------------------------------------------------
+
+priv fn prep_crate_for_codegen(src: str) -> str {
+    let ctx = default_cfg_context()
+    let aliases: Vec<CcpTypeAlias> = []
+    let cur = ccp_strip_attrs_and_dead_cfg(src, ctx)
+
+    // Repeat pruning + normalization while inline `mod { ... }` or `cfg_if! { ... }` blocks unwrap.
+    for _round in 0..8 {
+        let res = ccp_normalize_top_level_items(cur, ctx, mut aliases)
+        cur = res.src
+        if !res.unwrapped_mod {
+            break
+        }
+        cur = ccp_strip_attrs_and_dead_cfg(cur, ctx)
+    }
+
+    let rewritten = ccp_rewrite_quals(cur)
+    ccp_substitute_type_aliases(rewritten, aliases)
+}
