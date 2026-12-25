@@ -1,0 +1,1017 @@
+namespace quarz_fix
+
+// Multi-pass, non-overlapping auto-fix engine over `quarz_lint_core`.
+// Enforces UTF-8 boundary checks, lexical/delimiter parse-safety rollback,
+// cycle/oscillation detection (up to `MAX_FIX_PASSES`), Edition 2021->2024
+// diagnostics/migrations, unified diff preview, and compact JSON reporting.
+
+pub const MAX_FIX_PASSES: u64 = 4
+pub const EDITION_2024: u32 = 2024u32
+
+/// Configuration flags controlling `quarz_fix` execution.
+pub struct FixOptions {
+    pub dry_run: bool
+    pub show_diff: bool
+    pub edition_2024: bool
+    pub rule_filter: str
+    pub json: bool
+    pub max_passes: u64
+}
+
+/// Returns default `FixOptions` (in-place, up to 4 passes, no diff/json/edition migration).
+pub fn default_options() -> FixOptions {
+    FixOptions {
+        dry_run: false,
+        show_diff: false,
+        edition_2024: false,
+        rule_filter: "",
+        json: false,
+        max_passes: MAX_FIX_PASSES,
+    }
+}
+
+/// Lexical and delimiter balance diagnostics used to verify fix safety.
+@derive(Copy, Eq)
+pub struct SafetyStats {
+    pub valid_utf8: bool
+    pub unclosed_delim: u32
+    pub mismatched_delim: u32
+    pub unclosed_string: bool
+    pub unclosed_block_comment: bool
+    pub errors: u32
+}
+
+/// Diagnostic notice emitted for Edition 2021 -> 2024 changes that require review.
+pub struct EditionNotice {
+    pub file: str
+    pub line: u32
+    pub rule: str
+    pub message: str
+}
+
+/// Per-file outcome produced by `fix_source` / `fix_source_once`.
+pub struct FileFixReport {
+    pub file: str
+    pub changed: bool
+    pub applied: u32
+    pub passes: u32
+    pub converged: bool
+    pub oscillated: bool
+    pub rolled_back: bool
+    pub rollback_reason: str
+    pub edition_fixes: u32
+    pub edition_notices: Vec<EditionNotice>
+    pub diff: str
+    pub output: str
+    pub has_output: bool
+}
+
+/// Aggregate result across one or more paths processed by `fix_paths`.
+pub struct FixSummary {
+    pub files_scanned: u32
+    pub files_changed: u32
+    pub total_applied: u32
+    pub total_edition_fixes: u32
+    pub total_notices: u32
+    pub total_rolled_back: u32
+    pub total_oscillated: u32
+    pub dry_run: bool
+    pub reports: Vec<FileFixReport>
+}
+
+@overflow(wrap)
+priv fn fnv1a_64(s: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    let n = s.len()
+    for i in 0..n {
+        h = (h ^ s.byte(i).to_u64()) * 0x100000001b3u64
+    }
+    h
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn strip_tool_prefix_str(name: str) -> view str {
+    if (name.starts_with("clippy::")) { return name[8..name.len()] }
+    if (name.starts_with("quarz::")) { return name[7..name.len()] }
+    if (name.starts_with("rust::")) { return name[6..name.len()] }
+    if (name.starts_with("blaze::")) { return name[7..name.len()] }
+    name[0..name.len()]
+}
+
+priv fn rule_matches_filter(lint_name: str, filter: str) -> bool {
+    if (filter.len() == 0) {
+        return true
+    }
+    strip_tool_prefix_str(lint_name) == strip_tool_prefix_str(filter)
+}
+
+priv fn matching_close(open: u8) -> u8 {
+    if (open == '(') { return ')' }
+    if (open == '[') { return ']' }
+    '}'
+}
+
+priv fn is_raw_str_prefix(src: str, i: u64) -> bool {
+    let n = src.len()
+    if (src.byte(i) == 'r') {
+        if (i + 1 < n && (src.byte(i + 1) == '"' || src.byte(i + 1) == '#')) {
+            return true
+        }
+    }
+    if (src.byte(i) == 'b' && i + 1 < n && src.byte(i + 1) == 'r') {
+        if (i + 2 < n && (src.byte(i + 2) == '"' || src.byte(i + 2) == '#')) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn count_hashes_and_open_raw(src: str, i: u64) -> Option<u64> {
+    // Returns index of opening quote byte if valid raw string prefix at `i`.
+    let n = src.len()
+    let p = i
+    if (p < n && src.byte(p) == 'b') { p += 1 }
+    if (p >= n || src.byte(p) != 'r') { return .None }
+    p += 1
+    while (p < n && src.byte(p) == '#') { p += 1 }
+    if (p < n && src.byte(p) == '"') {
+        return .Some(p)
+    }
+    .None
+}
+
+priv fn skip_raw_string(src: str, start: u64) -> Option<u64> {
+    // `start` points to `r` or `b` in `br#"..."#`.
+    let .Some(open_q) = count_hashes_and_open_raw(src, start) else { return .None }
+    let hashes_start = if (src.byte(start) == 'b') { start + 2 } else { start + 1 }
+    let n_hashes = open_q - hashes_start
+    let n = src.len()
+    let i = open_q + 1
+    while (i < n) {
+        if (src.byte(i) == '"') {
+            let ok = true
+            if (i + 1 + n_hashes <= n) {
+                for h in 0..n_hashes {
+                    if (src.byte(i + 1 + h) != '#') {
+                        ok = false
+                        break
+                    }
+                }
+                if (ok) {
+                    return .Some(i + 1 + n_hashes)
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn skip_quoted_string(src: str, open_q: u64) -> Option<u64> {
+    let n = src.len()
+    let i = open_q + 1
+    while (i < n) {
+        let b = src.byte(i)
+        if (b == '\\') {
+            i += 2
+            continue
+        }
+        if (b == '"') {
+            return .Some(i + 1)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn skip_char_or_lifetime(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = start + 1
+    if (i >= n) { return n }
+    // Lifetime like `'a` or `'static`: ident followed by non-quote.
+    if (src.byte(i) == '\\') {
+        i += 1
+        if (i < n) {
+            if (src.byte(i) == 'x' && i + 3 <= n) {
+                i += 3
+            } else if (src.byte(i) == 'u' && i + 1 < n && src.byte(i + 1) == '{') {
+                while (i < n && src.byte(i) != '}') { i += 1 }
+                if (i < n) { i += 1 }
+            } else {
+                i += 1
+            }
+        }
+        if (i < n && src.byte(i) == '\'') {
+            return i + 1
+        }
+        return i
+    }
+    // Check single-byte/multi-byte char literal `'x'`.
+    let ch_end = i + 1
+    while (ch_end < n && !src.is_char_boundary(ch_end)) {
+        ch_end += 1
+    }
+    if (ch_end < n && src.byte(ch_end) == '\'') {
+        return ch_end + 1
+    }
+    // Otherwise it's a lifetime; return after the leading quote so identifier scans cleanly.
+    start + 1
+}
+
+priv fn skip_block_comment(src: str, start: u64) -> Option<u64> {
+    let n = src.len()
+    let i = start + 2
+    let depth: u64 = 1
+    while (i + 1 < n && depth > 0) {
+        let b0 = src.byte(i)
+        let b1 = src.byte(i + 1)
+        if (b0 == '/' && b1 == '*') {
+            depth += 1
+            i += 2
+            continue
+        }
+        if (b0 == '*' && b1 == '/') {
+            depth -= 1
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    if (depth == 0) { return .Some(i) }
+    .None
+}
+
+priv fn skip_line_comment(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = start + 2
+    while (i < n && src.byte(i) != '\n') {
+        i += 1
+    }
+    i
+}
+
+/// Checks UTF-8 validity, balanced `()`/`[]`/`{}`, closed strings, and closed block comments.
+pub fn check_rust_safety(src: str) -> SafetyStats {
+    let n = src.len()
+    let stack: Vec<u8> = Vec.with_capacity(32)
+    let mismatched: u32 = 0u32
+    let unclosed_str = false
+    let unclosed_cmt = false
+    let i: u64 = 0
+    while (i < n) {
+        let b = src.byte(i)
+        if (b == '/' && i + 1 < n) {
+            let b1 = src.byte(i + 1)
+            if (b1 == '/') {
+                i = skip_line_comment(src, i)
+                continue
+            }
+            if (b1 == '*') {
+                if (skip_block_comment(src, i) is .Some(nx)) {
+                    i = nx
+                } else {
+                    unclosed_cmt = true
+                    break
+                }
+                continue
+            }
+        }
+        if (b == 'r' || b == 'b') {
+            if (is_raw_str_prefix(src, i)) {
+                if (skip_raw_string(src, i) is .Some(nx)) {
+                    i = nx
+                    continue
+                }
+                if (count_hashes_and_open_raw(src, i).is_some()) {
+                    unclosed_str = true
+                    break
+                }
+            }
+        }
+        if (b == '"') {
+            if (skip_quoted_string(src, i) is .Some(nx)) {
+                i = nx
+                continue
+            }
+            unclosed_str = true
+            break
+        }
+        if (b == '\'') {
+            i = skip_char_or_lifetime(src, i)
+            continue
+        }
+        if (b == '(' || b == '[' || b == '{') {
+            stack.push(b)
+            i += 1
+            continue
+        }
+        if (b == ')' || b == ']' || b == '}') {
+            if (stack.len() == 0) {
+                mismatched += 1u32
+            } else {
+                let top = stack[stack.len() - 1]
+                if (matching_close(top) == b) {
+                    stack.truncate(stack.len() - 1)
+                } else {
+                    mismatched += 1u32
+                }
+            }
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    let unclosed_d = stack.len().to_u32()
+    let errs = unclosed_d + mismatched
+    if (unclosed_str) { errs += 1u32 }
+    if (unclosed_cmt) { errs += 1u32 }
+    SafetyStats {
+        valid_utf8: true,
+        unclosed_delim: unclosed_d,
+        mismatched_delim: mismatched,
+        unclosed_string: unclosed_str,
+        unclosed_block_comment: unclosed_cmt,
+        errors: errs,
+    }
+}
+
+priv fn filter_valid_fixes(src: str, move findings: Vec<quarz_lint_core.Finding>, rule_filter: str) -> Vec<quarz_lint_core.Finding> {
+    let n = src.len()
+    let out: Vec<quarz_lint_core.Finding> = []
+    for f in move findings {
+        if (!rule_matches_filter(f.lint, rule_filter)) {
+            continue
+        }
+        if (f.fix is .Some(fx)) {
+            if (fx.applicability != .Machine) {
+                continue
+            }
+            let st = fx.span.start.to_u64()
+            let en = fx.span.end.to_u64()
+            if (st > en || en > n) {
+                continue
+            }
+            if (!src.is_char_boundary(st) || !src.is_char_boundary(en)) {
+                continue
+            }
+            out.push(f)
+        }
+    }
+    out
+}
+
+priv struct EditionScanResult {
+    text: str
+    gen_fixes: u32
+    notices: Vec<EditionNotice>
+}
+
+priv fn prev_non_ws_byte(src: str, pos: u64) -> u8 {
+    let i = pos
+    while (i > 0) {
+        i -= 1
+        let b = src.byte(i)
+        if (!is_ws(b)) { return b }
+    }
+    0u8
+}
+
+priv fn is_preceded_by_raw_hash(src: str, ident_start: u64) -> bool {
+    ident_start >= 2 && src.byte(ident_start - 2) == 'r' && src.byte(ident_start - 1) == '#'
+}
+
+priv fn skip_string_literal_after_extern(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    let i = pos
+    while (i < n && is_ws(src.byte(i))) { i += 1 }
+    if (i < n && src.byte(i) == '"') {
+        if (skip_quoted_string(src, i) is .Some(nx)) {
+            i = nx
+        }
+    }
+    while (i < n && is_ws(src.byte(i))) { i += 1 }
+    i
+}
+
+priv fn scan_edition_2024(file: str, src: str) -> EditionScanResult {
+    // Performs safe Edition 2021 -> 2024 migrations and emits review notices:
+    // - rewrites bare `gen` identifiers (not already `r#gen`) to `r#gen`
+    // - emits notice on `unsafe fn` for `unsafe_op_in_unsafe_fn`
+    // - emits notice on bare `extern [ABI] { ... }` not preceded by `unsafe`
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n + 32)
+    let notices: Vec<EditionNotice> = []
+    let gen_fixes: u32 = 0u32
+    let line: u32 = 1u32
+    let prev_ident: str = ""
+    let prev_ident_is_unsafe = false
+    let i: u64 = 0
+    let last_copy: u64 = 0
+
+    while (i < n) {
+        let b = src.byte(i)
+        if (b == '\n') {
+            line += 1u32
+            i += 1
+            continue
+        }
+        if (b == '/' && i + 1 < n) {
+            let b1 = src.byte(i + 1)
+            if (b1 == '/') {
+                i = skip_line_comment(src, i)
+                continue
+            }
+            if (b1 == '*') {
+                if (skip_block_comment(src, i) is .Some(nx)) {
+                    for k in i..nx {
+                        if (src.byte(k) == '\n') { line += 1u32 }
+                    }
+                    i = nx
+                } else {
+                    break
+                }
+                continue
+            }
+        }
+        if ((b == 'r' || b == 'b') && is_raw_str_prefix(src, i)) {
+            if (skip_raw_string(src, i) is .Some(nx)) {
+                for k in i..nx {
+                    if (src.byte(k) == '\n') { line += 1u32 }
+                }
+                i = nx
+                prev_ident_is_unsafe = false
+                continue
+            }
+        }
+        if (b == '"') {
+            if (skip_quoted_string(src, i) is .Some(nx)) {
+                for k in i..nx {
+                    if (src.byte(k) == '\n') { line += 1u32 }
+                }
+                i = nx
+                prev_ident_is_unsafe = false
+                continue
+            }
+            break
+        }
+        if (b == '\'') {
+            let nx = skip_char_or_lifetime(src, i)
+            i = nx
+            continue
+        }
+        if (is_ident_start(b)) {
+            let start = i
+            i += 1
+            while (i < n && is_ident_cont(src.byte(i))) {
+                i += 1
+            }
+            let word: view str = src[start..i]
+            if (word == "gen" && !is_preceded_by_raw_hash(src, start)) {
+                if (start > last_copy) {
+                    out.push_str(src[last_copy..start])
+                }
+                out.push_str("r#gen")
+                last_copy = i
+                gen_fixes += 1u32
+                prev_ident_is_unsafe = false
+                continue
+            }
+            if (word == "fn" && prev_ident_is_unsafe) {
+                notices.push(EditionNotice {
+                    file: file.clone(),
+                    line: line,
+                    rule: "edition2024::unsafe_op_in_unsafe_fn",
+                    message: "in Edition 2024, unsafe operations inside `unsafe fn` require an explicit `unsafe { ... }` block",
+                })
+            }
+            if (word == "extern" && !prev_ident_is_unsafe) {
+                let after = skip_string_literal_after_extern(src, i)
+                if (after < n && src.byte(after) == '{') {
+                    notices.push(EditionNotice {
+                        file: file.clone(),
+                        line: line,
+                        rule: "edition2024::unsafe_extern_blocks",
+                        message: "in Edition 2024, `extern` blocks must be declared `unsafe extern`",
+                    })
+                }
+            }
+            prev_ident_is_unsafe = word == "unsafe"
+            let _ = prev_ident
+            continue
+        }
+        if (!is_ws(b)) {
+            if (prev_non_ws_byte(src, i + 1) != 0u8) {
+                prev_ident_is_unsafe = false
+            }
+        }
+        i += 1
+    }
+    if (gen_fixes == 0u32) {
+        return EditionScanResult { text: src.clone(), gen_fixes: 0u32, notices: notices }
+    }
+    if (last_copy < n) {
+        out.push_str(src[last_copy..n])
+    }
+    let text = out.to_str() catch { std.Malformed { .. } => return EditionScanResult { text: src.clone(), gen_fixes: 0u32, notices: notices } }
+    EditionScanResult { text: text, gen_fixes: gen_fixes, notices: notices }
+}
+
+priv fn split_lines_keep(src: str) -> Vec<str> {
+    if (src.len() == 0) {
+        return []
+    }
+    src.lines()
+}
+
+/// Produces a compact unified diff between `old_src` and `new_src`.
+pub fn unified_diff(path: str, old_src: str, new_src: str) -> str {
+    if (old_src == new_src) {
+        return ""
+    }
+    let old_lines = split_lines_keep(old_src)
+    let new_lines = split_lines_keep(new_src)
+    let on = old_lines.len()
+    let nn = new_lines.len()
+    let prefix: u64 = 0
+    while (prefix < on && prefix < nn && old_lines[prefix] == new_lines[prefix]) {
+        prefix += 1
+    }
+    let suffix: u64 = 0
+    while (suffix < on - prefix && suffix < nn - prefix &&
+           old_lines[on - 1 - suffix] == new_lines[nn - 1 - suffix]) {
+        suffix += 1
+    }
+    let ctx_before: u64 = if (prefix > 2) { 2 } else { prefix }
+    let ctx_after: u64 = if (suffix > 2) { 2 } else { suffix }
+    let hunk_old_start = prefix - ctx_before
+    let hunk_old_end = on - suffix + ctx_after
+    let hunk_new_start = prefix - ctx_before
+    let hunk_new_end = nn - suffix + ctx_after
+    let old_count = hunk_old_end - hunk_old_start
+    let new_count = hunk_new_end - hunk_new_start
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("--- a/$path\n")
+    out.push_str("+++ b/$path\n")
+    out.push_str("@@ -${hunk_old_start + 1},$old_count +${hunk_new_start + 1},$new_count @@\n")
+    for i in hunk_old_start..prefix {
+        out.push_str(" ")
+        out.push_str(old_lines[i])
+        out.push_str("\n")
+    }
+    for i in prefix..(on - suffix) {
+        out.push_str("-")
+        out.push_str(old_lines[i])
+        out.push_str("\n")
+    }
+    for i in prefix..(nn - suffix) {
+        out.push_str("+")
+        out.push_str(new_lines[i])
+        out.push_str("\n")
+    }
+    for i in (on - suffix)..hunk_old_end {
+        out.push_str(" ")
+        out.push_str(old_lines[i])
+        out.push_str("\n")
+    }
+    out.to_str() catch { std.Malformed { .. } => "<invalid utf-8 in diff>\n" }
+}
+
+priv fn seen_contains(seen_hashes: Vec<u64>, seen_texts: Vec<str>, h: u64, text: str) -> bool {
+    for i in 0..seen_hashes.len() {
+        if (seen_hashes[i] == h && seen_texts[i] == text) {
+            return true
+        }
+    }
+    false
+}
+
+/// Runs up to `opts.max_passes` (capped at `MAX_FIX_PASSES`) non-overlapping fix passes
+/// on `src`, reusing `sc` across passes and files. Rolls back cleanly on UTF-8 or
+/// delimiter/parse-safety regressions and stops on convergence or oscillation.
+pub fn fix_source(
+    file: str,
+    src: str,
+    opts: FixOptions,
+    mut sc: quarz_lint_core.LintScratch,
+) -> FileFixReport {
+    let max_p = if (opts.max_passes == 0 || opts.max_passes > MAX_FIX_PASSES) {
+        MAX_FIX_PASSES
+    } else {
+        opts.max_passes
+    }
+    let cfg = quarz_lint_core.default_config()
+    let total_applied: u32 = 0u32
+    let passes: u32 = 0u32
+    let converged = true
+    let oscillated = false
+    let rolled_back = false
+    let rollback_reason = ""
+    let edition_fixes: u32 = 0u32
+    let edition_notices: Vec<EditionNotice> = []
+
+    let skip_lint_passes = opts.rule_filter.len() > 0 && opts.rule_filter.starts_with("edition2024::")
+    let has_current = false
+    let current = ""
+    let has_base_safety = false
+    let base_safety = SafetyStats {
+        valid_utf8: true,
+        unclosed_delim: 0u32,
+        mismatched_delim: 0u32,
+        unclosed_string: false,
+        unclosed_block_comment: false,
+        errors: 0u32,
+    }
+    let seen_hashes: Vec<u64> = []
+    let seen_texts: Vec<str> = []
+
+    if (opts.edition_2024) {
+        let ed = scan_edition_2024(file, src)
+        edition_notices = ed.notices
+        if (ed.gen_fixes > 0u32) {
+            base_safety = check_rust_safety(src)
+            has_base_safety = true
+            let ed_safety = check_rust_safety(ed.text)
+            if (ed_safety.errors > base_safety.errors) {
+                rolled_back = true
+                rollback_reason = "edition 2024 migration degraded delimiter/token safety"
+            } else {
+                current = ed.text
+                has_current = true
+                edition_fixes = ed.gen_fixes
+                total_applied += ed.gen_fixes
+                base_safety = ed_safety
+            }
+        }
+    }
+
+    if (!rolled_back && !skip_lint_passes) {
+        for _p in 0..max_p {
+            let findings = if (has_current) {
+                quarz_lint_core.lint_source_with_scratch(file, current, cfg, mut sc)
+            } else {
+                quarz_lint_core.lint_source_with_scratch(file, src, cfg, mut sc)
+            }
+            let filtered = if (has_current) {
+                filter_valid_fixes(current, move findings, opts.rule_filter)
+            } else {
+                filter_valid_fixes(src, move findings, opts.rule_filter)
+            }
+            if (filtered.len() == 0) {
+                converged = true
+                if (passes == 0u32) { passes = 1u32 }
+                break
+            }
+            if (!has_current) {
+                current = src.clone()
+                has_current = true
+            }
+            if (!has_base_safety) {
+                base_safety = check_rust_safety(current)
+                has_base_safety = true
+            }
+            if (seen_hashes.len() == 0) {
+                seen_hashes.push(fnv1a_64(current))
+                seen_texts.push(current.clone())
+            }
+            let res = quarz_lint_core.apply_fixes(current, filtered)
+            passes += 1u32
+            if (res.applied == 0u32 || res.text == current) {
+                converged = true
+                break
+            }
+            let next_safety = check_rust_safety(res.text)
+            if (!next_safety.valid_utf8 || next_safety.errors > base_safety.errors) {
+                rolled_back = true
+                converged = false
+                rollback_reason = "fix pass degraded UTF-8 or delimiter/token safety"
+                break
+            }
+            let next_hash = fnv1a_64(res.text)
+            if (seen_contains(seen_hashes, seen_texts, next_hash, res.text)) {
+                oscillated = true
+                converged = false
+                break
+            }
+            seen_hashes.push(next_hash)
+            seen_texts.push(res.text.clone())
+            current = res.text
+            total_applied += res.applied
+            base_safety = next_safety
+            if (_p + 1 == max_p) {
+                converged = false
+            }
+        }
+    }
+
+    let changed = !rolled_back && has_current && current != src
+    let diff = if (changed && opts.show_diff) {
+        unified_diff(file, src, current)
+    } else {
+        ""
+    }
+    let keep_out = changed && !opts.dry_run
+    let out_text = if (keep_out) { current } else { "" }
+
+    FileFixReport {
+        file: file.clone(),
+        changed: changed,
+        applied: if (rolled_back) { 0u32 } else { total_applied },
+        passes: passes,
+        converged: converged,
+        oscillated: oscillated,
+        rolled_back: rolled_back,
+        rollback_reason: rollback_reason,
+        edition_fixes: if (rolled_back) { 0u32 } else { edition_fixes },
+        edition_notices: edition_notices,
+        diff: diff,
+        output: out_text,
+        has_output: keep_out,
+    }
+}
+
+priv fn collect_rs_paths(targets: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for t in targets {
+        let exists = std.sys.Fs.exists(t) catch { std.sys.IoError { .. } => false }
+        if (!exists) {
+            continue
+        }
+        if (t.ends_with(".rs")) {
+            out.push(t.clone())
+            continue
+        }
+        let stack: Vec<str> = [t.clone()]
+        while (try stack.pop()).ok() is .Some(cur) {
+            let entries = std.sys.Fs.list(cur) catch {
+                std.sys.IoError { .. } => continue,
+            }
+            for e in move entries {
+                let name = e.name
+                if (e.kind is .Dir) {
+                    if (name != "target" && name != ".git" && name != ".blood" && name != "node_modules") {
+                        stack.push(std.path.join(cur, name))
+                    }
+                } else if (e.kind is .File && name.ends_with(".rs")) {
+                    out.push(std.path.join(cur, name))
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Runs `quarz_fix` across files or directories, reusing one `LintScratch`.
+/// Writes changes back to disk only when `!opts.dry_run && report.changed && report.has_output`.
+pub fn fix_paths(paths: Vec<str>, opts: FixOptions) -> FixSummary needs { std.sys.Fs } {
+    let rs_files = collect_rs_paths(paths)
+    let sc = quarz_lint_core.new_lint_scratch()
+    let reports: Vec<FileFixReport> = []
+    let files_scanned: u32 = 0u32
+    let files_changed: u32 = 0u32
+    let total_applied: u32 = 0u32
+    let total_ed_fixes: u32 = 0u32
+    let total_notices: u32 = 0u32
+    let total_rolled_back: u32 = 0u32
+    let total_oscillated: u32 = 0u32
+
+    for i in 0..rs_files.len() {
+        let path = rs_files[i]
+        let src = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        files_scanned += 1u32
+        let rep = fix_source(path, src, opts, mut sc)
+        if (rep.changed) {
+            if (!opts.dry_run && rep.has_output) {
+                let wr = try std.sys.Fs.write(path, std.bytes.of_str(rep.output))
+                if (wr.is_err()) {
+                    rep.changed = false
+                    rep.applied = 0u32
+                    rep.rolled_back = true
+                    rep.rollback_reason = "failed to write fixed output"
+                } else {
+                    files_changed += 1u32
+                    total_applied += rep.applied
+                    total_ed_fixes += rep.edition_fixes
+                }
+            } else {
+                files_changed += 1u32
+                total_applied += rep.applied
+                total_ed_fixes += rep.edition_fixes
+            }
+        }
+        total_notices += rep.edition_notices.len().to_u32()
+        if (rep.rolled_back) { total_rolled_back += 1u32 }
+        if (rep.oscillated) { total_oscillated += 1u32 }
+        if (rep.changed || rep.rolled_back || rep.oscillated || rep.edition_notices.len() > 0) {
+            reports.push(rep)
+        }
+    }
+
+    FixSummary {
+        files_scanned: files_scanned,
+        files_changed: files_changed,
+        total_applied: total_applied,
+        total_edition_fixes: total_ed_fixes,
+        total_notices: total_notices,
+        total_rolled_back: total_rolled_back,
+        total_oscillated: total_oscillated,
+        dry_run: opts.dry_run,
+        reports: reports,
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i)
+        if (b == '"') {
+            out.push_str("\\\"")
+        } else if (b == '\\') {
+            out.push_str("\\\\")
+        } else if (b == '\n') {
+            out.push_str("\\n")
+        } else if (b == '\r') {
+            out.push_str("\\r")
+        } else if (b == '\t') {
+            out.push_str("\\t")
+        } else if (b < 0x20u8) {
+            out.push_str(" ")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Formats a `FixSummary` as compact JSON.
+pub fn format_summary_json(summary: FixSummary) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"files_scanned\":")
+    out.push_u64(summary.files_scanned.to_u64())
+    out.push_str(",\"files_changed\":")
+    out.push_u64(summary.files_changed.to_u64())
+    out.push_str(",\"total_applied\":")
+    out.push_u64(summary.total_applied.to_u64())
+    out.push_str(",\"total_edition_fixes\":")
+    out.push_u64(summary.total_edition_fixes.to_u64())
+    out.push_str(",\"total_notices\":")
+    out.push_u64(summary.total_notices.to_u64())
+    out.push_str(",\"total_rolled_back\":")
+    out.push_u64(summary.total_rolled_back.to_u64())
+    out.push_str(",\"total_oscillated\":")
+    out.push_u64(summary.total_oscillated.to_u64())
+    out.push_str(",\"dry_run\":")
+    out.push_str(if (summary.dry_run) { "true" } else { "false" })
+    out.push_str(",\"files\":[")
+    for i in 0..summary.reports.len() {
+        if (i > 0) { out.push_byte(',') }
+        let r = summary.reports[i]
+        out.push_str("{\"file\":")
+        push_json_str(mut out, r.file)
+        out.push_str(",\"changed\":")
+        out.push_str(if (r.changed) { "true" } else { "false" })
+        out.push_str(",\"applied\":")
+        out.push_u64(r.applied.to_u64())
+        out.push_str(",\"passes\":")
+        out.push_u64(r.passes.to_u64())
+        out.push_str(",\"converged\":")
+        out.push_str(if (r.converged) { "true" } else { "false" })
+        out.push_str(",\"oscillated\":")
+        out.push_str(if (r.oscillated) { "true" } else { "false" })
+        out.push_str(",\"rolled_back\":")
+        out.push_str(if (r.rolled_back) { "true" } else { "false" })
+        out.push_str(",\"edition_fixes\":")
+        out.push_u64(r.edition_fixes.to_u64())
+        out.push_str(",\"notices\":[")
+        for j in 0..r.edition_notices.len() {
+            if (j > 0) { out.push_byte(',') }
+            let nt = r.edition_notices[j]
+            out.push_str("{\"line\":")
+            out.push_u64(nt.line.to_u64())
+            out.push_str(",\"rule\":")
+            push_json_str(mut out, nt.rule)
+            out.push_str(",\"message\":")
+            push_json_str(mut out, nt.message)
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+        if (r.diff.len() > 0) {
+            out.push_str(",\"diff\":")
+            push_json_str(mut out, r.diff)
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}\n")
+    out.to_str() catch { std.Malformed { .. } => "{}\n" }
+}
+
+priv fn usage_text() -> str {
+    "usage: quarz_fix [--dry-run] [--diff] [--edition [2024]] [--rule ID] [--json] [PATH...]\n"
+}
+
+priv fn write_stdout_checked(s: str) -> u8 needs { std.sys.Stdio } {
+    let res = try std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())
+    if (res.is_err()) { return 1u8 }
+    0u8
+}
+
+/// CLI entrypoint for `quarz_fix` (`cargo fix` replacement).
+pub fn run_fix_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let opts = default_options()
+    let paths: Vec<str> = []
+    let i: u64 = 0
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "--help" || a == "-h") {
+            return write_stdout_checked(usage_text())
+        }
+        if (a == "--dry-run") {
+            opts.dry_run = true
+            i += 1
+            continue
+        }
+        if (a == "--diff") {
+            opts.show_diff = true
+            i += 1
+            continue
+        }
+        if (a == "--json") {
+            opts.json = true
+            i += 1
+            continue
+        }
+        if (a == "--edition") {
+            opts.edition_2024 = true
+            if (i + 1 < args.len() && (args[i + 1] == "2024" || args[i + 1] == "2021")) {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if (a.starts_with("--edition=")) {
+            opts.edition_2024 = true
+            i += 1
+            continue
+        }
+        if (a == "--rule") {
+            if (i + 1 >= args.len()) {
+                return write_stdout_checked("missing rule id after --rule\n") | 1u8
+            }
+            opts.rule_filter = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if (a.starts_with("--rule=")) {
+            opts.rule_filter = a[7..a.len()].clone()
+            i += 1
+            continue
+        }
+        if (a.starts_with("--")) {
+            return write_stdout_checked("unknown option: $a\n${usage_text()}") | 1u8
+        }
+        paths.push(a.clone())
+        i += 1
+    }
+    if (paths.len() == 0) {
+        paths.push(".")
+    }
+    let summary = fix_paths(paths, opts)
+    if (opts.json) {
+        return write_stdout_checked(format_summary_json(summary))
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    for r in summary.reports {
+        if (opts.show_diff && r.diff.len() > 0) {
+            out.push_str(r.diff)
+        }
+        for nt in r.edition_notices {
+            out.push_str("${nt.file}:${nt.line}: notice[${nt.rule}]: ${nt.message}\n")
+        }
+        if (r.rolled_back) {
+            out.push_str("${r.file}: rolled back (${r.rollback_reason})\n")
+        } else if (r.oscillated) {
+            out.push_str("${r.file}: stopped on oscillation after ${r.passes} passes\n")
+        }
+    }
+    let mode = if (opts.dry_run) { "dry-run" } else { "applied" }
+    out.push_str("quarz_fix ($mode): scanned=${summary.files_scanned} changed=${summary.files_changed} fixes=${summary.total_applied} edition_fixes=${summary.total_edition_fixes} notices=${summary.total_notices} rolled_back=${summary.total_rolled_back} oscillated=${summary.total_oscillated}\n")
+    let text = out.to_str() catch { std.Malformed { .. } => "quarz_fix: format error\n" }
+    write_stdout_checked(text)
+}
