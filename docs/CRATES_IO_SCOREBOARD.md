@@ -2,7 +2,7 @@
 
 Live scoreboard of `/home/cinder/.local/bin/quarz` (`quarz 0.1.0 (pure blood v0.0.23)`, Wave 25 unified build) against 12 real, unmodified crates.io crates using the pure-Blood runner at [blood/tools/quarz_crates_scoreboard/](/blood/tools/quarz_crates_scoreboard/).
 
-- **Wave 25 Unified Build:** `feat/w25-unified` (**2,073/2,073** native tests, **678/678** live E2E, **0** lint findings, `12 MB` binary)
+- **Wave 25 Unified Build:** `feat/w25-unified` (**2,074/2,074** native tests, **678/678** live E2E, **0** lint findings, `12 MB` binary)
 - **Binary:** `/home/cinder/.local/bin/quarz` (`quarz 0.1.0 (pure blood v0.0.23)`)
 - **Flags:** `--check-rustfmt --verify-rustc` (Scoreboard v2: distinguishes `UPSTREAM_UNFMT` from `FMT_MISMATCH`, and checks `rustc` oracle baseline)
 - **Cache dir:** `/tmp/quarz-w25-scoreboard` (never `/home`; cleaned after capture)
@@ -39,7 +39,7 @@ Live scoreboard of `/home/cinder/.local/bin/quarz` (`quarz 0.1.0 (pure blood v0.
 | `fastrand` | `2.3.0` | 1 | PASS | PASS | PASS | PASS | FAIL | SKIP | `quarz-blood build: parse error: expected item` |
 | `adler2` | `2.0.0` | 1 | PASS | PASS | PASS | PASS | FAIL | SKIP | `quarz-blood build: parse error: expected item` |
 | `hex` | `0.4.3` | 1 | PASS | PASS | PASS | PASS | FAIL | SKIP | `quarz-blood build: parse error: expected item` |
-| `bitflags` | `2.9.0` | 2 | PASS | PASS | PASS | PASS | FAIL | SKIP | `blood trap: utf8_boundary in quarz_blood_driver:quarz_blood_driver.strip_loaded_mod_prefixes at quarz_blood_driver/mod_loader.blood:171` |
+| `bitflags` | `2.9.0` | 2 | PASS | PASS | PASS | PASS | FAIL | SKIP | `quarz-blood build: derive expansion failed: unclosed opening delimiter` |
 | `ryu` | `1.0.20` | 2 | PASS | PASS | PASS | PASS | FAIL | SKIP | `quarz-blood build: parse error: expected item` |
 | `unicode-ident` | `1.0.18` | 2 | PASS | PASS | PASS | FMT_MISMATCH | FAIL | SKIP | `--- /tmp/quarz-w25-scoreboard/src/unicode-ident-1.0.18/tests/tables/tables.rs` |
 | `once_cell` | `1.21.3` | 2 | PASS | PASS | PASS | PASS | FAIL | SKIP | `quarz-blood build: parse error: expected item` |
@@ -57,7 +57,7 @@ Live scoreboard of `/home/cinder/.local/bin/quarz` (`quarz 0.1.0 (pure blood v0.
 | `fastrand` `2.3.0` | `NATIVE_BUILD` | 1 | `quarz-blood build: parse error: expected item` |
 | `adler2` `2.0.0` | `NATIVE_BUILD` | 1 | `quarz-blood build: parse error: expected item` |
 | `hex` `0.4.3` | `NATIVE_BUILD` | 1 | `quarz-blood build: parse error: expected item` |
-| `bitflags` `2.9.0` | `NATIVE_BUILD` | 101 | `blood trap: utf8_boundary in quarz_blood_driver:quarz_blood_driver.strip_loaded_mod_prefixes at quarz_blood_driver/mod_loader.blood:171` |
+| `bitflags` `2.9.0` | `NATIVE_BUILD` | 1 | `quarz-blood build: derive expansion failed: unclosed opening delimiter` |
 | `ryu` `1.0.20` | `NATIVE_BUILD` | 1 | `quarz-blood build: parse error: expected item` |
 | `unicode-ident` `1.0.18` | `FMT` | 1 | `--- /tmp/quarz-w25-scoreboard/src/unicode-ident-1.0.18/tests/tables/tables.rs` (`FMT_MISMATCH`) |
 | `unicode-ident` `1.0.18` | `NATIVE_BUILD` | 1 | `quarz-blood build: parse error: expected type` |
