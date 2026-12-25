@@ -1,0 +1,274 @@
+namespace quarz_llvm_crates
+
+// Library facade for compiling Rust crates through quarz_rust_typeck,
+// quarz_hir_mir, quarz_mir_codegen, LLVM IR emission, and clang/cc.
+
+priv fn lib_sanitize_name(name: str) -> str {
+    let out: Vec<u8> = []
+    let bytes = std.bytes.of_str(name)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let is_alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        let is_digit = b >= 48 && b <= 57
+        if is_alpha || is_digit || b == 45 || b == 95 {
+            out.push(b)
+        } else {
+            out.push(95)
+        }
+    }
+    if out.len() == 0 {
+        return "crate_bench"
+    }
+    try {
+        std.text.from_utf8(out)?
+    } catch {
+        std.Malformed { .. } => "crate_bench",
+    }
+}
+
+priv fn lib_normalize_opt_tag(opt_level: str) -> str {
+    let t = opt_level.trim().clone()
+    if t.is_empty() {
+        return "O0"
+    }
+    if t.starts_with("-") {
+        return t[1..t.len()].clone()
+    }
+    t
+}
+
+priv fn lib_opt_mode_for_level(opt_level: str) -> LlvmOptMode {
+    let tag = lib_normalize_opt_tag(opt_level)
+    if tag == "O0" || tag == "0" {
+        return .Debug
+    }
+    if tag == "Os" || tag == "Oz" || tag == "s" || tag == "z" {
+        return .Size
+    }
+    .Speed
+}
+
+priv fn lib_emit_options_for_level(opt_level: str) -> LlvmEmitOptions {
+    let opts = default_llvm_emit_options()
+    opts.opt_mode = lib_opt_mode_for_level(opt_level)
+    opts.fast_math = opts.opt_mode == .Speed
+    opts
+}
+
+priv fn lib_preview(text: str) -> str {
+    if text.len() <= 80 {
+        return text.clone()
+    }
+    let out = ""
+    let n = text.len()
+    let cut: u64 = 80
+    // Back off from UTF-8 continuation bytes (0x80..0xBF).
+    while cut > 0 && (text.byte(cut) & 0xC0u8) == 0x80u8 {
+        cut -= 1
+    }
+    if cut < n {
+        out = text[0..cut].clone()
+        out.push("...")
+        return out
+    }
+    text.clone()
+}
+
+/// Configuration for compiling and executing a single Rust crate via LLVM.
+pub struct LlvmRunConfig {
+    pub src: str,
+    pub name: str,
+    pub opt_level: str,
+    pub work_dir: str,
+}
+
+/// Compiles Rust source through typeck, HIR-to-MIR, typed MIR lowering,
+/// LLVM IR emission, and clang/cc at `cfg.opt_level`, then executes the binary.
+pub fn compile_and_run_crate_llvm(
+    cfg: LlvmRunConfig,
+) -> LlvmCompileResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let src = cfg.src.clone()
+    let name = cfg.name.clone()
+    let opt_level = cfg.opt_level.clone()
+    let work_dir = cfg.work_dir.clone()
+    let mk_ok = try {
+        std.sys.Fs.make_dir_all(work_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !mk_ok {
+        return LlvmCompileResult {
+            ok: false,
+            bin_path: "",
+            bin_bytes: [],
+            exit_code: -1,
+            stdout: "",
+            stderr: "",
+            err: "failed to create work_dir: $work_dir",
+        }
+    }
+
+    let safe_name = lib_sanitize_name(name)
+    let opt_tag = lib_normalize_opt_tag(opt_level)
+    let bin_path = "$work_dir/${safe_name}_${opt_tag}.bin"
+
+    // Run frontend typecheck and HIR-to-MIR lowering passes.
+    let _tc = quarz_rust_typeck.typecheck_source(src)
+    let _hm = quarz_hir_mir.lower_rust_to_mir(src)
+
+    let prog = match quarz_mir_codegen.lower_source_to_typed_mir(src) {
+        .Ok(p) => p
+        .Err(e) => {
+            return LlvmCompileResult {
+                ok: false,
+                bin_path: bin_path,
+                bin_bytes: [],
+                exit_code: -1,
+                stdout: "",
+                stderr: "",
+                err: "typed MIR lowering failed: $e",
+            }
+        }
+    }
+
+    let opts = lib_emit_options_for_level(opt_level)
+    let emitted = match emit_mir_program_to_llvm_ir_with_options(prog, opts) {
+        .Ok(r) => r
+        .Err(e) => {
+            return LlvmCompileResult {
+                ok: false,
+                bin_path: bin_path,
+                bin_bytes: [],
+                exit_code: -1,
+                stdout: "",
+                stderr: "",
+                err: "LLVM IR emission failed: $e",
+            }
+        }
+    }
+
+    let compiled = compile_llvm_ir_to_binary(emitted.ir, bin_path, opt_level, [])
+    if !compiled.ok {
+        return compiled
+    }
+
+    let ran = run_binary(compiled.bin_path)
+    if !ran.ok {
+        return LlvmCompileResult {
+            ok: false,
+            bin_path: compiled.bin_path,
+            bin_bytes: compiled.bin_bytes,
+            exit_code: ran.exit_code,
+            stdout: ran.stdout,
+            stderr: ran.stderr,
+            err: ran.err,
+        }
+    }
+
+    LlvmCompileResult {
+        ok: true,
+        bin_path: compiled.bin_path,
+        bin_bytes: compiled.bin_bytes,
+        exit_code: ran.exit_code,
+        stdout: ran.stdout,
+        stderr: ran.stderr,
+        err: "",
+    }
+}
+
+/// Evaluates one crate specification at both `-O0` and `-O3` LLVM optimization
+/// levels, optionally cross-checking against `rustc -O`.
+pub fn evaluate_llvm_crate_spec(
+    spec: CrateBenchmarkSpec,
+    work_dir: str,
+    verify_rustc: bool,
+) -> CrateParityRow needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let o0 = compile_and_run_crate_llvm(LlvmRunConfig {
+        src: spec.src.clone(),
+        name: spec.name.clone(),
+        opt_level: "-O0",
+        work_dir: work_dir.clone(),
+    })
+    let o3 = compile_and_run_crate_llvm(LlvmRunConfig {
+        src: spec.src.clone(),
+        name: spec.name.clone(),
+        opt_level: "-O3",
+        work_dir: work_dir.clone(),
+    })
+
+    let o0_bytes: u64 = o0.bin_bytes.len()
+    let o3_bytes: u64 = o3.bin_bytes.len()
+
+    let rustc_ok = !verify_rustc
+    let rustc_bytes: u64 = 0
+    let rustc_exit: i64 = spec.expected_exit
+    let rustc_stdout = spec.expected_stdout.clone()
+    let rustc_detail = ""
+
+    if verify_rustc {
+        let rc = run_rustc_oracle(spec.src, work_dir, "${spec.name}_rustc")
+        rustc_ok = rc.0
+        rustc_bytes = rc.1
+        rustc_exit = rc.2
+        rustc_stdout = rc.3
+        if !rustc_ok {
+            rustc_detail = "rustc failed: ${lib_preview(rustc_stdout)}"
+        }
+    }
+
+    let o0_match = o0.ok
+        && o0.exit_code.to_i64() == spec.expected_exit
+        && o0.stdout == spec.expected_stdout
+    let o3_match = o3.ok
+        && o3.exit_code.to_i64() == spec.expected_exit
+        && o3.stdout == spec.expected_stdout
+    let rustc_match = if verify_rustc {
+        rustc_ok && rustc_exit == spec.expected_exit && rustc_stdout == spec.expected_stdout
+    } else {
+        true
+    }
+
+    let parity_ok = o0_match && o3_match && rustc_match
+    let detail = "ok"
+    if !o0.ok {
+        detail = "O0 compile/run failed: ${lib_preview(o0.err)} ${lib_preview(o0.stderr)}"
+    } else if !o0_match {
+        detail = "O0 mismatch exit=${o0.exit_code} out=${lib_preview(o0.stdout)}"
+    } else if !o3.ok {
+        detail = "O3 compile/run failed: ${lib_preview(o3.err)} ${lib_preview(o3.stderr)}"
+    } else if !o3_match {
+        detail = "O3 mismatch exit=${o3.exit_code} out=${lib_preview(o3.stdout)}"
+    } else if verify_rustc && !rustc_ok {
+        detail = rustc_detail
+    } else if verify_rustc && !rustc_match {
+        detail = "rustc mismatch exit=$rustc_exit out=${lib_preview(rustc_stdout)}"
+    }
+
+    CrateParityRow {
+        name: spec.name.clone(),
+        version: spec.version.clone(),
+        o0_ok: o0_match,
+        o0_bytes: o0_bytes,
+        o3_ok: o3_match,
+        o3_bytes: o3_bytes,
+        rustc_ok: rustc_ok && rustc_match,
+        rustc_bytes: rustc_bytes,
+        parity_ok: parity_ok,
+        detail: detail,
+    }
+}
+
+/// Runs the full canonical 12-crate + Rust 1.101.0 showcase LLVM parity suite.
+pub fn run_canonical_llvm_parity_suite(
+    work_dir: str,
+    verify_rustc: bool,
+) -> Vec<CrateParityRow> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let specs = canonical_llvm_crate_specs()
+    let rows: Vec<CrateParityRow> = []
+    for i in 0..specs.len() {
+        let row = evaluate_llvm_crate_spec(specs[i], work_dir, verify_rustc)
+        rows.push(row)
+    }
+    rows
+}
