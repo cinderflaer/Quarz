@@ -148,6 +148,7 @@ pub struct MetadataPackage {
     pub authors: Vec<str>
     pub dependencies: Vec<MetadataDep>
     pub targets: Vec<MetadataTarget>
+    pub features: Map<str, Vec<str>>
 }
 
 pub struct ResolveDep {
@@ -342,6 +343,19 @@ pub fn build_metadata(
         let authors: Vec<str> = []
         for a_i in 0..m.authors.len() { authors.push(m.authors[a_i].clone()) }
 
+        let pkg_features: Map<str, Vec<str>> = Map.new()
+        let fkeys = m.features.keys_view()
+        for f_i in 0..fkeys.len() {
+            let fk = fkeys[f_i]
+            if m.features.get_view(fk) is .Some(fvals) {
+                let cloned_vals: Vec<str> = []
+                for v_i in 0..fvals.len() {
+                    cloned_vals.push(fvals[v_i].clone())
+                }
+                pkg_features.insert(fk.clone(), cloned_vals)
+            }
+        }
+
         packages.push(MetadataPackage {
             name: m.name.clone(),
             version: ver.clone(),
@@ -357,6 +371,7 @@ pub fn build_metadata(
             authors,
             dependencies: meta_deps,
             targets: meta_targets,
+            features: pkg_features,
         })
         resolve_nodes.push(ResolveNode {
             id,
@@ -444,7 +459,23 @@ pub fn render_metadata_json(meta: CargoMetadata) -> str {
             out.push(",\"doc\":${if t.doc { "true" } else { "false" }}")
             out.push(",\"harness\":${if t.harness { "true" } else { "false" }}}")
         }
-        out.push("],\"features\":{},\"manifest_path\":")
+        out.push("],\"features\":{")
+        let fkeys_raw = p.features.keys_view()
+        let fkeys: Vec<str> = []
+        for fk_i in 0..fkeys_raw.len() { fkeys.push(fkeys_raw[fk_i].clone()) }
+        fkeys.sort()
+        for fk_i in 0..fkeys.len() {
+            if fk_i > 0 { out.push(",") }
+            let fk = fkeys[fk_i]
+            push_json_str(mut out, fk)
+            out.push(":")
+            if p.features.get_view(fk) is .Some(fvals) {
+                push_json_str_array(mut out, fvals.slice(0, fvals.len()))
+            } else {
+                out.push("[]")
+            }
+        }
+        out.push("},\"manifest_path\":")
         push_json_str(mut out, p.manifest_path)
         out.push(",\"metadata\":null,\"publish\":null,\"authors\":")
         push_json_str_array(mut out, p.authors)
@@ -509,6 +540,380 @@ pub fn metadata_from_fs(root_dir: str, target_dir: str) -> Result<CargoMetadata,
         targets_map.insert(rel.clone(), ts)
     }
     .Ok(build_metadata(ws, targets_map, root_dir, target_dir))
+}
+
+// ---------------------------------------------------------------------------
+// 1b. Multi-crate build planner (topological DAG, profiles, targets, features)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum BuildProfile {
+    Dev
+    Release
+}
+
+pub enum TargetFilter {
+    All
+    Lib
+    Bin(str)
+    AllBins
+}
+
+pub struct BuildPlanOptions {
+    pub packages: Vec<str>
+    pub workspace: bool
+    pub target_filter: TargetFilter
+    pub features: Vec<str>
+    pub all_features: bool
+    pub no_default_features: bool
+    pub release: bool
+}
+
+pub struct PlannedTarget {
+    pub name: str
+    pub kind: str
+    pub src_path: str
+    pub crate_types: Vec<str>
+    pub edition: str
+    pub required_features: Vec<str>
+    pub enabled: bool
+}
+
+pub struct PlannedCrate {
+    pub name: str
+    pub version: str
+    pub id: str
+    pub rel_path: str
+    pub manifest_path: str
+    pub edition: str
+    pub profile: BuildProfile
+    pub out_dir: str
+    pub deps: Vec<str>
+    pub features: Vec<str>
+    pub enabled_optional_deps: Vec<str>
+    pub targets: Vec<PlannedTarget>
+}
+
+pub struct BuildPlan {
+    pub workspace_root: str
+    pub target_directory: str
+    pub profile: BuildProfile
+    pub profile_dir: str
+    pub crates: Vec<PlannedCrate>
+}
+
+pub fn default_plan_options() -> BuildPlanOptions {
+    BuildPlanOptions {
+        packages: [],
+        workspace: false,
+        target_filter: TargetFilter.All,
+        features: [],
+        all_features: false,
+        no_default_features: false,
+        release: false,
+    }
+}
+
+priv fn find_member_by_name(ws: quarz_pkg_workspace.ResolvedWorkspace, name: str) -> Option<u64> {
+    for i in 0..ws.members.len() {
+        if ws.members[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn all_required_features_met(req: Vec<str>, active: Vec<str>) -> bool {
+    for i in 0..req.len() {
+        let r = req[i]
+        let found = for j in 0..active.len() {
+            if active[j] == r {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn target_matches_filter(t: quarz_pkg_targets.Target, filter: TargetFilter) -> bool {
+    match filter {
+        .All => true,
+        .Lib => t.kind == .Lib || t.kind == .ProcMacro,
+        .AllBins => t.kind == .Bin,
+        .Bin(want) => t.kind == .Bin && t.name == want,
+    }
+}
+
+priv fn profile_dir_name(p: BuildProfile) -> str {
+    if p is .Release { "release" } else { "debug" }
+}
+
+/// Builds a deterministic multi-crate build plan ordered topologically (dependencies first).
+pub fn build_plan(
+    ws: quarz_pkg_workspace.ResolvedWorkspace,
+    targets_by_member: Map<str, Vec<quarz_pkg_targets.Target>>,
+    workspace_root: str,
+    target_directory: str,
+    opts: BuildPlanOptions,
+) -> Result<BuildPlan, str> {
+    let profile = if opts.release { BuildProfile.Release } else { BuildProfile.Dev }
+    let prof_dir = profile_dir_name(profile)
+
+    let dag = if opts.workspace {
+        match quarz_pkg_workspace.build_workspace_dag(ws, false) {
+            .Ok(d) => d,
+            .Err(e) => return .Err("${e.code}: ${e.message}"),
+        }
+    } else if opts.packages.len() > 0 {
+        match quarz_pkg_workspace.select_dag_subgraph(ws, opts.packages, false) {
+            .Ok(d) => d,
+            .Err(e) => return .Err("${e.code}: ${e.message}"),
+        }
+    } else {
+        // Default members selection.
+        let def_names: Vec<str> = []
+        for i in 0..ws.members.len() {
+            if ws.members[i].is_default {
+                def_names.push(ws.members[i].name.clone())
+            }
+        }
+        if def_names.len() == 0 {
+            match quarz_pkg_workspace.build_workspace_dag(ws, false) {
+                .Ok(d) => d,
+                .Err(e) => return .Err("${e.code}: ${e.message}"),
+            }
+        } else {
+            match quarz_pkg_workspace.select_dag_subgraph(ws, def_names, false) {
+                .Ok(d) => d,
+                .Err(e) => return .Err("${e.code}: ${e.message}"),
+            }
+        }
+    }
+
+    let ws_root_v: view str = workspace_root[0..workspace_root.len()]
+    let planned_crates: Vec<PlannedCrate> = []
+    let out_dir = std.path.join(target_directory, prof_dir)
+
+    // Collect selected root package names (for applying target filter & unscoped --features).
+    let root_selected: Set<str> = Set.new()
+    if opts.workspace {
+        for i in 0..ws.members.len() { root_selected.insert(ws.members[i].name.clone()) }
+    } else if opts.packages.len() > 0 {
+        for i in 0..opts.packages.len() { root_selected.insert(opts.packages[i].clone()) }
+    } else {
+        for i in 0..ws.members.len() {
+            if ws.members[i].is_default { root_selected.insert(ws.members[i].name.clone()) }
+        }
+    }
+
+    let empty_req = quarz_pkg_workspace.FeatureRequest {
+        extra: [],
+        all_features: opts.all_features,
+        no_default_features: opts.no_default_features,
+    }
+    let selected_req = quarz_pkg_workspace.FeatureRequest {
+        extra: opts.features.clone(),
+        all_features: opts.all_features,
+        no_default_features: opts.no_default_features,
+    }
+
+    let saw_matching_bin = false
+    for i in 0..dag.order.len() {
+        let cname = dag.order[i]
+        let .Some(midx) = find_member_by_name(ws, cname) else {
+            continue
+        }
+        let m = ws.members[midx]
+        let ver = if m.version.is_empty() { "0.0.0" } else { m.version.clone() }
+        let ed = if m.edition.is_empty() { "2021" } else { m.edition.clone() }
+        let pkg_dir = if m.rel_path == "." { "$ws_root_v" } else { std.path.join(workspace_root, m.rel_path) }
+        let manifest_path = std.path.join(pkg_dir, "Cargo.toml")
+        let id = pkg_id_for(PkgLoc { name: m.name.clone(), version: ver.clone(), rel_path: m.rel_path.clone(), ws_root: "$ws_root_v" })
+
+        let is_selected = root_selected.contains(m.name)
+        let rf = if is_selected {
+            quarz_pkg_workspace.resolve_package_features(m, selected_req)
+        } else {
+            quarz_pkg_workspace.resolve_package_features(m, empty_req)
+        }
+
+        // Direct workspace dependencies for this crate in DAG.
+        let direct_deps: Vec<str> = []
+        for e_i in 0..dag.edges.len() {
+            let edge = dag.edges[e_i]
+            if edge.from == m.name {
+                push_unique(mut direct_deps, edge.to)
+            }
+        }
+        direct_deps.sort()
+
+        let planned_targets: Vec<PlannedTarget> = []
+        if targets_by_member.get_view(m.rel_path) is .Some(tlist) {
+            for t_i in 0..tlist.len() {
+                let t = tlist[t_i]
+                let eff_filter = if is_selected { opts.target_filter } else { TargetFilter.Lib }
+                if !target_matches_filter(t, eff_filter) {
+                    continue
+                }
+                if is_selected && (opts.target_filter is .Bin(_)) && t.kind == .Bin {
+                    saw_matching_bin = true
+                }
+                let kind_s = target_kind_str(t.kind)
+                let crate_types: Vec<str> = []
+                if t.crate_types.len() > 0 {
+                    for ct_i in 0..t.crate_types.len() { crate_types.push(t.crate_types[ct_i].clone()) }
+                } else {
+                    crate_types.push(kind_s.clone())
+                }
+                let ted = match t.edition {
+                    .Some(e) => edition_str(e)
+                    .None => ed.clone()
+                }
+                let req_f = t.required_features.clone()
+                let enabled = all_required_features_met(req_f, rf.active)
+                planned_targets.push(PlannedTarget {
+                    name: t.name.clone(),
+                    kind: kind_s,
+                    src_path: std.path.join(pkg_dir, t.path),
+                    crate_types,
+                    edition: ted,
+                    required_features: req_f,
+                    enabled,
+                })
+            }
+        }
+        planned_targets.sort_by({ a, b =>
+            let kc = str_cmp(a.kind, b.kind)
+            if kc != .Equal { kc } else { str_cmp(a.name, b.name) }
+        })
+
+        planned_crates.push(PlannedCrate {
+            name: m.name.clone(),
+            version: ver,
+            id,
+            rel_path: m.rel_path.clone(),
+            manifest_path,
+            edition: ed,
+            profile,
+            out_dir: out_dir.clone(),
+            deps: direct_deps,
+            features: rf.active,
+            enabled_optional_deps: rf.enabled_deps,
+            targets: planned_targets,
+        })
+    }
+
+    if opts.target_filter is .Bin(want_bin) && !saw_matching_bin {
+        return .Err("unknown_target: binary target `$want_bin` not found in selected package(s)")
+    }
+
+    .Ok(BuildPlan {
+        workspace_root: workspace_root.clone(),
+        target_directory: target_directory.clone(),
+        profile,
+        profile_dir: prof_dir,
+        crates: planned_crates,
+    })
+}
+
+/// Loads a workspace from disk, discovers targets, and produces a deterministic build plan.
+pub fn build_plan_from_fs(
+    root_dir: str,
+    target_dir: str,
+    opts: BuildPlanOptions,
+) -> Result<BuildPlan, str> needs { std.sys.Fs } {
+    let ws = match quarz_pkg_workspace.load_workspace_fs(root_dir) {
+        .Ok(w) => w,
+        .Err(e) => return .Err("${e.code}: ${e.message}"),
+    }
+    let targets_map: Map<str, Vec<quarz_pkg_targets.Target>> = Map.new()
+    let root_view: view str = root_dir[0..root_dir.len()]
+    for i in 0..ws.members.len() {
+        let rel = ws.members[i].rel_path
+        let pkg_dir = if rel == "." { "$root_view" } else { std.path.join(root_dir, rel) }
+        let ts = quarz_pkg_targets.discover_from_dir(pkg_dir) catch {
+            quarz_pkg_targets.TargetError { message, .. } => return .Err("targets($rel): $message"),
+            std.sys.IoError { .. } => return .Err("targets($rel): I/O error"),
+            std.Malformed { .. } => return .Err("targets($rel): invalid UTF-8"),
+        }
+        targets_map.insert(rel.clone(), ts)
+    }
+    build_plan(ws, targets_map, root_dir, target_dir, opts)
+}
+
+/// Renders a `BuildPlan` as deterministic JSON.
+pub fn render_build_plan_json(plan: BuildPlan) -> str {
+    let prof_s = if plan.profile is .Release { "release" } else { "dev" }
+    let out = "{\"profile\":"
+    push_json_str(mut out, prof_s)
+    out.push(",\"profile_dir\":")
+    push_json_str(mut out, plan.profile_dir)
+    out.push(",\"workspace_root\":")
+    push_json_str(mut out, plan.workspace_root)
+    out.push(",\"target_directory\":")
+    push_json_str(mut out, plan.target_directory)
+    out.push(",\"order\":[")
+    for i in 0..plan.crates.len() {
+        if i > 0 { out.push(",") }
+        push_json_str(mut out, plan.crates[i].name)
+    }
+    out.push("],\"crates\":[")
+    for i in 0..plan.crates.len() {
+        if i > 0 { out.push(",") }
+        let c = plan.crates[i]
+        out.push("{\"name\":")
+        push_json_str(mut out, c.name)
+        out.push(",\"version\":")
+        push_json_str(mut out, c.version)
+        out.push(",\"id\":")
+        push_json_str(mut out, c.id)
+        out.push(",\"rel_path\":")
+        push_json_str(mut out, c.rel_path)
+        out.push(",\"edition\":")
+        push_json_str(mut out, c.edition)
+        out.push(",\"out_dir\":")
+        push_json_str(mut out, c.out_dir)
+        out.push(",\"deps\":")
+        push_json_str_array(mut out, c.deps)
+        out.push(",\"features\":")
+        push_json_str_array(mut out, c.features)
+        out.push(",\"targets\":[")
+        for t_i in 0..c.targets.len() {
+            if t_i > 0 { out.push(",") }
+            let t = c.targets[t_i]
+            out.push("{\"name\":")
+            push_json_str(mut out, t.name)
+            out.push(",\"kind\":")
+            push_json_str(mut out, t.kind)
+            out.push(",\"src_path\":")
+            push_json_str(mut out, t.src_path)
+            out.push(",\"enabled\":${if t.enabled { "true" } else { "false" }}}")
+        }
+        out.push("]}")
+    }
+    out.push("]}\n")
+    out
+}
+
+/// Renders a `BuildPlan` as concise human-readable text.
+pub fn render_build_plan_text(plan: BuildPlan) -> str {
+    let prof_s = if plan.profile is .Release { "release" } else { "dev" }
+    let out = "build-plan (profile=$prof_s, crates=${plan.crates.len()})\n"
+    for i in 0..plan.crates.len() {
+        let c = plan.crates[i]
+        out.push("  ${i + 1}. ${c.name} (${c.version}) [${c.rel_path}]")
+        if c.deps.len() > 0 {
+            out.push(" deps=${std.text.join(c.deps, ",")}")
+        }
+        if c.features.len() > 0 {
+            out.push(" features=${std.text.join(c.features, ",")}")
+        }
+        out.push("\n")
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -924,7 +1329,7 @@ pub fn run_custom_binary(
 // ---------------------------------------------------------------------------
 
 priv fn usage() -> str {
-    "usage:\n  quarz-build-host metadata [--root DIR] [--target-dir DIR]\n  quarz-build-host describe-targets [DIR]\n  quarz-build-host build-reads [--root DIR] PATH...\n  quarz-build-host build-directives\n"
+    "usage:\n  quarz-build-host metadata [--root DIR] [--target-dir DIR]\n  quarz-build-host plan [--root DIR] [--target-dir DIR] [-p PKG]... [--workspace] [--lib | --bin NAME | --bins] [--features F1,F2] [--all-features] [--no-default-features] [--release] [--json]\n  quarz-build-host describe-targets [DIR]\n  quarz-build-host build-reads [--root DIR] PATH...\n  quarz-build-host build-directives\n"
 }
 
 priv fn write_stdout(s: str) -> u8 needs { std.sys.Stdio } {
@@ -962,6 +1367,70 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             },
         }
         return write_stdout(render_metadata_json(meta))
+    }
+    if cmd == "plan" {
+        let root = "."
+        let tdir = "target"
+        let opts = default_plan_options()
+        let as_json = false
+        let i: u64 = 1
+        while i < args.len() {
+            let a = args[i]
+            if a == "--root" && i + 1 < args.len() {
+                root = args[i + 1].clone()
+                i += 2
+            } else if a == "--target-dir" && i + 1 < args.len() {
+                tdir = args[i + 1].clone()
+                i += 2
+            } else if (a == "-p" || a == "--package") && i + 1 < args.len() {
+                opts.packages.push(args[i + 1].clone())
+                i += 2
+            } else if a == "--workspace" {
+                opts.workspace = true
+                i += 1
+            } else if a == "--lib" {
+                opts.target_filter = TargetFilter.Lib
+                i += 1
+            } else if a == "--bins" {
+                opts.target_filter = TargetFilter.AllBins
+                i += 1
+            } else if a == "--bin" && i + 1 < args.len() {
+                opts.target_filter = TargetFilter.Bin(args[i + 1].clone())
+                i += 2
+            } else if (a == "--features" || a == "-F") && i + 1 < args.len() {
+                let raw_fs = args[i + 1].split(",")
+                for fi in 0..raw_fs.len() {
+                    let f = trim_ascii(raw_fs[fi])
+                    if !f.is_empty() {
+                        opts.features.push(f)
+                    }
+                }
+                i += 2
+            } else if a == "--all-features" {
+                opts.all_features = true
+                i += 1
+            } else if a == "--no-default-features" {
+                opts.no_default_features = true
+                i += 1
+            } else if a == "--release" || a == "-r" {
+                opts.release = true
+                i += 1
+            } else if a == "--json" {
+                as_json = true
+                i += 1
+            } else {
+                i += 1
+            }
+        }
+        let plan = match build_plan_from_fs(root, tdir, opts) {
+            .Ok(p) => p,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("quarz-build-host: $msg")
+                return 1
+            },
+        }
+        let rendered = if as_json { render_build_plan_json(plan) } else { render_build_plan_text(plan) }
+        return write_stdout(rendered)
     }
     if cmd == "describe-targets" {
         let dir = if args.len() >= 2 { args[1] } else { "." }

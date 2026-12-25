@@ -1,0 +1,367 @@
+namespace quarz_rust_rt
+
+// Pure-Blood x86-64 Linux mmap/munmap bump/slab heap allocator codegen.
+// Emits a relocatable ELF64 ET_REL object providing:
+//   qrust_alloc(size: rdi, align: rsi) -> rax
+//   qrust_alloc_zeroed(size: rdi, align: rsi) -> rax
+//   qrust_dealloc(ptr: rdi, size: rsi, align: rdx)
+//   qrust_realloc(ptr: rdi, old_size: rsi, align: rdx, new_size: rcx) -> rax
+//   qrust_memcpy(dst: rdi, src: rsi, n: rdx) -> rax (dst)
+//   qrust_memset(dst: rdi, val: rsi, n: rdx) -> rax (dst)
+//   qrust_arena_reset()
+//
+// `.bss` state (`qrust_arena_state`, 24 bytes):
+//   [0]  slab_base: u64
+//   [8]  slab_cursor: u64
+//   [16] slab_end: u64
+
+pub const SLAB_DEFAULT_SIZE: i64 = 65536
+priv const SYS_MMAP: i64 = 9
+priv const SYS_MUNMAP: i64 = 11
+priv const PROT_RW: i64 = 3
+priv const MAP_PRIV_ANON: i64 = 0x22
+priv const ALIGN_MASK_INV: i64 = 0xFFF
+
+priv struct SymSpan {
+    name: str
+    start: u64
+    size: u64
+}
+
+priv fn finalize_text_object(
+    move a: quarz_x86_64.Asm,
+    spans: [SymSpan],
+    rodata: [u8],
+    ro_syms: [(str, u64, u64)],
+    bss_size: u64,
+    bss_sym: str,
+) -> Vec<u8> fails { RtError } {
+    let oc = try {
+        a.finalize_object()?
+    } catch {
+        _ => fail .AsmFailed,
+    }
+    let ob = quarz_elf64.ObjectBuilder.new(quarz_elf64.EM_X86_64)
+    let text_off = ob.append_text(oc.code.view_of())
+    for i in 0..spans.len() {
+        let sp = spans[i]
+        ob.add_symbol(
+            sp.name,
+            quarz_elf64.STB_GLOBAL,
+            quarz_elf64.STT_FUNC,
+            .Some(.Text),
+            text_off + sp.start,
+            sp.size,
+        )
+    }
+    if rodata.len() > 0 {
+        let ro_off = ob.append_rodata(rodata)
+        for i in 0..ro_syms.len() {
+            let rs = ro_syms[i]
+            ob.add_symbol(
+                rs.0,
+                quarz_elf64.STB_LOCAL,
+                quarz_elf64.STT_OBJECT,
+                .Some(.Rodata),
+                ro_off + rs.1,
+                rs.2,
+            )
+        }
+    }
+    if bss_size > 0 {
+        ob.set_bss(bss_size, 16)
+        ob.add_symbol(
+            bss_sym,
+            quarz_elf64.STB_LOCAL,
+            quarz_elf64.STT_OBJECT,
+            .Some(.Bss),
+            0,
+            bss_size,
+        )
+    }
+    for i in 0..oc.relocs.len() {
+        let r = oc.relocs[i]
+        ob.add_reloc(
+            .Text,
+            text_off + r.offset,
+            r.symbol,
+            quarz_x86_64.reloc_type_code(r.kind),
+            r.addend,
+        )
+    }
+    ob.finish()
+}
+
+priv fn emit_mmap_anon(mut a: quarz_x86_64.Asm) fails { quarz_x86_64.AsmError } {
+    // Expects length in rsi. Clobbers rax, rdi, rsi, rdx, rcx, r8, r9, r10, r11.
+    // Returns mapped pointer in rax (or 0 on failure).
+    let ok_lbl = a.create_label()
+    a.mov_ri64(quarz_x86_64.Reg.Rdi, 0)
+    a.mov_ri64(quarz_x86_64.Reg.Rdx, PROT_RW)
+    a.mov_ri64(quarz_x86_64.Reg.R10, MAP_PRIV_ANON)
+    a.mov_ri64(quarz_x86_64.Reg.R8, -1)
+    a.mov_ri64(quarz_x86_64.Reg.R9, 0)
+    a.mov_ri64(quarz_x86_64.Reg.Rax, SYS_MMAP)
+    a.syscall()
+    a.test_rr(quarz_x86_64.Reg.Rax, quarz_x86_64.Reg.Rax)
+    a.jcc_label(quarz_x86_64.Cond.NS, ok_lbl)?
+    a.mov_ri64(quarz_x86_64.Reg.Rax, 0)
+    a.bind_label(ok_lbl)?
+}
+
+pub fn emit_allocator_object() -> Vec<u8> fails { RtError } {
+    let a = quarz_x86_64.Asm.new()
+    a.set_peephole(false)
+    let spans: Vec<SymSpan> = []
+    try {
+
+    // ------------------------------------------------------------------
+    // qrust_memcpy(dst: rdi, src: rsi, n: rdx) -> rax (dst)
+    // ------------------------------------------------------------------
+    let memcpy_start = a.offset()
+    let mc_loop = a.create_label()
+    let mc_done = a.create_label()
+    a.mov_rr(quarz_x86_64.Reg.Rax, quarz_x86_64.Reg.Rdi)
+    a.mov_ri64(quarz_x86_64.Reg.Rcx, 0)
+    a.bind_label(mc_loop)?
+    a.alu_rr(quarz_x86_64.AluOp.Cmp, quarz_x86_64.Reg.Rcx, quarz_x86_64.Reg.Rdx)
+    a.jcc_label(quarz_x86_64.Cond.AE, mc_done)?
+    a.movzx_rm_b(quarz_x86_64.Reg.R8, quarz_x86_64.Mem.IndexDisp { base: quarz_x86_64.Reg.Rsi, index: quarz_x86_64.Reg.Rcx, scale: 1, disp: 0 })?
+    a.mov_mr_b(quarz_x86_64.Mem.IndexDisp { base: quarz_x86_64.Reg.Rdi, index: quarz_x86_64.Reg.Rcx, scale: 1, disp: 0 }, quarz_x86_64.Reg.R8)?
+    a.alu_ri32(quarz_x86_64.AluOp.Add, quarz_x86_64.Reg.Rcx, 1)
+    a.jmp_label(mc_loop)?
+    a.bind_label(mc_done)?
+    a.ret()
+    spans.push(SymSpan { name: "qrust_memcpy", start: memcpy_start, size: a.offset() - memcpy_start })
+
+    // ------------------------------------------------------------------
+    // qrust_memset(dst: rdi, val: rsi, n: rdx) -> rax (dst)
+    // ------------------------------------------------------------------
+    let memset_start = a.offset()
+    let ms_loop = a.create_label()
+    let ms_done = a.create_label()
+    a.mov_rr(quarz_x86_64.Reg.Rax, quarz_x86_64.Reg.Rdi)
+    a.mov_ri64(quarz_x86_64.Reg.Rcx, 0)
+    a.bind_label(ms_loop)?
+    a.alu_rr(quarz_x86_64.AluOp.Cmp, quarz_x86_64.Reg.Rcx, quarz_x86_64.Reg.Rdx)
+    a.jcc_label(quarz_x86_64.Cond.AE, ms_done)?
+    a.mov_mr_b(quarz_x86_64.Mem.IndexDisp { base: quarz_x86_64.Reg.Rdi, index: quarz_x86_64.Reg.Rcx, scale: 1, disp: 0 }, quarz_x86_64.Reg.Rsi)?
+    a.alu_ri32(quarz_x86_64.AluOp.Add, quarz_x86_64.Reg.Rcx, 1)
+    a.jmp_label(ms_loop)?
+    a.bind_label(ms_done)?
+    a.ret()
+    spans.push(SymSpan { name: "qrust_memset", start: memset_start, size: a.offset() - memset_start })
+
+    // ------------------------------------------------------------------
+    // qrust_arena_reset()
+    // ------------------------------------------------------------------
+    let reset_start = a.offset()
+    let _ = a.lea_rip_sym(quarz_x86_64.Reg.R8, "qrust_arena_state", 0)
+    a.mov_rm(quarz_x86_64.Reg.Rax, quarz_x86_64.Mem.BaseDisp { base: quarz_x86_64.Reg.R8, disp: 0 })?
+    a.mov_mr(quarz_x86_64.Mem.BaseDisp { base: quarz_x86_64.Reg.R8, disp: 8 }, quarz_x86_64.Reg.Rax)?
+    a.ret()
+    spans.push(SymSpan { name: "qrust_arena_reset", start: reset_start, size: a.offset() - reset_start })
+
+    // ------------------------------------------------------------------
+    // qrust_alloc(size: rdi, align: rsi) -> rax
+    // ------------------------------------------------------------------
+    let alloc_start = a.offset()
+    let al_nonzero = a.create_label()
+    let al_have_align = a.create_label()
+    let al_large = a.create_label()
+    let al_need_slab = a.create_label()
+    let al_try_bump = a.create_label()
+    let al_oom = a.create_label()
+
+    // Save rbx, r12, r13 (3 pushes = 24B, keep stack clean)
+    a.push_r(quarz_x86_64.Reg.Rbx)
+    a.push_r(quarz_x86_64.Reg.R12)
+    a.push_r(quarz_x86_64.Reg.R13)
+
+    // if size == 0, return 16 (non-null dangling sentinel)
+    a.test_rr(quarz_x86_64.Reg.Rdi, quarz_x86_64.Reg.Rdi)
+    a.jcc_label(quarz_x86_64.Cond.NE, al_nonzero)?
+    a.mov_ri64(quarz_x86_64.Reg.Rax, 16)
+    a.pop_r(quarz_x86_64.Reg.R13)
+    a.pop_r(quarz_x86_64.Reg.R12)
+    a.pop_r(quarz_x86_64.Reg.Rbx)
+    a.ret()
+
+    a.bind_label(al_nonzero)?
+    // r12 = size, r13 = align (min 8)
+    a.mov_rr(quarz_x86_64.Reg.R12, quarz_x86_64.Reg.Rdi)
+    a.mov_rr(quarz_x86_64.Reg.R13, quarz_x86_64.Reg.Rsi)
+    a.alu_ri32(quarz_x86_64.AluOp.Cmp, quarz_x86_64.Reg.R13, 8)
+    a.jcc_label(quarz_x86_64.Cond.AE, al_have_align)?
+    a.mov_ri64(quarz_x86_64.Reg.R13, 8)
+    a.bind_label(al_have_align)?
+
+    // Large allocations (>= SLAB_DEFAULT_SIZE) go straight to mmap
+    a.mov_ri64(quarz_x86_64.Reg.Rax, SLAB_DEFAULT_SIZE)
+    a.alu_rr(quarz_x86_64.AluOp.Cmp, quarz_x86_64.Reg.R12, quarz_x86_64.Reg.Rax)
+    a.jcc_label(quarz_x86_64.Cond.AE, al_large)?
+
+    // Bump path: rbx = &qrust_arena_state
+    a.bind_label(al_try_bump)?
+    let _ = a.lea_rip_sym(quarz_x86_64.Reg.Rbx, "qrust_arena_state", 0)
+    a.mov_rm(quarz_x86_64.Reg.Rax, quarz_x86_64.Mem.BaseDisp { base: quarz_x86_64.Reg.Rbx, disp: 8 })?
+    a.test_rr(quarz_x86_64.Reg.Rax, quarz_x86_64.Reg.Rax)
+    a.jcc_label(quarz_x86_64.Cond.E, al_need_slab)?
+
+    // Align cursor up: rcx = (cursor + (align - 1)) & ~(align - 1)
+    a.mov_rr(quarz_x86_64.Reg.Rdx, quarz_x86_64.Reg.R13)
+    a.alu_ri32(quarz_x86_64.AluOp.Sub, quarz_x86_64.Reg.Rdx, 1)
+    a.mov_rr(quarz_x86_64.Reg.Rcx, quarz_x86_64.Reg.Rax)
+    a.alu_rr(quarz_x86_64.AluOp.Add, quarz_x86_64.Reg.Rcx, quarz_x86_64.Reg.Rdx)
+    a.not_r(quarz_x86_64.Reg.Rdx)
+    a.alu_rr(quarz_x86_64.AluOp.And, quarz_x86_64.Reg.Rcx, quarz_x86_64.Reg.Rdx)
+
+    // rdx = aligned + size
+    a.mov_rr(quarz_x86_64.Reg.Rdx, quarz_x86_64.Reg.Rcx)
+    a.alu_rr(quarz_x86_64.AluOp.Add, quarz_x86_64.Reg.Rdx, quarz_x86_64.Reg.R12)
+    a.mov_rm(quarz_x86_64.Reg.Rsi, quarz_x86_64.Mem.BaseDisp { base: quarz_x86_64.Reg.Rbx, disp: 16 })?
+    a.alu_rr(quarz_x86_64.AluOp.Cmp, quarz_x86_64.Reg.Rdx, quarz_x86_64.Reg.Rsi)
+    a.jcc_label(quarz_x86_64.Cond.A, al_need_slab)?
+
+    // Commit new cursor and return aligned pointer
+    a.mov_mr(quarz_x86_64.Mem.BaseDisp { base: quarz_x86_64.Reg.Rbx, disp: 8 }, quarz_x86_64.Reg.Rdx)?
+    a.mov_rr(quarz_x86_64.Reg.Rax, quarz_x86_64.Reg.Rcx)
+    a.pop_r(quarz_x86_64.Reg.R13)
+    a.pop_r(quarz_x86_64.Reg.R12)
+    a.pop_r(quarz_x86_64.Reg.Rbx)
+    a.ret()
+
+    // Allocate fresh 64KB slab via mmap
+    a.bind_label(al_need_slab)?
+    a.mov_ri64(quarz_x86_64.Reg.Rsi, SLAB_DEFAULT_SIZE)
+    emit_mmap_anon(mut a)?
+    a.test_rr(quarz_x86_64.Reg.Rax, quarz_x86_64.Reg.Rax)
+    a.jcc_label(quarz_x86_64.Cond.E, al_oom)?
+    let _ = a.lea_rip_sym(quarz_x86_64.Reg.Rbx, "qrust_arena_state", 0)
+    a.mov_mr(quarz_x86_64.Mem.BaseDisp { base: quarz_x86_64.Reg.Rbx, disp: 0 }, quarz_x86_64.Reg.Rax)?
+    a.mov_mr(quarz_x86_64.Mem.BaseDisp { base: quarz_x86_64.Reg.Rbx, disp: 8 }, quarz_x86_64.Reg.Rax)?
+    a.mov_ri64(quarz_x86_64.Reg.Rcx, SLAB_DEFAULT_SIZE)
+    a.alu_rr(quarz_x86_64.AluOp.Add, quarz_x86_64.Reg.Rax, quarz_x86_64.Reg.Rcx)
+    a.mov_mr(quarz_x86_64.Mem.BaseDisp { base: quarz_x86_64.Reg.Rbx, disp: 16 }, quarz_x86_64.Reg.Rax)?
+    a.jmp_label(al_try_bump)?
+
+    // Large direct mmap path (page-aligned up to 4096)
+    a.bind_label(al_large)?
+    a.mov_rr(quarz_x86_64.Reg.Rsi, quarz_x86_64.Reg.R12)
+    a.alu_ri32(quarz_x86_64.AluOp.Add, quarz_x86_64.Reg.Rsi, ALIGN_MASK_INV.to_i32())
+    a.mov_ri64(quarz_x86_64.Reg.Rdx, ALIGN_MASK_INV)
+    a.not_r(quarz_x86_64.Reg.Rdx)
+    a.alu_rr(quarz_x86_64.AluOp.And, quarz_x86_64.Reg.Rsi, quarz_x86_64.Reg.Rdx)
+    emit_mmap_anon(mut a)?
+    a.pop_r(quarz_x86_64.Reg.R13)
+    a.pop_r(quarz_x86_64.Reg.R12)
+    a.pop_r(quarz_x86_64.Reg.Rbx)
+    a.ret()
+
+    a.bind_label(al_oom)?
+    a.mov_ri64(quarz_x86_64.Reg.Rax, 0)
+    a.pop_r(quarz_x86_64.Reg.R13)
+    a.pop_r(quarz_x86_64.Reg.R12)
+    a.pop_r(quarz_x86_64.Reg.Rbx)
+    a.ret()
+    spans.push(SymSpan { name: "qrust_alloc", start: alloc_start, size: a.offset() - alloc_start })
+
+    // ------------------------------------------------------------------
+    // qrust_alloc_zeroed(size: rdi, align: rsi) -> rax
+    // ------------------------------------------------------------------
+    let az_start = a.offset()
+    let az_done = a.create_label()
+    a.push_r(quarz_x86_64.Reg.R12)
+    a.mov_rr(quarz_x86_64.Reg.R12, quarz_x86_64.Reg.Rdi)
+    let _ = a.call_sym("qrust_alloc")
+    a.test_rr(quarz_x86_64.Reg.Rax, quarz_x86_64.Reg.Rax)
+    a.jcc_label(quarz_x86_64.Cond.E, az_done)?
+    a.test_rr(quarz_x86_64.Reg.R12, quarz_x86_64.Reg.R12)
+    a.jcc_label(quarz_x86_64.Cond.E, az_done)?
+    a.mov_rr(quarz_x86_64.Reg.Rdi, quarz_x86_64.Reg.Rax)
+    a.mov_ri64(quarz_x86_64.Reg.Rsi, 0)
+    a.mov_rr(quarz_x86_64.Reg.Rdx, quarz_x86_64.Reg.R12)
+    let _ = a.call_sym("qrust_memset")
+    a.bind_label(az_done)?
+    a.pop_r(quarz_x86_64.Reg.R12)
+    a.ret()
+    spans.push(SymSpan { name: "qrust_alloc_zeroed", start: az_start, size: a.offset() - az_start })
+
+    // ------------------------------------------------------------------
+    // qrust_dealloc(ptr: rdi, size: rsi, align: rdx)
+    // Large allocations (>= SLAB_DEFAULT_SIZE) are munmap'd immediately;
+    // small bump allocations stay resident until slab reset.
+    // ------------------------------------------------------------------
+    let dealloc_start = a.offset()
+    let da_done = a.create_label()
+    a.test_rr(quarz_x86_64.Reg.Rdi, quarz_x86_64.Reg.Rdi)
+    a.jcc_label(quarz_x86_64.Cond.E, da_done)?
+    a.mov_ri64(quarz_x86_64.Reg.Rax, SLAB_DEFAULT_SIZE)
+    a.alu_rr(quarz_x86_64.AluOp.Cmp, quarz_x86_64.Reg.Rsi, quarz_x86_64.Reg.Rax)
+    a.jcc_label(quarz_x86_64.Cond.B, da_done)?
+    a.alu_ri32(quarz_x86_64.AluOp.Add, quarz_x86_64.Reg.Rsi, ALIGN_MASK_INV.to_i32())
+    a.mov_ri64(quarz_x86_64.Reg.Rdx, ALIGN_MASK_INV)
+    a.not_r(quarz_x86_64.Reg.Rdx)
+    a.alu_rr(quarz_x86_64.AluOp.And, quarz_x86_64.Reg.Rsi, quarz_x86_64.Reg.Rdx)
+    a.mov_ri64(quarz_x86_64.Reg.Rax, SYS_MUNMAP)
+    a.syscall()
+    a.bind_label(da_done)?
+    a.ret()
+    spans.push(SymSpan { name: "qrust_dealloc", start: dealloc_start, size: a.offset() - dealloc_start })
+
+    // ------------------------------------------------------------------
+    // qrust_realloc(ptr: rdi, old_size: rsi, align: rdx, new_size: rcx) -> rax
+    // ------------------------------------------------------------------
+    let realloc_start = a.offset()
+    let ra_done = a.create_label()
+    let ra_copy_ok = a.create_label()
+    a.push_r(quarz_x86_64.Reg.R12)
+    a.push_r(quarz_x86_64.Reg.R13)
+    a.push_r(quarz_x86_64.Reg.R14)
+    a.push_r(quarz_x86_64.Reg.R15)
+    a.push_r(quarz_x86_64.Reg.Rbx)
+
+    a.mov_rr(quarz_x86_64.Reg.R12, quarz_x86_64.Reg.Rdi) // old_ptr
+    a.mov_rr(quarz_x86_64.Reg.R13, quarz_x86_64.Reg.Rsi) // old_size
+    a.mov_rr(quarz_x86_64.Reg.R14, quarz_x86_64.Reg.Rdx) // align
+    a.mov_rr(quarz_x86_64.Reg.R15, quarz_x86_64.Reg.Rcx) // new_size
+
+    a.mov_rr(quarz_x86_64.Reg.Rdi, quarz_x86_64.Reg.R15)
+    a.mov_rr(quarz_x86_64.Reg.Rsi, quarz_x86_64.Reg.R14)
+    let _ = a.call_sym("qrust_alloc")
+    a.mov_rr(quarz_x86_64.Reg.Rbx, quarz_x86_64.Reg.Rax) // new_ptr
+    a.test_rr(quarz_x86_64.Reg.Rbx, quarz_x86_64.Reg.Rbx)
+    a.jcc_label(quarz_x86_64.Cond.E, ra_done)?
+    a.test_rr(quarz_x86_64.Reg.R12, quarz_x86_64.Reg.R12)
+    a.jcc_label(quarz_x86_64.Cond.E, ra_done)?
+
+    // copy_len = min(old_size, new_size)
+    a.mov_rr(quarz_x86_64.Reg.Rdx, quarz_x86_64.Reg.R13)
+    a.alu_rr(quarz_x86_64.AluOp.Cmp, quarz_x86_64.Reg.R15, quarz_x86_64.Reg.R13)
+    a.jcc_label(quarz_x86_64.Cond.AE, ra_copy_ok)?
+    a.mov_rr(quarz_x86_64.Reg.Rdx, quarz_x86_64.Reg.R15)
+    a.bind_label(ra_copy_ok)?
+    a.mov_rr(quarz_x86_64.Reg.Rdi, quarz_x86_64.Reg.Rbx)
+    a.mov_rr(quarz_x86_64.Reg.Rsi, quarz_x86_64.Reg.R12)
+    let _ = a.call_sym("qrust_memcpy")
+
+    a.mov_rr(quarz_x86_64.Reg.Rdi, quarz_x86_64.Reg.R12)
+    a.mov_rr(quarz_x86_64.Reg.Rsi, quarz_x86_64.Reg.R13)
+    a.mov_rr(quarz_x86_64.Reg.Rdx, quarz_x86_64.Reg.R14)
+    let _ = a.call_sym("qrust_dealloc")
+
+    a.bind_label(ra_done)?
+    a.mov_rr(quarz_x86_64.Reg.Rax, quarz_x86_64.Reg.Rbx)
+    a.pop_r(quarz_x86_64.Reg.Rbx)
+    a.pop_r(quarz_x86_64.Reg.R15)
+    a.pop_r(quarz_x86_64.Reg.R14)
+    a.pop_r(quarz_x86_64.Reg.R13)
+    a.pop_r(quarz_x86_64.Reg.R12)
+    a.ret()
+    spans.push(SymSpan { name: "qrust_realloc", start: realloc_start, size: a.offset() - realloc_start })
+    } catch {
+        _ => fail .AsmFailed,
+    }
+
+    finalize_text_object(move a, spans.view_of(), [], [], 24, "qrust_arena_state")?
+}
