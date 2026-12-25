@@ -1,0 +1,340 @@
+namespace quarz_blood_driver
+
+// Transparent auto-daemon QRZD v1 Unix-domain-socket client for `quarz check`
+// and live daemon ping probing for `quarz doctor`.
+//
+// Wire framing matches `quarz_daemon_client` byte-for-byte:
+//   header (16B LE): magic("QRZD") | version(u16=1) | kind(u8) | flags(u8=0) | len(u32) | seq(u32)
+
+priv const QRZD_MAGIC: [u8; 4] = ['Q', 'R', 'Z', 'D']
+priv const BLZD_MAGIC: [u8; 4] = ['B', 'L', 'Z', 'D']
+priv const QRZD_VERSION: u16 = 1
+priv const QRZD_HEADER_LEN: u64 = 16
+priv const QRZD_DONE_LEN: u64 = 10
+priv const QRZD_KIND_RUN: u8 = 2
+priv const QRZD_KIND_PING: u8 = 3
+priv const QRZD_KIND_PONG: u8 = 4
+priv const QRZD_KIND_STDOUT: u8 = 8
+priv const QRZD_KIND_STDERR: u8 = 9
+priv const QRZD_KIND_DONE: u8 = 10
+priv const QRZD_KIND_ERR: u8 = 12
+priv const QRZD_MAX_CONTROL: u32 = 65_536
+priv const QRZD_MAX_CHUNK: u32 = 262_144
+priv const QRZD_MAX_REQUEST: u32 = 1_048_576
+priv const QRZD_MAX_IO_ITERS: u64 = 4_096
+priv const QRZD_TIMEOUT_NS: u64 = 1_000_000_000
+priv const QRZD_MAX_CHUNKS: u64 = 256
+
+pub struct CheckCliArgs {
+    pub target: str = "."
+    pub no_daemon: bool = false
+    pub socket_override: str = ""
+}
+
+pub enum DaemonCheckOutcome {
+    Ran { exit_code: u8, cached_hit: bool, elapsed_us: u64 }
+    Unavailable
+    Failed { message: str }
+}
+
+@derive(Copy, Eq)
+priv struct QrzdHeader {
+    version: u16
+    kind: u8
+    flags: u8
+    len: u32
+    seq: u32
+}
+
+priv struct QrzdFrame {
+    header: QrzdHeader
+    payload: std.bytes.Bytes
+}
+
+@derive(Copy, Eq)
+priv struct QrzdDone {
+    exit_code: u8
+    cached_hit: bool
+    elapsed_us: u64
+}
+
+pub fn parse_check_args(args: Vec<str>) -> Result<CheckCliArgs, str> {
+    let out = CheckCliArgs {}
+    let saw_target = false
+    let n = args.len()
+    loop (i: u64 = 0) {
+        if i >= n { break .Ok(out) }
+        let a = args[i]
+        if a == "--no-daemon" {
+            out.no_daemon = true
+            continue(i + 1)
+        } else if a == "--socket" {
+            if i + 1 >= n {
+                break .Err("--socket requires a path")
+            }
+            out.socket_override = args[i + 1].clone()
+            continue(i + 2)
+        } else if a.starts_with("--socket=") {
+            let v = a[9..a.len()]
+            if v.is_empty() {
+                break .Err("--socket requires a non-empty path")
+            }
+            out.socket_override = v.clone()
+            continue(i + 1)
+        } else if a.starts_with("-") {
+            break .Err("unknown flag: $a")
+        } else if !saw_target {
+            out.target = a.clone()
+            saw_target = true
+            continue(i + 1)
+        } else {
+            break .Err("unexpected argument: $a")
+        }
+    }
+}
+
+pub fn resolve_daemon_socket(socket_override: str) -> Result<str, str> needs { std.sys.Env } {
+    quarz_daemon_server.resolve_socket_from_env(socket_override)
+}
+
+priv fn qrzd_max_payload(kind: u8) -> u32 {
+    if kind == QRZD_KIND_RUN { return QRZD_MAX_REQUEST }
+    if kind == QRZD_KIND_STDOUT || kind == QRZD_KIND_STDERR { return QRZD_MAX_CHUNK }
+    QRZD_MAX_CONTROL
+}
+
+priv fn qrzd_read_u16_le(data: [u8], pos: u64) -> u16 {
+    data[pos].to_u16() | (data[pos + 1].to_u16() << 8)
+}
+
+priv fn qrzd_read_u32_le(data: [u8], pos: u64) -> u32 {
+    data[pos].to_u32() |
+        (data[pos + 1].to_u32() << 8) |
+        (data[pos + 2].to_u32() << 16) |
+        (data[pos + 3].to_u32() << 24)
+}
+
+priv fn qrzd_read_u64_le(data: [u8], pos: u64) -> u64 {
+    data[pos].to_u64() |
+        (data[pos + 1].to_u64() << 8) |
+        (data[pos + 2].to_u64() << 16) |
+        (data[pos + 3].to_u64() << 24) |
+        (data[pos + 4].to_u64() << 32) |
+        (data[pos + 5].to_u64() << 40) |
+        (data[pos + 6].to_u64() << 48) |
+        (data[pos + 7].to_u64() << 56)
+}
+
+priv fn qrzd_encode_header(mut out: std.bytes.Bytes, h: QrzdHeader) -> Result<(), str> {
+    if h.len > qrzd_max_payload(h.kind) {
+        return .Err("frame payload exceeds limit")
+    }
+    if h.flags != 0 {
+        return .Err("non-zero header flags")
+    }
+    out.push_bytes(QRZD_MAGIC)
+    out.push_u16_le(h.version)
+    out.push_byte(h.kind)
+    out.push_byte(h.flags)
+    out.push_u32_le(h.len)
+    out.push_u32_le(h.seq)
+    .Ok(())
+}
+
+priv fn qrzd_decode_header(raw: [u8]) -> Result<QrzdHeader, str> {
+    if raw.len() != QRZD_HEADER_LEN {
+        return .Err("bad header length")
+    }
+    let ok_q = raw[0] == QRZD_MAGIC[0] && raw[1] == QRZD_MAGIC[1] && raw[2] == QRZD_MAGIC[2] && raw[3] == QRZD_MAGIC[3]
+    let ok_b = raw[0] == BLZD_MAGIC[0] && raw[1] == BLZD_MAGIC[1] && raw[2] == BLZD_MAGIC[2] && raw[3] == BLZD_MAGIC[3]
+    if !ok_q && !ok_b {
+        return .Err("bad frame magic")
+    }
+    let version = qrzd_read_u16_le(raw, 4)
+    if version != QRZD_VERSION {
+        return .Err("protocol version mismatch: $version")
+    }
+    let kind = raw[6]
+    let flags = raw[7]
+    if flags != 0 {
+        return .Err("non-zero header flags")
+    }
+    let len = qrzd_read_u32_le(raw, 8)
+    if len > qrzd_max_payload(kind) {
+        return .Err("payload exceeds cap")
+    }
+    let seq = qrzd_read_u32_le(raw, 12)
+    .Ok(QrzdHeader { version, kind, flags, len, seq })
+}
+
+priv fn qrzd_encode_check_run(cwd: str, dir: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(32 + cwd.len() + dir.len())
+    out.push_byte(0) // RunCmd.Check
+    out.push_byte(0) // ci = false
+    out.push_byte(0) // json = false
+    out.push_u32_le(0) // timeout_ms = 0
+    out.push_u32_le(cwd.len().to_u32())
+    out.push_str(cwd)
+    out.push_u32_le(dir.len().to_u32())
+    out.push_str(dir)
+    out.push_u32_le(0) // args.len()
+    out.push_u32_le(0) // env_delta.len()
+    out
+}
+
+priv fn qrzd_encode_done(d: QrzdDone) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(QRZD_DONE_LEN)
+    out.push_byte(d.exit_code)
+    out.push_byte(if d.cached_hit { 1 } else { 0 })
+    out.push_u64_le(d.elapsed_us)
+    out
+}
+
+priv fn qrzd_decode_done(data: [u8]) -> Result<QrzdDone, str> {
+    if data.len() != QRZD_DONE_LEN {
+        return .Err("bad done size")
+    }
+    let exit_code = data[0]
+    let cached_hit = if data[1] == 0 {
+        false
+    } else if data[1] == 1 {
+        true
+    } else {
+        return .Err("invalid cached_hit byte")
+    }
+    let elapsed_us = qrzd_read_u64_le(data, 2)
+    .Ok(QrzdDone { exit_code, cached_hit, elapsed_us })
+}
+
+priv fn qrzd_decode_err_msg(data: [u8]) -> str {
+    if data.len() < 5 { return "daemon error" }
+    let n = qrzd_read_u32_le(data, 1).to_u64()
+    if n > data.len() - 5 { return "daemon error" }
+    (try std.text.from_utf8_slice(data[5..5 + n])).ok() ?? "daemon error"
+}
+
+priv fn qrzd_write_frame(fd: std.os.Fd, kind: u8, seq: u32, payload: [u8]) needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(QRZD_HEADER_LEN + payload.len())
+    let hdr = QrzdHeader {
+        version: QRZD_VERSION,
+        kind,
+        flags: 0,
+        len: payload.len().to_u32(),
+        seq,
+    }
+    match qrzd_encode_header(mut buf, hdr) {
+        .Ok(()) => {},
+        .Err(msg) => fail std.sys.io(std.sys.IoKind.Invalid, msg),
+    }
+    buf.push_bytes(payload)
+    let deadline = std.sys.Clock.now() + QRZD_TIMEOUT_NS
+    let total = buf.len()
+    loop (sent: u64 = 0, iters: u64 = 0) {
+        if sent >= total { break }
+        if iters >= QRZD_MAX_IO_ITERS { fail std.sys.io(std.sys.IoKind.TimedOut, "send cap") }
+        if std.sys.Clock.now() > deadline { fail std.sys.io(std.sys.IoKind.TimedOut, "send timeout") }
+        let n = std.sys.Net.send_from(fd, buf, sent)?
+        if n == 0 { fail std.sys.io(std.sys.IoKind.BrokenPipe, "peer closed") }
+        continue(sent + n, iters + 1)
+    }
+}
+
+priv fn qrzd_read_exact(fd: std.os.Fd, need: u64) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(need)
+    let deadline = std.sys.Clock.now() + QRZD_TIMEOUT_NS
+    loop (iters: u64 = 0) {
+        if buf.len() >= need { break buf }
+        if iters >= QRZD_MAX_IO_ITERS { fail std.sys.io(std.sys.IoKind.TimedOut, "recv cap") }
+        if std.sys.Clock.now() > deadline { fail std.sys.io(std.sys.IoKind.TimedOut, "recv timeout") }
+        let rem = need - buf.len()
+        let got = std.sys.Net.recv_upto(fd, mut buf, rem)?
+        if got == 0 { fail std.sys.io(std.sys.IoKind.UnexpectedEof, "peer closed") }
+        continue(iters + 1)
+    }
+}
+
+priv fn qrzd_recv_frame(fd: std.os.Fd) -> QrzdFrame needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    let raw_hdr = qrzd_read_exact(fd, QRZD_HEADER_LEN)?
+    let hdr = match qrzd_decode_header(raw_hdr.view_of()) {
+        .Ok(h) => h,
+        .Err(msg) => fail std.sys.io(std.sys.IoKind.Invalid, msg),
+    }
+    let payload = if hdr.len == 0 {
+        std.bytes.Bytes.new()
+    } else {
+        qrzd_read_exact(fd, hdr.len.to_u64())?
+    }
+    QrzdFrame { header: hdr, payload }
+}
+
+/// Probes a running daemon socket with `Ping`/`Pong` and returns round-trip time in microseconds.
+pub fn ping_daemon_us(sock_path: str) -> Option<u64> needs { std.sys.Clock, std.sys.Net, std.sys.Unix } {
+    if sock_path.is_empty() { return .None }
+    let t0 = std.sys.Clock.now()
+    let fd = match try std.sys.Unix.connect(sock_path) {
+        .Ok(f) => f,
+        .Err(_) => return .None,
+    }
+    defer { let _ = try std.sys.Net.close(move fd) }
+    let empty: [u8; 0] = []
+    if (try qrzd_write_frame(fd, QRZD_KIND_PING, 1, empty)).is_err() {
+        return .None
+    }
+    let reply = match try qrzd_recv_frame(fd) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    if reply.header.kind != QRZD_KIND_PONG {
+        return .None
+    }
+    let t1 = std.sys.Clock.now()
+    let elapsed_us = if t1 >= t0 { (t1 - t0) / 1_000 } else { 0 }
+    .Some(elapsed_us)
+}
+
+/// Attempts a transparent `check` RPC against a running pure-Blood `quarz daemon`.
+pub fn try_daemon_check(sock_path: str, target_dir: str) -> DaemonCheckOutcome needs { std.sys.Clock, std.sys.Net, std.sys.Stdio, std.sys.Unix } {
+    if sock_path.is_empty() { return .Unavailable }
+    let fd = match try std.sys.Unix.connect(sock_path) {
+        .Ok(f) => f,
+        .Err(_) => return .Unavailable,
+    }
+    defer { let _ = try std.sys.Net.close(move fd) }
+    let payload = qrzd_encode_check_run(".", target_dir)
+    if (try qrzd_write_frame(fd, QRZD_KIND_RUN, 1, payload.view_of())).is_err() {
+        return .Unavailable
+    }
+    loop (chunks: u64 = 0) {
+        if chunks >= QRZD_MAX_CHUNKS {
+            break .Failed { message: "too many response chunks from daemon" }
+        }
+        let reply = match try qrzd_recv_frame(fd) {
+            .Ok(r) => r,
+            .Err(e) => break .Failed { message: "daemon recv failed: ${e.kind}" },
+        }
+        if reply.header.kind == QRZD_KIND_STDOUT {
+            let text = (try reply.payload.to_str()).ok() ?? ""
+            write_output_quiet(text)
+            continue(chunks + 1)
+        } else if reply.header.kind == QRZD_KIND_STDERR {
+            let text = (try reply.payload.to_str()).ok() ?? ""
+            if !text.is_empty() {
+                std.sys.Stdio.eprintln(text)
+            }
+            continue(chunks + 1)
+        } else if reply.header.kind == QRZD_KIND_DONE {
+            break match qrzd_decode_done(reply.payload.view_of()) {
+                .Ok(d) => .Ran {
+                    exit_code: d.exit_code,
+                    cached_hit: d.cached_hit,
+                    elapsed_us: d.elapsed_us,
+                },
+                .Err(msg) => .Failed { message: msg },
+            }
+        } else if reply.header.kind == QRZD_KIND_ERR {
+            break .Failed { message: qrzd_decode_err_msg(reply.payload.view_of()) }
+        } else {
+            break .Failed { message: "unexpected daemon frame kind: ${reply.header.kind}" }
+        }
+    }
+}

@@ -1,0 +1,162 @@
+namespace quarz_blood_driver
+
+priv fn serve_mock_daemon_once(
+    ch: std.sync.Channel<std.os.Fd>,
+    stdout_msg: str,
+    exit_code: u8,
+) needs { std.sys.Clock, std.sys.Net } {
+    let listener = match try ch.recv() {
+        .Ok(fd) => fd,
+        .Err(_) => return,
+    }
+    defer { std.sys.Net.close_quiet(move listener) }
+    let client = match try std.sys.Net.accept(listener) {
+        .Ok(fd) => fd,
+        .Err(_) => return,
+    }
+    defer { std.sys.Net.close_quiet(move client) }
+    loop (reqs: u64 = 0) {
+        if reqs >= 4 { break }
+        let frame = match try qrzd_recv_frame(client) {
+            .Ok(f) => f,
+            .Err(_) => break,
+        }
+        if frame.header.kind == QRZD_KIND_PING {
+            let empty: [u8; 0] = []
+            let _ = try qrzd_write_frame(client, QRZD_KIND_PONG, frame.header.seq, empty)
+            continue(reqs + 1)
+        } else if frame.header.kind == QRZD_KIND_RUN {
+            if !stdout_msg.is_empty() {
+                let sb = std.bytes.of_str(stdout_msg)
+                let _ = try qrzd_write_frame(client, QRZD_KIND_STDOUT, frame.header.seq, sb.view_of())
+            }
+            let done = qrzd_encode_done(QrzdDone {
+                exit_code,
+                cached_hit: true,
+                elapsed_us: 12,
+            })
+            let _ = try qrzd_write_frame(client, QRZD_KIND_DONE, frame.header.seq, done.view_of())
+            break
+        } else {
+            break
+        }
+    }
+}
+
+test "parse_check_args handles --no-daemon, --socket, and defaults" {
+    let d = match parse_check_args([]) {
+        .Ok(a) => a,
+        .Err(_) => { assert false; return },
+    }
+    assert d.target == "."
+    assert !d.no_daemon
+    assert d.socket_override.is_empty()
+
+    let p = match parse_check_args(["--no-daemon", "--socket", "/tmp/d.sock", "src"]) {
+        .Ok(a) => a,
+        .Err(_) => { assert false; return },
+    }
+    assert p.no_daemon
+    assert p.socket_override == "/tmp/d.sock"
+    assert p.target == "src"
+
+    let eq = match parse_check_args(["--socket=/tmp/eq.sock", "app"]) {
+        .Ok(a) => a,
+        .Err(_) => { assert false; return },
+    }
+    assert !eq.no_daemon
+    assert eq.socket_override == "/tmp/eq.sock"
+    assert eq.target == "app"
+
+    assert parse_check_args(["--socket"]) is .Err(_)
+    assert parse_check_args(["--socket="]) is .Err(_)
+    assert parse_check_args(["--bogus"]) is .Err(_)
+}
+
+test "QRZD header and done frame encode/decode round-trip" {
+    let buf = std.bytes.Bytes.new()
+    let hdr = QrzdHeader {
+        version: QRZD_VERSION,
+        kind: QRZD_KIND_RUN,
+        flags: 0,
+        len: 42,
+        seq: 7,
+    }
+    assert qrzd_encode_header(mut buf, hdr) is .Ok(())
+    let dec = match qrzd_decode_header(buf.view_of()) {
+        .Ok(h) => h,
+        .Err(_) => { assert false; return },
+    }
+    assert dec.version == QRZD_VERSION
+    assert dec.kind == QRZD_KIND_RUN
+    assert dec.len == 42
+    assert dec.seq == 7
+
+    let done_in = QrzdDone { exit_code: 0, cached_hit: true, elapsed_us: 123 }
+    let done_buf = qrzd_encode_done(done_in)
+    let done_out = match qrzd_decode_done(done_buf.view_of()) {
+        .Ok(d) => d,
+        .Err(_) => { assert false; return },
+    }
+    assert done_out.exit_code == 0
+    assert done_out.cached_hit
+    assert done_out.elapsed_us == 123
+}
+
+test "ping_daemon_us and try_daemon_check return unavailable on missing socket" {
+    provide { std.sys.Host } {
+        let missing = "/tmp/quarz-does-not-exist-w15-e2e-3.sock"
+        assert ping_daemon_us(missing) is .None
+        assert try_daemon_check(missing, ".") is .Unavailable
+    }
+}
+
+test "live daemon unix socket supports ping and transparent cmd_check" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("qbd-dmn-")?
+        defer { let _ = try td.close() }
+        let pid = std.os.current_pid()
+        let ts = std.sys.Clock.now()
+        // Short /tmp socket paths avoid the 108-byte Unix sun_path limit under parallel test runners.
+        let sock1 = "/tmp/qbd-${pid}-${ts}-1.sock"
+        let sock2 = "/tmp/qbd-${pid}-${ts}-2.sock"
+        let _ = try std.sys.Fs.remove(sock1)
+        let _ = try std.sys.Fs.remove(sock2)
+        defer {
+            let _ = try std.sys.Fs.remove(sock1)
+            let _ = try std.sys.Fs.remove(sock2)
+        }
+
+        // Round-trip 1: ping_daemon_us
+        let listener1 = std.sys.Unix.listen_with_mode(sock1, 8, 0o600)?
+        let ch1 = std.sync.Channel.new<std.os.Fd>(1)
+        match ch1.try_send(move listener1) {
+            .Ok(()) => {},
+            .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+            .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+        }
+        scope {
+            let srv = fork { serve_mock_daemon_once(ch1, "check: daemon ok\n", 0) }
+            let ping = ping_daemon_us(sock1)
+            assert ping is .Some(_)
+            std.tasks.Task.join_ok(move srv)
+        }
+        std.sync.Channel.close_drain(move ch1) { move fd => std.sys.Net.close_quiet(move fd) }
+
+        // Round-trip 2: cmd_check connects transparently via --socket
+        let listener2 = std.sys.Unix.listen_with_mode(sock2, 8, 0o600)?
+        let ch2 = std.sync.Channel.new<std.os.Fd>(1)
+        match ch2.try_send(move listener2) {
+            .Ok(()) => {},
+            .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+            .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+        }
+        scope {
+            let srv = fork { serve_mock_daemon_once(ch2, "check: cached ok\n", 0) }
+            let rc = cmd_check(["--socket", sock2.clone(), td.path()])
+            assert rc == 0
+            std.tasks.Task.join_ok(move srv)
+        }
+        std.sync.Channel.close_drain(move ch2) { move fd => std.sys.Net.close_quiet(move fd) }
+    }
+}

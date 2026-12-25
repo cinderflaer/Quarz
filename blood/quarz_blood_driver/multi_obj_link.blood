@@ -1,0 +1,1175 @@
+namespace quarz_blood_driver
+
+// Parallel multi-.o compilation and pure-Blood static linking via
+// `quarz_elf64.ObjectBuilder` + `quarz_par` + `quarz_elf_link.link_bytes`.
+// ZERO external `ld`/`gcc`/`zig` dependencies.
+
+pub struct ModuleUnit {
+    pub name: str
+    pub sym_prefix: str
+    pub path: str
+    pub src: str
+    pub is_root: bool
+    pub child_mods: Vec<str>
+}
+
+pub struct ModuleObjResult {
+    pub name: str
+    pub obj_bytes: Vec<u8>
+    pub reloc_count: u64
+    pub sym_count: u64
+    pub err: str
+    pub ok: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct MultiObjLinkStats {
+    pub obj_count: u64
+    pub reloc_count: u64
+    pub sym_count: u64
+    pub exe_bytes: u64
+    pub workers_used: u64
+}
+
+pub struct MultiObjBuildResult {
+    pub exe: Vec<u8>
+    pub objects: Vec<Vec<u8>>
+    pub stats: MultiObjLinkStats
+}
+
+priv struct ModBatchArg {
+    items: Vec<quarz_par.IndexedItem<ModuleUnit>>
+}
+
+priv struct ModBatchOut {
+    results: Vec<quarz_par.IndexedItem<ModuleObjResult>>
+}
+
+priv struct ObjLocal {
+    name: str
+    offset: i32
+}
+
+priv struct ObjConst {
+    name: str
+    val: i64
+}
+
+priv struct ObjFn {
+    name: str
+    sym_name: str
+    label: quarz_x86_64.LabelId
+    node_id: u64
+    param_count: u64
+}
+
+@derive(Copy, Eq)
+priv struct ObjLoop {
+    cont_lbl: quarz_x86_64.LabelId
+    break_lbl: quarz_x86_64.LabelId
+}
+
+priv struct ObjCodegen {
+    asm: quarz_x86_64.Asm
+    is_root: bool
+    sym_prefix: str
+    consts: Vec<ObjConst>
+    fns: Vec<ObjFn>
+    locals: Vec<ObjLocal>
+    frame_used: i32
+    stack_depth: u64
+    loops: Vec<ObjLoop>
+    epilogue_lbl: quarz_x86_64.LabelId
+    has_err: bool
+    err_msg: str
+}
+
+priv fn asm_err_msg(e: quarz_x86_64.AsmError) -> str {
+    match e {
+        .InvalidScale { scale } => "invalid scale $scale",
+        .InvalidIndexReg => "invalid index register",
+        .InvalidLabel { id } => "invalid label $id",
+        .DuplicateLabel { id } => "duplicate label $id",
+        .UnboundLabel { id } => "unbound label $id",
+        .RelOutOfRange { disp } => "branch displacement out of range ($disp)",
+    }
+}
+
+priv fn obj_err(mut cg: ObjCodegen, msg: str) {
+    if !cg.has_err {
+        cg.has_err = true
+        cg.err_msg = msg.clone()
+    }
+}
+
+priv fn obj_slice_safe(src: str, start: u64, end: u64) -> view str {
+    let n = src.len()
+    let s = if start > n { n } else { start }
+    let e = if end > n { n } else { end }
+    if e < s { return src[0..0] }
+    src[s..e]
+}
+
+priv fn obj_is_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn obj_extract_ident_after(raw: view str, kw: str) -> str {
+    let pos = try {
+        raw.find(kw)?
+    } catch {
+        NotFound {} => return "",
+    }
+    let rest = raw[pos + kw.len()..].trim_view()
+    let end = for i in 0..rest.len() {
+        if !obj_is_ident_char(rest.byte(i)) { break i }
+    } else {
+        rest.len()
+    }
+    if end == 0 { "" } else { rest[0..end].clone() }
+}
+
+priv fn obj_mangle_fn(prefix: str, fn_name: str) -> str {
+    if prefix.is_empty() {
+        fn_name.clone()
+    } else {
+        "${prefix}__${fn_name}"
+    }
+}
+
+priv fn obj_parse_int_lit(raw: view str) -> Option<i64> {
+    let t = raw.trim_view()
+    if t.is_empty() { return .None }
+    if t == "true" { return .Some(1) }
+    if t == "false" { return .Some(0) }
+    let neg = t.byte(0) == '-'
+    let start: u64 = if neg { 1 } else { 0 }
+    if start >= t.len() { return .None }
+    let buf = std.bytes.Bytes.with_capacity(t.len())
+    for i in start..t.len() {
+        let b = t.byte(i)
+        if b == '_' { continue }
+        if b >= '0' && b <= '9' {
+            buf.push_byte(b)
+        } else {
+            break
+        }
+    }
+    if buf.is_empty() { return .None }
+    let digits = try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let mag = try {
+        std.num.parse_u64(digits)?
+    } catch {
+        std.Malformed { .. } | std.Overflow {} => return .None,
+    }
+    if mag > 9_223_372_036_854_775_807 { return .None }
+    if neg {
+        .Some(0i64 - mag.to_i64())
+    } else {
+        .Some(mag.to_i64())
+    }
+}
+
+priv fn obj_find_const(cg: ObjCodegen, name: str) -> Option<i64> {
+    for i in 0..cg.consts.len() {
+        if cg.consts[i].name == name {
+            return .Some(cg.consts[i].val)
+        }
+    }
+    .None
+}
+
+priv fn obj_find_fn(cg: ObjCodegen, name: str) -> Option<u64> {
+    for i in 0..cg.fns.len() {
+        if cg.fns[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn obj_find_local(cg: ObjCodegen, name: str) -> Option<i32> {
+    let n = cg.locals.len()
+    loop (i: u64 = n) {
+        if i == 0 { break }
+        let idx = i - 1
+        if cg.locals[idx].name == name {
+            return .Some(cg.locals[idx].offset)
+        }
+        continue(idx)
+    }
+    .None
+}
+
+priv fn obj_alloc_local(mut cg: ObjCodegen, name: str) -> i32 {
+    cg.frame_used += 8
+    let off = cg.frame_used
+    cg.locals.push(ObjLocal { name: name.clone(), offset: off })
+    off
+}
+
+priv fn obj_push_rax(mut cg: ObjCodegen) {
+    cg.asm.push_r(.Rax)
+    cg.stack_depth += 1
+}
+
+priv fn obj_pop_r(mut cg: ObjCodegen, r: quarz_x86_64.Reg) {
+    cg.asm.pop_r(r)
+    if cg.stack_depth > 0 {
+        cg.stack_depth -= 1
+    }
+}
+
+priv fn obj_param_reg(idx: u64) -> quarz_x86_64.Reg {
+    match idx {
+        0 => .Rdi,
+        1 => .Rsi,
+        2 => .Rdx,
+        3 => .Rcx,
+        4 => .R8,
+        _ => .R9,
+    }
+}
+
+priv fn obj_extract_param_names(src: str, ast: quarz_rust_parser.Ast, fn_id: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let node = ast.nodes[fn_id]
+    for ci in 0..node.child_len {
+        let cid = ast.children[node.child_start + ci]
+        let cn = ast.nodes[cid]
+        if cn.kind == .Param {
+            let raw = obj_slice_safe(src, cn.start, cn.end).trim_view()
+            let after_mut = if raw.starts_with("mut ") { raw[4..].trim_view() } else { raw }
+            let end = for i in 0..after_mut.len() {
+                if !obj_is_ident_char(after_mut.byte(i)) { break i }
+            } else {
+                after_mut.len()
+            }
+            if end > 0 {
+                out.push(after_mut[0..end].clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn obj_eval_const_expr(cg: ObjCodegen, ast: quarz_rust_parser.Ast, src: str, node_id: u64, depth: u64) -> Option<i64> {
+    if depth > 32 || node_id >= ast.nodes.len() { return .None }
+    let node = ast.nodes[node_id]
+    match node.kind {
+        .ExprLit => obj_parse_int_lit(obj_slice_safe(src, node.start, node.end)),
+        .ExprIdent => obj_find_const(cg, obj_slice_safe(src, node.start, node.end).trim_view().clone()),
+        .ExprParen | .StmtExpr => {
+            if node.child_len >= 1 {
+                obj_eval_const_expr(cg, ast, src, ast.children[node.child_start], depth + 1)
+            } else {
+                .None
+            }
+        },
+        .ExprUnary => {
+            if node.child_len < 1 { return .None }
+            let v = obj_eval_const_expr(cg, ast, src, ast.children[node.child_start], depth + 1) ?? return .None
+            if node.aux == quarz_rust_parser.unary_op_code(.Neg) {
+                .Some(0i64 - v)
+            } else if node.aux == quarz_rust_parser.unary_op_code(.Not) {
+                .Some(if v == 0 { 1 } else { 0 })
+            } else {
+                .None
+            }
+        },
+        .ExprBinary => {
+            if node.child_len < 2 { return .None }
+            let lhs = obj_eval_const_expr(cg, ast, src, ast.children[node.child_start], depth + 1) ?? return .None
+            let rhs = obj_eval_const_expr(cg, ast, src, ast.children[node.child_start + 1], depth + 1) ?? return .None
+            if node.aux == quarz_rust_parser.binary_op_code(.Add) {
+                .Some(lhs + rhs)
+            } else if node.aux == quarz_rust_parser.binary_op_code(.Sub) {
+                .Some(lhs - rhs)
+            } else if node.aux == quarz_rust_parser.binary_op_code(.Mul) {
+                .Some(lhs * rhs)
+            } else if node.aux == quarz_rust_parser.binary_op_code(.Div) && rhs != 0 {
+                .Some(lhs / rhs)
+            } else if node.aux == quarz_rust_parser.binary_op_code(.Rem) && rhs != 0 {
+                .Some(lhs % rhs)
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn obj_emit_cmp(mut cg: ObjCodegen, cond: quarz_x86_64.Cond) {
+    cg.asm.alu_rr(.Cmp, .Rax, .Rcx)
+    cg.asm.setcc_r(cond, .Rax)
+    cg.asm.movzx_rb(.Rax, .Rax)
+}
+
+priv fn obj_emit_binop_rax_rcx(mut cg: ObjCodegen, op_code: u64) {
+    if op_code == quarz_rust_parser.binary_op_code(.Add) {
+        cg.asm.alu_rr(.Add, .Rax, .Rcx)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Sub) {
+        cg.asm.alu_rr(.Sub, .Rax, .Rcx)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Mul) {
+        cg.asm.imul_rr(.Rax, .Rcx)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Div) {
+        cg.asm.cqo()
+        cg.asm.idiv_r(.Rcx)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Rem) {
+        cg.asm.cqo()
+        cg.asm.idiv_r(.Rcx)
+        cg.asm.mov_rr(.Rax, .Rdx)
+    } else if op_code == quarz_rust_parser.binary_op_code(.BitAnd) {
+        cg.asm.alu_rr(.And, .Rax, .Rcx)
+    } else if op_code == quarz_rust_parser.binary_op_code(.BitOr) {
+        cg.asm.alu_rr(.Or, .Rax, .Rcx)
+    } else if op_code == quarz_rust_parser.binary_op_code(.BitXor) {
+        cg.asm.alu_rr(.Xor, .Rax, .Rcx)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Shl) {
+        cg.asm.shl_cl(.Rax)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Shr) {
+        cg.asm.sar_cl(.Rax)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Eq) {
+        obj_emit_cmp(mut cg, .E)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Ne) {
+        obj_emit_cmp(mut cg, .NE)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Lt) {
+        obj_emit_cmp(mut cg, .L)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Le) {
+        obj_emit_cmp(mut cg, .LE)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Gt) {
+        obj_emit_cmp(mut cg, .G)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Ge) {
+        obj_emit_cmp(mut cg, .GE)
+    } else {
+        obj_err(mut cg, "unsupported binary operator code $op_code")
+    }
+}
+
+/// Resolves a callee path (e.g. `add`, `math::add`, `crate::math::add`, `super::util::inc`)
+/// into either a local call or an external symbol name for `R_X86_64_PLT32` relocation.
+priv fn obj_resolve_call_symbol(cg: ObjCodegen, callee: str) -> str {
+    let trimmed = callee.trim()
+    let norm = if trimmed.starts_with("crate::") {
+        trimmed[7..].clone()
+    } else if trimmed.starts_with("self::") {
+        let rest = trimmed[6..].clone()
+        if cg.sym_prefix.is_empty() { rest } else { "${cg.sym_prefix}::$rest" }
+    } else {
+        trimmed.clone()
+    }
+    if norm.contains("::") {
+        let parts = norm.split("::")
+        let cleaned: Vec<str> = []
+        for i in 0..parts.len() {
+            let p = parts[i].trim()
+            if p == "super" {
+                // Pop parent segment if possible
+                if !cleaned.is_empty() {
+                    cleaned.items.truncate(cleaned.len() - 1)
+                } else if !cg.sym_prefix.is_empty() {
+                    let cur_parts = cg.sym_prefix.split("__")
+                    for j in 0..cur_parts.len() {
+                        cleaned.push(cur_parts[j].clone())
+                    }
+                    if !cleaned.is_empty() {
+                        cleaned.items.truncate(cleaned.len() - 1)
+                    }
+                }
+            } else if !p.is_empty() {
+                cleaned.push(p.clone())
+            }
+        }
+        return std.text.join(cleaned, "__")
+    }
+    if obj_find_fn(cg, norm) is .Some(fi) {
+        return cg.fns[fi].sym_name.clone()
+    }
+    obj_mangle_fn(cg.sym_prefix, norm)
+}
+
+priv fn obj_emit_call_sym_aligned(mut cg: ObjCodegen, sym: str) {
+    let need_pad = (cg.stack_depth % 2) != 0
+    if need_pad {
+        cg.asm.alu_ri32(.Sub, .Rsp, 8)
+    }
+    let _ = cg.asm.call_sym(sym)
+    if need_pad {
+        cg.asm.alu_ri32(.Add, .Rsp, 8)
+    }
+}
+
+priv fn obj_emit_block(mut cg: ObjCodegen, ast: quarz_rust_parser.Ast, src: str, block_id: u64) fails { quarz_x86_64.AsmError } {
+    if block_id >= ast.nodes.len() { return }
+    let node = ast.nodes[block_id]
+    let n = node.child_len
+    if n == 0 {
+        cg.asm.mov_ri64(.Rax, 0)
+        return
+    }
+    let saved_locals = cg.locals.len()
+    for ci in 0..n {
+        let cid = ast.children[node.child_start + ci]
+        let cn = ast.nodes[cid]
+        if cn.kind == .StmtLet {
+            let var_name = obj_extract_ident_after(obj_slice_safe(src, cn.start, cn.end), "let ")
+            let name = if var_name.starts_with("mut ") { var_name[4..].clone() } else { var_name }
+            // Handle `let mut x = expr;` cleanly
+            let raw_let = obj_slice_safe(src, cn.start, cn.end)
+            let let_name = if raw_let.contains("let mut ") {
+                obj_extract_ident_after(raw_let, "let mut ")
+            } else {
+                name
+            }
+            if cn.child_len >= 1 {
+                let init_id = ast.children[cn.child_start + cn.child_len - 1]
+                obj_emit_expr(mut cg, ast, src, init_id)?
+            } else {
+                cg.asm.mov_ri64(.Rax, 0)
+            }
+            let off = obj_alloc_local(mut cg, let_name)
+            cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - off }, .Rax)?
+            cg.asm.mov_ri64(.Rax, 0)
+        } else if cn.kind == .StmtExpr {
+            if cn.child_len >= 1 {
+                obj_emit_expr(mut cg, ast, src, ast.children[cn.child_start])?
+            }
+            if ci + 1 < n {
+                cg.asm.mov_ri64(.Rax, 0)
+            }
+        } else {
+            obj_emit_expr(mut cg, ast, src, cid)?
+        }
+        if cg.has_err { return }
+    }
+    cg.locals.items.truncate(saved_locals)
+}
+
+priv fn obj_emit_expr(mut cg: ObjCodegen, ast: quarz_rust_parser.Ast, src: str, node_id: u64) fails { quarz_x86_64.AsmError } {
+    if node_id >= ast.nodes.len() || cg.has_err { return }
+    let node = ast.nodes[node_id]
+    match node.kind {
+        .ExprLit => {
+            let v = obj_parse_int_lit(obj_slice_safe(src, node.start, node.end)) ?? {
+                obj_err(mut cg, "unsupported literal in multi-obj codegen")
+                0
+            }
+            cg.asm.mov_ri64(.Rax, v)
+        },
+        .ExprIdent => {
+            let name = obj_slice_safe(src, node.start, node.end).trim_view().clone()
+            if name == "true" {
+                cg.asm.mov_ri64(.Rax, 1)
+            } else if name == "false" {
+                cg.asm.mov_ri64(.Rax, 0)
+            } else if obj_find_local(cg, name) is .Some(off) {
+                cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: 0 - off })?
+            } else if obj_find_const(cg, name) is .Some(cv) {
+                cg.asm.mov_ri64(.Rax, cv)
+            } else {
+                obj_err(mut cg, "unknown identifier '$name'")
+            }
+        },
+        .ExprParen | .StmtExpr => {
+            if node.child_len >= 1 {
+                obj_emit_expr(mut cg, ast, src, ast.children[node.child_start])?
+            }
+        },
+        .ExprCast => {
+            if node.child_len >= 1 {
+                obj_emit_expr(mut cg, ast, src, ast.children[node.child_start])?
+            }
+        },
+        .Block => obj_emit_block(mut cg, ast, src, node_id)?,
+        .ExprReturn => {
+            if node.child_len >= 1 {
+                obj_emit_expr(mut cg, ast, src, ast.children[node.child_start])?
+            } else {
+                cg.asm.mov_ri64(.Rax, 0)
+            }
+            cg.asm.jmp_label(cg.epilogue_lbl)?
+        },
+        .ExprBreak => {
+            if cg.loops.is_empty() {
+                obj_err(mut cg, "`break` outside loop")
+                return
+            }
+            let brk = cg.loops[cg.loops.len() - 1].break_lbl
+            cg.asm.jmp_label(brk)?
+        },
+        .ExprContinue => {
+            if cg.loops.is_empty() {
+                obj_err(mut cg, "`continue` outside loop")
+                return
+            }
+            let cnt = cg.loops[cg.loops.len() - 1].cont_lbl
+            cg.asm.jmp_label(cnt)?
+        },
+        .ExprUnary => {
+            if node.child_len < 1 { return }
+            obj_emit_expr(mut cg, ast, src, ast.children[node.child_start])?
+            if node.aux == quarz_rust_parser.unary_op_code(.Neg) {
+                cg.asm.neg_r(.Rax)
+            } else if node.aux == quarz_rust_parser.unary_op_code(.Not) {
+                cg.asm.test_rr(.Rax, .Rax)
+                cg.asm.setcc_r(.E, .Rax)
+                cg.asm.movzx_rb(.Rax, .Rax)
+            }
+        },
+        .ExprBinary => {
+            if node.child_len < 2 { return }
+            let lhs_id = ast.children[node.child_start]
+            let rhs_id = ast.children[node.child_start + 1]
+            let op = node.aux
+            if op == quarz_rust_parser.binary_op_code(.Assign) {
+                let lhs_name = obj_slice_safe(src, ast.nodes[lhs_id].start, ast.nodes[lhs_id].end).trim_view().clone()
+                let off = obj_find_local(cg, lhs_name) ?? {
+                    obj_err(mut cg, "unknown assignment target '$lhs_name'")
+                    return
+                }
+                obj_emit_expr(mut cg, ast, src, rhs_id)?
+                cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - off }, .Rax)?
+                return
+            }
+            if op == quarz_rust_parser.binary_op_code(.And) {
+                let false_lbl = cg.asm.create_label()
+                let end_lbl = cg.asm.create_label()
+                obj_emit_expr(mut cg, ast, src, lhs_id)?
+                cg.asm.test_rr(.Rax, .Rax)
+                cg.asm.jcc_label(.E, false_lbl)?
+                obj_emit_expr(mut cg, ast, src, rhs_id)?
+                cg.asm.test_rr(.Rax, .Rax)
+                cg.asm.jcc_label(.E, false_lbl)?
+                cg.asm.mov_ri64(.Rax, 1)
+                cg.asm.jmp_label(end_lbl)?
+                cg.asm.bind_label(false_lbl)?
+                cg.asm.mov_ri64(.Rax, 0)
+                cg.asm.bind_label(end_lbl)?
+                return
+            }
+            if op == quarz_rust_parser.binary_op_code(.Or) {
+                let true_lbl = cg.asm.create_label()
+                let end_lbl = cg.asm.create_label()
+                obj_emit_expr(mut cg, ast, src, lhs_id)?
+                cg.asm.test_rr(.Rax, .Rax)
+                cg.asm.jcc_label(.NE, true_lbl)?
+                obj_emit_expr(mut cg, ast, src, rhs_id)?
+                cg.asm.test_rr(.Rax, .Rax)
+                cg.asm.jcc_label(.NE, true_lbl)?
+                cg.asm.mov_ri64(.Rax, 0)
+                cg.asm.jmp_label(end_lbl)?
+                cg.asm.bind_label(true_lbl)?
+                cg.asm.mov_ri64(.Rax, 1)
+                cg.asm.bind_label(end_lbl)?
+                return
+            }
+            obj_emit_expr(mut cg, ast, src, lhs_id)?
+            obj_push_rax(mut cg)
+            obj_emit_expr(mut cg, ast, src, rhs_id)?
+            cg.asm.mov_rr(.Rcx, .Rax)
+            obj_pop_r(mut cg, .Rax)
+            obj_emit_binop_rax_rcx(mut cg, op)
+        },
+        .ExprAssign => {
+            if node.child_len < 2 { return }
+            let lhs_id = ast.children[node.child_start]
+            let rhs_id = ast.children[node.child_start + 1]
+            let lhs_name = obj_slice_safe(src, ast.nodes[lhs_id].start, ast.nodes[lhs_id].end).trim_view().clone()
+            let off = obj_find_local(cg, lhs_name) ?? {
+                obj_err(mut cg, "unknown assignment target '$lhs_name'")
+                return
+            }
+            obj_emit_expr(mut cg, ast, src, rhs_id)?
+            cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - off }, .Rax)?
+            cg.asm.mov_ri64(.Rax, 0)
+        },
+        .ExprAssignOp => {
+            if node.child_len < 2 { return }
+            let lhs_id = ast.children[node.child_start]
+            let rhs_id = ast.children[node.child_start + 1]
+            let lhs_name = obj_slice_safe(src, ast.nodes[lhs_id].start, ast.nodes[lhs_id].end).trim_view().clone()
+            let off = obj_find_local(cg, lhs_name) ?? {
+                obj_err(mut cg, "unknown assignment target '$lhs_name'")
+                return
+            }
+            cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: 0 - off })?
+            obj_push_rax(mut cg)
+            obj_emit_expr(mut cg, ast, src, rhs_id)?
+            cg.asm.mov_rr(.Rcx, .Rax)
+            obj_pop_r(mut cg, .Rax)
+            let op_code = if node.aux == quarz_rust_parser.binary_op_code(.AddAssign) {
+                quarz_rust_parser.binary_op_code(.Add)
+            } else if node.aux == quarz_rust_parser.binary_op_code(.SubAssign) {
+                quarz_rust_parser.binary_op_code(.Sub)
+            } else if node.aux == quarz_rust_parser.binary_op_code(.MulAssign) {
+                quarz_rust_parser.binary_op_code(.Mul)
+            } else if node.aux == quarz_rust_parser.binary_op_code(.DivAssign) {
+                quarz_rust_parser.binary_op_code(.Div)
+            } else if node.aux == quarz_rust_parser.binary_op_code(.RemAssign) {
+                quarz_rust_parser.binary_op_code(.Rem)
+            } else if node.aux == quarz_rust_parser.binary_op_code(.BitAndAssign) {
+                quarz_rust_parser.binary_op_code(.BitAnd)
+            } else if node.aux == quarz_rust_parser.binary_op_code(.BitOrAssign) {
+                quarz_rust_parser.binary_op_code(.BitOr)
+            } else if node.aux == quarz_rust_parser.binary_op_code(.BitXorAssign) {
+                quarz_rust_parser.binary_op_code(.BitXor)
+            } else if node.aux == quarz_rust_parser.binary_op_code(.ShlAssign) {
+                quarz_rust_parser.binary_op_code(.Shl)
+            } else {
+                quarz_rust_parser.binary_op_code(.Shr)
+            }
+            obj_emit_binop_rax_rcx(mut cg, op_code)
+            cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - off }, .Rax)?
+            cg.asm.mov_ri64(.Rax, 0)
+        },
+        .ExprIf => {
+            if node.child_len < 2 { return }
+            let else_lbl = cg.asm.create_label()
+            let end_lbl = cg.asm.create_label()
+            obj_emit_expr(mut cg, ast, src, ast.children[node.child_start])?
+            cg.asm.test_rr(.Rax, .Rax)
+            cg.asm.jcc_label(.E, else_lbl)?
+            obj_emit_expr(mut cg, ast, src, ast.children[node.child_start + 1])?
+            cg.asm.jmp_label(end_lbl)?
+            cg.asm.bind_label(else_lbl)?
+            if node.child_len >= 3 {
+                obj_emit_expr(mut cg, ast, src, ast.children[node.child_start + 2])?
+            } else {
+                cg.asm.mov_ri64(.Rax, 0)
+            }
+            cg.asm.bind_label(end_lbl)?
+        },
+        .ExprWhile => {
+            if node.child_len < 2 { return }
+            let cont_lbl = cg.asm.create_label()
+            let break_lbl = cg.asm.create_label()
+            cg.loops.push(ObjLoop { cont_lbl: cont_lbl, break_lbl: break_lbl })
+            cg.asm.bind_label(cont_lbl)?
+            obj_emit_expr(mut cg, ast, src, ast.children[node.child_start])?
+            cg.asm.test_rr(.Rax, .Rax)
+            cg.asm.jcc_label(.E, break_lbl)?
+            obj_emit_expr(mut cg, ast, src, ast.children[node.child_start + 1])?
+            cg.asm.jmp_label(cont_lbl)?
+            cg.asm.bind_label(break_lbl)?
+            cg.loops.items.truncate(cg.loops.len() - 1)
+            cg.asm.mov_ri64(.Rax, 0)
+        },
+        .ExprLoop => {
+            if node.child_len < 1 { return }
+            let cont_lbl = cg.asm.create_label()
+            let break_lbl = cg.asm.create_label()
+            cg.loops.push(ObjLoop { cont_lbl: cont_lbl, break_lbl: break_lbl })
+            cg.asm.bind_label(cont_lbl)?
+            obj_emit_expr(mut cg, ast, src, ast.children[node.child_start])?
+            cg.asm.jmp_label(cont_lbl)?
+            cg.asm.bind_label(break_lbl)?
+            cg.loops.items.truncate(cg.loops.len() - 1)
+            cg.asm.mov_ri64(.Rax, 0)
+        },
+        .ExprCall => {
+            if node.child_len < 1 { return }
+            let callee_id = ast.children[node.child_start]
+            let callee = obj_slice_safe(src, ast.nodes[callee_id].start, ast.nodes[callee_id].end).trim_view().clone()
+            let nargs = node.child_len - 1
+            if nargs > 6 {
+                obj_err(mut cg, "multi-obj codegen supports up to 6 arguments per call")
+                return
+            }
+            if callee == "print_i64" {
+                if nargs >= 1 {
+                    obj_emit_expr(mut cg, ast, src, ast.children[node.child_start + 1])?
+                    cg.asm.mov_rr(.Rdi, .Rax)
+                } else {
+                    cg.asm.mov_ri64(.Rdi, 0)
+                }
+                obj_emit_call_sym_aligned(mut cg, "__quarz_print_i64")
+                cg.asm.mov_ri64(.Rax, 0)
+                return
+            }
+            for ai in 0..nargs {
+                obj_emit_expr(mut cg, ast, src, ast.children[node.child_start + 1 + ai])?
+                obj_push_rax(mut cg)
+            }
+            loop (k: u64 = nargs) {
+                if k == 0 { break }
+                let idx = k - 1
+                obj_pop_r(mut cg, obj_param_reg(idx))
+                continue(idx)
+            }
+            let target_sym = obj_resolve_call_symbol(cg, callee)
+            obj_emit_call_sym_aligned(mut cg, target_sym)
+        },
+        _ => {
+            if node.child_len == 1 {
+                obj_emit_expr(mut cg, ast, src, ast.children[node.child_start])?
+            } else {
+                cg.asm.mov_ri64(.Rax, 0)
+            }
+        },
+    }
+}
+
+priv fn obj_emit_print_i64_helper(mut cg: ObjCodegen) fails { quarz_x86_64.AsmError } {
+    let _ = cg.asm.define_symbol("__quarz_print_i64", true, ".text")
+    cg.asm.push_r(.Rbp)
+    cg.asm.mov_rr(.Rbp, .Rsp)
+    cg.asm.alu_ri32(.Sub, .Rsp, 32)
+    cg.asm.mov_rr(.Rax, .Rdi)
+    cg.asm.lea(.Rsi, .BaseDisp { base: .Rbp, disp: -1 })?
+    let neg_flag_off: i32 = -32
+    cg.asm.mov_ri64(.Rcx, 0)
+    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: neg_flag_off }, .Rcx)?
+    // Store newline at [rbp - 1]
+    cg.asm.mov_ri64(.Rdx, 10)
+    cg.asm.mov_mr_b(.BaseDisp { base: .Rbp, disp: -1 }, .Rdx)?
+    cg.asm.mov_ri64(.R8, 1) // len = 1
+    let pos_lbl = cg.asm.create_label()
+    cg.asm.test_rr(.Rax, .Rax)
+    cg.asm.jcc_label(.GE, pos_lbl)?
+    cg.asm.neg_r(.Rax)
+    cg.asm.mov_ri64(.Rcx, 1)
+    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: neg_flag_off }, .Rcx)?
+    cg.asm.bind_label(pos_lbl)?
+    let loop_lbl = cg.asm.create_label()
+    let done_lbl = cg.asm.create_label()
+    cg.asm.mov_ri64(.Rcx, 10)
+    cg.asm.bind_label(loop_lbl)?
+    cg.asm.alu_ri32(.Sub, .Rsi, 1)
+    cg.asm.alu_ri32(.Add, .R8, 1)
+    cg.asm.cqo()
+    cg.asm.idiv_r(.Rcx)
+    cg.asm.alu_ri32(.Add, .Rdx, 48)
+    cg.asm.mov_mr_b(.BaseDisp { base: .Rsi, disp: 0 }, .Rdx)?
+    cg.asm.test_rr(.Rax, .Rax)
+    cg.asm.jcc_label(.NE, loop_lbl)?
+    cg.asm.mov_rm(.Rcx, .BaseDisp { base: .Rbp, disp: neg_flag_off })?
+    cg.asm.test_rr(.Rcx, .Rcx)
+    cg.asm.jcc_label(.E, done_lbl)?
+    cg.asm.alu_ri32(.Sub, .Rsi, 1)
+    cg.asm.alu_ri32(.Add, .R8, 1)
+    cg.asm.mov_ri64(.Rdx, 45)
+    cg.asm.mov_mr_b(.BaseDisp { base: .Rsi, disp: 0 }, .Rdx)?
+    cg.asm.bind_label(done_lbl)?
+    cg.asm.mov_rr(.Rdx, .R8)
+    cg.asm.mov_ri64(.Rdi, 1)
+    cg.asm.mov_ri64(.Rax, 1) // sys_write
+    cg.asm.syscall()
+    cg.asm.mov_rr(.Rsp, .Rbp)
+    cg.asm.pop_r(.Rbp)
+    cg.asm.ret()
+}
+
+priv fn obj_compile_fn(mut cg: ObjCodegen, ast: quarz_rust_parser.Ast, src: str, fm: ObjFn) fails { quarz_x86_64.AsmError } {
+    cg.locals.clear()
+    cg.loops.clear()
+    cg.frame_used = 0
+    cg.stack_depth = 0
+    cg.epilogue_lbl = cg.asm.create_label()
+
+    let _ = cg.asm.define_symbol(fm.sym_name, true, ".text")
+    cg.asm.bind_label(fm.label)?
+    cg.asm.push_r(.Rbp)
+    cg.asm.mov_rr(.Rbp, .Rsp)
+    let sub_imm_off = cg.asm.sub_rsp_imm32_placeholder()
+
+    let params = obj_extract_param_names(src, ast, fm.node_id)
+    for pi in 0..params.len() {
+        let off = obj_alloc_local(mut cg, params[pi])
+        cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - off }, obj_param_reg(pi))?
+    }
+
+    let node = ast.nodes[fm.node_id]
+    let found_body = false
+    for ci in 0..node.child_len {
+        let cid = ast.children[node.child_start + ci]
+        if ast.nodes[cid].kind == .Block {
+            found_body = true
+            obj_emit_block(mut cg, ast, src, cid)?
+            break
+        }
+    }
+    if !found_body {
+        cg.asm.mov_ri64(.Rax, 0)
+    }
+
+    cg.asm.bind_label(cg.epilogue_lbl)?
+    let frame_sz = (cg.frame_used + 15) & (15 ^ 0x7FFFFFFF)
+    cg.asm.patch_i32_at(sub_imm_off, frame_sz)
+    cg.asm.mov_rr(.Rsp, .Rbp)
+    cg.asm.pop_r(.Rbp)
+    cg.asm.ret()
+}
+
+priv fn obj_reloc_kind_to_elf(kind: quarz_x86_64.RelocKind) -> u32 {
+    quarz_x86_64.reloc_type_code(kind)
+}
+
+/// Compiles a single Rust module unit into a relocatable ELF64 `ET_REL` `.o` object.
+pub fn compile_module_to_object(unit: ModuleUnit) -> ModuleObjResult {
+    let ast = quarz_rust_parser.parse_edition(unit.src, .Rust2021)
+    if ast.errors.len() > 0 {
+        return ModuleObjResult {
+            name: unit.name.clone(),
+            obj_bytes: [],
+            reloc_count: 0,
+            sym_count: 0,
+            err: "${unit.path}: parse error: ${ast.errors[0].msg}",
+            ok: false,
+        }
+    }
+
+    let asm = quarz_x86_64.Asm.new()
+    asm.set_peephole(true)
+    let cg = ObjCodegen {
+        asm: asm,
+        is_root: unit.is_root,
+        sym_prefix: unit.sym_prefix.clone(),
+        consts: [],
+        fns: [],
+        locals: [],
+        frame_used: 0,
+        stack_depth: 0,
+        loops: [],
+        epilogue_lbl: quarz_x86_64.LabelId { raw: 0 },
+        has_err: false,
+        err_msg: "",
+    }
+
+    let root = ast.nodes[ast.root]
+    // Pass 1: collect const items and top-level fn declarations.
+    for ci in 0..root.child_len {
+        let cid = ast.children[root.child_start + ci]
+        let node = ast.nodes[cid]
+        if node.kind == .ItemConst {
+            let cname = obj_extract_ident_after(obj_slice_safe(unit.src, node.start, node.end), "const ")
+            if node.child_len >= 1 {
+                let expr_id = ast.children[node.child_start + node.child_len - 1]
+                if obj_eval_const_expr(cg, ast, unit.src, expr_id, 0) is .Some(val) {
+                    cg.consts.push(ObjConst { name: cname, val: val })
+                }
+            }
+        } else if node.kind == .ItemFn {
+            let fname = obj_extract_ident_after(obj_slice_safe(unit.src, node.start, node.end), "fn ")
+            let sym_name = obj_mangle_fn(cg.sym_prefix, fname)
+            let lbl = cg.asm.create_label()
+            let params = obj_extract_param_names(unit.src, ast, cid)
+            cg.fns.push(ObjFn {
+                name: fname,
+                sym_name: sym_name,
+                label: lbl,
+                node_id: cid,
+                param_count: params.len(),
+            })
+        }
+    }
+
+    // Root object emits `_start` (calling `main` via R_X86_64_PLT32) and `__quarz_print_i64`.
+    if cg.is_root {
+        let _ = cg.asm.define_symbol("_start", true, ".text")
+        let _ = cg.asm.call_sym("main")
+        cg.asm.alu_ri32(.And, .Rax, 0xFF)
+        cg.asm.mov_rr(.Rdi, .Rax)
+        cg.asm.mov_ri64(.Rax, 60)
+        cg.asm.syscall()
+        obj_emit_print_i64_helper(mut cg) catch {
+            e => {
+                return ModuleObjResult {
+                    name: unit.name.clone(),
+                    obj_bytes: [],
+                    reloc_count: 0,
+                    sym_count: 0,
+                    err: "${unit.path}: failed to emit print_i64 helper: ${asm_err_msg(e)}",
+                    ok: false,
+                }
+            },
+        }
+    }
+
+    // Pass 2: compile all top-level functions in this module.
+    let fn_count = cg.fns.len()
+    for fi in 0..fn_count {
+        let fm = ObjFn {
+            name: cg.fns[fi].name.clone(),
+            sym_name: cg.fns[fi].sym_name.clone(),
+            label: cg.fns[fi].label,
+            node_id: cg.fns[fi].node_id,
+            param_count: cg.fns[fi].param_count,
+        }
+        obj_compile_fn(mut cg, ast, unit.src, fm) catch {
+            e => {
+                return ModuleObjResult {
+                    name: unit.name.clone(),
+                    obj_bytes: [],
+                    reloc_count: 0,
+                    sym_count: 0,
+                    err: "${unit.path}: failed to compile function '${fm.name}': ${asm_err_msg(e)}",
+                    ok: false,
+                }
+            },
+        }
+        if cg.has_err {
+            return ModuleObjResult {
+                name: unit.name.clone(),
+                obj_bytes: [],
+                reloc_count: 0,
+                sym_count: 0,
+                err: "${unit.path}: ${cg.err_msg}",
+                ok: false,
+            }
+        }
+    }
+
+    let obj_code = quarz_x86_64.Asm.finalize_object(move cg.asm) catch {
+        e => {
+            return ModuleObjResult {
+                name: unit.name.clone(),
+                obj_bytes: [],
+                reloc_count: 0,
+                sym_count: 0,
+                err: "${unit.path}: x86_64 object finalization failed: ${asm_err_msg(e)}",
+                ok: false,
+            }
+        },
+    }
+
+    let ob = quarz_elf64.ObjectBuilder.new(quarz_elf64.EM_X86_64)
+    let _ = ob.append_text(obj_code.code.view_of())
+
+    let sym_count: u64 = 0
+    for si in 0..obj_code.symbols.len() {
+        let s = obj_code.symbols[si]
+        if s.is_defined {
+            let bind = if s.is_global { quarz_elf_link.STB_GLOBAL } else { quarz_elf_link.STB_LOCAL }
+            ob.add_symbol(s.name, bind, quarz_elf_link.STT_FUNC, .Some(.Text), s.offset, s.size)
+            sym_count += 1
+        }
+    }
+
+    let reloc_count = obj_code.relocs.len()
+    for ri in 0..reloc_count {
+        let r = obj_code.relocs[ri]
+        ob.add_reloc(.Text, r.offset, r.symbol, obj_reloc_kind_to_elf(r.kind), r.addend)
+    }
+
+    let bytes = ob.finish()
+    ModuleObjResult {
+        name: unit.name.clone(),
+        obj_bytes: bytes,
+        reloc_count: reloc_count,
+        sym_count: sym_count,
+        err: "",
+        ok: true,
+    }
+}
+
+priv fn compile_mod_batch_worker(move arg: ModBatchArg) -> ModBatchOut {
+    let out: Vec<quarz_par.IndexedItem<ModuleObjResult>> = Vec.with_capacity(arg.items.len())
+    for item in move arg.items {
+        let res = compile_module_to_object(item.value)
+        out.push(quarz_par.IndexedItem { index: item.index, value: res })
+    }
+    ModBatchOut { results: out }
+}
+
+/// Compiles a list of `ModuleUnit`s into ELF64 `ET_REL` object files in parallel
+/// using `quarz_par` + `std.sys.Threads`, preserving deterministic input order.
+priv fn compile_modules_parallel(move units: Vec<ModuleUnit>, requested_workers: u64) -> (Vec<ModuleObjResult>, u64) needs { std.sys.Threads } {
+    let n = units.len()
+    if n == 0 {
+        return ([], 0)
+    }
+    let w = quarz_par.clamp_workers(requested_workers, n)
+    if w <= 1 {
+        let results: Vec<ModuleObjResult> = Vec.with_capacity(n)
+        for u in move units {
+            results.push(compile_module_to_object(u))
+        }
+        return (results, 1)
+    }
+    let buckets = quarz_par.partition_indexed(move units, w)
+    let handles: Vec<std.sys.Thread<ModBatchOut>> = std.Vec.new_linear()
+    let collected: Vec<quarz_par.IndexedItem<ModuleObjResult>> = Vec.with_capacity(n)
+    for b in move buckets {
+        let arg = ModBatchArg { items: b }
+        match std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, compile_mod_batch_worker) {
+            .Ok(t) => handles.push_linear(move t),
+            .Err(err) => {
+                let batch = compile_mod_batch_worker(move err.arg)
+                for r in move batch.results {
+                    collected.push(r)
+                }
+            },
+        }
+    }
+    std.Vec.drain_with(move handles) { move h =>
+        let batch = std.sys.Thread.join(move h)
+        for r in move batch.results {
+            collected.push(r)
+        }
+    }
+    (quarz_par.sort_indexed(move collected), w)
+}
+
+priv struct ModWalkTarget {
+    path: str
+    mod_name: str
+    sym_prefix: str
+    base_dir: str
+    is_root: bool
+    depth: u64
+}
+
+priv fn collect_module_units_inner(
+    target: ModWalkTarget,
+    mut stack: Vec<str>,
+    mut out: Vec<ModuleUnit>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if target.depth > MAX_MOD_DEPTH {
+        return .Err("module nesting exceeds max depth ($MAX_MOD_DEPTH) at '${target.mod_name}'")
+    }
+    let norm = std.path.normalize(target.path)
+    if stack_contains(stack, norm) {
+        return .Err("circular module dependency detected: $norm")
+    }
+    let raw_src = try {
+        std.sys.Fs.read_text(target.path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => return .Err("failed to read $ep: $kind"),
+        std.Malformed { .. } => return .Err("invalid UTF-8 in ${target.path}"),
+    }
+    let stripped = ""
+    let child_mods: Vec<str> = []
+    let first = true
+    let saved_len = stack.len()
+    stack.push(norm)
+
+    for raw_line in raw_src.lines() {
+        if !first {
+            stripped.push("\n")
+        }
+        first = false
+        match parse_mod_decl_line(raw_line) {
+            .None => stripped.push(raw_line),
+            .Some(child_name) => {
+                child_mods.push(child_name.clone())
+                let child_path = match resolve_mod_file(child_name, target.base_dir) {
+                    .Ok(p) => p,
+                    .Err(e) => {
+                        stack.items.truncate(saved_len)
+                        return .Err(e)
+                    },
+                }
+                let child_target = ModWalkTarget {
+                    path: child_path,
+                    mod_name: child_name.clone(),
+                    sym_prefix: obj_mangle_fn(target.sym_prefix, child_name),
+                    base_dir: std.path.join(target.base_dir, child_name),
+                    is_root: false,
+                    depth: target.depth + 1,
+                }
+                match collect_module_units_inner(child_target, mut stack, mut out) {
+                    .Ok(()) => {},
+                    .Err(e) => {
+                        stack.items.truncate(saved_len)
+                        return .Err(e)
+                    },
+                }
+            },
+        }
+    }
+    if raw_src.ends_with("\n") {
+        stripped.push("\n")
+    }
+    stack.items.truncate(saved_len)
+    out.push(ModuleUnit {
+        name: target.mod_name.clone(),
+        sym_prefix: target.sym_prefix.clone(),
+        path: target.path.clone(),
+        src: stripped,
+        is_root: target.is_root,
+        child_mods: child_mods,
+    })
+    .Ok(())
+}
+
+/// Discovers the root entry module and all recursively declared `mod <name>;` submodules
+/// as separate compilation units (one ELF64 `.o` per module).
+pub fn collect_module_units(entry_path: str) -> Result<Vec<ModuleUnit>, str> needs { std.sys.Fs } {
+    let stack: Vec<str> = []
+    let units: Vec<ModuleUnit> = []
+    let root_target = ModWalkTarget {
+        path: entry_path.clone(),
+        mod_name: "main",
+        sym_prefix: "",
+        base_dir: parent_dir(entry_path),
+        is_root: true,
+        depth: 0,
+    }
+    match collect_module_units_inner(root_target, mut stack, mut units) {
+        .Ok(()) => .Ok(units),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Compiles `units` in parallel into separate `.o` files and statically links them
+/// into a standalone Linux x86-64 `ET_EXEC` binary purely via `quarz_elf_link.link_bytes`.
+priv fn compile_and_link_units(move units: Vec<ModuleUnit>, requested_workers: u64) -> Result<MultiObjBuildResult, str> needs { std.sys.Threads } {
+    let (results, workers_used) = compile_modules_parallel(move units, requested_workers)
+    let obj_bytes_list: Vec<Vec<u8>> = Vec.with_capacity(results.len())
+    let total_relocs: u64 = 0
+    let total_syms: u64 = 0
+    for r in move results {
+        if !r.ok {
+            return .Err(r.err)
+        }
+        total_relocs += r.reloc_count
+        total_syms += r.sym_count
+        obj_bytes_list.push(move r.obj_bytes)
+    }
+    let opts = quarz_elf_link.default_options()
+    let exe = try {
+        quarz_elf_link.link_bytes(obj_bytes_list.view_of(), opts)?
+    } catch {
+        quarz_elf_link.LinkError.Truncated => return .Err("quarz_elf_link failed: truncated object"),
+        quarz_elf_link.LinkError.BadMagic => return .Err("quarz_elf_link failed: bad ELF magic"),
+        quarz_elf_link.LinkError.UndefinedSymbol => return .Err("quarz_elf_link failed: undefined symbol"),
+        quarz_elf_link.LinkError.DuplicateSymbol => return .Err("quarz_elf_link failed: duplicate symbol"),
+        quarz_elf_link.LinkError.MissingEntry => return .Err("quarz_elf_link failed: missing _start entry"),
+        _ => return .Err("quarz_elf_link failed"),
+    }
+    let stats = MultiObjLinkStats {
+        obj_count: obj_bytes_list.len(),
+        reloc_count: total_relocs,
+        sym_count: total_syms,
+        exe_bytes: exe.len(),
+        workers_used: workers_used,
+    }
+    .Ok(MultiObjBuildResult {
+        exe: exe,
+        objects: obj_bytes_list,
+        stats: stats,
+    })
+}
+
+/// Full multi-object build pipeline from entry `.rs` file to standalone ELF64 executable on disk.
+pub fn build_multi_obj_exe(entry_path: str, out_path: str) -> Result<MultiObjLinkStats, str> needs { std.sys.Fs, std.sys.Threads } {
+    let units = match collect_module_units(entry_path) {
+        .Ok(u) => u,
+        .Err(e) => return .Err(e),
+    }
+    let workers = quarz_par.detect_workers()
+    let built = match compile_and_link_units(move units, workers) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    try {
+        std.sys.Fs.write(out_path, built.exe)?
+    } catch {
+        std.sys.IoError { kind, path } => return .Err("failed to write $path: $kind"),
+    }
+    .Ok(built.stats)
+}

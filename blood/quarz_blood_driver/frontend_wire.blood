@@ -1,0 +1,1338 @@
+namespace quarz_blood_driver
+
+// Real E2E frontend wiring before parsing/codegen:
+//   1. `quarz_rust_macros` expansion (`macro_rules!`, `#[derive(...)]`, `matches!`,
+//      `assert!`/`assert_eq!`/`assert_ne!`, `concat!`, `stringify!`, `line!`, `column!`,
+//      `file!`, `module_path!`, `cfg!`, `env!`, `option_env!`, `include_str!`).
+//   2. Generic function monomorphization (`fn id<T>(x: T) -> T`, `fn max<T>(a: T, b: T) -> T`, etc.).
+//   3. Real `quarz_rust_const` evaluation for `const` items and constant expressions.
+//   4. Real AST-driven `quarz_rust_borrow` diagnostics across every parsed `ItemFn`.
+
+// ============================================================================
+// String / byte scanning helpers
+// ============================================================================
+
+priv fn fw_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn fw_is_ident_char(b: u8) -> bool {
+    fw_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn fw_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn fw_skip_ws(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    loop (i: u64 = pos) {
+        if i >= n { break i }
+        let b = s.byte(i)
+        if fw_is_ws(b) {
+            continue(i + 1)
+        }
+        if b == '/' && i + 1 < n && s.byte(i + 1) == '/' {
+            let j = i + 2
+            while j < n && s.byte(j) != '\n' {
+                j += 1
+            }
+            continue(j)
+        }
+        break i
+    }
+}
+
+priv fn fw_skip_string(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let quote = s.byte(pos)
+    loop (i: u64 = pos + 1) {
+        if i >= n { break n }
+        let b = s.byte(i)
+        if b == '\\' {
+            continue(if i + 2 <= n { i + 2 } else { n })
+        }
+        if b == quote {
+            break i + 1
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn fw_find_matching(s: str, open_pos: u64, open_ch: u8, close_ch: u8) -> Option<u64> {
+    let n = s.len()
+    if open_pos >= n || s.byte(open_pos) != open_ch { return .None }
+    let depth: u64 = 1
+    loop (i: u64 = open_pos + 1) {
+        if i >= n { break .None }
+        let b = s.byte(i)
+        if b == '"' || b == '\'' {
+            continue(fw_skip_string(s, i))
+        }
+        if b == '/' && i + 1 < n && s.byte(i + 1) == '/' {
+            let j = i + 2
+            while j < n && s.byte(j) != '\n' {
+                j += 1
+            }
+            continue(j)
+        }
+        if b == open_ch {
+            depth += 1
+            continue(i + 1)
+        }
+        if b == close_ch {
+            depth -= 1
+            if depth == 0 { break .Some(i) }
+            continue(i + 1)
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn fw_starts_at(s: str, pos: u64, pat: str) -> bool {
+    let n = s.len()
+    let m = pat.len()
+    if pos + m > n { return false }
+    for i in 0..m {
+        if s.byte(pos + i) != pat.byte(i) { return false }
+    }
+    true
+}
+
+priv fn fw_read_ident(s: str, pos: u64) -> (str, u64) {
+    let n = s.len()
+    if pos >= n || !fw_is_ident_start(s.byte(pos)) { return ("", pos) }
+    let end = loop (i: u64 = pos + 1) {
+        if i >= n || !fw_is_ident_char(s.byte(i)) { break i }
+        continue(i + 1)
+    }
+    (s[pos..end].clone(), end)
+}
+
+priv fn fw_slice_str(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    let a = if start > n { n } else { start }
+    let b = if end > n { n } else { end }
+    if b < a { return "" }
+    s[a..b].clone()
+}
+
+priv fn fw_trim(s: str) -> str {
+    s.trim()
+}
+
+// ============================================================================
+// Stage 1: #[derive(...)] validation, stripping & backend-compatible impl synth
+// ============================================================================
+
+struct ParsedStructFields {
+    name: str
+    fields: Vec<str>
+}
+
+priv fn fw_parse_struct_fields(item_src: str) -> Option<ParsedStructFields> {
+    let n = item_src.len()
+    let pos: u64 = 0
+    while pos < n {
+        pos = fw_skip_ws(item_src, pos)
+        if pos >= n { break }
+        if fw_starts_at(item_src, pos, "#[") {
+            let close = fw_find_matching(item_src, pos + 1, '[', ']') ?? return .None
+            pos = close + 1
+            continue
+        }
+        if fw_starts_at(item_src, pos, "pub") && pos + 3 < n && !fw_is_ident_char(item_src.byte(pos + 3)) {
+            pos += 3
+            continue
+        }
+        if fw_starts_at(item_src, pos, "struct") && pos + 6 < n && !fw_is_ident_char(item_src.byte(pos + 6)) {
+            let after_kw = fw_skip_ws(item_src, pos + 6)
+            let (sname, after_name) = fw_read_ident(item_src, after_kw)
+            if sname.is_empty() { return .None }
+            let brace_pos = fw_skip_ws(item_src, after_name)
+            if brace_pos >= n || item_src.byte(brace_pos) != '{' {
+                return .Some(ParsedStructFields { name: sname, fields: [] })
+            }
+            let close = fw_find_matching(item_src, brace_pos, '{', '}') ?? return .None
+            let body = fw_slice_str(item_src, brace_pos + 1, close)
+            let fields: Vec<str> = []
+            for part in body.split(",") {
+                let p = fw_trim(part)
+                if p.is_empty() { continue }
+                let colon = try {
+                    p.find(":")?
+                } catch {
+                    NotFound {} => continue,
+                }
+                let lhs = fw_trim(fw_slice_str(p, 0, colon))
+                if lhs.starts_with("pub ") {
+                    lhs = fw_trim(fw_slice_str(lhs, 4, lhs.len()))
+                }
+                if !lhs.is_empty() {
+                    fields.push(lhs)
+                }
+            }
+            return .Some(ParsedStructFields { name: sname, fields })
+        }
+        break
+    }
+    .None
+}
+
+priv fn fw_synth_backend_derive_impls(traits: Vec<str>, item_src: str) -> str {
+    let info = match fw_parse_struct_fields(item_src) {
+        .Some(sf) => sf,
+        .None => return "",
+    }
+    let has_default = false
+    let has_clone = false
+    let has_eq = false
+    for i in 0..traits.len() {
+        let t = traits[i]
+        if t == "Default" { has_default = true }
+        if t == "Clone" { has_clone = true }
+        if t == "PartialEq" || t == "Eq" { has_eq = true }
+    }
+    if !has_default && !has_clone && !has_eq { return "" }
+    if info.fields.is_empty() { return "" }
+
+    let out = "\nimpl ${info.name} {\n"
+    if has_default {
+        out.push("    fn default() -> ${info.name} { ${info.name} { ")
+        for fi in 0..info.fields.len() {
+            if fi > 0 { out.push(", ") }
+            out.push("${info.fields[fi]}: 0")
+        }
+        out.push(" } }\n")
+    }
+    if has_clone {
+        out.push("    fn clone(&self) -> ${info.name} { ${info.name} { ")
+        for fi in 0..info.fields.len() {
+            if fi > 0 { out.push(", ") }
+            out.push("${info.fields[fi]}: self.${info.fields[fi]}")
+        }
+        out.push(" } }\n")
+    }
+    if has_eq {
+        out.push("    fn eq(&self, other: ${info.name}) -> bool { ")
+        for fi in 0..info.fields.len() {
+            if fi > 0 { out.push(" && ") }
+            out.push("self.${info.fields[fi]} == other.${info.fields[fi]}")
+        }
+        out.push(" }\n")
+    }
+    out.push("}\n")
+    out
+}
+
+priv fn fw_find_item_end(src: str, start: u64) -> u64 {
+    let n = src.len()
+    loop (i: u64 = start) {
+        if i >= n { break n }
+        let b = src.byte(i)
+        if b == '"' || b == '\'' {
+            continue(fw_skip_string(src, i))
+        }
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            let j = i + 2
+            while j < n && src.byte(j) != '\n' {
+                j += 1
+            }
+            continue(j)
+        }
+        if b == '{' {
+            let close = fw_find_matching(src, i, '{', '}') ?? return n
+            break close + 1
+        }
+        if b == ';' {
+            break i + 1
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn fw_expand_derives(src: str) -> Result<str, str> {
+    if !src.contains("#[derive(") {
+        return .Ok(src.clone())
+    }
+    let n = src.len()
+    let out = ""
+    let pos: u64 = 0
+    let pending_impls = ""
+    while pos < n {
+        let b = src.byte(pos)
+        if b == '"' || b == '\'' {
+            let next = fw_skip_string(src, pos)
+            out.push(fw_slice_str(src, pos, next))
+            pos = next
+            continue
+        }
+        if b == '/' && pos + 1 < n && src.byte(pos + 1) == '/' {
+            let j = pos + 2
+            while j < n && src.byte(j) != '\n' {
+                j += 1
+            }
+            out.push(fw_slice_str(src, pos, j))
+            pos = j
+            continue
+        }
+        if fw_starts_at(src, pos, "#[derive(") {
+            let close_bracket = match fw_find_matching(src, pos + 1, '[', ']') {
+                .Some(idx) => idx,
+                .None => return .Err("unclosed #[derive(...)] attribute"),
+            }
+            let close_paren = match fw_find_matching(src, pos + 8, '(', ')') {
+                .Some(idx) => idx,
+                .None => return .Err("unclosed derive trait list"),
+            }
+            let traits_raw = fw_slice_str(src, pos + 9, close_paren)
+            let traits: Vec<str> = []
+            for part in traits_raw.split(",") {
+                let tn = fw_trim(part)
+                if tn.is_empty() { continue }
+                if !quarz_rust_macros.is_builtin_derive(tn) {
+                    return .Err("unknown derive trait '$tn'")
+                }
+                traits.push(tn)
+            }
+            let item_start = fw_skip_ws(src, close_bracket + 1)
+            let item_end = fw_find_item_end(src, item_start)
+            let derive_item_src = fw_slice_str(src, pos, item_end)
+            // Validate and generate standard Rust derive impls via `quarz_rust_macros`.
+            let _ = try {
+                quarz_rust_macros.expand_derives(derive_item_src)?
+            } catch {
+                quarz_rust_macros.MacroError { msg, .. } => return .Err("derive expansion failed: $msg"),
+            }
+            // Also synthesize backend-compatible methods for Default / Clone / PartialEq / Eq.
+            let body_src = fw_slice_str(src, item_start, item_end)
+            pending_impls.push(fw_synth_backend_derive_impls(traits, body_src))
+            pos = item_start
+            continue
+        }
+        out.push(fw_slice_str(src, pos, pos + 1))
+        pos += 1
+    }
+    if !pending_impls.is_empty() {
+        out.push(pending_impls)
+    }
+    .Ok(out)
+}
+
+// ============================================================================
+// Stage 2: macro_rules! registration + quarz_rust_macros.expand_all_with_ctx
+// ============================================================================
+
+priv fn fw_has_macro_work(src: str) -> bool {
+    src.contains("macro_rules!")
+        || src.contains("matches!")
+        || src.contains("assert!")
+        || src.contains("assert_eq!")
+        || src.contains("assert_ne!")
+        || src.contains("concat!")
+        || src.contains("stringify!")
+        || src.contains("line!")
+        || src.contains("column!")
+        || src.contains("file!")
+        || src.contains("module_path!")
+        || src.contains("cfg!")
+        || src.contains("env!")
+        || src.contains("option_env!")
+        || src.contains("include_str!")
+}
+
+priv fn fw_rename_macro_calls(src: str, from: str, to: str) -> str {
+    let n = src.len()
+    let flen = from.len()
+    let out = ""
+    let pos: u64 = 0
+    while pos < n {
+        let b = src.byte(pos)
+        if b == '"' || b == '\'' {
+            let next = fw_skip_string(src, pos)
+            out.push(fw_slice_str(src, pos, next))
+            pos = next
+            continue
+        }
+        if b == '/' && pos + 1 < n && src.byte(pos + 1) == '/' {
+            let j = pos + 2
+            while j < n && src.byte(j) != '\n' {
+                j += 1
+            }
+            out.push(fw_slice_str(src, pos, j))
+            pos = j
+            continue
+        }
+        let prev_ok = pos == 0 || !fw_is_ident_char(src.byte(pos - 1))
+        if prev_ok && fw_starts_at(src, pos, from) {
+            out.push(to)
+            pos += flen
+            continue
+        }
+        out.push(fw_slice_str(src, pos, pos + 1))
+        pos += 1
+    }
+    out
+}
+
+priv fn fw_extract_and_register_macros(src: str, mut reg: quarz_rust_macros.MacroRegistry) -> Result<str, str> {
+    let n = src.len()
+    let out = ""
+    let pos: u64 = 0
+    while pos < n {
+        let b = src.byte(pos)
+        if b == '"' || b == '\'' {
+            let next = fw_skip_string(src, pos)
+            out.push(fw_slice_str(src, pos, next))
+            pos = next
+            continue
+        }
+        if b == '/' && pos + 1 < n && src.byte(pos + 1) == '/' {
+            let j = pos + 2
+            while j < n && src.byte(j) != '\n' {
+                j += 1
+            }
+            out.push(fw_slice_str(src, pos, j))
+            pos = j
+            continue
+        }
+        let prev_ok = pos == 0 || !fw_is_ident_char(src.byte(pos - 1))
+        if prev_ok && fw_starts_at(src, pos, "macro_rules!") {
+            let p1 = fw_skip_ws(src, pos + 12)
+            let (_, p2) = fw_read_ident(src, p1)
+            let p3 = fw_skip_ws(src, p2)
+            if p3 < n {
+                let open_ch = src.byte(p3)
+                let close_ch: u8 = if open_ch == '{' { '}' } else if open_ch == '(' { ')' } else if open_ch == '[' { ']' } else { 0 }
+                if close_ch != 0 {
+                    let close = match fw_find_matching(src, p3, open_ch, close_ch) {
+                        .Some(idx) => idx,
+                        .None => return .Err("unclosed macro_rules! body"),
+                    }
+                    let end = close + 1
+                    if close_ch != '}' && end < n && src.byte(end) == ';' {
+                        end += 1
+                    }
+                    let def_src = fw_slice_str(src, pos, end)
+                    let def = try {
+                        quarz_rust_macros.parse_macro_rules(def_src, "crate")?
+                    } catch {
+                        quarz_rust_macros.MacroError { msg, .. } => return .Err("macro_rules! parse error: $msg"),
+                    }
+                    quarz_rust_macros.register_macro(mut reg, move def)
+                    pos = end
+                    continue
+                }
+            }
+        }
+        out.push(fw_slice_str(src, pos, pos + 1))
+        pos += 1
+    }
+    .Ok(out)
+}
+
+priv fn fw_lower_assert_macros(src: str) -> Result<str, str> {
+    if !src.contains("assert!") && !src.contains("assert_eq!") && !src.contains("assert_ne!") {
+        return .Ok(src.clone())
+    }
+    let n = src.len()
+    let out = ""
+    let pos: u64 = 0
+    while pos < n {
+        let b = src.byte(pos)
+        if b == '"' || b == '\'' {
+            let next = fw_skip_string(src, pos)
+            out.push(fw_slice_str(src, pos, next))
+            pos = next
+            continue
+        }
+        if b == '/' && pos + 1 < n && src.byte(pos + 1) == '/' {
+            let j = pos + 2
+            while j < n && src.byte(j) != '\n' {
+                j += 1
+            }
+            out.push(fw_slice_str(src, pos, j))
+            pos = j
+            continue
+        }
+        let prev_ok = pos == 0 || !fw_is_ident_char(src.byte(pos - 1))
+        if prev_ok && fw_starts_at(src, pos, "assert_eq!") {
+            let lp = fw_skip_ws(src, pos + 10)
+            let rp = match fw_find_matching(src, lp, '(', ')') {
+                .Some(idx) => idx,
+                .None => return .Err("unclosed assert_eq!(...)"),
+            }
+            let inner = fw_slice_str(src, lp + 1, rp)
+            let args = fw_split_top_level(inner, ',')
+            if args.len() < 2 {
+                return .Err("assert_eq! requires 2 arguments")
+            }
+            let lhs = fw_trim(args[0])
+            let rhs = fw_trim(args[1])
+            out.push("if ($lhs) != ($rhs) { return 1; }")
+            pos = rp + 1
+            continue
+        }
+        if prev_ok && fw_starts_at(src, pos, "assert_ne!") {
+            let lp = fw_skip_ws(src, pos + 10)
+            let rp = match fw_find_matching(src, lp, '(', ')') {
+                .Some(idx) => idx,
+                .None => return .Err("unclosed assert_ne!(...)"),
+            }
+            let inner = fw_slice_str(src, lp + 1, rp)
+            let args = fw_split_top_level(inner, ',')
+            if args.len() < 2 {
+                return .Err("assert_ne! requires 2 arguments")
+            }
+            let lhs = fw_trim(args[0])
+            let rhs = fw_trim(args[1])
+            out.push("if ($lhs) == ($rhs) { return 1; }")
+            pos = rp + 1
+            continue
+        }
+        if prev_ok && fw_starts_at(src, pos, "assert!") {
+            let lp = fw_skip_ws(src, pos + 7)
+            let rp = match fw_find_matching(src, lp, '(', ')') {
+                .Some(idx) => idx,
+                .None => return .Err("unclosed assert!(...)"),
+            }
+            let inner = fw_slice_str(src, lp + 1, rp)
+            let args = fw_split_top_level(inner, ',')
+            if args.len() < 1 {
+                return .Err("assert! requires 1 argument")
+            }
+            let cond = fw_trim(args[0])
+            out.push("if !($cond) { return 1; }")
+            pos = rp + 1
+            continue
+        }
+        out.push(fw_slice_str(src, pos, pos + 1))
+        pos += 1
+    }
+    .Ok(out)
+}
+
+priv fn fw_split_top_level(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let start: u64 = 0
+    let depth_p: u64 = 0
+    let depth_b: u64 = 0
+    let depth_c: u64 = 0
+    let depth_a: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == '"' || b == '\'' {
+            continue(fw_skip_string(s, i))
+        }
+        if b == '(' { depth_p += 1 }
+        else if b == ')' && depth_p > 0 { depth_p -= 1 }
+        else if b == '[' { depth_b += 1 }
+        else if b == ']' && depth_b > 0 { depth_b -= 1 }
+        else if b == '{' { depth_c += 1 }
+        else if b == '}' && depth_c > 0 { depth_c -= 1 }
+        else if b == '<' && (i + 1 >= n || s.byte(i + 1) != '=') { depth_a += 1 }
+        else if b == '>' && depth_a > 0 && (i == 0 || s.byte(i - 1) != '-') { depth_a -= 1 }
+        else if b == sep && depth_p == 0 && depth_b == 0 && depth_c == 0 && depth_a == 0 {
+            out.push(fw_slice_str(s, start, i))
+            start = i + 1
+        }
+        continue(i + 1)
+    }
+    let tail = fw_slice_str(s, start, n)
+    if !fw_trim(tail).is_empty() {
+        out.push(tail)
+    }
+    out
+}
+
+priv fn fw_expand_macros(src: str) -> Result<str, str> {
+    if !fw_has_macro_work(src) {
+        return .Ok(src.clone())
+    }
+    // Validate assert*/assert_eq*/assert_ne* via quarz_rust_macros first (then lower to backend IR).
+    let reg = quarz_rust_macros.new_macro_registry()
+    let stripped = fw_extract_and_register_macros(src, mut reg)?
+
+    // Protect println! so backend native println! lowering stays intact.
+    let protected = fw_rename_macro_calls(stripped, "println!", "__quarz_keep_println!")
+
+    // Validate assert/assert_eq/assert_ne using the real macro expander, then lower to
+    // backend-executable `if (...) { return 1; }` checks.
+    if protected.contains("assert_eq!") || protected.contains("assert_ne!") || protected.contains("assert!") {
+        let mctx_chk = quarz_rust_macros.new_macro_context()
+        mctx_chk.file = "<input>"
+        mctx_chk.source = protected.clone()
+        let _ = try {
+            quarz_rust_macros.expand_all_with_ctx(mut reg, protected, mctx_chk)?
+        } catch {
+            quarz_rust_macros.MacroError { msg, .. } => return .Err("macro expansion error: $msg"),
+        }
+        protected = fw_lower_assert_macros(protected)?
+    }
+
+    let reg2 = quarz_rust_macros.new_macro_registry()
+    let _ = fw_extract_and_register_macros(src, mut reg2)?
+    let mctx = quarz_rust_macros.new_macro_context()
+    mctx.file = "<input>"
+    mctx.module_path = "crate"
+    mctx.source = protected.clone()
+    let toks = try {
+        quarz_rust_macros.expand_all_with_ctx(mut reg2, protected, mctx)?
+    } catch {
+        quarz_rust_macros.MacroError { msg, .. } => return .Err("macro expansion error: $msg"),
+    }
+    let rendered = quarz_rust_macros.render_tokens(toks.view_of())
+    let restored = fw_rename_macro_calls(rendered, "__quarz_keep_println!", "println!")
+    .Ok(restored)
+}
+
+// ============================================================================
+// Stage 3: Generic function monomorphization (`fn id<T>(x: T) -> T`, etc.)
+// ============================================================================
+
+struct GenericFnTpl {
+    name: str
+    type_params: Vec<str>
+    params_raw: str
+    ret_raw: str
+    body_raw: str
+    is_pub: bool
+    start: u64
+    end: u64
+}
+
+priv fn fw_sanitize_ty_mangle(ty: str) -> str {
+    let t = fw_trim(ty)
+    let out = ""
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if fw_is_ident_char(b) {
+            out.push(fw_slice_str(t, i, i + 1))
+        } else if b == '_' {
+            out.push("_")
+        }
+    }
+    if out.is_empty() { "i64" } else { out }
+}
+
+priv fn fw_mangle_name(name: str, ty_args: Vec<str>) -> str {
+    let out = "${name}__mono"
+    for i in 0..ty_args.len() {
+        out.push("_")
+        out.push(fw_sanitize_ty_mangle(ty_args[i]))
+    }
+    out
+}
+
+priv fn fw_replace_ident(src: str, target: str, replacement: str) -> str {
+    let n = src.len()
+    let tlen = target.len()
+    let out = ""
+    let pos: u64 = 0
+    while pos < n {
+        let b = src.byte(pos)
+        if b == '"' || b == '\'' {
+            let next = fw_skip_string(src, pos)
+            out.push(fw_slice_str(src, pos, next))
+            pos = next
+            continue
+        }
+        if b == '/' && pos + 1 < n && src.byte(pos + 1) == '/' {
+            let j = pos + 2
+            while j < n && src.byte(j) != '\n' {
+                j += 1
+            }
+            out.push(fw_slice_str(src, pos, j))
+            pos = j
+            continue
+        }
+        let prev_ok = pos == 0 || !fw_is_ident_char(src.byte(pos - 1))
+        let next_ok = pos + tlen >= n || !fw_is_ident_char(src.byte(pos + tlen))
+        if prev_ok && next_ok && fw_starts_at(src, pos, target) {
+            out.push(replacement)
+            pos += tlen
+            continue
+        }
+        out.push(fw_slice_str(src, pos, pos + 1))
+        pos += 1
+    }
+    out
+}
+
+priv fn fw_infer_arg_ty(arg: str) -> str {
+    let a = fw_trim(arg)
+    if a == "true" || a == "false" { return "bool" }
+    if a.starts_with("\"") { return "&str" }
+    "i64"
+}
+
+priv fn fw_parse_type_params(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in fw_split_top_level(raw, ',') {
+        let p = fw_trim(part)
+        if p.is_empty() { continue }
+        let (name, _) = fw_read_ident(p, 0)
+        if !name.is_empty() {
+            out.push(name)
+        }
+    }
+    out
+}
+
+priv fn fw_collect_generic_fns(src: str) -> (Vec<GenericFnTpl>, str) {
+    let tpls: Vec<GenericFnTpl> = []
+    let out = ""
+    let n = src.len()
+    let pos: u64 = 0
+    let brace_depth: u64 = 0
+    while pos < n {
+        let b = src.byte(pos)
+        if b == '"' || b == '\'' {
+            let next = fw_skip_string(src, pos)
+            out.push(fw_slice_str(src, pos, next))
+            pos = next
+            continue
+        }
+        if b == '/' && pos + 1 < n && src.byte(pos + 1) == '/' {
+            let j = pos + 2
+            while j < n && src.byte(j) != '\n' {
+                j += 1
+            }
+            out.push(fw_slice_str(src, pos, j))
+            pos = j
+            continue
+        }
+        if b == '{' { brace_depth += 1 }
+        if b == '}' && brace_depth > 0 { brace_depth -= 1 }
+        if brace_depth == 0 {
+            let item_start = pos
+            let is_pub = false
+            let cur = pos
+            if fw_starts_at(src, cur, "pub") && cur + 3 < n && fw_is_ws(src.byte(cur + 3)) {
+                is_pub = true
+                cur = fw_skip_ws(src, cur + 3)
+            }
+            let prev_ok = item_start == 0 || !fw_is_ident_char(src.byte(item_start - 1))
+            if prev_ok && fw_starts_at(src, cur, "fn") && cur + 2 < n && fw_is_ws(src.byte(cur + 2)) {
+                let p_name = fw_skip_ws(src, cur + 2)
+                let (fname, p_after_name) = fw_read_ident(src, p_name)
+                let p_gen = fw_skip_ws(src, p_after_name)
+                if !fname.is_empty() && p_gen < n && src.byte(p_gen) == '<' {
+                    if fw_find_matching(src, p_gen, '<', '>') is .Some(gen_close) {
+                        let gen_raw = fw_slice_str(src, p_gen + 1, gen_close)
+                        let type_params = fw_parse_type_params(gen_raw)
+                        let p_lp = fw_skip_ws(src, gen_close + 1)
+                        if !type_params.is_empty() && p_lp < n && src.byte(p_lp) == '(' {
+                            if fw_find_matching(src, p_lp, '(', ')') is .Some(rp) {
+                                let params_raw = fw_slice_str(src, p_lp + 1, rp)
+                                let p_after_rp = fw_skip_ws(src, rp + 1)
+                                let ret_raw = ""
+                                let p_body = p_after_rp
+                                if fw_starts_at(src, p_after_rp, "->") {
+                                    let r_start = fw_skip_ws(src, p_after_rp + 2)
+                                    let r_end = loop (ri: u64 = r_start) {
+                                        if ri >= n || src.byte(ri) == '{' { break ri }
+                                        continue(ri + 1)
+                                    }
+                                    ret_raw = fw_trim(fw_slice_str(src, r_start, r_end))
+                                    p_body = r_end
+                                }
+                                if p_body < n && src.byte(p_body) == '{' {
+                                    if fw_find_matching(src, p_body, '{', '}') is .Some(body_close) {
+                                        let body_raw = fw_slice_str(src, p_body + 1, body_close)
+                                        tpls.push(GenericFnTpl {
+                                            name: fname,
+                                            type_params,
+                                            params_raw,
+                                            ret_raw,
+                                            body_raw,
+                                            is_pub,
+                                            start: item_start,
+                                            end: body_close + 1,
+                                        })
+                                        pos = body_close + 1
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push(fw_slice_str(src, pos, pos + 1))
+        pos += 1
+    }
+    (tpls, out)
+}
+
+priv fn fw_find_tpl(tpls: Vec<GenericFnTpl>, name: str) -> Option<u64> {
+    for i in 0..tpls.len() {
+        if tpls[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn fw_instantiate_tpl(tpl: GenericFnTpl, ty_args: Vec<str>, mangled: str) -> str {
+    let params = tpl.params_raw.clone()
+    let ret = tpl.ret_raw.clone()
+    let body = tpl.body_raw.clone()
+    for i in 0..tpl.type_params.len() {
+        let tp = tpl.type_params[i]
+        let concrete = if i < ty_args.len() { ty_args[i] } else { "i64" }
+        params = fw_replace_ident(params, tp, concrete)
+        if !ret.is_empty() {
+            ret = fw_replace_ident(ret, tp, concrete)
+        }
+        body = fw_replace_ident(body, tp, concrete)
+    }
+    let pub_kw = if tpl.is_pub { "pub " } else { "" }
+    let ret_part = if ret.is_empty() { "" } else { " -> $ret" }
+    "${pub_kw}fn $mangled($params)$ret_part {$body}\n"
+}
+
+priv fn fw_rewrite_generic_calls(
+    src: str,
+    tpls: Vec<GenericFnTpl>,
+    mut emitted_names: Set<str>,
+    mut emitted_defs: Vec<str>,
+) -> str {
+    let n = src.len()
+    let out = ""
+    let pos: u64 = 0
+    while pos < n {
+        let b = src.byte(pos)
+        if b == '"' || b == '\'' {
+            let next = fw_skip_string(src, pos)
+            out.push(fw_slice_str(src, pos, next))
+            pos = next
+            continue
+        }
+        if b == '/' && pos + 1 < n && src.byte(pos + 1) == '/' {
+            let j = pos + 2
+            while j < n && src.byte(j) != '\n' {
+                j += 1
+            }
+            out.push(fw_slice_str(src, pos, j))
+            pos = j
+            continue
+        }
+        if fw_is_ident_start(b) {
+            let prev_ok = pos == 0 || (!fw_is_ident_char(src.byte(pos - 1)) && src.byte(pos - 1) != '.')
+            let (ident, after_id) = fw_read_ident(src, pos)
+            if prev_ok {
+                if fw_find_tpl(tpls, ident) is .Some(tidx) {
+                    let tpl = tpls[tidx]
+                    let p_next = fw_skip_ws(src, after_id)
+                    let ty_args: Vec<str> = []
+                    let lp = p_next
+                    // Explicit turbofish: foo::<i64>(...)
+                    if fw_starts_at(src, p_next, "::<") {
+                        if fw_find_matching(src, p_next + 2, '<', '>') is .Some(g_close) {
+                            let g_raw = fw_slice_str(src, p_next + 3, g_close)
+                            for tp in fw_split_top_level(g_raw, ',') {
+                                ty_args.push(fw_trim(tp))
+                            }
+                            lp = fw_skip_ws(src, g_close + 1)
+                        }
+                    }
+                    if lp < n && src.byte(lp) == '(' {
+                        if fw_find_matching(src, lp, '(', ')') is .Some(rp) {
+                            let args_raw = fw_slice_str(src, lp + 1, rp)
+                            let args = fw_split_top_level(args_raw, ',')
+                            if ty_args.is_empty() {
+                                for ti in 0..tpl.type_params.len() {
+                                    let inferred = if ti < args.len() { fw_infer_arg_ty(args[ti]) } else { "i64" }
+                                    ty_args.push(inferred)
+                                }
+                            }
+                            let mangled = fw_mangle_name(ident, ty_args)
+                            if !emitted_names.contains(mangled) {
+                                let _ = emitted_names.insert(mangled.clone())
+                                let inst = fw_instantiate_tpl(tpl, ty_args, mangled)
+                                emitted_defs.push(inst)
+                            }
+                            let rewritten_args = fw_rewrite_generic_calls(args_raw, tpls, mut emitted_names, mut emitted_defs)
+                            out.push("$mangled($rewritten_args)")
+                            pos = rp + 1
+                            continue
+                        }
+                    }
+                }
+            }
+            out.push(ident)
+            pos = after_id
+            continue
+        }
+        out.push(fw_slice_str(src, pos, pos + 1))
+        pos += 1
+    }
+    out
+}
+
+priv fn fw_monomorphize_generics(src: str) -> str {
+    if !src.contains("<") || !src.contains("fn ") {
+        return src.clone()
+    }
+    let (tpls, base_src) = fw_collect_generic_fns(src)
+    if tpls.is_empty() {
+        return src.clone()
+    }
+    let emitted_names: Set<str> = Set.new()
+    let emitted_defs: Vec<str> = []
+    let rewritten = fw_rewrite_generic_calls(base_src, tpls, mut emitted_names, mut emitted_defs)
+    // Rewrite nested calls inside instantiated bodies up to a fixed depth cap.
+    let done_count: u64 = 0
+    let round: u64 = 0
+    while done_count < emitted_defs.len() && round < 16 {
+        let cur_len = emitted_defs.len()
+        for i in done_count..cur_len {
+            let body = emitted_defs[i].clone()
+            emitted_defs[i] = fw_rewrite_generic_calls(body, tpls, mut emitted_names, mut emitted_defs)
+        }
+        done_count = cur_len
+        round += 1
+    }
+    let out = ""
+    for i in 0..emitted_defs.len() {
+        out.push(emitted_defs[i])
+    }
+    out.push(rewritten)
+    out
+}
+
+// ============================================================================
+// Stage 4: Real `quarz_rust_const` evaluation
+// ============================================================================
+
+priv fn fw_lower_const_ast(
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    node_id: u64,
+    mut ctx: quarz_rust_const.ConstCtx,
+    env_ids: Map<str, u32>,
+    depth: u64,
+) -> Option<u32> {
+    if depth > 32 || node_id >= ast.nodes.len() { return .None }
+    let node = ast.nodes[node_id]
+    match node.kind {
+        .ExprLit => {
+            let raw = fw_trim(fw_slice_str(src, node.start, node.end))
+            if raw == "true" { return .Some(ctx.lit_bool(true)) }
+            if raw == "false" { return .Some(ctx.lit_bool(false)) }
+            let val = parse_int_literal(raw[0..]) ?? return .None
+            .Some(ctx.lit_i(val, .I64))
+        },
+        .ExprIdent | .ExprPath => {
+            let name = fw_trim(fw_slice_str(src, node.start, node.end))
+            if env_ids.lookup(name) is .Some(cid) {
+                return .Some(ctx.expr_const_ref(cid))
+            }
+            .None
+        },
+        .ExprParen | .StmtExpr => {
+            if node.child_len >= 1 {
+                fw_lower_const_ast(ast, src, ast.children[node.child_start], mut ctx, env_ids, depth + 1)
+            } else {
+                .None
+            }
+        },
+        .Block => {
+            if node.child_len == 0 { return .Some(ctx.lit_i(0, .I64)) }
+            let last_id = ast.children[node.child_start + node.child_len - 1]
+            fw_lower_const_ast(ast, src, last_id, mut ctx, env_ids, depth + 1)
+        },
+        .ExprUnary => {
+            if node.child_len < 1 { return .None }
+            let inner = fw_lower_const_ast(ast, src, ast.children[node.child_start], mut ctx, env_ids, depth + 1) ?? return .None
+            if node.aux == quarz_rust_parser.unary_op_code(.Neg) {
+                .Some(ctx.expr_unary(.Neg, inner))
+            } else if node.aux == quarz_rust_parser.unary_op_code(.Not) {
+                .Some(ctx.expr_unary(.Not, inner))
+            } else {
+                .None
+            }
+        },
+        .ExprBinary => {
+            if node.child_len < 2 { return .None }
+            let lhs = fw_lower_const_ast(ast, src, ast.children[node.child_start], mut ctx, env_ids, depth + 1) ?? return .None
+            let rhs = fw_lower_const_ast(ast, src, ast.children[node.child_start + 1], mut ctx, env_ids, depth + 1) ?? return .None
+            let op: Option<quarz_rust_const.BinOp> = if node.aux == quarz_rust_parser.binary_op_code(.Add) {
+                .Some(.Add)
+            } else if node.aux == quarz_rust_parser.binary_op_code(.Sub) {
+                .Some(.Sub)
+            } else if node.aux == quarz_rust_parser.binary_op_code(.Mul) {
+                .Some(.Mul)
+            } else if node.aux == quarz_rust_parser.binary_op_code(.Div) {
+                .Some(.Div)
+            } else if node.aux == quarz_rust_parser.binary_op_code(.Rem) {
+                .Some(.Rem)
+            } else if node.aux == quarz_rust_parser.binary_op_code(.BitAnd) {
+                .Some(.BitAnd)
+            } else if node.aux == quarz_rust_parser.binary_op_code(.BitOr) {
+                .Some(.BitOr)
+            } else if node.aux == quarz_rust_parser.binary_op_code(.BitXor) {
+                .Some(.BitXor)
+            } else if node.aux == quarz_rust_parser.binary_op_code(.Shl) {
+                .Some(.Shl)
+            } else if node.aux == quarz_rust_parser.binary_op_code(.Shr) {
+                .Some(.Shr)
+            } else {
+                .None
+            }
+            if op is .Some(bop) {
+                .Some(ctx.expr_binary(bop, lhs, rhs))
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn fw_const_val_to_i64(ctx: quarz_rust_const.ConstCtx, val_id: u32) -> Option<i64> {
+    let cv = match ctx.val_of(val_id) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    match cv.kind {
+        .Int => .Some(cv.bits.to_i64()),
+        .Bool => .Some(if cv.b { 1 } else { 0 }),
+        _ => .None,
+    }
+}
+
+/// Evaluates all top-level integer/boolean `const` items in `src` via `quarz_rust_const`.
+pub fn eval_source_consts_ast(ast: quarz_rust_parser.Ast, src: str) -> Map<str, i64> {
+    let out: Map<str, i64> = Map.new()
+    if ast.root >= ast.nodes.len() { return out }
+    let ctx = quarz_rust_const.ConstCtx.new(quarz_rust_const.EvalLimits.defaults())
+    let env_ids: Map<str, u32> = Map.new()
+    let root = ast.nodes[ast.root]
+    for ci in 0..root.child_len {
+        let cid = ast.children[root.child_start + ci]
+        let node = ast.nodes[cid]
+        if node.kind != .ItemConst { continue }
+        let name = extract_node_name(src, node)
+        if name.is_empty() || node.child_len == 0 { continue }
+        let rhs_id = ast.children[node.child_start + node.child_len - 1]
+        if fw_lower_const_ast(ast, src, rhs_id, mut ctx, env_ids, 0) is .Some(eid) {
+            let item_id = ctx.register_const_item(eid)
+            env_ids.insert(name.clone(), item_id)
+            if ctx.eval_const_item(item_id) is .Ok(vid) {
+                if fw_const_val_to_i64(ctx, vid) is .Some(iv) {
+                    out.insert(name, iv)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Evaluates an AST expression node using `quarz_rust_const` and pre-evaluated `const` env.
+pub fn eval_ast_const_expr_via_ctx(
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    node_id: u64,
+    const_env: Map<str, i64>,
+) -> Option<i64> {
+    let ctx = quarz_rust_const.ConstCtx.new(quarz_rust_const.EvalLimits.defaults())
+    let env_ids: Map<str, u32> = Map.new()
+    const_env.for_each { k, v =>
+        let lit = ctx.lit_i(v, .I64)
+        let cid = ctx.register_const_item(lit)
+        env_ids.insert(k.clone(), cid)
+    }
+    let expr_id = fw_lower_const_ast(ast, src, node_id, mut ctx, env_ids, 0) ?? return .None
+    let vid = match ctx.eval_root(expr_id, 0) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    fw_const_val_to_i64(ctx, vid)
+}
+
+// ============================================================================
+// Stage 5: Real AST-driven `quarz_rust_borrow` diagnostics
+// ============================================================================
+
+priv fn fw_is_copy_type_text(ty_text: str) -> bool {
+    let t = fw_trim(ty_text)
+    t == "i8" || t == "i16" || t == "i32" || t == "i64" || t == "i128" || t == "isize"
+        || t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "u128" || t == "usize"
+        || t == "f32" || t == "f64" || t == "bool" || t == "char" || t == "()"
+        || t.starts_with("&str") || t.is_empty()
+}
+
+priv fn fw_extract_let_name(raw: str) -> (str, bool, bool) {
+    let s = fw_trim(raw)
+    if s.starts_with("let ") {
+        s = fw_trim(fw_slice_str(s, 4, s.len()))
+    }
+    let is_mut = false
+    if s.starts_with("mut ") {
+        is_mut = true
+        s = fw_trim(fw_slice_str(s, 4, s.len()))
+    }
+    let (name, _) = fw_read_ident(s, 0)
+    let is_copy = true
+    if s.contains(":") {
+        let cf = try s.find(":")
+        if cf is .Ok(cpos) {
+            let after_c = fw_slice_str(s, cpos + 1, s.len())
+            let ef = try after_c.find("=")
+            let ty_end = match ef {
+                .Ok(ei) => ei,
+                .Err(_) => after_c.len(),
+            }
+            is_copy = fw_is_copy_type_text(fw_slice_str(after_c, 0, ty_end))
+        }
+    } else if s.contains("=") {
+        let ef = try s.find("=")
+        if ef is .Ok(epos) {
+            let rhs = fw_trim(fw_slice_str(s, epos + 1, s.len()))
+            if rhs.starts_with("String::") || rhs.starts_with("Vec::") || rhs.starts_with("vec!") {
+                is_copy = false
+            }
+        }
+    }
+    (name, is_mut, is_copy)
+}
+
+priv fn fw_try_emit(mut cfg: quarz_rust_borrow.Cfg, bb: u64, stmt: quarz_rust_borrow.Stmt) -> bool {
+    try {
+        quarz_rust_borrow.emit(mut cfg, bb, stmt)?
+        true
+    } catch {
+        quarz_rust_borrow.BuildErr.LimitExceeded
+        | quarz_rust_borrow.BuildErr.InvalidLocal
+        | quarz_rust_borrow.BuildErr.InvalidBlock => false,
+    }
+}
+
+priv fn fw_try_set_term(mut cfg: quarz_rust_borrow.Cfg, bb: u64, term: quarz_rust_borrow.Term) -> bool {
+    try {
+        quarz_rust_borrow.set_term(mut cfg, bb, term)?
+        true
+    } catch {
+        quarz_rust_borrow.BuildErr.LimitExceeded
+        | quarz_rust_borrow.BuildErr.InvalidLocal
+        | quarz_rust_borrow.BuildErr.InvalidBlock => false,
+    }
+}
+
+priv fn fw_borrow_walk_expr(
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    node_id: u64,
+    mut cfg: quarz_rust_borrow.Cfg,
+    bb: u64,
+    locals: Map<str, u64>,
+    copy_flags: Map<str, bool>,
+    mut temp_loans: Vec<u64>,
+    next_loan: u64,
+) -> u64 {
+    if node_id >= ast.nodes.len() { return next_loan }
+    let node = ast.nodes[node_id]
+    match node.kind {
+        .ExprIdent => {
+            let name = fw_trim(fw_slice_str(src, node.start, node.end))
+            if locals.lookup(name) is .Some(lid) {
+                let is_copy = copy_flags.lookup(name) ?? true
+                let p = quarz_rust_borrow.Place { local: lid, field: 0 }
+                let stmt: quarz_rust_borrow.Stmt = if is_copy { .CopyRead(p) } else { .Use(p) }
+                fw_try_emit(mut cfg, bb, stmt)
+            }
+            next_loan
+        },
+        .ExprUnary => {
+            let raw = fw_trim(fw_slice_str(src, node.start, node.end))
+            if raw.starts_with("&") && node.child_len >= 1 {
+                let is_mut_ref = raw.starts_with("&mut ") || raw.starts_with("&mut(")
+                let inner_id = ast.children[node.child_start]
+                let inner_node = ast.nodes[inner_id]
+                if inner_node.kind == .ExprIdent {
+                    let target = fw_trim(fw_slice_str(src, inner_node.start, inner_node.end))
+                    if locals.lookup(target) is .Some(lid) {
+                        let org_res = try quarz_rust_borrow.alloc_origin(mut cfg)
+                        if org_res is .Ok(org) {
+                            let loan_id = next_loan
+                            let dst_lid = try quarz_rust_borrow.add_local(mut cfg, "_ref", 1)
+                            if dst_lid is .Ok(dl) {
+                                let kind: quarz_rust_borrow.Mutability = if is_mut_ref { .Mut } else { .Shared }
+                                fw_try_emit(
+                                    mut cfg,
+                                    bb,
+                                    .Borrow {
+                                        dst_local: dl,
+                                        place: quarz_rust_borrow.Place { local: lid, field: 0 },
+                                        kind,
+                                        origin: org,
+                                        loan_id,
+                                    },
+                                )
+                                temp_loans.push(loan_id)
+                                return next_loan + 1
+                            }
+                        }
+                    }
+                }
+            }
+            let cur_loan = next_loan
+            for ci in 0..node.child_len {
+                cur_loan = fw_borrow_walk_expr(
+                    ast, src, ast.children[node.child_start + ci], mut cfg, bb, locals, copy_flags, mut temp_loans, cur_loan,
+                )
+            }
+            cur_loan
+        },
+        .ExprCall => {
+            let call_loans: Vec<u64> = []
+            let cur_loan = next_loan
+            for ci in 0..node.child_len {
+                cur_loan = fw_borrow_walk_expr(
+                    ast, src, ast.children[node.child_start + ci], mut cfg, bb, locals, copy_flags, mut call_loans, cur_loan,
+                )
+            }
+            for li in 0..call_loans.len() {
+                fw_try_emit(mut cfg, bb, .KillLoan(call_loans[li]))
+            }
+            cur_loan
+        },
+        .ExprAssign => {
+            if node.child_len >= 2 {
+                let lhs_id = ast.children[node.child_start]
+                let rhs_id = ast.children[node.child_start + 1]
+                let cur_loan = fw_borrow_walk_expr(
+                    ast, src, rhs_id, mut cfg, bb, locals, copy_flags, mut temp_loans, next_loan,
+                )
+                let lhs_node = ast.nodes[lhs_id]
+                if lhs_node.kind == .ExprIdent {
+                    let name = fw_trim(fw_slice_str(src, lhs_node.start, lhs_node.end))
+                    if locals.lookup(name) is .Some(lid) {
+                        fw_try_emit(
+                            mut cfg,
+                            bb,
+                            .AssignOverwrite(quarz_rust_borrow.Place { local: lid, field: 0 }),
+                        )
+                    }
+                }
+                return cur_loan
+            }
+            next_loan
+        },
+        _ => {
+            let cur_loan = next_loan
+            for ci in 0..node.child_len {
+                cur_loan = fw_borrow_walk_expr(
+                    ast, src, ast.children[node.child_start + ci], mut cfg, bb, locals, copy_flags, mut temp_loans, cur_loan,
+                )
+            }
+            cur_loan
+        },
+    }
+}
+
+priv fn fw_check_fn_borrows(ast: quarz_rust_parser.Ast, src: str, fn_node_id: u64) -> Vec<quarz_rust_borrow.BorrowDiag> {
+    let cfg = quarz_rust_borrow.cfg_new()
+    let bb = quarz_rust_borrow.add_block(mut cfg)
+    let locals: Map<str, u64> = Map.new()
+    let copy_flags: Map<str, bool> = Map.new()
+    let fn_node = ast.nodes[fn_node_id]
+
+    // Find the function's body block.
+    let body_id: Option<u64> = .None
+    for ci in 0..fn_node.child_len {
+        let cid = ast.children[fn_node.child_start + ci]
+        if ast.nodes[cid].kind == .Block {
+            body_id = .Some(cid)
+            break
+        }
+    }
+    let body = match body_id {
+        .Some(b) => b,
+        .None => return [],
+    }
+    let body_node = ast.nodes[body]
+    let next_loan: u64 = 0
+    for si in 0..body_node.child_len {
+        let sid = ast.children[body_node.child_start + si]
+        let snode = ast.nodes[sid]
+        if snode.kind == .StmtLet {
+            let raw = fw_slice_str(src, snode.start, snode.end)
+            let (lname, is_mut, is_copy) = fw_extract_let_name(raw)
+            if lname.is_empty() { continue }
+            let flags: u8 = (if is_copy { 1 } else { 0 }) | (if is_mut { 2 } else { 0 })
+            let lid_res = try quarz_rust_borrow.add_local(mut cfg, lname, flags)
+            if lid_res is .Ok(lid) {
+                locals.insert(lname.clone(), lid)
+                copy_flags.insert(lname.clone(), is_copy)
+                let has_init = raw.contains("=")
+                if has_init {
+                    let temp_loans: Vec<u64> = []
+                    for ci in 0..snode.child_len {
+                        next_loan = fw_borrow_walk_expr(
+                            ast, src, ast.children[snode.child_start + ci], mut cfg, bb, locals, copy_flags, mut temp_loans, next_loan,
+                        )
+                    }
+                    fw_try_emit(
+                        mut cfg,
+                        bb,
+                        .AssignInit(quarz_rust_borrow.Place { local: lid, field: 0 }),
+                    )
+                    // Non-reference temporary borrows inside a let initializer end at statement end.
+                    let is_ref_binding = raw.contains("= &")
+                    if !is_ref_binding {
+                        for li in 0..temp_loans.len() {
+                            fw_try_emit(mut cfg, bb, .KillLoan(temp_loans[li]))
+                        }
+                    }
+                }
+            }
+        } else {
+            let temp_loans: Vec<u64> = []
+            next_loan = fw_borrow_walk_expr(
+                ast, src, sid, mut cfg, bb, locals, copy_flags, mut temp_loans, next_loan,
+            )
+            for li in 0..temp_loans.len() {
+                fw_try_emit(mut cfg, bb, .KillLoan(temp_loans[li]))
+            }
+        }
+    }
+    fw_try_set_term(mut cfg, bb, .Return)
+    quarz_rust_borrow.check_cfg(cfg)
+}
+
+/// Runs real AST-driven borrow and initialization checks across all functions in `ast`.
+pub fn check_ast_borrows(src: str, ast: quarz_rust_parser.Ast) -> Vec<quarz_rust_borrow.BorrowDiag> {
+    let diags: Vec<quarz_rust_borrow.BorrowDiag> = []
+    if ast.root >= ast.nodes.len() { return diags }
+    let root = ast.nodes[ast.root]
+    for ci in 0..root.child_len {
+        let cid = ast.children[root.child_start + ci]
+        if ast.nodes[cid].kind == .ItemFn {
+            let fn_diags = fw_check_fn_borrows(ast, src, cid)
+            for di in 0..fn_diags.len() {
+                diags.push(fn_diags[di])
+            }
+        }
+    }
+    diags
+}
+
+// ============================================================================
+// Unified preprocessing entrypoint used by all backends + `compile_source`
+// ============================================================================
+
+/// Expands `#[derive(...)]`, `macro_rules!`, built-in macros (`matches!`, `assert*!`,
+/// `concat!`, `stringify!`, `line!`, `column!`, `file!`, `module_path!`, `cfg!`, etc.),
+/// and monomorphizes generic functions before parsing/codegen.
+pub fn preprocess_rust_source(src: str) -> Result<str, str> {
+    let after_derive = fw_expand_derives(src)?
+    let after_macros = fw_expand_macros(after_derive)?
+    let after_mono = fw_monomorphize_generics(after_macros)
+    .Ok(after_mono)
+}
