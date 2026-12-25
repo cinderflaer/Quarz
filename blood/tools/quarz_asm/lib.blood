@@ -1,0 +1,2469 @@
+namespace quarz_asm
+
+// Pure-Blood `cargo-show-asm` disassembler for x86-64 (ELF64 `.text` + AVX2/VEX)
+// and WebAssembly (`.wasm` code section) with Intel-syntax / WAT-style output.
+
+/// Target binary format selected by magic bytes or `--wasm`.
+@derive(Copy, Eq)
+pub enum BinaryFormat {
+    Elf64X86_64
+    Wasm
+}
+
+/// Errors produced when parsing or disassembling malformed/truncated binaries.
+@derive(Copy, Eq)
+pub enum AsmError {
+    TooShort
+    UnknownFormat
+    NotElf64
+    NotLittleEndian
+    InvalidHeader
+    InvalidSection
+    SectionNotFound
+    FunctionNotFound
+    InvalidWasm
+    InvalidLeb128
+    Overflow
+    IoFailed
+}
+
+/// Returns a human-readable diagnostic message for `err`.
+pub fn error_message(err: AsmError) -> str {
+    match err {
+        .TooShort => "input ends unexpectedly"
+        .UnknownFormat => "unrecognized binary format (expected ELF64 or WASM)"
+        .NotElf64 => "ELF file is not 64-bit"
+        .NotLittleEndian => "only little-endian ELF64 is supported"
+        .InvalidHeader => "invalid binary header"
+        .InvalidSection => "invalid or out-of-bounds section header"
+        .SectionNotFound => "required section (.text or WASM code) not found"
+        .FunctionNotFound => "requested function symbol not found"
+        .InvalidWasm => "invalid WebAssembly binary"
+        .InvalidLeb128 => "invalid or truncated LEB128 integer"
+        .Overflow => "integer overflow while computing section bounds"
+        .IoFailed => "failed to read input file"
+    }
+}
+
+/// CLI and disassembly formatting options.
+pub struct AsmOptions {
+    pub fn_name: str = ""
+    pub force_wasm: bool = false
+    pub show_bytes: bool = false
+    pub json: bool = false
+}
+
+/// Single decoded instruction (x86-64 Intel syntax or WASM WAT-style).
+pub struct Instruction {
+    pub offset: u64
+    pub size: u64
+    pub raw: Vec<u8>
+    pub mnemonic: str
+    pub operands: str
+    pub indent: u64 = 0
+}
+
+/// Disassembly result containing format metadata and decoded instructions.
+pub struct DisasmResult {
+    pub format: BinaryFormat
+    pub label: str
+    pub base_addr: u64
+    pub instructions: Vec<Instruction>
+}
+
+/// Decoded ELF64 section range extracted from a binary.
+@derive(Copy, Eq)
+pub struct ElfSection {
+    pub addr: u64
+    pub offset: u64
+    pub size: u64
+}
+
+/// Named function range inside an ELF64 or WASM binary.
+pub struct FuncSymbol {
+    pub name: str
+    pub addr: u64
+    pub size: u64
+    pub index: u64
+}
+
+// ELF64 constants.
+const ELF_CLASS_64: u8 = 2
+const ELF_DATA_2LSB: u8 = 1
+const ELF64_EHDR_SIZE: u64 = 64
+const ELF64_SHDR_SIZE: u64 = 64
+const ELF64_SYM_SIZE: u64 = 24
+const SHT_SYMTAB: u32 = 2
+const SHT_STRTAB: u32 = 3
+const SHT_DYNSYM: u32 = 11
+const STT_FUNC: u8 = 2
+
+// WASM constants.
+const WASM_SEC_EXPORT: u8 = 7
+const WASM_SEC_CODE: u8 = 10
+const WASM_EXT_FUNC: u8 = 0
+
+// ============================================================================
+// Bounds-checked little-endian readers
+// ============================================================================
+
+fn checked_add(a: u64, b: u64) -> u64 fails { AsmError } {
+    if a > std.u64.MAX - b {
+        fail .Overflow
+    }
+    a + b
+}
+
+fn check_range(len: u64, off: u64, size: u64) fails { AsmError } {
+    let end = checked_add(off, size)?
+    if end > len {
+        fail .TooShort
+    }
+}
+
+fn read_u16_le(data: [u8], off: u64) -> u16 fails { AsmError } {
+    check_range(data.len(), off, 2)?
+    data[off].to_u16() | (data[off + 1].to_u16() << 8)
+}
+
+fn read_u32_le(data: [u8], off: u64) -> u32 fails { AsmError } {
+    check_range(data.len(), off, 4)?
+    let b0 = data[off].to_u32()
+    let b1 = data[off + 1].to_u32()
+    let b2 = data[off + 2].to_u32()
+    let b3 = data[off + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn read_u64_le(data: [u8], off: u64) -> u64 fails { AsmError } {
+    let lo = read_u32_le(data, off)?.to_u64()
+    let hi = read_u32_le(data, off + 4)?.to_u64()
+    lo | (hi << 32)
+}
+
+fn sign_extend_8(v: u8) -> i64 {
+    let u = v.to_u64()
+    if (u & 0x80) != 0 {
+        (u | 0xFFFF_FFFF_FFFF_FF00).to_i64()
+    } else {
+        u.to_i64()
+    }
+}
+
+fn sign_extend_32(v: u32) -> i64 {
+    let u = v.to_u64()
+    if (u & 0x8000_0000) != 0 {
+        (u | 0xFFFF_FFFF_0000_0000).to_i64()
+    } else {
+        u.to_i64()
+    }
+}
+
+fn slice_bytes(data: [u8], start: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    if start >= end || end > data.len() {
+        return out
+    }
+    let i = start
+    loop {
+        if i >= end { break }
+        out.push(data[i])
+        i += 1
+    }
+    out
+}
+
+// ============================================================================
+// Hex & formatting helpers
+// ============================================================================
+
+fn hex_digit(n: u64) -> u8 {
+    let d = n & 0xF
+    if d < 10 {
+        (48 + d).to_u8()
+    } else {
+        (97 + (d - 10)).to_u8()
+    }
+}
+
+fn push_hex_u64(mut out: str, v: u64) {
+    if v == 0 {
+        out.push("0")
+        return
+    }
+    let shift: i64 = 60
+    let started = false
+    loop {
+        if shift < 0 { break }
+        let nib = (v >> shift.to_u64()) & 0xF
+        if nib != 0 || started {
+            started = true
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            b.push_byte(hex_digit(nib))
+            out.push(b.to_str() catch { std.Malformed { .. } => "0" })
+        }
+        shift -= 4
+    }
+}
+
+fn push_hex_byte(mut out: str, v: u8) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(hex_digit((v >> 4).to_u64()))
+    b.push_byte(hex_digit((v & 0xF).to_u64()))
+    out.push(b.to_str() catch { std.Malformed { .. } => "00" })
+}
+
+fn fmt_hex_u64(v: u64) -> str {
+    let s = "0x"
+    push_hex_u64(mut s, v)
+    s
+}
+
+fn fmt_hex_bytes(raw: [u8]) -> str {
+    let s = ""
+    let i: u64 = 0
+    loop {
+        if i >= raw.len() { break }
+        if i > 0 { s.push(" ") }
+        push_hex_byte(mut s, raw[i])
+        i += 1
+    }
+    s
+}
+
+fn fmt_signed_disp(d: i64) -> str {
+    if d < 0 {
+        let mag = if d == std.i64.MIN {
+            0x8000_0000_0000_0000
+        } else {
+            (-d).to_u64()
+        }
+        let s = " - "
+        s.push(fmt_hex_u64(mag))
+        s
+    } else {
+        let s = " + "
+        s.push(fmt_hex_u64(d.to_u64()))
+        s
+    }
+}
+
+fn fmt_i64_dec(v: i64) -> str {
+    let s = ""
+    std.text.push_i64(mut s, v)
+    s
+}
+
+fn fmt_u64_dec(v: u64) -> str {
+    let s = ""
+    std.text.push_u64(mut s, v)
+    s
+}
+
+fn json_escape(mut out: str, s: str) {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let ch = s.byte(i)
+        if ch == '"' {
+            out.push("\\\"")
+        } else if ch == '\\' {
+            out.push("\\\\")
+        } else if ch == '\n' {
+            out.push("\\n")
+        } else if ch == '\r' {
+            out.push("\\r")
+        } else if ch == '\t' {
+            out.push("\\t")
+        } else if ch < 0x20 {
+            out.push("\\u00")
+            push_hex_byte(mut out, ch)
+        } else {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            b.push_byte(ch)
+            out.push(b.to_str() catch { std.Malformed { .. } => "?" })
+        }
+        i += 1
+    }
+}
+
+// ============================================================================
+// Format detection
+// ============================================================================
+
+/// Detects whether `data` starts with an ELF64 or WebAssembly magic header.
+pub fn detect_format(data: [u8]) -> BinaryFormat fails { AsmError } {
+    if data.len() < 4 {
+        fail .TooShort
+    }
+    if data[0] == 0x7F && data[1] == 0x45 && data[2] == 0x4C && data[3] == 0x46 {
+        return .Elf64X86_64
+    }
+    if data[0] == 0x00 && data[1] == 0x61 && data[2] == 0x73 && data[3] == 0x6D {
+        return .Wasm
+    }
+    fail .UnknownFormat
+}
+
+// ============================================================================
+// x86-64 register & condition code tables
+// ============================================================================
+
+fn reg64_name(id: u8) -> str {
+    match id & 0xF {
+        0 => "rax"
+        1 => "rcx"
+        2 => "rdx"
+        3 => "rbx"
+        4 => "rsp"
+        5 => "rbp"
+        6 => "rsi"
+        7 => "rdi"
+        8 => "r8"
+        9 => "r9"
+        10 => "r10"
+        11 => "r11"
+        12 => "r12"
+        13 => "r13"
+        14 => "r14"
+        _ => "r15"
+    }
+}
+
+fn reg32_name(id: u8) -> str {
+    match id & 0xF {
+        0 => "eax"
+        1 => "ecx"
+        2 => "edx"
+        3 => "ebx"
+        4 => "esp"
+        5 => "ebp"
+        6 => "esi"
+        7 => "edi"
+        8 => "r8d"
+        9 => "r9d"
+        10 => "r10d"
+        11 => "r11d"
+        12 => "r12d"
+        13 => "r13d"
+        14 => "r14d"
+        _ => "r15d"
+    }
+}
+
+fn reg16_name(id: u8) -> str {
+    match id & 0xF {
+        0 => "ax"
+        1 => "cx"
+        2 => "dx"
+        3 => "bx"
+        4 => "sp"
+        5 => "bp"
+        6 => "si"
+        7 => "di"
+        8 => "r8w"
+        9 => "r9w"
+        10 => "r10w"
+        11 => "r11w"
+        12 => "r12w"
+        13 => "r13w"
+        14 => "r14w"
+        _ => "r15w"
+    }
+}
+
+fn reg8_name(id: u8, has_rex: bool) -> str {
+    if !has_rex && id >= 4 && id <= 7 {
+        return match id {
+            4 => "ah"
+            5 => "ch"
+            6 => "dh"
+            _ => "bh"
+        }
+    }
+    match id & 0xF {
+        0 => "al"
+        1 => "cl"
+        2 => "dl"
+        3 => "bl"
+        4 => "spl"
+        5 => "bpl"
+        6 => "sil"
+        7 => "dil"
+        8 => "r8b"
+        9 => "r9b"
+        10 => "r10b"
+        11 => "r11b"
+        12 => "r12b"
+        13 => "r13b"
+        14 => "r14b"
+        _ => "r15b"
+    }
+}
+
+fn gpr_name(id: u8, size: u8, has_rex: bool) -> str {
+    if size == 8 {
+        reg64_name(id)
+    } else if size == 4 {
+        reg32_name(id)
+    } else if size == 2 {
+        reg16_name(id)
+    } else {
+        reg8_name(id, has_rex)
+    }
+}
+
+fn vec_reg_name(id: u8, is_ymm: bool) -> str {
+    let prefix = if is_ymm { "ymm" } else { "xmm" }
+    let s = prefix.clone()
+    std.text.push_u64(mut s, (id & 0xF).to_u64())
+    s
+}
+
+fn cc_name(cc: u8) -> str {
+    match cc & 0xF {
+        0 => "o"
+        1 => "no"
+        2 => "b"
+        3 => "ae"
+        4 => "e"
+        5 => "ne"
+        6 => "be"
+        7 => "a"
+        8 => "s"
+        9 => "ns"
+        10 => "p"
+        11 => "np"
+        12 => "l"
+        13 => "ge"
+        14 => "le"
+        _ => "g"
+    }
+}
+
+fn alu_name(op: u8) -> str {
+    match op & 7 {
+        0 => "add"
+        1 => "or"
+        2 => "adc"
+        3 => "sbb"
+        4 => "and"
+        5 => "sub"
+        6 => "xor"
+        _ => "cmp"
+    }
+}
+
+fn shift_name(op: u8) -> str {
+    match op & 7 {
+        0 => "rol"
+        1 => "ror"
+        2 => "rcl"
+        3 => "rcr"
+        4 => "shl"
+        5 => "shr"
+        6 => "sal"
+        _ => "sar"
+    }
+}
+
+fn size_ptr_prefix(size: u8) -> str {
+    match size {
+        1 => "byte ptr "
+        2 => "word ptr "
+        4 => "dword ptr "
+        8 => "qword ptr "
+        16 => "xmmword ptr "
+        32 => "ymmword ptr "
+        _ => ""
+    }
+}
+
+// ============================================================================
+// x86-64 ModRM / SIB decoding
+// ============================================================================
+
+@derive(Copy)
+priv struct PrefixState {
+    pub has_rex: bool = false
+    pub rex_w: bool = false
+    pub rex_r: bool = false
+    pub rex_x: bool = false
+    pub rex_b: bool = false
+    pub op_size_66: bool = false
+    pub addr_size_67: bool = false
+    pub rep_f2: bool = false
+    pub rep_f3: bool = false
+    pub is_vex: bool = false
+    pub vex_m: u8 = 0
+    pub vex_w: bool = false
+    pub vex_v: u8 = 0
+    pub vex_l: bool = false
+    pub vex_p: u8 = 0
+}
+
+priv struct ModrmResult {
+    pub reg: u8
+    pub rm_text: str
+    pub is_mem: bool
+    pub is_rip_rel: bool
+    pub rip_disp: i64
+    pub next_pos: u64
+    pub mod_bits: u8
+    pub rm_bits: u8
+}
+
+priv fn decode_modrm(
+    code: [u8],
+    pos: u64,
+    p: PrefixState,
+    gpr_size: u8,
+    rm_is_vec: bool,
+    vec_is_ymm: bool,
+    mem_size: u8,
+    base_addr: u64,
+    imm_len_after: u64,
+) -> ModrmResult fails { AsmError } {
+    if pos >= code.len() {
+        fail .TooShort
+    }
+    let modrm = code[pos]
+    let cur = pos + 1
+    let mod_bits = (modrm >> 6) & 3
+    let reg_low = (modrm >> 3) & 7
+    let rm_low = modrm & 7
+    let reg = reg_low | (if p.rex_r { 8 } else { 0 })
+    let rm_reg = rm_low | (if p.rex_b { 8 } else { 0 })
+
+    if mod_bits == 3 {
+        let text = if rm_is_vec {
+            vec_reg_name(rm_reg, vec_is_ymm)
+        } else {
+            gpr_name(rm_reg, gpr_size, p.has_rex)
+        }
+        return ModrmResult {
+            reg: reg
+            rm_text: text
+            is_mem: false
+            is_rip_rel: false
+            rip_disp: 0
+            next_pos: cur
+            mod_bits: mod_bits
+            rm_bits: rm_low
+        }
+    }
+
+    let addr_expr = ""
+    let is_rip_rel = false
+    let rip_disp: i64 = 0
+
+    if mod_bits == 0 && rm_low == 5 {
+        let disp = sign_extend_32(read_u32_le(code, cur)?)
+        cur += 4
+        is_rip_rel = true
+        rip_disp = disp
+        addr_expr.push("rip")
+        addr_expr.push(fmt_signed_disp(disp))
+    } else if rm_low == 4 {
+        if cur >= code.len() {
+            fail .TooShort
+        }
+        let sib = code[cur]
+        cur += 1
+        let scale_bits = (sib >> 6) & 3
+        let idx_low = (sib >> 3) & 7
+        let base_low = sib & 7
+        let idx_reg = idx_low | (if p.rex_x { 8 } else { 0 })
+        let base_reg = base_low | (if p.rex_b { 8 } else { 0 })
+        let has_base = !(base_low == 5 && mod_bits == 0)
+        let has_index = idx_reg != 4
+        let wrote = false
+
+        if has_base {
+            addr_expr.push(reg64_name(base_reg))
+            wrote = true
+        }
+        if has_index {
+            if wrote { addr_expr.push(" + ") }
+            addr_expr.push(reg64_name(idx_reg))
+            let scale = 1 << scale_bits
+            if scale > 1 {
+                addr_expr.push("*")
+                addr_expr.push(fmt_u64_dec(scale.to_u64()))
+            }
+            wrote = true
+        }
+        if mod_bits == 1 {
+            if cur >= code.len() { fail .TooShort }
+            let disp = sign_extend_8(code[cur])
+            cur += 1
+            if wrote {
+                if disp != 0 { addr_expr.push(fmt_signed_disp(disp)) }
+            } else {
+                addr_expr.push(fmt_hex_u64(disp.to_u64()))
+            }
+        } else if mod_bits == 2 || !has_base {
+            let disp = sign_extend_32(read_u32_le(code, cur)?)
+            cur += 4
+            if wrote {
+                if disp != 0 { addr_expr.push(fmt_signed_disp(disp)) }
+            } else {
+                addr_expr.push(fmt_hex_u64(disp.to_u64()))
+            }
+        }
+    } else {
+        addr_expr.push(reg64_name(rm_reg))
+        if mod_bits == 1 {
+            if cur >= code.len() { fail .TooShort }
+            let disp = sign_extend_8(code[cur])
+            cur += 1
+            if disp != 0 {
+                addr_expr.push(fmt_signed_disp(disp))
+            }
+        } else if mod_bits == 2 {
+            let disp = sign_extend_32(read_u32_le(code, cur)?)
+            cur += 4
+            if disp != 0 {
+                addr_expr.push(fmt_signed_disp(disp))
+            }
+        }
+    }
+
+    let text = ""
+    if mem_size > 0 {
+        text.push(size_ptr_prefix(mem_size))
+    }
+    text.push("[")
+    text.push(addr_expr)
+    text.push("]")
+    if is_rip_rel {
+        let next_ip = (base_addr + cur + imm_len_after).to_i64()
+        let target = (next_ip + rip_disp).to_u64()
+        text.push(" ; ")
+        text.push(fmt_hex_u64(target))
+    }
+
+    ModrmResult {
+        reg: reg
+        rm_text: text
+        is_mem: true
+        is_rip_rel: is_rip_rel
+        rip_disp: rip_disp
+        next_pos: cur
+        mod_bits: mod_bits
+        rm_bits: rm_low
+    }
+}
+
+fn op_size_from_prefix(p: PrefixState) -> u8 {
+    if p.rex_w {
+        8
+    } else if p.op_size_66 {
+        2
+    } else {
+        4
+    }
+}
+
+fn two_ops(a: str, b: str) -> str {
+    let s = a.clone()
+    s.push(", ")
+    s.push(b)
+    s
+}
+
+fn three_ops(a: str, b: str, c: str) -> str {
+    let s = a.clone()
+    s.push(", ")
+    s.push(b)
+    s.push(", ")
+    s.push(c)
+    s
+}
+
+// ============================================================================
+// x86-64 single-instruction decoder
+// ============================================================================
+
+fn decode_vex(code: [u8], start: u64, op_pos: u64, base_addr: u64, p: PrefixState) -> Instruction fails { AsmError } {
+    let cur = op_pos
+    if cur >= code.len() {
+        fail .TooShort
+    }
+    let op = code[cur]
+    cur += 1
+    let is_ymm = p.vex_l
+    let vec_sz: u8 = if is_ymm { 32 } else { 16 }
+
+    if p.vex_m == 1 && op == 0x77 {
+        let mn = if is_ymm { "vzeroall" } else { "vzeroupper" }
+        return Instruction {
+            offset: base_addr + start
+            size: cur - start
+            raw: slice_bytes(code, start, cur)
+            mnemonic: mn
+            operands: ""
+        }
+    }
+
+    if p.vex_m == 1 {
+        if op == 0x6F && (p.vex_p == 1 || p.vex_p == 2) {
+            let mn = if p.vex_p == 2 { "vmovdqu" } else { "vmovdqa" }
+            let mr = decode_modrm(code, cur, p, 8, true, is_ymm, vec_sz, base_addr, 0)?
+            let dst = vec_reg_name(mr.reg, is_ymm)
+            return Instruction {
+                offset: base_addr + start
+                size: mr.next_pos - start
+                raw: slice_bytes(code, start, mr.next_pos)
+                mnemonic: mn
+                operands: two_ops(dst, mr.rm_text)
+            }
+        }
+        if op == 0x7F && (p.vex_p == 1 || p.vex_p == 2) {
+            let mn = if p.vex_p == 2 { "vmovdqu" } else { "vmovdqa" }
+            let mr = decode_modrm(code, cur, p, 8, true, is_ymm, vec_sz, base_addr, 0)?
+            let src = vec_reg_name(mr.reg, is_ymm)
+            return Instruction {
+                offset: base_addr + start
+                size: mr.next_pos - start
+                raw: slice_bytes(code, start, mr.next_pos)
+                mnemonic: mn
+                operands: two_ops(mr.rm_text, src)
+            }
+        }
+        if op == 0xD4 && p.vex_p == 1 {
+            let mr = decode_modrm(code, cur, p, 8, true, is_ymm, vec_sz, base_addr, 0)?
+            let dst = vec_reg_name(mr.reg, is_ymm)
+            let src1 = vec_reg_name(p.vex_v, is_ymm)
+            return Instruction {
+                offset: base_addr + start
+                size: mr.next_pos - start
+                raw: slice_bytes(code, start, mr.next_pos)
+                mnemonic: "vpaddq"
+                operands: three_ops(dst, src1, mr.rm_text)
+            }
+        }
+        if op == 0xFE && p.vex_p == 1 {
+            let mr = decode_modrm(code, cur, p, 8, true, is_ymm, vec_sz, base_addr, 0)?
+            let dst = vec_reg_name(mr.reg, is_ymm)
+            let src1 = vec_reg_name(p.vex_v, is_ymm)
+            return Instruction {
+                offset: base_addr + start
+                size: mr.next_pos - start
+                raw: slice_bytes(code, start, mr.next_pos)
+                mnemonic: "vpaddd"
+                operands: three_ops(dst, src1, mr.rm_text)
+            }
+        }
+        if op == 0xEF && p.vex_p == 1 {
+            let mr = decode_modrm(code, cur, p, 8, true, is_ymm, vec_sz, base_addr, 0)?
+            let dst = vec_reg_name(mr.reg, is_ymm)
+            let src1 = vec_reg_name(p.vex_v, is_ymm)
+            return Instruction {
+                offset: base_addr + start
+                size: mr.next_pos - start
+                raw: slice_bytes(code, start, mr.next_pos)
+                mnemonic: "vpxor"
+                operands: three_ops(dst, src1, mr.rm_text)
+            }
+        }
+        if op == 0xDB && p.vex_p == 1 {
+            let mr = decode_modrm(code, cur, p, 8, true, is_ymm, vec_sz, base_addr, 0)?
+            let dst = vec_reg_name(mr.reg, is_ymm)
+            let src1 = vec_reg_name(p.vex_v, is_ymm)
+            return Instruction {
+                offset: base_addr + start
+                size: mr.next_pos - start
+                raw: slice_bytes(code, start, mr.next_pos)
+                mnemonic: "vpand"
+                operands: three_ops(dst, src1, mr.rm_text)
+            }
+        }
+        if op == 0xEB && p.vex_p == 1 {
+            let mr = decode_modrm(code, cur, p, 8, true, is_ymm, vec_sz, base_addr, 0)?
+            let dst = vec_reg_name(mr.reg, is_ymm)
+            let src1 = vec_reg_name(p.vex_v, is_ymm)
+            return Instruction {
+                offset: base_addr + start
+                size: mr.next_pos - start
+                raw: slice_bytes(code, start, mr.next_pos)
+                mnemonic: "vpor"
+                operands: three_ops(dst, src1, mr.rm_text)
+            }
+        }
+        if op == 0x73 && p.vex_p == 1 {
+            let mr = decode_modrm(code, cur, p, 8, true, is_ymm, vec_sz, base_addr, 1)?
+            if mr.next_pos >= code.len() { fail .TooShort }
+            let imm = code[mr.next_pos]
+            let end = mr.next_pos + 1
+            let mn = match mr.reg & 7 {
+                2 => "vpsrlq"
+                3 => "vpsrldq"
+                6 => "vpsllq"
+                7 => "vpslldq"
+                _ => "vshift"
+            }
+            let dst = vec_reg_name(p.vex_v, is_ymm)
+            return Instruction {
+                offset: base_addr + start
+                size: end - start
+                raw: slice_bytes(code, start, end)
+                mnemonic: mn
+                operands: three_ops(dst, mr.rm_text, fmt_hex_u64(imm.to_u64()))
+            }
+        }
+        if op == 0x6E && p.vex_p == 1 {
+            let gsz: u8 = if p.vex_w { 8 } else { 4 }
+            let mr = decode_modrm(code, cur, p, gsz, false, false, gsz, base_addr, 0)?
+            let dst = vec_reg_name(mr.reg, false)
+            let mn = if p.vex_w { "vmovq" } else { "vmovd" }
+            return Instruction {
+                offset: base_addr + start
+                size: mr.next_pos - start
+                raw: slice_bytes(code, start, mr.next_pos)
+                mnemonic: mn
+                operands: two_ops(dst, mr.rm_text)
+            }
+        }
+        if op == 0x7E && p.vex_p == 1 {
+            let gsz: u8 = if p.vex_w { 8 } else { 4 }
+            let mr = decode_modrm(code, cur, p, gsz, false, false, gsz, base_addr, 0)?
+            let src = vec_reg_name(mr.reg, false)
+            let mn = if p.vex_w { "vmovq" } else { "vmovd" }
+            return Instruction {
+                offset: base_addr + start
+                size: mr.next_pos - start
+                raw: slice_bytes(code, start, mr.next_pos)
+                mnemonic: mn
+                operands: two_ops(mr.rm_text, src)
+            }
+        }
+        if op == 0x7E && p.vex_p == 2 {
+            let mr = decode_modrm(code, cur, p, 8, true, false, 8, base_addr, 0)?
+            let dst = vec_reg_name(mr.reg, false)
+            return Instruction {
+                offset: base_addr + start
+                size: mr.next_pos - start
+                raw: slice_bytes(code, start, mr.next_pos)
+                mnemonic: "vmovq"
+                operands: two_ops(dst, mr.rm_text)
+            }
+        }
+    }
+
+    if p.vex_m == 3 && op == 0x39 && p.vex_p == 1 {
+        let mr = decode_modrm(code, cur, p, 8, true, false, 16, base_addr, 1)?
+        if mr.next_pos >= code.len() { fail .TooShort }
+        let imm = code[mr.next_pos]
+        let end = mr.next_pos + 1
+        let src = vec_reg_name(mr.reg, true)
+        return Instruction {
+            offset: base_addr + start
+            size: end - start
+            raw: slice_bytes(code, start, end)
+            mnemonic: "vextracti128"
+            operands: three_ops(mr.rm_text, src, fmt_hex_u64(imm.to_u64()))
+        }
+    }
+
+    Instruction {
+        offset: base_addr + start
+        size: cur - start
+        raw: slice_bytes(code, start, cur)
+        mnemonic: "db"
+        operands: fmt_hex_u64(code[start].to_u64())
+    }
+}
+
+fn decode_0f(code: [u8], start: u64, cur_in: u64, base_addr: u64, p: PrefixState) -> Instruction fails { AsmError } {
+    if cur_in >= code.len() {
+        fail .TooShort
+    }
+    let op2 = code[cur_in]
+    let cur = cur_in + 1
+    let gsz = op_size_from_prefix(p)
+
+    if op2 == 0x05 {
+        return Instruction {
+            offset: base_addr + start
+            size: cur - start
+            raw: slice_bytes(code, start, cur)
+            mnemonic: "syscall"
+            operands: ""
+        }
+    }
+    if op2 == 0x0B {
+        return Instruction {
+            offset: base_addr + start
+            size: cur - start
+            raw: slice_bytes(code, start, cur)
+            mnemonic: "ud2"
+            operands: ""
+        }
+    }
+    if op2 == 0x1E && p.rep_f3 && cur < code.len() && code[cur] == 0xFA {
+        let end = cur + 1
+        return Instruction {
+            offset: base_addr + start
+            size: end - start
+            raw: slice_bytes(code, start, end)
+            mnemonic: "endbr64"
+            operands: ""
+        }
+    }
+    if op2 == 0x1F {
+        let mr = decode_modrm(code, cur, p, gsz, false, false, gsz, base_addr, 0)?
+        return Instruction {
+            offset: base_addr + start
+            size: mr.next_pos - start
+            raw: slice_bytes(code, start, mr.next_pos)
+            mnemonic: "nop"
+            operands: mr.rm_text
+        }
+    }
+    if op2 == 0x31 {
+        return Instruction {
+            offset: base_addr + start
+            size: cur - start
+            raw: slice_bytes(code, start, cur)
+            mnemonic: "rdtsc"
+            operands: ""
+        }
+    }
+    if op2 == 0xA2 {
+        return Instruction {
+            offset: base_addr + start
+            size: cur - start
+            raw: slice_bytes(code, start, cur)
+            mnemonic: "cpuid"
+            operands: ""
+        }
+    }
+    if op2 >= 0x40 && op2 <= 0x4F {
+        let mr = decode_modrm(code, cur, p, gsz, false, false, gsz, base_addr, 0)?
+        let mn = "cmov"
+        mn.push(cc_name(op2 - 0x40))
+        let dst = gpr_name(mr.reg, gsz, p.has_rex)
+        return Instruction {
+            offset: base_addr + start
+            size: mr.next_pos - start
+            raw: slice_bytes(code, start, mr.next_pos)
+            mnemonic: mn
+            operands: two_ops(dst, mr.rm_text)
+        }
+    }
+    if op2 >= 0x80 && op2 <= 0x8F {
+        let rel = sign_extend_32(read_u32_le(code, cur)?)
+        let end = cur + 4
+        let target = ((base_addr + end).to_i64() + rel).to_u64()
+        let mn = "j"
+        mn.push(cc_name(op2 - 0x80))
+        return Instruction {
+            offset: base_addr + start
+            size: end - start
+            raw: slice_bytes(code, start, end)
+            mnemonic: mn
+            operands: fmt_hex_u64(target)
+        }
+    }
+    if op2 >= 0x90 && op2 <= 0x9F {
+        let mr = decode_modrm(code, cur, p, 1, false, false, 1, base_addr, 0)?
+        let mn = "set"
+        mn.push(cc_name(op2 - 0x90))
+        return Instruction {
+            offset: base_addr + start
+            size: mr.next_pos - start
+            raw: slice_bytes(code, start, mr.next_pos)
+            mnemonic: mn
+            operands: mr.rm_text
+        }
+    }
+    if op2 == 0xAF {
+        let mr = decode_modrm(code, cur, p, gsz, false, false, gsz, base_addr, 0)?
+        let dst = gpr_name(mr.reg, gsz, p.has_rex)
+        return Instruction {
+            offset: base_addr + start
+            size: mr.next_pos - start
+            raw: slice_bytes(code, start, mr.next_pos)
+            mnemonic: "imul"
+            operands: two_ops(dst, mr.rm_text)
+        }
+    }
+    if op2 == 0xB6 || op2 == 0xB7 || op2 == 0xBE || op2 == 0xBF {
+        let src_sz: u8 = if op2 == 0xB6 || op2 == 0xBE { 1 } else { 2 }
+        let mn = if op2 == 0xB6 || op2 == 0xB7 { "movzx" } else { "movsx" }
+        let mr = decode_modrm(code, cur, p, src_sz, false, false, src_sz, base_addr, 0)?
+        let dst = gpr_name(mr.reg, gsz, p.has_rex)
+        return Instruction {
+            offset: base_addr + start
+            size: mr.next_pos - start
+            raw: slice_bytes(code, start, mr.next_pos)
+            mnemonic: mn
+            operands: two_ops(dst, mr.rm_text)
+        }
+    }
+    if op2 >= 0xC8 && op2 <= 0xCF {
+        let r = (op2 - 0xC8) | (if p.rex_b { 8 } else { 0 })
+        return Instruction {
+            offset: base_addr + start
+            size: cur - start
+            raw: slice_bytes(code, start, cur)
+            mnemonic: "bswap"
+            operands: gpr_name(r, gsz, p.has_rex)
+        }
+    }
+
+    Instruction {
+        offset: base_addr + start
+        size: cur - start
+        raw: slice_bytes(code, start, cur)
+        mnemonic: "db"
+        operands: fmt_hex_u64(code[start].to_u64())
+    }
+}
+
+fn decode_x86_one_inner(code: [u8], start: u64, base_addr: u64) -> Instruction fails { AsmError } {
+    if start >= code.len() {
+        fail .TooShort
+    }
+
+    let p = PrefixState {}
+    let cur = start
+    let steps: u64 = 0
+    loop {
+        if cur >= code.len() || steps >= 15 { break }
+        let b = code[cur]
+        if b == 0x66 {
+            p.op_size_66 = true
+            cur += 1
+        } else if b == 0x67 {
+            p.addr_size_67 = true
+            cur += 1
+        } else if b == 0xF2 {
+            p.rep_f2 = true
+            cur += 1
+        } else if b == 0xF3 {
+            p.rep_f3 = true
+            cur += 1
+        } else if b == 0xF0 || b == 0x26 || b == 0x2E || b == 0x36 || b == 0x3E || b == 0x64 || b == 0x65 {
+            cur += 1
+        } else if b >= 0x40 && b <= 0x4F {
+            p.has_rex = true
+            p.rex_w = (b & 0x08) != 0
+            p.rex_r = (b & 0x04) != 0
+            p.rex_x = (b & 0x02) != 0
+            p.rex_b = (b & 0x01) != 0
+            cur += 1
+        } else {
+            break
+        }
+        steps += 1
+    }
+
+    if cur >= code.len() {
+        fail .TooShort
+    }
+    let op = code[cur]
+
+    // VEX 2-byte prefix (0xC5).
+    if op == 0xC5 && !p.has_rex {
+        if cur + 1 >= code.len() { fail .TooShort }
+        let v1 = code[cur + 1]
+        let vp = PrefixState {
+            is_vex: true
+            rex_r: (v1 & 0x80) == 0
+            vex_v: ((v1 >> 3) & 0xF) ^ 0xF
+            vex_l: (v1 & 0x04) != 0
+            vex_p: v1 & 0x03
+            vex_m: 1
+            vex_w: false
+        }
+        return decode_vex(code, start, cur + 2, base_addr, vp)?
+    }
+
+    // VEX 3-byte prefix (0xC4).
+    if op == 0xC4 && !p.has_rex {
+        if cur + 2 >= code.len() { fail .TooShort }
+        let v1 = code[cur + 1]
+        let v2 = code[cur + 2]
+        let vp = PrefixState {
+            is_vex: true
+            rex_r: (v1 & 0x80) == 0
+            rex_x: (v1 & 0x40) == 0
+            rex_b: (v1 & 0x20) == 0
+            vex_m: v1 & 0x1F
+            vex_w: (v2 & 0x80) != 0
+            vex_v: ((v2 >> 3) & 0xF) ^ 0xF
+            vex_l: (v2 & 0x04) != 0
+            vex_p: v2 & 0x03
+        }
+        return decode_vex(code, start, cur + 3, base_addr, vp)?
+    }
+
+    cur += 1
+    let gsz = op_size_from_prefix(p)
+
+    // Two-byte 0F opcodes.
+    if op == 0x0F {
+        return decode_0f(code, start, cur, base_addr, p)?
+    }
+
+        // NOP / XCHG
+        if op == 0x90 {
+            return Instruction {
+                offset: base_addr + start
+                size: cur - start
+                raw: slice_bytes(code, start, cur)
+                mnemonic: "nop"
+                operands: ""
+            }
+        }
+        if op == 0xC3 {
+            return Instruction {
+                offset: base_addr + start
+                size: cur - start
+                raw: slice_bytes(code, start, cur)
+                mnemonic: "ret"
+                operands: ""
+            }
+        }
+        if op == 0xC2 {
+            let imm = read_u16_le(code, cur)?
+            let end = cur + 2
+            return Instruction {
+                offset: base_addr + start
+                size: end - start
+                raw: slice_bytes(code, start, end)
+                mnemonic: "ret"
+                operands: fmt_hex_u64(imm.to_u64())
+            }
+        }
+        if op == 0xC9 {
+            return Instruction {
+                offset: base_addr + start
+                size: cur - start
+                raw: slice_bytes(code, start, cur)
+                mnemonic: "leave"
+                operands: ""
+            }
+        }
+        if op == 0xCC {
+            return Instruction {
+                offset: base_addr + start
+                size: cur - start
+                raw: slice_bytes(code, start, cur)
+                mnemonic: "int3"
+                operands: ""
+            }
+        }
+        if op == 0xCD {
+            if cur >= code.len() { fail .TooShort }
+            let imm = code[cur]
+            let end = cur + 1
+            return Instruction {
+                offset: base_addr + start
+                size: end - start
+                raw: slice_bytes(code, start, end)
+                mnemonic: "int"
+                operands: fmt_hex_u64(imm.to_u64())
+            }
+        }
+        if op == 0xF4 {
+            return Instruction {
+                offset: base_addr + start
+                size: cur - start
+                raw: slice_bytes(code, start, cur)
+                mnemonic: "hlt"
+                operands: ""
+            }
+        }
+        if op == 0x99 {
+            let mn = if p.rex_w { "cqo" } else { "cdq" }
+            return Instruction {
+                offset: base_addr + start
+                size: cur - start
+                raw: slice_bytes(code, start, cur)
+                mnemonic: mn
+                operands: ""
+            }
+        }
+
+        // PUSH / POP r64
+        if op >= 0x50 && op <= 0x57 {
+            let r = (op - 0x50) | (if p.rex_b { 8 } else { 0 })
+            let rsz: u8 = if p.op_size_66 { 2 } else { 8 }
+            return Instruction {
+                offset: base_addr + start
+                size: cur - start
+                raw: slice_bytes(code, start, cur)
+                mnemonic: "push"
+                operands: gpr_name(r, rsz, p.has_rex)
+            }
+        }
+        if op >= 0x58 && op <= 0x5F {
+            let r = (op - 0x58) | (if p.rex_b { 8 } else { 0 })
+            let rsz: u8 = if p.op_size_66 { 2 } else { 8 }
+            return Instruction {
+                offset: base_addr + start
+                size: cur - start
+                raw: slice_bytes(code, start, cur)
+                mnemonic: "pop"
+                operands: gpr_name(r, rsz, p.has_rex)
+            }
+        }
+        if op == 0x6A {
+            if cur >= code.len() { fail .TooShort }
+            let imm = sign_extend_8(code[cur])
+            let end = cur + 1
+            return Instruction {
+                offset: base_addr + start
+                size: end - start
+                raw: slice_bytes(code, start, end)
+                mnemonic: "push"
+                operands: fmt_hex_u64(imm.to_u64())
+            }
+        }
+        if op == 0x68 {
+            let imm = sign_extend_32(read_u32_le(code, cur)?)
+            let end = cur + 4
+            return Instruction {
+                offset: base_addr + start
+                size: end - start
+                raw: slice_bytes(code, start, end)
+                mnemonic: "push"
+                operands: fmt_hex_u64(imm.to_u64())
+            }
+        }
+
+        // CALL / JMP / Jcc rel
+        if op == 0xE8 || op == 0xE9 {
+            let rel = sign_extend_32(read_u32_le(code, cur)?)
+            let end = cur + 4
+            let target = ((base_addr + end).to_i64() + rel).to_u64()
+            let mn = if op == 0xE8 { "call" } else { "jmp" }
+            return Instruction {
+                offset: base_addr + start
+                size: end - start
+                raw: slice_bytes(code, start, end)
+                mnemonic: mn
+                operands: fmt_hex_u64(target)
+            }
+        }
+        if op == 0xEB {
+            if cur >= code.len() { fail .TooShort }
+            let rel = sign_extend_8(code[cur])
+            let end = cur + 1
+            let target = ((base_addr + end).to_i64() + rel).to_u64()
+            return Instruction {
+                offset: base_addr + start
+                size: end - start
+                raw: slice_bytes(code, start, end)
+                mnemonic: "jmp"
+                operands: fmt_hex_u64(target)
+            }
+        }
+        if op >= 0x70 && op <= 0x7F {
+            if cur >= code.len() { fail .TooShort }
+            let rel = sign_extend_8(code[cur])
+            let end = cur + 1
+            let target = ((base_addr + end).to_i64() + rel).to_u64()
+            let mn = "j"
+            mn.push(cc_name(op - 0x70))
+            return Instruction {
+                offset: base_addr + start
+                size: end - start
+                raw: slice_bytes(code, start, end)
+                mnemonic: mn
+                operands: fmt_hex_u64(target)
+            }
+        }
+
+        // MOV r, imm
+        if op >= 0xB0 && op <= 0xB7 {
+            if cur >= code.len() { fail .TooShort }
+            let imm = code[cur]
+            let end = cur + 1
+            let r = (op - 0xB0) | (if p.rex_b { 8 } else { 0 })
+            return Instruction {
+                offset: base_addr + start
+                size: end - start
+                raw: slice_bytes(code, start, end)
+                mnemonic: "mov"
+                operands: two_ops(reg8_name(r, p.has_rex), fmt_hex_u64(imm.to_u64()))
+            }
+        }
+        if op >= 0xB8 && op <= 0xBF {
+            let r = (op - 0xB8) | (if p.rex_b { 8 } else { 0 })
+            if p.rex_w {
+                let imm = read_u64_le(code, cur)?
+                let end = cur + 8
+                return Instruction {
+                    offset: base_addr + start
+                    size: end - start
+                    raw: slice_bytes(code, start, end)
+                    mnemonic: "mov"
+                    operands: two_ops(reg64_name(r), fmt_hex_u64(imm))
+                }
+            } else if p.op_size_66 {
+                let imm = read_u16_le(code, cur)?
+                let end = cur + 2
+                return Instruction {
+                    offset: base_addr + start
+                    size: end - start
+                    raw: slice_bytes(code, start, end)
+                    mnemonic: "mov"
+                    operands: two_ops(reg16_name(r), fmt_hex_u64(imm.to_u64()))
+                }
+            } else {
+                let imm = read_u32_le(code, cur)?
+                let end = cur + 4
+                return Instruction {
+                    offset: base_addr + start
+                    size: end - start
+                    raw: slice_bytes(code, start, end)
+                    mnemonic: "mov"
+                    operands: two_ops(reg32_name(r), fmt_hex_u64(imm.to_u64()))
+                }
+            }
+        }
+
+        // MOV r/m, r and r, r/m
+        if op >= 0x88 && op <= 0x8B {
+            let sz: u8 = if (op & 1) == 0 { 1 } else { gsz }
+            let mr = decode_modrm(code, cur, p, sz, false, false, sz, base_addr, 0)?
+            let rn = gpr_name(mr.reg, sz, p.has_rex)
+            let ops = if op <= 0x89 { two_ops(mr.rm_text, rn) } else { two_ops(rn, mr.rm_text) }
+            return Instruction {
+                offset: base_addr + start
+                size: mr.next_pos - start
+                raw: slice_bytes(code, start, mr.next_pos)
+                mnemonic: "mov"
+                operands: ops
+            }
+        }
+
+        // MOV r/m, imm
+        if op == 0xC6 || op == 0xC7 {
+            let is_byte = op == 0xC6
+            let sz: u8 = if is_byte { 1 } else { gsz }
+            let imm_len: u64 = if is_byte { 1 } else if p.op_size_66 && !p.rex_w { 2 } else { 4 }
+            let mr = decode_modrm(code, cur, p, sz, false, false, sz, base_addr, imm_len)?
+            let imm: u64 = if is_byte {
+                if mr.next_pos >= code.len() { fail .TooShort }
+                code[mr.next_pos].to_u64()
+            } else if imm_len == 2 {
+                read_u16_le(code, mr.next_pos)?.to_u64()
+            } else {
+                sign_extend_32(read_u32_le(code, mr.next_pos)?).to_u64()
+            }
+            let end = mr.next_pos + imm_len
+            return Instruction {
+                offset: base_addr + start
+                size: end - start
+                raw: slice_bytes(code, start, end)
+                mnemonic: "mov"
+                operands: two_ops(mr.rm_text, fmt_hex_u64(imm))
+            }
+        }
+
+        // LEA
+        if op == 0x8D {
+            let mr = decode_modrm(code, cur, p, gsz, false, false, 0, base_addr, 0)?
+            let dst = gpr_name(mr.reg, gsz, p.has_rex)
+            return Instruction {
+                offset: base_addr + start
+                size: mr.next_pos - start
+                raw: slice_bytes(code, start, mr.next_pos)
+                mnemonic: "lea"
+                operands: two_ops(dst, mr.rm_text)
+            }
+        }
+
+        // MOVSXD
+        if op == 0x63 {
+            let mr = decode_modrm(code, cur, p, 4, false, false, 4, base_addr, 0)?
+            let dst = gpr_name(mr.reg, gsz, p.has_rex)
+            return Instruction {
+                offset: base_addr + start
+                size: mr.next_pos - start
+                raw: slice_bytes(code, start, mr.next_pos)
+                mnemonic: "movsxd"
+                operands: two_ops(dst, mr.rm_text)
+            }
+        }
+
+        // ALU standard encodings (add/or/adc/sbb/and/sub/xor/cmp)
+        if op <= 0x3D {
+            let grp = op >> 3
+            let sub_op = op & 7
+            if sub_op <= 5 {
+                let mn = alu_name(grp)
+                if sub_op <= 3 {
+                    let sz: u8 = if (sub_op & 1) == 0 { 1 } else { gsz }
+                    let mr = decode_modrm(code, cur, p, sz, false, false, sz, base_addr, 0)?
+                    let rn = gpr_name(mr.reg, sz, p.has_rex)
+                    let ops = if sub_op <= 1 { two_ops(mr.rm_text, rn) } else { two_ops(rn, mr.rm_text) }
+                    return Instruction {
+                        offset: base_addr + start
+                        size: mr.next_pos - start
+                        raw: slice_bytes(code, start, mr.next_pos)
+                        mnemonic: mn
+                        operands: ops
+                    }
+                } else if sub_op == 4 {
+                    if cur >= code.len() { fail .TooShort }
+                    let imm = code[cur]
+                    let end = cur + 1
+                    return Instruction {
+                        offset: base_addr + start
+                        size: end - start
+                        raw: slice_bytes(code, start, end)
+                        mnemonic: mn
+                        operands: two_ops("al", fmt_hex_u64(imm.to_u64()))
+                    }
+                } else {
+                    let imm = sign_extend_32(read_u32_le(code, cur)?)
+                    let end = cur + 4
+                    return Instruction {
+                        offset: base_addr + start
+                        size: end - start
+                        raw: slice_bytes(code, start, end)
+                        mnemonic: mn
+                        operands: two_ops(gpr_name(0, gsz, p.has_rex), fmt_hex_u64(imm.to_u64()))
+                    }
+                }
+            }
+        }
+
+        // Group 1: 80 / 81 / 83
+        if op == 0x80 || op == 0x81 || op == 0x83 {
+            let sz: u8 = if op == 0x80 { 1 } else { gsz }
+            let imm_len: u64 = if op == 0x81 {
+                if p.op_size_66 && !p.rex_w { 2 } else { 4 }
+            } else {
+                1
+            }
+            let mr = decode_modrm(code, cur, p, sz, false, false, sz, base_addr, imm_len)?
+            let imm: u64 = if op == 0x80 {
+                if mr.next_pos >= code.len() { fail .TooShort }
+                code[mr.next_pos].to_u64()
+            } else if op == 0x83 {
+                if mr.next_pos >= code.len() { fail .TooShort }
+                sign_extend_8(code[mr.next_pos]).to_u64()
+            } else if imm_len == 2 {
+                read_u16_le(code, mr.next_pos)?.to_u64()
+            } else {
+                sign_extend_32(read_u32_le(code, mr.next_pos)?).to_u64()
+            }
+            let end = mr.next_pos + imm_len
+            return Instruction {
+                offset: base_addr + start
+                size: end - start
+                raw: slice_bytes(code, start, end)
+                mnemonic: alu_name(mr.reg)
+                operands: two_ops(mr.rm_text, fmt_hex_u64(imm))
+            }
+        }
+
+        // TEST
+        if op == 0x84 || op == 0x85 {
+            let sz: u8 = if op == 0x84 { 1 } else { gsz }
+            let mr = decode_modrm(code, cur, p, sz, false, false, sz, base_addr, 0)?
+            return Instruction {
+                offset: base_addr + start
+                size: mr.next_pos - start
+                raw: slice_bytes(code, start, mr.next_pos)
+                mnemonic: "test"
+                operands: two_ops(mr.rm_text, gpr_name(mr.reg, sz, p.has_rex))
+            }
+        }
+        if op == 0xA8 {
+            if cur >= code.len() { fail .TooShort }
+            let imm = code[cur]
+            let end = cur + 1
+            return Instruction {
+                offset: base_addr + start
+                size: end - start
+                raw: slice_bytes(code, start, end)
+                mnemonic: "test"
+                operands: two_ops("al", fmt_hex_u64(imm.to_u64()))
+            }
+        }
+        if op == 0xA9 {
+            let imm = sign_extend_32(read_u32_le(code, cur)?)
+            let end = cur + 4
+            return Instruction {
+                offset: base_addr + start
+                size: end - start
+                raw: slice_bytes(code, start, end)
+                mnemonic: "test"
+                operands: two_ops(gpr_name(0, gsz, p.has_rex), fmt_hex_u64(imm.to_u64()))
+            }
+        }
+
+        // IMUL r, r/m, imm
+        if op == 0x69 || op == 0x6B {
+            let imm_len: u64 = if op == 0x6B { 1 } else { 4 }
+            let mr = decode_modrm(code, cur, p, gsz, false, false, gsz, base_addr, imm_len)?
+            let imm: u64 = if op == 0x6B {
+                if mr.next_pos >= code.len() { fail .TooShort }
+                sign_extend_8(code[mr.next_pos]).to_u64()
+            } else {
+                sign_extend_32(read_u32_le(code, mr.next_pos)?).to_u64()
+            }
+            let end = mr.next_pos + imm_len
+            let dst = gpr_name(mr.reg, gsz, p.has_rex)
+            return Instruction {
+                offset: base_addr + start
+                size: end - start
+                raw: slice_bytes(code, start, end)
+                mnemonic: "imul"
+                operands: three_ops(dst, mr.rm_text, fmt_hex_u64(imm))
+            }
+        }
+
+        // Group 2: shifts (C0/C1/D0/D1/D2/D3)
+        if op == 0xC0 || op == 0xC1 || op == 0xD0 || op == 0xD1 || op == 0xD2 || op == 0xD3 {
+            let sz: u8 = if (op & 1) == 0 { 1 } else { gsz }
+            let has_imm = op == 0xC0 || op == 0xC1
+            let imm_len: u64 = if has_imm { 1 } else { 0 }
+            let mr = decode_modrm(code, cur, p, sz, false, false, sz, base_addr, imm_len)?
+            let end = mr.next_pos
+            let rhs = if has_imm {
+                if end >= code.len() { fail .TooShort }
+                let v = code[end]
+                end += 1
+                fmt_hex_u64(v.to_u64())
+            } else if op == 0xD0 || op == 0xD1 {
+                "1"
+            } else {
+                "cl"
+            }
+            return Instruction {
+                offset: base_addr + start
+                size: end - start
+                raw: slice_bytes(code, start, end)
+                mnemonic: shift_name(mr.reg)
+                operands: two_ops(mr.rm_text, rhs)
+            }
+        }
+
+        // Group 3: F6 / F7
+        if op == 0xF6 || op == 0xF7 {
+            let sz: u8 = if op == 0xF6 { 1 } else { gsz }
+            let mr = decode_modrm(code, cur, p, sz, false, false, sz, base_addr, 0)?
+            let ext = mr.reg & 7
+            let end = mr.next_pos
+            if ext == 0 || ext == 1 {
+                let imm: u64 = if op == 0xF6 {
+                    if end >= code.len() { fail .TooShort }
+                    let v = code[end].to_u64()
+                    end += 1
+                    v
+                } else {
+                    let v = sign_extend_32(read_u32_le(code, end)?).to_u64()
+                    end += 4
+                    v
+                }
+                return Instruction {
+                    offset: base_addr + start
+                    size: end - start
+                    raw: slice_bytes(code, start, end)
+                    mnemonic: "test"
+                    operands: two_ops(mr.rm_text, fmt_hex_u64(imm))
+                }
+            }
+            let mn = match ext {
+                2 => "not"
+                3 => "neg"
+                4 => "mul"
+                5 => "imul"
+                6 => "div"
+                _ => "idiv"
+            }
+            return Instruction {
+                offset: base_addr + start
+                size: end - start
+                raw: slice_bytes(code, start, end)
+                mnemonic: mn
+                operands: mr.rm_text
+            }
+        }
+
+        // Group 5: FE / FF (inc, dec, call, jmp, push)
+        if op == 0xFE || op == 0xFF {
+            let sz: u8 = if op == 0xFE { 1 } else { gsz }
+            let mr = decode_modrm(code, cur, p, sz, false, false, sz, base_addr, 0)?
+            let ext = mr.reg & 7
+            let mn = match ext {
+                0 => "inc"
+                1 => "dec"
+                2 => "call"
+                4 => "jmp"
+                6 => "push"
+                _ => "db"
+            }
+            if mn == "db" {
+                fail .UnknownFormat
+            }
+            return Instruction {
+                offset: base_addr + start
+                size: mr.next_pos - start
+                raw: slice_bytes(code, start, mr.next_pos)
+                mnemonic: mn
+                operands: mr.rm_text
+            }
+        }
+
+    fail .UnknownFormat
+}
+
+/// Decodes one x86-64 instruction starting at `start` (virtual address `base_addr + start`).
+pub fn decode_x86_one(code: [u8], start: u64, base_addr: u64) -> Instruction {
+    if start >= code.len() {
+        return Instruction {
+            offset: base_addr + start
+            size: 0
+            raw: []
+            mnemonic: "db"
+            operands: "0x0"
+        }
+    }
+    decode_x86_one_inner(code, start, base_addr) catch {
+        AsmError.TooShort | AsmError.UnknownFormat | AsmError.Overflow => Instruction {
+            offset: base_addr + start
+            size: 1
+            raw: slice_bytes(code, start, start + 1)
+            mnemonic: "db"
+            operands: fmt_hex_u64(code[start].to_u64())
+        }
+        err => Instruction {
+            offset: base_addr + start
+            size: 1
+            raw: slice_bytes(code, start, start + 1)
+            mnemonic: "db"
+            operands: error_message(err)
+        }
+    }
+}
+
+/// Decodes an x86-64 byte slice cleanly into Intel-syntax instructions.
+pub fn disassemble_x86_64(code: [u8], base_addr: u64) -> Vec<Instruction> {
+    let out: Vec<Instruction> = Vec.new()
+    let pos: u64 = 0
+    loop {
+        if pos >= code.len() { break }
+        let inst = decode_x86_one(code, pos, base_addr)
+        let step = if inst.size == 0 { 1 } else { inst.size }
+        out.push(inst)
+        pos += step
+    }
+    out
+}
+
+// ============================================================================
+// ELF64 `.text` and symbol extraction
+// ============================================================================
+
+fn read_cstr(data: [u8], strtab_off: u64, strtab_size: u64, name_off: u64) -> str fails { AsmError } {
+    if name_off >= strtab_size {
+        fail .InvalidSection
+    }
+    let start = checked_add(strtab_off, name_off)?
+    let limit = checked_add(strtab_off, strtab_size)?
+    if limit > data.len() {
+        fail .TooShort
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i = start
+    loop {
+        if i >= limit { break }
+        let c = data[i]
+        if c == 0 { break }
+        b.push_byte(c)
+        i += 1
+    }
+    b.to_str() catch { std.Malformed { .. } => fail .InvalidSection }
+}
+
+@derive(Copy)
+priv struct ElfHeaderInfo {
+    pub shoff: u64
+    pub shentsize: u64
+    pub shnum: u64
+    pub shstrndx: u64
+}
+
+fn parse_elf64_header(data: [u8]) -> ElfHeaderInfo fails { AsmError } {
+    check_range(data.len(), 0, ELF64_EHDR_SIZE)?
+    if data[0] != 0x7F || data[1] != 0x45 || data[2] != 0x4C || data[3] != 0x46 {
+        fail .UnknownFormat
+    }
+    if data[4] != ELF_CLASS_64 {
+        fail .NotElf64
+    }
+    if data[5] != ELF_DATA_2LSB {
+        fail .NotLittleEndian
+    }
+    let shoff = read_u64_le(data, 40)?
+    let shentsize = read_u16_le(data, 58)?.to_u64()
+    let shnum = read_u16_le(data, 60)?.to_u64()
+    let shstrndx = read_u16_le(data, 62)?.to_u64()
+    if shentsize < ELF64_SHDR_SIZE && shnum > 0 {
+        fail .InvalidHeader
+    }
+    ElfHeaderInfo {
+        shoff: shoff
+        shentsize: shentsize
+        shnum: shnum
+        shstrndx: shstrndx
+    }
+}
+
+fn read_shdr_offset(eh: ElfHeaderInfo, idx: u64, total_len: u64) -> u64 fails { AsmError } {
+    if idx >= eh.shnum {
+        fail .InvalidSection
+    }
+    if eh.shentsize > 0 && idx > std.u64.MAX / eh.shentsize {
+        fail .Overflow
+    }
+    let off = checked_add(eh.shoff, idx * eh.shentsize)?
+    check_range(total_len, off, ELF64_SHDR_SIZE)?
+    off
+}
+
+/// Extracts the `.text` section bounds and virtual address from an ELF64 binary.
+pub fn extract_elf64_text(data: [u8]) -> ElfSection fails { AsmError } {
+    let eh = parse_elf64_header(data)?
+    if eh.shnum == 0 || eh.shstrndx >= eh.shnum {
+        fail .SectionNotFound
+    }
+    let str_sh = read_shdr_offset(eh, eh.shstrndx, data.len())?
+    let shstr_off = read_u64_le(data, str_sh + 24)?
+    let shstr_size = read_u64_le(data, str_sh + 32)?
+
+    let i: u64 = 0
+    loop {
+        if i >= eh.shnum { break }
+        let sh = read_shdr_offset(eh, i, data.len())?
+        let name_off = read_u32_le(data, sh)?.to_u64()
+        let name = read_cstr(data, shstr_off, shstr_size, name_off)?
+        if name == ".text" {
+            let addr = read_u64_le(data, sh + 16)?
+            let offset = read_u64_le(data, sh + 24)?
+            let size = read_u64_le(data, sh + 32)?
+            check_range(data.len(), offset, size)?
+            return ElfSection {
+                addr: addr
+                offset: offset
+                size: size
+            }
+        }
+        i += 1
+    }
+    fail .SectionNotFound
+}
+
+/// Lists function symbols (`STT_FUNC`) found in `.symtab` or `.dynsym`.
+pub fn list_elf64_functions(data: [u8]) -> Vec<FuncSymbol> fails { AsmError } {
+    let eh = parse_elf64_header(data)?
+    let out: Vec<FuncSymbol> = Vec.new()
+    let i: u64 = 0
+    loop {
+        if i >= eh.shnum { break }
+        let sh = read_shdr_offset(eh, i, data.len())?
+        let sh_type = read_u32_le(data, sh + 4)?
+        if sh_type == SHT_SYMTAB || sh_type == SHT_DYNSYM {
+            let sym_off = read_u64_le(data, sh + 24)?
+            let sym_size = read_u64_le(data, sh + 32)?
+            let sym_link = read_u32_le(data, sh + 40)?.to_u64()
+            let entsize = read_u64_le(data, sh + 56)?
+            if entsize < ELF64_SYM_SIZE || sym_link >= eh.shnum {
+                i += 1
+                continue
+            }
+            check_range(data.len(), sym_off, sym_size)?
+            let str_sh = read_shdr_offset(eh, sym_link, data.len())?
+            let str_type = read_u32_le(data, str_sh + 4)?
+            if str_type != SHT_STRTAB {
+                i += 1
+                continue
+            }
+            let str_off = read_u64_le(data, str_sh + 24)?
+            let str_size = read_u64_le(data, str_sh + 32)?
+            let count = sym_size / entsize
+            let j: u64 = 0
+            loop {
+                if j >= count { break }
+                let e = sym_off + j * entsize
+                let name_off = read_u32_le(data, e)?.to_u64()
+                let info = data[e + 4]
+                let value = read_u64_le(data, e + 8)?
+                let size = read_u64_le(data, e + 16)?
+                if (info & 0xF) == STT_FUNC && size > 0 {
+                    let name = read_cstr(data, str_off, str_size, name_off)?
+                    if !name.is_empty() {
+                        out.push(FuncSymbol {
+                            name: name
+                            addr: value
+                            size: size
+                            index: out.len()
+                        })
+                    }
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Disassembles an ELF64 binary's `.text` section or a specific `--fn` symbol.
+pub fn disassemble_elf64(data: [u8], fn_name: str) -> DisasmResult fails { AsmError } {
+    let text = extract_elf64_text(data)?
+    if fn_name.is_empty() {
+        let code = slice_bytes(data, text.offset, text.offset + text.size)
+        return DisasmResult {
+            format: .Elf64X86_64
+            label: ".text"
+            base_addr: text.addr
+            instructions: disassemble_x86_64(code, text.addr)
+        }
+    }
+    let funcs = list_elf64_functions(data)?
+    let i: u64 = 0
+    loop {
+        if i >= funcs.len() { break }
+        if funcs[i].name == fn_name {
+            let f = funcs[i]
+            if f.addr < text.addr {
+                fail .InvalidSection
+            }
+            let rel = f.addr - text.addr
+            if checked_add(rel, f.size)? > text.size {
+                fail .TooShort
+            }
+            let code_start = checked_add(text.offset, rel)?
+            let code = slice_bytes(data, code_start, code_start + f.size)
+            return DisasmResult {
+                format: .Elf64X86_64
+                label: f.name.clone()
+                base_addr: f.addr
+                instructions: disassemble_x86_64(code, f.addr)
+            }
+        }
+        i += 1
+    }
+    fail .FunctionNotFound
+}
+
+// ============================================================================
+// WASM LEB128 & code section disassembler
+// ============================================================================
+
+@derive(Copy)
+priv struct LebU {
+    pub value: u64
+    pub next: u64
+}
+
+@derive(Copy)
+priv struct LebI {
+    pub value: i64
+    pub next: u64
+}
+
+fn read_uleb128(data: [u8], pos: u64) -> LebU fails { AsmError } {
+    let result: u64 = 0
+    let shift: u64 = 0
+    let cur = pos
+    loop {
+        if cur >= data.len() || shift >= 70 {
+            fail .InvalidLeb128
+        }
+        let b = data[cur]
+        cur += 1
+        let low = (b & 0x7F).to_u64()
+        if shift < 64 {
+            result = result | (low << shift)
+        }
+        if (b & 0x80) == 0 {
+            return LebU { value: result, next: cur }
+        }
+        shift += 7
+    }
+}
+
+fn read_sleb128(data: [u8], pos: u64) -> LebI fails { AsmError } {
+    let result: u64 = 0
+    let shift: u64 = 0
+    let cur = pos
+    let b: u8 = 0
+    loop {
+        if cur >= data.len() || shift >= 70 {
+            fail .InvalidLeb128
+        }
+        b = data[cur]
+        cur += 1
+        let low = (b & 0x7F).to_u64()
+        if shift < 64 {
+            result = result | (low << shift)
+        }
+        shift += 7
+        if (b & 0x80) == 0 {
+            break
+        }
+    }
+    if shift < 64 && (b & 0x40) != 0 {
+        result = result | (std.u64.MAX << shift)
+    }
+    LebI { value: result.to_i64(), next: cur }
+}
+
+fn wasm_blocktype_name(bt: u8) -> str {
+    match bt {
+        0x40 => ""
+        0x7F => "(result i32)"
+        0x7E => "(result i64)"
+        0x7D => "(result f32)"
+        0x7C => "(result f64)"
+        _ => ""
+    }
+}
+
+fn wasm_simple_op(op: u8) -> str {
+    match op {
+        0x00 => "unreachable"
+        0x01 => "nop"
+        0x05 => "else"
+        0x0B => "end"
+        0x0F => "return"
+        0x1A => "drop"
+        0x1B => "select"
+        0x45 => "i32.eqz"
+        0x46 => "i32.eq"
+        0x47 => "i32.ne"
+        0x48 => "i32.lt_s"
+        0x49 => "i32.lt_u"
+        0x4A => "i32.gt_s"
+        0x4B => "i32.gt_u"
+        0x4C => "i32.le_s"
+        0x4D => "i32.le_u"
+        0x4E => "i32.ge_s"
+        0x4F => "i32.ge_u"
+        0x50 => "i64.eqz"
+        0x51 => "i64.eq"
+        0x52 => "i64.ne"
+        0x53 => "i64.lt_s"
+        0x54 => "i64.lt_u"
+        0x55 => "i64.gt_s"
+        0x56 => "i64.gt_u"
+        0x57 => "i64.le_s"
+        0x58 => "i64.le_u"
+        0x59 => "i64.ge_s"
+        0x5A => "i64.ge_u"
+        0x6A => "i32.add"
+        0x6B => "i32.sub"
+        0x6C => "i32.mul"
+        0x6D => "i32.div_s"
+        0x6E => "i32.div_u"
+        0x6F => "i32.rem_s"
+        0x70 => "i32.rem_u"
+        0x71 => "i32.and"
+        0x72 => "i32.or"
+        0x73 => "i32.xor"
+        0x74 => "i32.shl"
+        0x75 => "i32.shr_s"
+        0x76 => "i32.shr_u"
+        0x7C => "i64.add"
+        0x7D => "i64.sub"
+        0x7E => "i64.mul"
+        0x7F => "i64.div_s"
+        0x80 => "i64.div_u"
+        0x81 => "i64.rem_s"
+        0x82 => "i64.rem_u"
+        0x83 => "i64.and"
+        0x84 => "i64.or"
+        0x85 => "i64.xor"
+        0x86 => "i64.shl"
+        0x87 => "i64.shr_s"
+        0x88 => "i64.shr_u"
+        0xA7 => "i32.wrap_i64"
+        0xAC => "i64.extend_i32_s"
+        0xAD => "i64.extend_i32_u"
+        _ => ""
+    }
+}
+
+fn wasm_mem_op(op: u8) -> str {
+    match op {
+        0x28 => "i32.load"
+        0x29 => "i64.load"
+        0x2A => "f32.load"
+        0x2B => "f64.load"
+        0x2C => "i32.load8_s"
+        0x2D => "i32.load8_u"
+        0x2E => "i32.load16_s"
+        0x2F => "i32.load16_u"
+        0x30 => "i64.load8_s"
+        0x31 => "i64.load8_u"
+        0x32 => "i64.load16_s"
+        0x33 => "i64.load16_u"
+        0x34 => "i64.load32_s"
+        0x35 => "i64.load32_u"
+        0x36 => "i32.store"
+        0x37 => "i64.store"
+        0x38 => "f32.store"
+        0x39 => "f64.store"
+        0x3A => "i32.store8"
+        0x3B => "i32.store16"
+        0x3C => "i64.store8"
+        0x3D => "i64.store16"
+        0x3E => "i64.store32"
+        _ => ""
+    }
+}
+
+fn read_wasm_name(data: [u8], pos: u64, limit: u64) -> (str, u64) fails { AsmError } {
+    let l = read_uleb128(data, pos)?
+    let end = checked_add(l.next, l.value)?
+    if end > limit {
+        fail .InvalidWasm
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i = l.next
+    loop {
+        if i >= end { break }
+        b.push_byte(data[i])
+        i += 1
+    }
+    let s = b.to_str() catch { std.Malformed { .. } => fail .InvalidWasm }
+    (s, end)
+}
+
+/// Decodes a single WASM function body's bytecode into WAT-style instructions.
+priv fn disassemble_wasm_body(code: [u8], base_offset: u64) -> Vec<Instruction> fails { AsmError } {
+    let out: Vec<Instruction> = Vec.new()
+    disassemble_wasm_body_into(mut out, code, base_offset)?
+    out
+}
+
+fn disassemble_wasm_body_into(mut out: Vec<Instruction>, code: [u8], base_offset: u64) fails { AsmError } {
+    let pos: u64 = 0
+    let depth: u64 = 0
+    loop {
+        if pos >= code.len() { break }
+        let start = pos
+        let op = code[pos]
+        pos += 1
+        let mn = ""
+        let ops = ""
+        let inst_indent = depth
+
+        if op == 0x02 || op == 0x03 || op == 0x04 {
+            mn = if op == 0x02 { "block" } else if op == 0x03 { "loop" } else { "if" }
+            if pos >= code.len() { fail .InvalidWasm }
+            let bt = code[pos]
+            pos += 1
+            ops = wasm_blocktype_name(bt)
+            depth += 1
+        } else if op == 0x05 {
+            mn = "else"
+            if depth > 0 { inst_indent = depth - 1 }
+        } else if op == 0x0B {
+            mn = "end"
+            if depth > 0 {
+                depth -= 1
+                inst_indent = depth
+            }
+        } else if op == 0x0C || op == 0x0D || op == 0x10 || (op >= 0x20 && op <= 0x24) {
+            mn = match op {
+                0x0C => "br"
+                0x0D => "br_if"
+                0x10 => "call"
+                0x20 => "local.get"
+                0x21 => "local.set"
+                0x22 => "local.tee"
+                0x23 => "global.get"
+                _ => "global.set"
+            }
+            let idx = read_uleb128(code, pos)?
+            pos = idx.next
+            ops = fmt_u64_dec(idx.value)
+        } else if op == 0x11 {
+            mn = "call_indirect"
+            let ty = read_uleb128(code, pos)?
+            let tbl = read_uleb128(code, ty.next)?
+            pos = tbl.next
+            ops = "(type "
+            ops.push(fmt_u64_dec(ty.value))
+            ops.push(") ")
+            ops.push(fmt_u64_dec(tbl.value))
+        } else if op == 0x0E {
+            mn = "br_table"
+            let count = read_uleb128(code, pos)?
+            pos = count.next
+            let k: u64 = 0
+            loop {
+                if k > count.value { break }
+                let lbl = read_uleb128(code, pos)?
+                pos = lbl.next
+                if k > 0 { ops.push(" ") }
+                ops.push(fmt_u64_dec(lbl.value))
+                k += 1
+            }
+        } else if op == 0x41 || op == 0x42 {
+            mn = if op == 0x41 { "i32.const" } else { "i64.const" }
+            let val = read_sleb128(code, pos)?
+            pos = val.next
+            ops = fmt_i64_dec(val.value)
+        } else if op == 0x3F || op == 0x40 {
+            mn = if op == 0x3F { "memory.size" } else { "memory.grow" }
+            let mem = read_uleb128(code, pos)?
+            pos = mem.next
+            if mem.value != 0 {
+                ops = fmt_u64_dec(mem.value)
+            }
+        } else if op >= 0x28 && op <= 0x3E {
+            mn = wasm_mem_op(op)
+            let align = read_uleb128(code, pos)?
+            let off = read_uleb128(code, align.next)?
+            pos = off.next
+            if off.value != 0 {
+                ops = "offset="
+                ops.push(fmt_u64_dec(off.value))
+            }
+        } else {
+            let simple = wasm_simple_op(op)
+            if !simple.is_empty() {
+                mn = simple
+            } else {
+                mn = "unknown"
+                ops = fmt_hex_u64(op.to_u64())
+            }
+        }
+
+        out.push(Instruction {
+            offset: base_offset + start
+            size: pos - start
+            raw: slice_bytes(code, start, pos)
+            mnemonic: mn
+            operands: ops
+            indent: inst_indent
+        })
+    }
+}
+
+/// Disassembles a `.wasm` binary's code section (optionally filtered by exported `--fn` name).
+pub fn disassemble_wasm(data: [u8], fn_name: str) -> DisasmResult fails { AsmError } {
+    check_range(data.len(), 0, 8)?
+    if data[0] != 0x00 || data[1] != 0x61 || data[2] != 0x73 || data[3] != 0x6D {
+        fail .InvalidWasm
+    }
+    if data[4] != 0x01 || data[5] != 0x00 || data[6] != 0x00 || data[7] != 0x00 {
+        fail .InvalidWasm
+    }
+
+    let export_names: Vec<FuncSymbol> = Vec.new()
+    let pos: u64 = 8
+    let code_start: u64 = 0
+    let code_end: u64 = 0
+    let found_code = false
+
+    loop {
+        if pos >= data.len() { break }
+        let sec_id = data[pos]
+        pos += 1
+        let sec_sz = read_uleb128(data, pos)?
+        let payload_start = sec_sz.next
+        let payload_end = checked_add(payload_start, sec_sz.value)?
+        if payload_end > data.len() {
+            fail .TooShort
+        }
+
+        if sec_id == WASM_SEC_EXPORT {
+            let ec = read_uleb128(data, payload_start)?
+            let p = ec.next
+            let k: u64 = 0
+            loop {
+                if k >= ec.value || p >= payload_end { break }
+                let (name, np) = read_wasm_name(data, p, payload_end)?
+                if np >= payload_end { fail .InvalidWasm }
+                let kind = data[np]
+                let idx = read_uleb128(data, np + 1)?
+                p = idx.next
+                if kind == WASM_EXT_FUNC {
+                    export_names.push(FuncSymbol {
+                        name: name
+                        addr: 0
+                        size: 0
+                        index: idx.value
+                    })
+                }
+                k += 1
+            }
+        } else if sec_id == WASM_SEC_CODE {
+            code_start = payload_start
+            code_end = payload_end
+            found_code = true
+        }
+        pos = payload_end
+    }
+
+    if !found_code {
+        fail .SectionNotFound
+    }
+
+    let body_count = read_uleb128(data, code_start)?
+    let p = body_count.next
+    let all_insts: Vec<Instruction> = Vec.new()
+    let target_label = "code"
+    let matched = fn_name.is_empty()
+    let i: u64 = 0
+    loop {
+        if i >= body_count.value { break }
+        let bsz = read_uleb128(data, p)?
+        let bstart = bsz.next
+        let bend = checked_add(bstart, bsz.value)?
+        if bend > code_end {
+            fail .InvalidWasm
+        }
+        // Skip local declarations.
+        let local_decls = read_uleb128(data, bstart)?
+        let lp = local_decls.next
+        let ld: u64 = 0
+        loop {
+            if ld >= local_decls.value { break }
+            let cnt = read_uleb128(data, lp)?
+            lp = cnt.next
+            if lp >= bend { fail .InvalidWasm }
+            lp += 1 // valtype
+            ld += 1
+        }
+        let want_this = fn_name.is_empty()
+        if !want_this {
+            let ei: u64 = 0
+            loop {
+                if ei >= export_names.len() { break }
+                if export_names[ei].name == fn_name && export_names[ei].index == i {
+                    want_this = true
+                    target_label = fn_name.clone()
+                    break
+                }
+                ei += 1
+            }
+        }
+        if want_this {
+            matched = true
+            let body = slice_bytes(data, lp, bend)
+            disassemble_wasm_body_into(mut all_insts, body, lp)?
+            if !fn_name.is_empty() {
+                break
+            }
+        }
+        p = bend
+        i += 1
+    }
+
+    if !matched {
+        fail .FunctionNotFound
+    }
+
+    DisasmResult {
+        format: .Wasm
+        label: target_label
+        base_addr: code_start
+        instructions: all_insts
+    }
+}
+
+/// Top-level disassembly dispatcher for ELF64 x86-64 and WASM binaries.
+pub fn disassemble(data: [u8], opts: AsmOptions) -> DisasmResult fails { AsmError } {
+    let fmt = if opts.force_wasm {
+        BinaryFormat.Wasm
+    } else {
+        detect_format(data)?
+    }
+    match fmt {
+        .Elf64X86_64 => disassemble_elf64(data, opts.fn_name)?
+        .Wasm => disassemble_wasm(data, opts.fn_name)?
+    }
+}
+
+// ============================================================================
+// Formatting (text & JSON)
+// ============================================================================
+
+/// Formats a single instruction as text (with optional hex bytes and indentation).
+pub fn format_instruction(inst: Instruction, show_bytes: bool) -> str {
+    let s = fmt_hex_u64(inst.offset)
+    s.push(": ")
+    if show_bytes {
+        s.push(fmt_hex_bytes(inst.raw))
+        s.push("  ")
+    }
+    let k: u64 = 0
+    loop {
+        if k >= inst.indent { break }
+        s.push("  ")
+        k += 1
+    }
+    s.push(inst.mnemonic)
+    if !inst.operands.is_empty() {
+        s.push(" ")
+        s.push(inst.operands)
+    }
+    s
+}
+
+/// Formats a `DisasmResult` as human-readable assembly or WAT-style text.
+pub fn format_text(res: DisasmResult, show_bytes: bool) -> str {
+    let s = "; "
+    match res.format {
+        .Elf64X86_64 => s.push("x86_64 ")
+        .Wasm => s.push("wasm ")
+    }
+    s.push(res.label)
+    s.push("\n")
+    let i: u64 = 0
+    loop {
+        if i >= res.instructions.len() { break }
+        s.push(format_instruction(res.instructions[i], show_bytes))
+        s.push("\n")
+        i += 1
+    }
+    s
+}
+
+/// Formats a `DisasmResult` as a single JSON object.
+pub fn format_json(res: DisasmResult, target: str) -> str {
+    let s = "{\"format\":\""
+    match res.format {
+        .Elf64X86_64 => s.push("x86_64")
+        .Wasm => s.push("wasm")
+    }
+    s.push("\",\"target\":\"")
+    json_escape(mut s, target)
+    s.push("\",\"function\":\"")
+    json_escape(mut s, res.label)
+    s.push("\",\"instructions\":[")
+    let i: u64 = 0
+    loop {
+        if i >= res.instructions.len() { break }
+        if i > 0 { s.push(",") }
+        let inst = res.instructions[i]
+        let text = inst.mnemonic.clone()
+        if !inst.operands.is_empty() {
+            text.push(" ")
+            text.push(inst.operands)
+        }
+        s.push("{\"offset\":\"")
+        s.push(fmt_hex_u64(inst.offset))
+        s.push("\",\"bytes\":\"")
+        s.push(fmt_hex_bytes(inst.raw))
+        s.push("\",\"mnemonic\":\"")
+        json_escape(mut s, inst.mnemonic)
+        s.push("\",\"operands\":\"")
+        json_escape(mut s, inst.operands)
+        s.push("\",\"text\":\"")
+        json_escape(mut s, text)
+        s.push("\"}")
+        i += 1
+    }
+    s.push("]}\n")
+    s
+}
+
+// ============================================================================
+// CLI entry point
+// ============================================================================
+
+/// Returns CLI help text for `quarz asm`.
+pub fn usage_text() -> str {
+    "Usage: quarz asm <elf-or-wasm> [--fn <name>] [--wasm] [--bytes] [--json] [--help]\n"
+}
+
+/// Runs the `quarz asm` CLI against `args` (excluding argv[0]).
+pub fn run_asm_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let opts = AsmOptions {}
+    let path = ""
+    let i: u64 = 0
+    if args.len() > 0 && args[0] == "asm" {
+        i = 1
+    }
+    loop {
+        if i >= args.len() { break }
+        let a = args[i].clone()
+        if a == "-h" || a == "--help" {
+            try {
+                std.sys.Stdio.write_out(usage_text())?
+            } catch {
+                std.sys.IoError { .. } => return 1,
+            }
+            return 0
+        } else if a == "--wasm" {
+            opts.force_wasm = true
+        } else if a == "--bytes" {
+            opts.show_bytes = true
+        } else if a == "--json" {
+            opts.json = true
+        } else if a == "--fn" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: --fn requires a function name")
+                return 2
+            }
+            i += 1
+            opts.fn_name = args[i].clone()
+        } else if a.starts_with("--fn=") {
+            opts.fn_name = a[5..a.len()].clone()
+        } else if a.starts_with("-") {
+            let msg = "error: unknown option "
+            msg.push(a)
+            std.sys.Stdio.eprintln(msg)
+            return 2
+        } else if path.is_empty() {
+            path = a
+        } else {
+            std.sys.Stdio.eprintln("error: unexpected extra argument")
+            return 2
+        }
+        i += 1
+    }
+
+    if path.is_empty() {
+        std.sys.Stdio.eprintln(usage_text())
+        return 2
+    }
+
+    let data = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => {
+            let msg = "error: failed to read "
+            msg.push(path)
+            std.sys.Stdio.eprintln(msg)
+            return 1
+        }
+    }
+
+    let res = disassemble(data, opts) catch {
+        err => {
+            let msg = "error: "
+            msg.push(error_message(err))
+            std.sys.Stdio.eprintln(msg)
+            return 1
+        }
+    }
+
+    let out = if opts.json {
+        format_json(res, path)
+    } else {
+        format_text(res, opts.show_bytes)
+    }
+
+    try {
+        std.sys.Stdio.write_out(out)?
+    } catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}

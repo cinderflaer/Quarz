@@ -1252,12 +1252,61 @@ priv fn detect_workspace_root(entry_path: str) -> Option<str> needs { std.sys.Fs
     }
 }
 
+priv fn detect_single_crate_root(entry_path: str) -> Option<str> needs { std.sys.Fs } {
+    let base = if entry_path == "Cargo.toml" || entry_path.ends_with("/Cargo.toml") {
+        parent_dir(entry_path)
+    } else if entry_path.ends_with(".rs") {
+        let p1 = parent_dir(entry_path)
+        let c1 = std.path.join(p1, "Cargo.toml")
+        let has_c1 = try {
+            std.sys.Fs.exists(c1)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if has_c1 {
+            p1
+        } else {
+            parent_dir(p1)
+        }
+    } else {
+        entry_path.clone()
+    }
+    let toml_path = std.path.join(base, "Cargo.toml")
+    let lock_path = std.path.join(base, "Cargo.lock")
+    let has_both = try {
+        std.sys.Fs.exists(toml_path)? && std.sys.Fs.exists(lock_path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !has_both {
+        return .None
+    }
+    let text = try {
+        std.sys.Fs.read_text(toml_path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    if text.contains("[workspace]") {
+        .None
+    } else {
+        .Some(base)
+    }
+}
+
 /// Full multi-object build pipeline from entry `.rs` file or virtual Cargo workspace
 /// to standalone ELF64 executable on disk.
-pub fn build_multi_obj_exe(entry_path: str, out_path: str) -> Result<MultiObjLinkStats, str> needs { std.sys.Fs, std.sys.Process, std.sys.Threads } {
+pub fn build_multi_obj_exe(entry_path: str, out_path: str) -> Result<MultiObjLinkStats, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Threads } {
     if detect_workspace_root(entry_path) is .Some(ws_root) {
         let target_dir = std.path.join(ws_root, "target")
         return match build_cargo_workspace_multi_obj(ws_root, target_dir, out_path) {
+            .Ok(res) => .Ok(res.stats),
+            .Err(e) => .Err(e),
+        }
+    }
+    if detect_single_crate_root(entry_path) is .Some(crate_root) {
+        let target_dir = std.path.join(crate_root, "target")
+        return match build_crate_with_extern_deps(crate_root, target_dir, out_path) {
             .Ok(res) => .Ok(res.stats),
             .Err(e) => .Err(e),
         }
@@ -1569,19 +1618,362 @@ priv fn collect_transitive_deps(
     order.push(crate_name.clone())
 }
 
+priv fn trim_trailing_slash(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 && s.starts_with("/") {
+        return "/"
+    }
+    s[0..end].clone()
+}
+
+priv fn resolve_extern_registry_root() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("QUARZ_REGISTRY_DIR") {
+        .Some(v) if !v.trim().is_empty() => return trim_trailing_slash(v.trim()),
+        _ => {},
+    }
+    match std.sys.Env.var("QUARZ_HOME") {
+        .Some(h) if !h.trim().is_empty() => return "${trim_trailing_slash(h.trim())}/registry",
+        _ => {},
+    }
+    ""
+}
+
+priv fn detect_vendor_dir_override(workspace_root: str) -> str needs { std.sys.Fs } {
+    let cfg_path = std.path.join(workspace_root, ".quarz/config.toml")
+    let has_cfg = try {
+        std.sys.Fs.exists(cfg_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if has_cfg {
+        return ""
+    }
+    let vendor_path = std.path.join(workspace_root, "vendor")
+    let has_vendor = try {
+        std.sys.Fs.exists(vendor_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if has_vendor {
+        "vendor"
+    } else {
+        ""
+    }
+}
+
+priv fn resolve_extern_crates_for_root(
+    workspace_root: str,
+) -> Result<Vec<quarz_build_host.ExternCrateRoot>, str> needs { std.sys.Env, std.sys.Fs } {
+    let lock_path = std.path.join(workspace_root, "Cargo.lock")
+    let has_lock = try {
+        std.sys.Fs.exists(lock_path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to check Cargo.lock at $lock_path"),
+    }
+    if !has_lock {
+        return .Ok([])
+    }
+    let vendor_dir = detect_vendor_dir_override(workspace_root)
+    let registry_root = resolve_extern_registry_root()
+    quarz_build_host.resolve_extern_crates(quarz_build_host.ExternResolveConfig {
+        workspace_root: workspace_root.clone(),
+        registry_root: registry_root,
+        vendor_dir: vendor_dir,
+    })
+}
+
+priv struct ExternArchiveBatch {
+    archives: Vec<WorkspaceArchiveInfo>
+    obj_count: u64
+    reloc_count: u64
+    sym_count: u64
+    max_workers: u64
+}
+
+priv fn compile_extern_crates_to_archives(
+    extern_roots: [quarz_build_host.ExternCrateRoot],
+    existing_archives: [WorkspaceArchiveInfo],
+    deps_dir: str,
+    workers: u64,
+) -> Result<ExternArchiveBatch, str> needs { std.sys.Fs, std.sys.Threads } {
+    let out_archives: Vec<WorkspaceArchiveInfo> = []
+    let obj_count: u64 = 0
+    let reloc_count: u64 = 0
+    let sym_count: u64 = 0
+    let max_workers: u64 = 1
+
+    for ei in 0..extern_roots.len() {
+        let ext = extern_roots[ei]
+        if find_archive_path(existing_archives, ext.name) is .Some(_) {
+            continue
+        }
+        let crate_ident = sanitize_crate_ident(ext.lib_name)
+        if find_archive_path(out_archives.view_of(), ext.name) is .Some(_) {
+            continue
+        }
+        let units = match collect_module_units_with_root(ModuleRootSpec {
+            entry_path: ext.lib_rs_path.clone(),
+            mod_name: crate_ident.clone(),
+            sym_prefix: crate_ident.clone(),
+            crate_prefix: crate_ident.clone(),
+            is_root: false,
+        }) {
+            .Ok(u) => u,
+            .Err(e) => return .Err("extern crate '${ext.name}': $e"),
+        }
+        let (results, w_used) = compile_modules_parallel(move units, workers)
+        if w_used > max_workers {
+            max_workers = w_used
+        }
+        let members: Vec<ArchiveMember> = Vec.with_capacity(results.len())
+        for r in move results {
+            if !r.ok {
+                return .Err("extern crate '${ext.name}': ${r.err}")
+            }
+            obj_count += 1
+            reloc_count += r.reloc_count
+            sym_count += r.sym_count
+            let obj_name = "${crate_ident}_${r.name}.o"
+            let obj_path = std.path.join(deps_dir, obj_name)
+            try {
+                std.sys.Fs.write(obj_path, r.obj_bytes)?
+            } catch {
+                std.sys.IoError { kind, path } => return .Err("failed to write $path: $kind"),
+            }
+            members.push(ArchiveMember {
+                name: obj_name,
+                data: move r.obj_bytes,
+                symbols: [],
+            })
+        }
+        let (arch_bytes, arch_sym_count) = match write_gnu_archive(members.view_of()) {
+            .Ok(res) => res,
+            .Err(e) => return .Err("extern crate '${ext.name}': archive failed: $e"),
+        }
+        let arch_len = arch_bytes.len()
+        let arch_path = std.path.join(deps_dir, "lib${crate_ident}.a")
+        try {
+            std.sys.Fs.write(arch_path, arch_bytes)?
+        } catch {
+            std.sys.IoError { kind, path } => return .Err("failed to write $path: $kind"),
+        }
+        out_archives.push(WorkspaceArchiveInfo {
+            crate_name: ext.name.clone(),
+            crate_ident: crate_ident,
+            archive_path: arch_path,
+            member_count: members.len(),
+            sym_count: arch_sym_count,
+            archive_bytes: arch_len,
+        })
+    }
+
+    .Ok(ExternArchiveBatch {
+        archives: out_archives,
+        obj_count: obj_count,
+        reloc_count: reloc_count,
+        sym_count: sym_count,
+        max_workers: max_workers,
+    })
+}
+
+priv fn append_archive_objects(
+    arch_path: str,
+    mut all_objs: Vec<Vec<u8>>,
+    mut added_archives: Vec<str>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if added_archives.contains(arch_path) {
+        return .Ok(())
+    }
+    added_archives.push(arch_path.clone())
+    let abytes = try {
+        std.sys.Fs.read(arch_path)?
+    } catch {
+        std.sys.IoError { kind, path } => return .Err("failed to read archive $path: $kind"),
+    }
+    let extracted = match extract_gnu_archive_objects(abytes.view_of()) {
+        .Ok(objs) => objs,
+        .Err(e) => return .Err("failed to extract archive $arch_path: $e"),
+    }
+    for obj in move extracted {
+        all_objs.push(move obj)
+    }
+    .Ok(())
+}
+
+priv fn read_package_name_from_toml(toml_path: str) -> str needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(toml_path)?
+    } catch {
+        std.sys.IoError { .. } => return "app",
+        std.Malformed { .. } => return "app",
+    }
+    let in_pkg = false
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            in_pkg = line == "[package]"
+            continue
+        }
+        if !in_pkg || !line.starts_with("name") {
+            continue
+        }
+        let pos = try {
+            line.find("=")?
+        } catch {
+            NotFound {} => continue,
+        }
+        let val = line[pos + 1..].trim()
+        if val.len() >= 2 && val.byte(0) == '"' && val.byte(val.len() - 1) == '"' {
+            return val[1..val.len() - 1].clone()
+        }
+        if !val.is_empty() {
+            return val
+        }
+    }
+    "app"
+}
+
+/// Builds a single Rust crate whose external `[dependencies]` are unpacked in
+/// `vendor/` (via `.quarz/config.toml` or `vendor/`) or `$QUARZ_HOME/registry/src/`:
+/// compiles each external crate's `src/lib.rs` (normalizing `-` -> `_`) into `.o` ->
+/// GNU `!<arch>\n` `.a` static archives and links them with the crate's binary via
+/// pure-Blood `quarz_elf_link.link_bytes`.
+priv fn build_crate_with_extern_deps(
+    crate_root: str,
+    target_dir: str,
+    out_path: str,
+) -> Result<WorkspaceBuildResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Threads } {
+    let ws_root = if crate_root == "Cargo.toml" || crate_root.ends_with("/Cargo.toml") {
+        parent_dir(crate_root)
+    } else {
+        crate_root.clone()
+    }
+    let bin_dir = std.path.join(target_dir, "debug")
+    let deps_dir = std.path.join(bin_dir, "deps")
+    try {
+        std.sys.Fs.make_dir_all(deps_dir)?
+        std.sys.Fs.make_dir_all(bin_dir)?
+    } catch {
+        std.sys.IoError { kind, path } => return .Err("failed to create $path: $kind"),
+    }
+
+    let ext_roots = match resolve_extern_crates_for_root(ws_root) {
+        .Ok(rs) => rs,
+        .Err(e) => return .Err("extern crate resolution failed: $e"),
+    }
+    let workers = quarz_par.detect_workers()
+    let ext_batch = match compile_extern_crates_to_archives(ext_roots.view_of(), [], deps_dir, workers) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+
+    let crate_name = read_package_name_from_toml(std.path.join(ws_root, "Cargo.toml"))
+    let crate_ident = sanitize_crate_ident(crate_name)
+    let main_src_path = std.path.join(ws_root, "src/main.rs")
+    let has_src_main = try {
+        std.sys.Fs.exists(main_src_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let entry_path = if has_src_main {
+        main_src_path
+    } else {
+        std.path.join(ws_root, "main.rs")
+    }
+
+    let units = match collect_module_units_with_root(ModuleRootSpec {
+        entry_path: entry_path,
+        mod_name: "main",
+        sym_prefix: "",
+        crate_prefix: crate_ident.clone(),
+        is_root: true,
+    }) {
+        .Ok(u) => u,
+        .Err(e) => return .Err("crate '$crate_name': $e"),
+    }
+    let (results, w_used) = compile_modules_parallel(move units, workers)
+    let max_workers = if w_used > ext_batch.max_workers { w_used } else { ext_batch.max_workers }
+    let total_objs = ext_batch.obj_count
+    let total_relocs = ext_batch.reloc_count
+    let total_syms = ext_batch.sym_count
+    let all_objs: Vec<Vec<u8>> = []
+    for r in move results {
+        if !r.ok {
+            return .Err("crate '$crate_name': ${r.err}")
+        }
+        total_objs += 1
+        total_relocs += r.reloc_count
+        total_syms += r.sym_count
+        all_objs.push(move r.obj_bytes)
+    }
+
+    let added_archives: Vec<str> = []
+    let crate_order: Vec<str> = []
+    for ai in 0..ext_batch.archives.len() {
+        crate_order.push(ext_batch.archives[ai].crate_name.clone())
+        match append_archive_objects(ext_batch.archives[ai].archive_path, mut all_objs, mut added_archives) {
+            .Ok(()) => {},
+            .Err(e) => return .Err(e),
+        }
+    }
+    crate_order.push(crate_name)
+
+    let exe = match link_obj_bytes_pure(all_objs.view_of()) {
+        .Ok(e) => e,
+        .Err(e) => return .Err("crate '$crate_ident': $e"),
+    }
+    let exe_bytes = exe.len()
+    let dest = if !out_path.is_empty() {
+        out_path.clone()
+    } else {
+        std.path.join(bin_dir, crate_ident)
+    }
+    try {
+        std.sys.Fs.write(dest, exe)?
+    } catch {
+        std.sys.IoError { kind, path } => return .Err("failed to write $path: $kind"),
+    }
+    match chmod_exec(dest) {
+        .Ok(()) => {},
+        .Err(e) => return .Err("failed to chmod $dest: $e"),
+    }
+
+    .Ok(WorkspaceBuildResult {
+        crate_order: crate_order,
+        archives: ext_batch.archives,
+        bin_paths: [dest],
+        stats: MultiObjLinkStats {
+            obj_count: total_objs,
+            reloc_count: total_relocs,
+            sym_count: total_syms,
+            exe_bytes: exe_bytes,
+            workers_used: max_workers,
+        },
+    })
+}
+
 /// Builds a real virtual multi-crate Cargo workspace end to end in pure Blood:
 /// 1) Parses root `Cargo.toml` (`[workspace] members = [...]`) via `quarz_build_host`
 ///    and orders crates topologically by dependencies.
-/// 2) Compiles each library crate's modules in parallel (`quarz_par` + `std.sys.Threads`)
+/// 2) Resolves any external `Cargo.lock` dependencies unpacked in `vendor/` or
+///    `$QUARZ_HOME/registry/src/` via `quarz_build_host.resolve_extern_crates` and
+///    compiles each crate's `src/lib.rs` (normalizing `-` -> `_`) into `.o` -> GNU `.a`.
+/// 3) Compiles each library crate's modules in parallel (`quarz_par` + `std.sys.Threads`)
 ///    into ELF64 `.o` objects and packs each library into a GNU `!<arch>\n` `.a` archive
 ///    under `<target_dir>/<profile>/deps/lib<crate>.a`.
-/// 3) Compiles each binary crate's modules in parallel and links them against the
+/// 4) Compiles each binary crate's modules in parallel and links them against the
 ///    dependency `.a` archive members via pure-Blood `quarz_elf_link.link_bytes`.
 pub fn build_cargo_workspace_multi_obj(
     workspace_root: str,
     target_dir: str,
     out_path: str,
-) -> Result<WorkspaceBuildResult, str> needs { std.sys.Fs, std.sys.Process, std.sys.Threads } {
+) -> Result<WorkspaceBuildResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Threads } {
     let plan_opts = quarz_build_host.default_plan_options()
     plan_opts.workspace = true
     let plan = match quarz_build_host.build_plan_from_fs(workspace_root, target_dir, plan_opts) {
@@ -1599,15 +1991,30 @@ pub fn build_cargo_workspace_multi_obj(
     }
 
     let workers = quarz_par.detect_workers()
+    let ext_roots = match resolve_extern_crates_for_root(workspace_root) {
+        .Ok(rs) => rs,
+        .Err(e) => return .Err("extern crate resolution failed: $e"),
+    }
+    let ext_batch = match compile_extern_crates_to_archives(ext_roots.view_of(), [], deps_dir, workers) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+
     let dep_map: Map<str, Vec<str>> = Map.new()
     let crate_order: Vec<str> = []
     let archives: Vec<WorkspaceArchiveInfo> = []
+    let ext_archive_paths: Vec<str> = []
+    for ea in move ext_batch.archives {
+        crate_order.push(ea.crate_name.clone())
+        ext_archive_paths.push(ea.archive_path.clone())
+        archives.push(move ea)
+    }
     let bin_paths: Vec<str> = []
-    let total_objs: u64 = 0
-    let total_relocs: u64 = 0
-    let total_syms: u64 = 0
+    let total_objs = ext_batch.obj_count
+    let total_relocs = ext_batch.reloc_count
+    let total_syms = ext_batch.sym_count
     let total_exe_bytes: u64 = 0
-    let max_workers: u64 = 1
+    let max_workers = ext_batch.max_workers
 
     for ci in 0..plan.crates.len() {
         let cr = plan.crates[ci]
@@ -1717,21 +2124,20 @@ pub fn build_cargo_workspace_multi_obj(
             for di in 0..cr.deps.len() {
                 collect_transitive_deps(cr.deps[di], dep_map, mut visited, mut dep_order)
             }
+            let added_archives: Vec<str> = []
             for di in 0..dep_order.len() {
                 let dname = dep_order[di]
                 if find_archive_path(archives.view_of(), dname) is .Some(ap) {
-                    let abytes = try {
-                        std.sys.Fs.read(ap)?
-                    } catch {
-                        std.sys.IoError { kind, path } => return .Err("failed to read archive $path: $kind"),
+                    match append_archive_objects(ap, mut all_objs, mut added_archives) {
+                        .Ok(()) => {},
+                        .Err(e) => return .Err(e),
                     }
-                    let extracted = match extract_gnu_archive_objects(abytes.view_of()) {
-                        .Ok(objs) => objs,
-                        .Err(e) => return .Err("failed to extract archive $ap: $e"),
-                    }
-                    for obj in move extracted {
-                        all_objs.push(move obj)
-                    }
+                }
+            }
+            for ei in 0..ext_archive_paths.len() {
+                match append_archive_objects(ext_archive_paths[ei], mut all_objs, mut added_archives) {
+                    .Ok(()) => {},
+                    .Err(e) => return .Err(e),
                 }
             }
 
