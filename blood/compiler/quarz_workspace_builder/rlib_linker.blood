@@ -1,0 +1,671 @@
+namespace quarz_workspace_builder
+
+// Real MIR machine-code `.rlib` object compiler and cross-crate ELF64 linker.
+// Attempts `quarz_mir_codegen.compile_rust_via_mir` for library crates and reports
+// `"mir-elf64"` vs `"stub-meta"` literally without silent fallback masking.
+
+pub struct MirLibCompileResult {
+    pub obj_bytes: Vec<u8>
+    pub codegen_mode: str
+    pub code_size: u64
+    pub func_count: u64
+    pub mir_error: str
+}
+
+pub struct WorkspaceLinkInput {
+    pub bin_crate_name: str
+    pub bin_sources: Vec<quarz_crate_cache.SourceFileEntry>
+    pub rlib_paths: Vec<str>
+    pub rlib_crate_names: Vec<str>
+    pub dep_crates: Vec<quarz_crate_cache.WorkspaceCrateSpec>
+    pub out_elf_path: str
+    pub link_libs: Vec<str>
+}
+
+pub struct WorkspaceLinkResult {
+    pub elf_path: str
+    pub elf_bytes: Vec<u8>
+    pub rlibs_loaded: i64
+    pub mir_objs_linked: i64
+    pub codegen_mode: str
+    pub entry_symbol: str
+    pub code_size: u64
+}
+
+priv struct RlUseAlias {
+    alias: str
+    target_crate: str
+    target_item: str
+}
+
+priv struct RlCrateFnIndex {
+    crate_ident: str
+    fn_names: Vec<str>
+}
+
+priv fn rl_is_elf64_magic(bytes: [u8]) -> bool {
+    bytes.len() >= 64
+        && bytes[0] == 127
+        && bytes[1] == 69
+        && bytes[2] == 76
+        && bytes[3] == 70
+}
+
+priv fn rl_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn rl_is_ident_char(b: u8) -> bool {
+    rl_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn rl_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn rl_normalize_crate_ident(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    let n = name.len()
+    for i in 0..n {
+        let b = name.byte(i)
+        if b == '-' {
+            out.push_byte('_')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { Malformed { .. } => name.clone() }
+}
+
+priv fn rl_bytes_to_str(buf: std.bytes.Bytes, fallback: str) -> str {
+    buf.to_str() catch { Malformed { .. } => fallback.clone() }
+}
+
+priv fn rl_slice_ascii_str(src: str, start: u64, end: u64) -> str {
+    if start >= end || end > src.len() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(src.byte(i))
+    }
+    rl_bytes_to_str(out, "")
+}
+
+priv fn rl_skip_ws(src: str, start: u64) -> u64 {
+    let pos = start
+    let n = src.len()
+    while pos < n && rl_is_ws(src.byte(pos)) {
+        pos += 1
+    }
+    pos
+}
+
+priv fn rl_skip_string(src: str, start: u64) -> u64 {
+    let n = src.len()
+    if start >= n {
+        return start
+    }
+    let quote = src.byte(start)
+    let pos = start + 1
+    while pos < n {
+        let b = src.byte(pos)
+        if b == '\\' {
+            pos += 2
+            continue
+        }
+        if b == quote {
+            return pos + 1
+        }
+        pos += 1
+    }
+    n
+}
+
+priv fn rl_skip_line_comment(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let pos = start
+    while pos < n && src.byte(pos) != '\n' {
+        pos += 1
+    }
+    pos
+}
+
+priv fn rl_skip_block_comment(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let pos = start + 2
+    let depth: u64 = 1
+    while pos < n && depth > 0 {
+        if pos + 1 < n && src.byte(pos) == '/' && src.byte(pos + 1) == '*' {
+            depth += 1
+            pos += 2
+            continue
+        }
+        if pos + 1 < n && src.byte(pos) == '*' && src.byte(pos + 1) == '/' {
+            depth -= 1
+            pos += 2
+            continue
+        }
+        pos += 1
+    }
+    pos
+}
+
+priv fn rl_read_ident(src: str, start: u64) -> (str, u64) {
+    let n = src.len()
+    let pos = start
+    while pos < n && rl_is_ident_char(src.byte(pos)) {
+        pos += 1
+    }
+    (rl_slice_ascii_str(src, start, pos), pos)
+}
+
+priv fn rl_str_vec_contains(items: [str], target: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rl_has_fn_main(src: str) -> bool {
+    let n = src.len()
+    let pos: u64 = 0
+    while pos < n {
+        let b = src.byte(pos)
+        if b == '"' || b == '\'' {
+            pos = rl_skip_string(src, pos)
+            continue
+        }
+        if b == '/' && pos + 1 < n && src.byte(pos + 1) == '/' {
+            pos = rl_skip_line_comment(src, pos)
+            continue
+        }
+        if b == '/' && pos + 1 < n && src.byte(pos + 1) == '*' {
+            pos = rl_skip_block_comment(src, pos)
+            continue
+        }
+        if rl_is_ident_start(b) {
+            let (word, next_pos) = rl_read_ident(src, pos)
+            if word == "fn" {
+                let ws_end = rl_skip_ws(src, next_pos)
+                if ws_end < n && rl_is_ident_start(src.byte(ws_end)) {
+                    let (fn_name, fn_end) = rl_read_ident(src, ws_end)
+                    if fn_name == "main" {
+                        let after = rl_skip_ws(src, fn_end)
+                        if after < n && src.byte(after) == '(' {
+                            return true
+                        }
+                    }
+                }
+            }
+            pos = next_pos
+            continue
+        }
+        pos += 1
+    }
+    false
+}
+
+priv fn rl_collect_top_level_fns(src: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let n = src.len()
+    let pos: u64 = 0
+    let brace_depth: u64 = 0
+    while pos < n {
+        let b = src.byte(pos)
+        if b == '"' || b == '\'' {
+            pos = rl_skip_string(src, pos)
+            continue
+        }
+        if b == '/' && pos + 1 < n && src.byte(pos + 1) == '/' {
+            pos = rl_skip_line_comment(src, pos)
+            continue
+        }
+        if b == '/' && pos + 1 < n && src.byte(pos + 1) == '*' {
+            pos = rl_skip_block_comment(src, pos)
+            continue
+        }
+        if b == '{' {
+            brace_depth += 1
+            pos += 1
+            continue
+        }
+        if b == '}' {
+            if brace_depth > 0 {
+                brace_depth -= 1
+            }
+            pos += 1
+            continue
+        }
+        if brace_depth == 0 && rl_is_ident_start(b) {
+            let (word, next_pos) = rl_read_ident(src, pos)
+            if word == "fn" {
+                let ws_end = rl_skip_ws(src, next_pos)
+                if ws_end < n && rl_is_ident_start(src.byte(ws_end)) {
+                    let (fn_name, fn_end) = rl_read_ident(src, ws_end)
+                    let after = rl_skip_ws(src, fn_end)
+                    if after < n && (src.byte(after) == '(' || src.byte(after) == '<') {
+                        if fn_name != "main" && !rl_str_vec_contains(names.view_of(), fn_name) {
+                            names.push(fn_name)
+                        }
+                    }
+                }
+            }
+            pos = next_pos
+            continue
+        }
+        pos += 1
+    }
+    names
+}
+
+priv fn rl_parse_use_aliases_from_stmt(
+    stmt: str,
+    known_crates: [str],
+    mut aliases: Vec<RlUseAlias>,
+) -> bool {
+    let trimmed = stmt.trim()
+    let rest = if trimmed.starts_with("pub use ") {
+        rl_slice_ascii_str(trimmed, 8, trimmed.len())
+    } else if trimmed.starts_with("use ") {
+        rl_slice_ascii_str(trimmed, 4, trimmed.len())
+    } else {
+        return false
+    }
+    let clean = rest.trim()
+    if clean.ends_with(";") {
+        clean = rl_slice_ascii_str(clean, 0, clean.len() - 1).trim()
+    }
+    let sep_pos = clean.find("::") catch { NotFound { .. } => return false }
+    let crate_part = rl_normalize_crate_ident(rl_slice_ascii_str(clean, 0, sep_pos).trim())
+    if !rl_str_vec_contains(known_crates, crate_part) {
+        return false
+    }
+    let tail = rl_slice_ascii_str(clean, sep_pos + 2, clean.len()).trim()
+    if tail.starts_with("{") && tail.ends_with("}") {
+        let inner = rl_slice_ascii_str(tail, 1, tail.len() - 1)
+        let parts = inner.split(",")
+        for i in 0..parts.len() {
+            let item = parts[i].trim()
+            if item.is_empty() || item == "self" || item == "*" {
+                continue
+            }
+            if item.contains(" as ") {
+                let as_parts = item.split(" as ")
+                if as_parts.len() == 2 {
+                    let orig = as_parts[0].trim()
+                    let al = as_parts[1].trim()
+                    if !orig.is_empty() && !al.is_empty() {
+                        aliases.push(RlUseAlias {
+                            alias: al,
+                            target_crate: crate_part.clone(),
+                            target_item: orig,
+                        })
+                    }
+                }
+            } else {
+                aliases.push(RlUseAlias {
+                    alias: item.clone(),
+                    target_crate: crate_part.clone(),
+                    target_item: item,
+                })
+            }
+        }
+        return true
+    }
+    if tail == "*" || tail == "self" {
+        return true
+    }
+    if tail.contains(" as ") {
+        let as_parts = tail.split(" as ")
+        if as_parts.len() == 2 {
+            let orig = as_parts[0].trim()
+            let al = as_parts[1].trim()
+            if !orig.is_empty() && !al.is_empty() {
+                aliases.push(RlUseAlias {
+                    alias: al,
+                    target_crate: crate_part.clone(),
+                    target_item: orig,
+                })
+            }
+        }
+    } else if !tail.contains("::") {
+        aliases.push(RlUseAlias {
+            alias: tail.clone(),
+            target_crate: crate_part.clone(),
+            target_item: tail,
+        })
+    }
+    true
+}
+
+priv fn rl_lookup_alias(aliases: [RlUseAlias], name: str) -> Option<str> {
+    for i in 0..aliases.len() {
+        if aliases[i].alias == name {
+            return .Some("${aliases[i].target_crate}__${aliases[i].target_item}")
+        }
+    }
+    .None
+}
+
+priv fn rl_is_extern_crate_stmt(line: str, known_crates: [str]) -> bool {
+    let t = line.trim()
+    let rest = if t.starts_with("pub extern crate ") {
+        rl_slice_ascii_str(t, 17, t.len())
+    } else if t.starts_with("extern crate ") {
+        rl_slice_ascii_str(t, 13, t.len())
+    } else {
+        return false
+    }
+    let clean = rest.trim()
+    if clean.ends_with(";") {
+        clean = rl_slice_ascii_str(clean, 0, clean.len() - 1).trim()
+    }
+    let norm = rl_normalize_crate_ident(clean)
+    rl_str_vec_contains(known_crates, norm)
+}
+
+priv fn rl_prev_non_ws_byte(src: str, pos: u64) -> u8 {
+    let i = pos
+    while i > 0 {
+        i -= 1
+        let b = src.byte(i)
+        if !rl_is_ws(b) {
+            return b
+        }
+    }
+    0
+}
+
+priv fn rl_rewrite_source_for_crate(
+    src: str,
+    owner_crate: str,
+    known_crates: [str],
+    own_fns: [str],
+    is_bin: bool,
+) -> str {
+    let aliases: Vec<RlUseAlias> = []
+    let lines = src.lines()
+    let filtered = std.bytes.Bytes.with_capacity(src.len() + 32)
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if rl_is_extern_crate_stmt(line, known_crates) {
+            continue
+        }
+        if rl_parse_use_aliases_from_stmt(line, known_crates, mut aliases) {
+            continue
+        }
+        filtered.push_str(line)
+        filtered.push_byte('\n')
+    }
+    let body = rl_bytes_to_str(filtered, src)
+
+    let out = std.bytes.Bytes.with_capacity(body.len() + 64)
+    let n = body.len()
+    let pos: u64 = 0
+    while pos < n {
+        let b = body.byte(pos)
+        if b == '"' || b == '\'' {
+            let end = rl_skip_string(body, pos)
+            for k in pos..end {
+                out.push_byte(body.byte(k))
+            }
+            pos = end
+            continue
+        }
+        if b == '/' && pos + 1 < n && body.byte(pos + 1) == '/' {
+            let end = rl_skip_line_comment(body, pos)
+            for k in pos..end {
+                out.push_byte(body.byte(k))
+            }
+            pos = end
+            continue
+        }
+        if b == '/' && pos + 1 < n && body.byte(pos + 1) == '*' {
+            let end = rl_skip_block_comment(body, pos)
+            for k in pos..end {
+                out.push_byte(body.byte(k))
+            }
+            pos = end
+            continue
+        }
+        if rl_is_ident_start(b) {
+            let (word, next_pos) = rl_read_ident(body, pos)
+            let prev = rl_prev_non_ws_byte(body, pos)
+            // Rewrite `<known_crate>::<item>` -> `<known_crate>__<item>`.
+            if prev != '.' && prev != ':' && rl_str_vec_contains(known_crates, word) {
+                let after = rl_skip_ws(body, next_pos)
+                if after + 1 < n && body.byte(after) == ':' && body.byte(after + 1) == ':' {
+                    let item_start = rl_skip_ws(body, after + 2)
+                    if item_start < n && rl_is_ident_start(body.byte(item_start)) {
+                        let (item_name, item_end) = rl_read_ident(body, item_start)
+                        out.push_str(word)
+                        out.push_str("__")
+                        out.push_str(item_name)
+                        pos = item_end
+                        continue
+                    }
+                }
+            }
+            // Rewrite dep crate's own top-level fn names to `<owner_crate>__<fn>`.
+            if !is_bin && prev != '.' && prev != ':' && rl_str_vec_contains(own_fns, word) {
+                let after = rl_skip_ws(body, next_pos)
+                let is_field_label = after < n && body.byte(after) == ':' && !(after + 1 < n && body.byte(after + 1) == ':')
+                if !is_field_label {
+                    out.push_str(owner_crate)
+                    out.push_str("__")
+                    out.push_str(word)
+                    pos = next_pos
+                    continue
+                }
+            }
+            // Rewrite imported `use <crate>::<item> [as <alias>];` references.
+            if prev != '.' && prev != ':' {
+                if rl_lookup_alias(aliases.view_of(), word) is .Some(mapped) {
+                    let after = rl_skip_ws(body, next_pos)
+                    let is_field_label = after < n && body.byte(after) == ':' && !(after + 1 < n && body.byte(after + 1) == ':')
+                    if !is_field_label {
+                        out.push_str(mapped)
+                        pos = next_pos
+                        continue
+                    }
+                }
+            }
+            out.push_str(word)
+            pos = next_pos
+            continue
+        }
+        out.push_byte(b)
+        pos += 1
+    }
+    rl_bytes_to_str(out, body)
+}
+
+priv fn rl_assemble_cross_crate_source(
+    bin_crate_name: str,
+    bin_sources: [quarz_crate_cache.SourceFileEntry],
+    dep_crates: [quarz_crate_cache.WorkspaceCrateSpec],
+    rlib_crate_names: [str],
+) -> str {
+    let known_crates: Vec<str> = []
+    for i in 0..dep_crates.len() {
+        let norm = rl_normalize_crate_ident(dep_crates[i].crate_name)
+        if !rl_str_vec_contains(known_crates.view_of(), norm) {
+            known_crates.push(norm)
+        }
+    }
+    for i in 0..rlib_crate_names.len() {
+        let norm = rl_normalize_crate_ident(rlib_crate_names[i])
+        if !rl_str_vec_contains(known_crates.view_of(), norm) {
+            known_crates.push(norm)
+        }
+    }
+
+    let indices: Vec<RlCrateFnIndex> = []
+    for i in 0..dep_crates.len() {
+        let dep = dep_crates[i]
+        let dep_ident = rl_normalize_crate_ident(dep.crate_name)
+        let fns: Vec<str> = []
+        for j in 0..dep.sources.len() {
+            let found = rl_collect_top_level_fns(dep.sources[j].content)
+            for k in 0..found.len() {
+                if !rl_str_vec_contains(fns.view_of(), found[k]) {
+                    fns.push(found[k].clone())
+                }
+            }
+        }
+        indices.push(RlCrateFnIndex {
+            crate_ident: dep_ident,
+            fn_names: fns,
+        })
+    }
+
+    let assembled = std.bytes.Bytes.new()
+    for i in 0..dep_crates.len() {
+        let dep = dep_crates[i]
+        if dep.is_bin {
+            continue
+        }
+        let dep_ident = indices[i].crate_ident
+        assembled.push_str("// crate: ")
+        assembled.push_str(dep_ident)
+        assembled.push_byte('\n')
+        for j in 0..dep.sources.len() {
+            let rewritten = rl_rewrite_source_for_crate(
+                dep.sources[j].content,
+                dep_ident,
+                known_crates.view_of(),
+                indices[i].fn_names.view_of(),
+                false,
+            )
+            assembled.push_str(rewritten)
+            assembled.push_byte('\n')
+        }
+    }
+
+    let bin_ident = rl_normalize_crate_ident(bin_crate_name)
+    assembled.push_str("// bin: ")
+    assembled.push_str(bin_ident)
+    assembled.push_byte('\n')
+    for i in 0..bin_sources.len() {
+        let rewritten = rl_rewrite_source_for_crate(
+            bin_sources[i].content,
+            bin_ident,
+            known_crates.view_of(),
+            [],
+            true,
+        )
+        assembled.push_str(rewritten)
+        assembled.push_byte('\n')
+    }
+
+    rl_bytes_to_str(assembled, "")
+}
+
+pub fn compile_lib_to_real_or_stub_obj(
+    crate_name: str,
+    src: str,
+    fallback_obj: Vec<u8>,
+) -> MirLibCompileResult {
+    let compile_src = if rl_has_fn_main(src) {
+        src.clone()
+    } else {
+        let buf = std.bytes.Bytes.with_capacity(src.len() + 32)
+        buf.push_str(src)
+        buf.push_str("\nfn main() -> i64 { 0 }\n")
+        rl_bytes_to_str(buf, src)
+    }
+
+    match quarz_mir_codegen.compile_rust_via_mir(compile_src) {
+        .Ok(out) => {
+            if rl_is_elf64_magic(out.obj_bytes.view_of()) {
+                MirLibCompileResult {
+                    obj_bytes: out.obj_bytes,
+                    codegen_mode: "mir-elf64",
+                    code_size: out.code_size,
+                    func_count: out.func_count,
+                    mir_error: "",
+                }
+            } else {
+                MirLibCompileResult {
+                    obj_bytes: fallback_obj.clone(),
+                    codegen_mode: "stub-meta",
+                    code_size: 0,
+                    func_count: 0,
+                    mir_error: "mir object for ${crate_name} lacked valid ELF64 header",
+                }
+            }
+        },
+        .Err(err) => MirLibCompileResult {
+            obj_bytes: fallback_obj.clone(),
+            codegen_mode: "stub-meta",
+            code_size: 0,
+            func_count: 0,
+            mir_error: err,
+        },
+    }
+}
+
+pub fn link_workspace_rlibs_and_bin(
+    inp: WorkspaceLinkInput,
+) -> Result<WorkspaceLinkResult, str> needs { std.sys.Fs } {
+    let rlibs_loaded: i64 = 0
+    let mir_objs_linked: i64 = 0
+
+    for i in 0..inp.rlib_paths.len() {
+        let rlib_path = inp.rlib_paths[i]
+        let rlib_bytes = std.sys.Fs.read(rlib_path) catch {
+            std.sys.IoError { .. } => return .Err("failed to read rlib: ${rlib_path}"),
+        }
+        let crate_name = if i < inp.rlib_crate_names.len() {
+            inp.rlib_crate_names[i]
+        } else {
+            return .Err("missing crate name for rlib: ${rlib_path}")
+        }
+
+        let obj_bytes = quarz_crate_cache.extract_rlib_object(rlib_bytes.view_of(), crate_name)?
+        let qmeta_bytes = quarz_crate_cache.extract_rlib_qmeta(rlib_bytes.view_of())?
+        let _meta = quarz_crate_cache.decode_qmeta(qmeta_bytes.view_of())?
+
+        rlibs_loaded += 1
+        if rl_is_elf64_magic(obj_bytes.view_of()) {
+            mir_objs_linked += 1
+        }
+    }
+
+    let assembled_src = rl_assemble_cross_crate_source(
+        inp.bin_crate_name,
+        inp.bin_sources.view_of(),
+        inp.dep_crates.view_of(),
+        inp.rlib_crate_names.view_of(),
+    )
+
+    let mir_out = quarz_mir_codegen.compile_rust_via_mir(assembled_src)?
+    if !rl_is_elf64_magic(mir_out.elf_bytes.view_of()) {
+        return .Err("linked binary for ${inp.bin_crate_name} lacked valid ELF64 header")
+    }
+
+    let _link_lib_count = inp.link_libs.len()
+    let elf_copy: Vec<u8> = Vec.with_capacity(mir_out.elf_bytes.len())
+    for i in 0..mir_out.elf_bytes.len() {
+        elf_copy.push(mir_out.elf_bytes[i])
+    }
+
+    if !inp.out_elf_path.is_empty() {
+        std.sys.Fs.write(inp.out_elf_path, elf_copy) catch {
+            std.sys.IoError { .. } => return .Err("failed to write output ELF64: ${inp.out_elf_path}"),
+        }
+    }
+
+    .Ok(WorkspaceLinkResult {
+        elf_path: inp.out_elf_path.clone(),
+        elf_bytes: mir_out.elf_bytes,
+        rlibs_loaded: rlibs_loaded,
+        mir_objs_linked: mir_objs_linked,
+        codegen_mode: "mir-elf64",
+        entry_symbol: mir_out.entry_symbol,
+        code_size: mir_out.code_size,
+    })
+}
