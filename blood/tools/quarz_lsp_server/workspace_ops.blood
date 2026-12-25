@@ -1,0 +1,850 @@
+namespace quarz_lsp_server
+
+// Workspace refactoring and runnable-discovery handlers:
+// - `workspace/willRenameFiles` (`mod` / `use` WorkspaceEdit across workspace)
+// - `rust-analyzer/runnables` (`quarz run` / `quarz nextest --filter <name>`)
+// - `rust-analyzer/relatedTests` (`#[test]` functions referencing symbol under cursor)
+
+priv fn wo_bytes_to_str(move b: std.bytes.Bytes, fallback: str) -> str {
+    (try b.to_str()).ok() ?? fallback
+}
+
+priv fn wo_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn wo_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn wo_is_ident_char(b: u8) -> bool {
+    wo_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn wo_is_valid_ident(s: str) -> bool {
+    if s.is_empty() || !wo_is_ident_start(s.byte(0)) { return false }
+    for i in 1..s.len() {
+        if !wo_is_ident_char(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn wo_utf16_units_for_lead(lead: u8) -> u64 {
+    if lead >= 0xF0 { 2 } else { 1 }
+}
+
+priv fn wo_utf8_seq_len(lead: u8) -> u64 {
+    if lead < 0x80 { 1 }
+    else if lead < 0xC0 { 1 }
+    else if lead < 0xE0 { 2 }
+    else if lead < 0xF0 { 3 }
+    else { 4 }
+}
+
+priv fn wo_skip_ws(text: str, start: u64) -> u64 {
+    let i = start
+    let n = text.len()
+    while i < n && wo_is_space(text.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn wo_skip_line_comment(text: str, pos: u64) -> u64 {
+    let i = pos
+    let n = text.len()
+    while i < n && text.byte(i) != '\n' {
+        i += 1
+    }
+    i
+}
+
+priv fn wo_skip_block_comment(text: str, pos: u64) -> u64 {
+    // Assumes text[pos..pos+2] == "/*". Handles Rust nested block comments.
+    let n = text.len()
+    let i = pos + 2
+    let depth: u64 = 1
+    while i < n && depth > 0 {
+        let ch = text.byte(i)
+        if ch == '/' && i + 1 < n && text.byte(i + 1) == '*' {
+            depth += 1
+            i += 2
+        } else if ch == '*' && i + 1 < n && text.byte(i + 1) == '/' {
+            depth -= 1
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    i
+}
+
+priv fn wo_skip_string(text: str, pos: u64) -> u64 {
+    // Assumes text[pos] == '"'
+    let n = text.len()
+    let i = pos + 1
+    while i < n {
+        let ch = text.byte(i)
+        if ch == '\\' {
+            i = if i + 1 < n { i + 2 } else { n }
+        } else if ch == '"' {
+            return i + 1
+        } else {
+            i += 1
+        }
+    }
+    n
+}
+
+priv fn wo_skip_raw_string(text: str, pos: u64) -> Option<u64> {
+    // Matches r"..." or r#"..."# (or br"..." handled when caller sees 'r')
+    let n = text.len()
+    if pos >= n || text.byte(pos) != 'r' { return .None }
+    let i = pos + 1
+    let hashes: u64 = 0
+    while i < n && text.byte(i) == '#' {
+        hashes += 1
+        i += 1
+    }
+    if i >= n || text.byte(i) != '"' { return .None }
+    i += 1
+    while i < n {
+        if text.byte(i) == '"' {
+            let matched: u64 = 0
+            while matched < hashes && i + 1 + matched < n && text.byte(i + 1 + matched) == '#' {
+                matched += 1
+            }
+            if matched == hashes {
+                return .Some(i + 1 + hashes)
+            }
+        }
+        i += 1
+    }
+    .Some(n)
+}
+
+priv fn wo_skip_char_lit(text: str, pos: u64) -> Option<u64> {
+    // Distinguishes char literals ('a', '\n', '\'') from lifetimes ('a).
+    let n = text.len()
+    if pos >= n || text.byte(pos) != '\'' { return .None }
+    if pos + 1 >= n { return .None }
+    let next = text.byte(pos + 1)
+    if next == '\\' {
+        let i = pos + 2
+        while i < n && text.byte(i) != '\'' && text.byte(i) != '\n' {
+            if text.byte(i) == '\\' && i + 1 < n {
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        if i < n && text.byte(i) == '\'' { return .Some(i + 1) }
+        return .None
+    }
+    let step = wo_utf8_seq_len(next)
+    let close = pos + 1 + step
+    if close < n && text.byte(close) == '\'' {
+        return .Some(close + 1)
+    }
+    .None
+}
+
+priv fn wo_line_end(text: str, start: u64) -> u64 {
+    let n = text.len()
+    let i = start
+    while i < n && text.byte(i) != '\n' {
+        i += 1
+    }
+    i
+}
+
+priv fn wo_line_first_non_ws(text: str, start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && (text.byte(i) == ' ' || text.byte(i) == '\t') {
+        i += 1
+    }
+    i
+}
+
+priv fn wo_line_utf16_col(text: str, line_start: u64, byte_end: u64) -> u64 {
+    let col: u64 = 0
+    let i = line_start
+    while i < byte_end && i < text.len() {
+        let b = text.byte(i)
+        col += wo_utf16_units_for_lead(b)
+        i += wo_utf8_seq_len(b)
+    }
+    col
+}
+
+priv fn wo_advance_line_col(text: str, from: u64, to: u64, line: u64, col: u64) -> (u64, u64) {
+    let l = line
+    let c = col
+    let i = from
+    let n = text.len()
+    let stop = if to < n { to } else { n }
+    while i < stop {
+        let b = text.byte(i)
+        if b == '\n' {
+            l += 1
+            c = 0
+            i += 1
+        } else {
+            c += wo_utf16_units_for_lead(b)
+            i += wo_utf8_seq_len(b)
+        }
+    }
+    (l, c)
+}
+
+priv fn wo_extract_mod_stem(uri: str) -> str {
+    let path = quarz_lsp_core.uri_to_path(uri)
+    if !path.ends_with(".rs") { return "" }
+    let n = path.len()
+    let last_slash: Option<u64> = .None
+    for i in 0..n {
+        if path.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    let base_start = match last_slash {
+        .Some(idx) => idx + 1,
+        .None => 0,
+    }
+    let stem = path[base_start..n - 3].clone()
+    if stem == "mod" {
+        // Use parent directory name for .../foo/mod.rs
+        let dir_end = match last_slash {
+            .Some(idx) => idx,
+            .None => return "",
+        }
+        let prev_slash: Option<u64> = .None
+        for i in 0..dir_end {
+            if path.byte(i) == '/' {
+                prev_slash = .Some(i)
+            }
+        }
+        let pstart = match prev_slash {
+            .Some(idx) => idx + 1,
+            .None => 0,
+        }
+        return path[pstart..dir_end].clone()
+    }
+    stem
+}
+
+priv fn wo_load_file_text(
+    file_uri: str,
+    primary_uri: str,
+    primary_text: str,
+    open_docs: Map<str, quarz_lsp_core.Document>,
+) -> Option<str> needs { std.sys.Fs } {
+    if !primary_uri.is_empty() && file_uri == primary_uri {
+        return .Some(primary_text.clone())
+    }
+    if open_docs.get_view(file_uri) is .Some(doc) {
+        return .Some(doc.text.clone())
+    }
+    let path = quarz_lsp_core.uri_to_path(file_uri)
+    if path.is_empty() { return .None }
+    (try std.sys.Fs.read_text(path)).ok()
+}
+
+priv fn wo_is_rust_uri(uri: str) -> bool {
+    uri.ends_with(".rs")
+}
+
+priv fn wo_read_ident(text: str, start: u64) -> (str, u64) {
+    let n = text.len()
+    if start >= n || !wo_is_ident_start(text.byte(start)) {
+        return ("", start)
+    }
+    let end = start + 1
+    while end < n && wo_is_ident_char(text.byte(end)) {
+        end += 1
+    }
+    (text[start..end].clone(), end)
+}
+
+priv fn wo_skip_trivia(text: str, start: u64) -> u64 {
+    let n = text.len()
+    let i = start
+    while i < n {
+        let ch = text.byte(i)
+        if wo_is_space(ch) {
+            i += 1
+        } else if ch == '/' && i + 1 < n && text.byte(i + 1) == '/' {
+            i = wo_skip_line_comment(text, i)
+        } else if ch == '/' && i + 1 < n && text.byte(i + 1) == '*' {
+            i = wo_skip_block_comment(text, i)
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn wo_collect_rename_edits_in_text(text: str, old_stem: str) -> Vec<quarz_lsp_core.Range> {
+    let edits: Vec<quarz_lsp_core.Range> = []
+    let n = text.len()
+    let i: u64 = 0
+    let line: u64 = 0
+    let col: u64 = 0
+    let in_use = false
+    let prev_delim: u8 = 0
+    let prev_was_double_colon = false
+    let prev_word = ""
+
+    while i < n {
+        let ch = text.byte(i)
+
+        // Skip comments and literals while keeping line/col accurate.
+        if ch == '/' && i + 1 < n && text.byte(i + 1) == '/' {
+            let next = wo_skip_line_comment(text, i)
+            let (nl, nc) = wo_advance_line_col(text, i, next, line, col)
+            line = nl
+            col = nc
+            i = next
+            continue
+        }
+        if ch == '/' && i + 1 < n && text.byte(i + 1) == '*' {
+            let next = wo_skip_block_comment(text, i)
+            let (nl, nc) = wo_advance_line_col(text, i, next, line, col)
+            line = nl
+            col = nc
+            i = next
+            continue
+        }
+        if ch == '"' {
+            let next = wo_skip_string(text, i)
+            let (nl, nc) = wo_advance_line_col(text, i, next, line, col)
+            line = nl
+            col = nc
+            i = next
+            continue
+        }
+        if ch == 'r' {
+            if wo_skip_raw_string(text, i) is .Some(next) {
+                let (nl, nc) = wo_advance_line_col(text, i, next, line, col)
+                line = nl
+                col = nc
+                i = next
+                continue
+            }
+        }
+        if ch == '\'' {
+            if wo_skip_char_lit(text, i) is .Some(next) {
+                let (nl, nc) = wo_advance_line_col(text, i, next, line, col)
+                line = nl
+                col = nc
+                i = next
+                continue
+            }
+        }
+
+        if wo_is_space(ch) {
+            if ch == '\n' {
+                line += 1
+                col = 0
+            } else {
+                col += 1
+            }
+            i += 1
+            continue
+        }
+
+        if ch == ':' && i + 1 < n && text.byte(i + 1) == ':' {
+            prev_was_double_colon = true
+            prev_delim = ':'
+            col += 2
+            i += 2
+            continue
+        }
+
+        if wo_is_ident_start(ch) {
+            let id_start = i
+            let id_line = line
+            let id_col = col
+            let (ident, id_end) = wo_read_ident(text, id_start)
+            let id_len = id_end - id_start
+
+            if !in_use && ident == "use" && (prev_delim == 0 || prev_delim == ';' || prev_delim == '{' || prev_delim == '}' || prev_word == "pub" || prev_delim == ')') {
+                in_use = true
+                prev_was_double_colon = false
+                prev_delim = 0
+                prev_word = ident
+                col += id_len
+                i = id_end
+                continue
+            }
+
+            if !in_use && prev_word == "mod" && ident == old_stem {
+                let after = wo_skip_trivia(text, id_end)
+                if after < n && (text.byte(after) == ';' || text.byte(after) == '{') {
+                    edits.push(quarz_lsp_core.Range {
+                        start: quarz_lsp_core.Position { line: id_line, character: id_col },
+                        end: quarz_lsp_core.Position { line: id_line, character: id_col + id_len },
+                    })
+                }
+            } else if in_use && ident == old_stem {
+                let valid_before = prev_was_double_colon || prev_delim == '{' || prev_delim == ',' || prev_word == "use"
+                let after = wo_skip_trivia(text, id_end)
+                let valid_after = false
+                if after < n {
+                    let ach = text.byte(after)
+                    if ach == ';' || ach == ',' || ach == '}' {
+                        valid_after = true
+                    } else if ach == ':' && after + 1 < n && text.byte(after + 1) == ':' {
+                        valid_after = true
+                    } else if wo_is_ident_start(ach) {
+                        let (next_kw, _) = wo_read_ident(text, after)
+                        if next_kw == "as" {
+                            valid_after = true
+                        }
+                    }
+                }
+                if valid_before && valid_after {
+                    edits.push(quarz_lsp_core.Range {
+                        start: quarz_lsp_core.Position { line: id_line, character: id_col },
+                        end: quarz_lsp_core.Position { line: id_line, character: id_col + id_len },
+                    })
+                }
+            }
+
+            prev_word = ident
+            prev_was_double_colon = false
+            prev_delim = 0
+            col += id_len
+            i = id_end
+            continue
+        }
+
+        if ch == ';' {
+            in_use = false
+        }
+        prev_delim = ch
+        prev_was_double_colon = false
+        prev_word = ""
+        let step = wo_utf8_seq_len(ch)
+        col += wo_utf16_units_for_lead(ch)
+        i += step
+    }
+    edits
+}
+
+/// Computes a `WorkspaceEdit` updating `mod <old_stem>;` and `use ...::<old_stem>`
+/// references across workspace `.rs` files when a file is renamed.
+pub fn handle_will_rename_files(
+    idx: quarz_lsp_core.WorkspaceIndex,
+    old_uri: str,
+    new_uri: str,
+    open_docs: Map<str, quarz_lsp_core.Document>,
+    id_json: str,
+) -> str needs { std.sys.Fs } {
+    let old_stem = wo_extract_mod_stem(old_uri)
+    let new_stem = wo_extract_mod_stem(new_uri)
+    if old_stem.is_empty() || new_stem.is_empty() || old_stem == new_stem || !wo_is_valid_ident(old_stem) || !wo_is_valid_ident(new_stem) {
+        return "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"changes\":{}}}"
+    }
+
+    let seen_uris: Set<str> = Set.new()
+    let candidate_uris: Vec<str> = []
+
+    open_docs.for_each { d_uri, _ =>
+        if wo_is_rust_uri(d_uri) && !seen_uris.contains(d_uri) {
+            seen_uris.insert(d_uri.clone())
+            candidate_uris.push(d_uri.clone())
+        }
+    }
+
+    for i in 0..idx.file_recs.len() {
+        let rec = idx.file_recs[i]
+        if rec.alive {
+            let f_uri = idx.strings.get(rec.uri_id)
+            if wo_is_rust_uri(f_uri) && !seen_uris.contains(f_uri) {
+                seen_uris.insert(f_uri.clone())
+                candidate_uris.push(f_uri)
+            }
+        }
+    }
+
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_str(id_json)
+    b.push_str(",\"result\":{\"changes\":{")
+    let first_file = true
+
+    for i in 0..candidate_uris.len() {
+        let f_uri = candidate_uris[i]
+        let .Some(text) = wo_load_file_text(f_uri, "", "", open_docs) else { continue }
+        let edits = wo_collect_rename_edits_in_text(text, old_stem)
+        if edits.is_empty() { continue }
+        if !first_file { b.push_byte(',') }
+        first_file = false
+        std.json.push_str(mut b, f_uri)
+        b.push_str(":[")
+        for j in 0..edits.len() {
+            if j > 0 { b.push_byte(',') }
+            b.push_str("{\"range\":")
+            quarz_lsp_core.push_range_json(mut b, edits[j])
+            b.push_str(",\"newText\":")
+            std.json.push_str(mut b, new_stem)
+            b.push_byte('}')
+        }
+        b.push_byte(']')
+    }
+
+    b.push_str("}}}")
+    wo_bytes_to_str(move b, "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"changes\":{}}}")
+}
+
+priv fn wo_is_test_attr(trimmed: view str) -> bool {
+    if !trimmed.starts_with("#[") || !trimmed.ends_with("]") { return false }
+    let inner: view str = trimmed[2..trimmed.len() - 1].trim()
+    if inner == "test" || inner.starts_with("test(") { return true }
+    if inner.ends_with("::test") { return true }
+    if inner.contains("::test(") { return true }
+    false
+}
+
+priv fn wo_extract_fn_name(trimmed: view str) -> Option<str> {
+    let s = trimmed
+    let rest: view str = if s.starts_with("pub ") {
+        s[4..s.len()].trim()
+    } else if s.starts_with("pub(") {
+        let close = s.find(")") catch { NotFound {} => return .None }
+        s[close + 1..s.len()].trim()
+    } else {
+        s
+    }
+    let after_async: view str = if rest.starts_with("async ") { rest[6..rest.len()].trim() } else { rest }
+    let after_unsafe: view str = if after_async.starts_with("unsafe ") { after_async[7..after_async.len()].trim() } else { after_async }
+    if !after_unsafe.starts_with("fn ") { return .None }
+    let name_part: view str = after_unsafe[3..after_unsafe.len()].trim()
+    if name_part.is_empty() || !wo_is_ident_start(name_part.byte(0)) { return .None }
+    let end = loop (j: u64 = 1) {
+        if j >= name_part.len() || !wo_is_ident_char(name_part.byte(j)) { break j }
+        continue(j + 1)
+    }
+    .Some(name_part[0..end].clone())
+}
+
+priv struct RunnableItem {
+    pub label: str
+    pub uri: str
+    pub range: quarz_lsp_core.Range
+    pub is_test: bool
+    pub fn_name: str
+}
+
+priv fn wo_push_runnable_json(mut b: std.bytes.Bytes, item: RunnableItem) {
+    b.push_str("{\"label\":")
+    std.json.push_str(mut b, item.label)
+    b.push_str(",\"location\":{\"uri\":")
+    std.json.push_str(mut b, item.uri)
+    b.push_str(",\"range\":")
+    quarz_lsp_core.push_range_json(mut b, item.range)
+    b.push_str("},\"kind\":\"cargo\",\"args\":{\"cargoArgs\":[")
+    if item.is_test {
+        b.push_str("\"nextest\",\"--filter\",")
+        std.json.push_str(mut b, item.fn_name)
+    } else {
+        b.push_str("\"run\"")
+    }
+    b.push_str("],\"cargoExtraArgs\":[],\"executableArgs\":[],\"overrideCargo\":\"quarz\"}}")
+}
+
+/// Lists runnable `fn main` (`quarz run`) and `#[test]` (`quarz nextest --filter <name>`)
+/// entries in `doc_text` as a JSON array of `Runnable` objects.
+pub fn handle_runnables(doc_text: str, uri: str, id_json: str) -> str {
+    let n = doc_text.len()
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_str(id_json)
+    b.push_str(",\"result\":[")
+
+    let pending_test = false
+    let count: u64 = 0
+    let i: u64 = 0
+    let line: u64 = 0
+    while i < n {
+        let lend = wo_line_end(doc_text, i)
+        let first = wo_line_first_non_ws(doc_text, i, lend)
+        let trimmed: view str = doc_text[first..lend].trim()
+        if !trimmed.is_empty() {
+            if wo_is_test_attr(trimmed) {
+                pending_test = true
+            } else if trimmed.starts_with("#[") || trimmed.starts_with("//") {
+                // Preserve pending_test across stacked attributes and doc comments.
+            } else {
+                if wo_extract_fn_name(trimmed) is .Some(fn_name) {
+                    if pending_test || fn_name == "main" {
+                        let sc = wo_line_utf16_col(doc_text, i, first)
+                        let rg = quarz_lsp_core.Range {
+                            start: quarz_lsp_core.Position { line, character: sc },
+                            end: quarz_lsp_core.Position { line, character: sc + fn_name.len() },
+                        }
+                        if count > 0 { b.push_byte(',') }
+                        let label = if pending_test {
+                            "▶ Run Test $fn_name"
+                        } else {
+                            "▶ Run main"
+                        }
+                        wo_push_runnable_json(mut b, RunnableItem {
+                            label,
+                            uri: uri.clone(),
+                            range: rg,
+                            is_test: pending_test,
+                            fn_name,
+                        })
+                        count += 1
+                    }
+                }
+                pending_test = false
+            }
+        }
+        i = if lend < n { lend + 1 } else { n }
+        line += 1
+    }
+
+    b.push_str("]}")
+    wo_bytes_to_str(move b, "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":[]}")
+}
+
+priv fn wo_find_fn_body_span(text: str, from: u64) -> Option<(u64, u64)> {
+    // Finds the `{` opening a function body after `from` and its matching `}`.
+    let n = text.len()
+    let i = from
+    while i < n {
+        let ch = text.byte(i)
+        if ch == '/' && i + 1 < n && text.byte(i + 1) == '/' {
+            i = wo_skip_line_comment(text, i)
+            continue
+        }
+        if ch == '/' && i + 1 < n && text.byte(i + 1) == '*' {
+            i = wo_skip_block_comment(text, i)
+            continue
+        }
+        if ch == '"' {
+            i = wo_skip_string(text, i)
+            continue
+        }
+        if ch == 'r' {
+            if wo_skip_raw_string(text, i) is .Some(next) {
+                i = next
+                continue
+            }
+        }
+        if ch == '\'' {
+            if wo_skip_char_lit(text, i) is .Some(next) {
+                i = next
+                continue
+            }
+        }
+        if ch == ';' {
+            return .None
+        }
+        if ch == '{' {
+            let body_start = i + 1
+            let j = body_start
+            let depth: u64 = 1
+            while j < n && depth > 0 {
+                let bch = text.byte(j)
+                if bch == '/' && j + 1 < n && text.byte(j + 1) == '/' {
+                    j = wo_skip_line_comment(text, j)
+                    continue
+                }
+                if bch == '/' && j + 1 < n && text.byte(j + 1) == '*' {
+                    j = wo_skip_block_comment(text, j)
+                    continue
+                }
+                if bch == '"' {
+                    j = wo_skip_string(text, j)
+                    continue
+                }
+                if bch == 'r' {
+                    if wo_skip_raw_string(text, j) is .Some(next) {
+                        j = next
+                        continue
+                    }
+                }
+                if bch == '\'' {
+                    if wo_skip_char_lit(text, j) is .Some(next) {
+                        j = next
+                        continue
+                    }
+                }
+                if bch == '{' {
+                    depth += 1
+                } else if bch == '}' {
+                    depth -= 1
+                    if depth == 0 {
+                        return .Some((body_start, j))
+                    }
+                }
+                j += 1
+            }
+            return .Some((body_start, n))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn wo_span_contains_ident(text: str, start: u64, end: u64, target: str) -> bool {
+    let i = start
+    while i < end {
+        let ch = text.byte(i)
+        if ch == '/' && i + 1 < end && text.byte(i + 1) == '/' {
+            i = wo_skip_line_comment(text, i)
+            continue
+        }
+        if ch == '/' && i + 1 < end && text.byte(i + 1) == '*' {
+            i = wo_skip_block_comment(text, i)
+            continue
+        }
+        if ch == '"' {
+            i = wo_skip_string(text, i)
+            continue
+        }
+        if ch == 'r' {
+            if wo_skip_raw_string(text, i) is .Some(next) {
+                i = next
+                continue
+            }
+        }
+        if ch == '\'' {
+            if wo_skip_char_lit(text, i) is .Some(next) {
+                i = next
+                continue
+            }
+        }
+        if wo_is_ident_start(ch) {
+            let (ident, id_end) = wo_read_ident(text, i)
+            if ident == target {
+                return true
+            }
+            i = id_end
+            continue
+        }
+        i += wo_utf8_seq_len(ch)
+    }
+    false
+}
+
+priv fn wo_collect_related_tests_in_file(
+    text: str,
+    file_uri: str,
+    symbol_name: str,
+    mut out: Vec<RunnableItem>,
+) {
+    let n = text.len()
+    let pending_test = false
+    let i: u64 = 0
+    let line: u64 = 0
+    while i < n {
+        let lend = wo_line_end(text, i)
+        let first = wo_line_first_non_ws(text, i, lend)
+        let trimmed: view str = text[first..lend].trim()
+        if !trimmed.is_empty() {
+            if wo_is_test_attr(trimmed) {
+                pending_test = true
+            } else if trimmed.starts_with("#[") || trimmed.starts_with("//") {
+                // Keep pending_test across stacked attributes and doc comments.
+            } else if pending_test {
+                if wo_extract_fn_name(trimmed) is .Some(fn_name) {
+                    let matched = fn_name == symbol_name
+                    if !matched {
+                        if wo_find_fn_body_span(text, first) is .Some((bstart, bend)) {
+                            matched = wo_span_contains_ident(text, bstart, bend, symbol_name)
+                        }
+                    }
+                    if matched {
+                        let sc = wo_line_utf16_col(text, i, first)
+                        let rg = quarz_lsp_core.Range {
+                            start: quarz_lsp_core.Position { line, character: sc },
+                            end: quarz_lsp_core.Position { line, character: sc + fn_name.len() },
+                        }
+                        out.push(RunnableItem {
+                            label: "▶ Run Test $fn_name",
+                            uri: file_uri.clone(),
+                            range: rg,
+                            is_test: true,
+                            fn_name,
+                        })
+                    }
+                }
+                pending_test = false
+            }
+        }
+        i = if lend < n { lend + 1 } else { n }
+        line += 1
+    }
+}
+
+/// Finds `#[test]` functions across the workspace that reference the symbol at `pos`
+/// and returns them as a JSON array of `Runnable` objects.
+pub fn handle_related_tests(
+    idx: quarz_lsp_core.WorkspaceIndex,
+    doc_text: str,
+    uri: str,
+    pos: quarz_lsp_core.Position,
+    open_docs: Map<str, quarz_lsp_core.Document>,
+    id_json: str,
+) -> str needs { std.sys.Fs } {
+    let .Some((symbol_name, _)) = quarz_lsp_core.word_at_position(doc_text, pos) else {
+        return "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":[]}"
+    }
+    if symbol_name.is_empty() {
+        return "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":[]}"
+    }
+
+    let seen_uris: Set<str> = Set.new()
+    let candidate_uris: Vec<str> = []
+
+    if wo_is_rust_uri(uri) {
+        seen_uris.insert(uri.clone())
+        candidate_uris.push(uri.clone())
+    }
+
+    if idx.ref_ids_for_name(symbol_name) is .Some(ref_ids) {
+        for i in 0..ref_ids.len() {
+            let ridx = ref_ids[i].to_u64()
+            if ridx >= idx.ref_pool.len() { continue }
+            let fid = idx.ref_pool[ridx].file_id.to_u64()
+            if fid >= idx.file_recs.len() { continue }
+            let rec = idx.file_recs[fid]
+            if !rec.alive { continue }
+            let f_uri = idx.strings.get(rec.uri_id)
+            if !seen_uris.contains(f_uri) {
+                seen_uris.insert(f_uri.clone())
+                candidate_uris.push(f_uri)
+            }
+        }
+    }
+
+    open_docs.for_each { d_uri, _ =>
+        if wo_is_rust_uri(d_uri) && !seen_uris.contains(d_uri) {
+            seen_uris.insert(d_uri.clone())
+            candidate_uris.push(d_uri.clone())
+        }
+    }
+
+    let items: Vec<RunnableItem> = []
+    for i in 0..candidate_uris.len() {
+        let f_uri = candidate_uris[i]
+        let .Some(text) = wo_load_file_text(f_uri, uri, doc_text, open_docs) else { continue }
+        wo_collect_related_tests_in_file(text, f_uri, symbol_name, mut items)
+    }
+
+    let b = std.bytes.Bytes.with_capacity(items.len() * 160 + 64)
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_str(id_json)
+    b.push_str(",\"result\":[")
+    for i in 0..items.len() {
+        if i > 0 { b.push_byte(',') }
+        wo_push_runnable_json(mut b, items[i])
+    }
+    b.push_str("]}")
+    wo_bytes_to_str(move b, "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":[]}")
+}
