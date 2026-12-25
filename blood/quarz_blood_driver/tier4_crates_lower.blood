@@ -1,0 +1,1521 @@
+namespace quarz_blood_driver
+
+// Source-to-source lowering for Tier-4 crates so consumer crates compile
+// cleanly on both x86-64 ELF64 and WASM without corrupting upstream crate
+// definition files:
+//   - `byteorder`: `LittleEndian`/`BigEndian`/`NativeEndian`
+//     `read_{u16,u32,u64,i32,i64}` & `write_{u16,u32,u64}`
+//   - `log`: `Level`/`LevelFilter` enums, `to_level_filter()`, `as_str()`
+//   - `subtle`: `Choice::from(u8)`, `bool::from(Choice)`,
+//     `ConstantTimeEq::ct_eq`, `ConditionallySelectable::conditional_select`
+//   - `smallvec`: `SmallVec::new()`, `smallvec![...]`, `.push()`, `.len()`,
+//     `.spilled()`
+//
+// Upstream definition files are detected outside comments and string literals
+// and returned byte-for-byte unchanged. Every byte step uses clamped
+// `t4_utf8_char_len` and skips `//`, nested `/* */`, `"..."`, `b"..."`,
+// raw strings `r#"..."#` / `br#"..."#`, and char/byte literals untouched while
+// leaving Rust lifetimes (`'a`, `'static`) intact.
+
+@derive(Copy)
+priv struct T4State {
+    need_le_read_u16: bool
+    need_be_read_u16: bool
+    need_le_read_u32: bool
+    need_be_read_u32: bool
+    need_le_read_u64: bool
+    need_be_read_u64: bool
+    need_le_read_i32: bool
+    need_be_read_i32: bool
+    need_le_read_i64: bool
+    need_be_read_i64: bool
+    need_le_write_u16: bool
+    need_be_write_u16: bool
+    need_le_write_u32: bool
+    need_be_write_u32: bool
+    need_le_write_u64: bool
+    need_be_write_u64: bool
+    need_log_level: bool
+    need_log_filter: bool
+    need_subtle_choice: bool
+    need_bool_from_choice: bool
+    need_ct_eq: bool
+    need_cond_select: bool
+    need_smallvec: bool
+    has_log_level: bool
+    has_log_filter: bool
+    has_subtle_choice: bool
+    has_smallvec: bool
+    saw_tier4_ref: bool
+}
+
+priv fn t4_new_state() -> T4State {
+    T4State {
+        need_le_read_u16: false,
+        need_be_read_u16: false,
+        need_le_read_u32: false,
+        need_be_read_u32: false,
+        need_le_read_u64: false,
+        need_be_read_u64: false,
+        need_le_read_i32: false,
+        need_be_read_i32: false,
+        need_le_read_i64: false,
+        need_be_read_i64: false,
+        need_le_write_u16: false,
+        need_be_write_u16: false,
+        need_le_write_u32: false,
+        need_be_write_u32: false,
+        need_le_write_u64: false,
+        need_be_write_u64: false,
+        need_log_level: false,
+        need_log_filter: false,
+        need_subtle_choice: false,
+        need_bool_from_choice: false,
+        need_ct_eq: false,
+        need_cond_select: false,
+        need_smallvec: false,
+        has_log_level: false,
+        has_log_filter: false,
+        has_subtle_choice: false,
+        has_smallvec: false,
+        saw_tier4_ref: false,
+    }
+}
+
+priv fn t4_any_helper_needed(st: T4State) -> bool {
+    st.need_le_read_u16
+        || st.need_be_read_u16
+        || st.need_le_read_u32
+        || st.need_be_read_u32
+        || st.need_le_read_u64
+        || st.need_be_read_u64
+        || st.need_le_read_i32
+        || st.need_be_read_i32
+        || st.need_le_read_i64
+        || st.need_be_read_i64
+        || st.need_le_write_u16
+        || st.need_be_write_u16
+        || st.need_le_write_u32
+        || st.need_be_write_u32
+        || st.need_le_write_u64
+        || st.need_be_write_u64
+        || (st.need_log_level && !st.has_log_level)
+        || (st.need_log_filter && !st.has_log_filter)
+        || (st.need_subtle_choice && !st.has_subtle_choice)
+        || st.need_bool_from_choice
+        || st.need_ct_eq
+        || st.need_cond_select
+        || (st.need_smallvec && !st.has_smallvec)
+}
+
+priv fn t4_utf8_char_len(b: u8) -> u64 {
+    if b < 0x80 {
+        1
+    } else if (b & 0xE0) == 0xC0 {
+        2
+    } else if (b & 0xF0) == 0xE0 {
+        3
+    } else if (b & 0xF8) == 0xF0 {
+        4
+    } else {
+        1
+    }
+}
+
+priv fn t4_step(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    if pos >= n {
+        return n
+    }
+    let w = t4_utf8_char_len(s.byte(pos))
+    let next = pos + w
+    if next > n { n } else { next }
+}
+
+priv fn t4_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn t4_is_ident_cont(b: u8) -> bool {
+    t4_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn t4_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn t4_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn t4_slice(s: str, a: u64, b: u64) -> str {
+    if b <= a || a >= s.len() {
+        return ""
+    }
+    let end = if b > s.len() { s.len() } else { b }
+    s[a..end].clone()
+}
+
+priv fn t4_trim(s: str) -> str {
+    let n = s.len()
+    let a: u64 = 0
+    while a < n && t4_is_ws(s.byte(a)) {
+        a += 1
+    }
+    let b = n
+    while b > a && t4_is_ws(s.byte(b - 1)) {
+        b -= 1
+    }
+    t4_slice(s, a, b)
+}
+
+priv fn t4_skip_ws(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos
+    while i < n && t4_is_ws(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn t4_scan_ident(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos
+    while i < n && t4_is_ident_cont(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn t4_starts_with_at(s: str, pos: u64, pat: str) -> bool {
+    let pn = pat.len()
+    if pos + pn > s.len() {
+        return false
+    }
+    for k in 0..pn {
+        if s.byte(pos + k) != pat.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn t4_ident_boundary_before(s: str, pos: u64) -> bool {
+    if pos == 0 {
+        return true
+    }
+    !t4_is_ident_cont(s.byte(pos - 1))
+}
+
+priv fn t4_ident_boundary_after(s: str, end: u64) -> bool {
+    if end >= s.len() {
+        return true
+    }
+    !t4_is_ident_cont(s.byte(end))
+}
+
+priv fn t4_match_word_at(s: str, pos: u64, word: str) -> bool {
+    t4_ident_boundary_before(s, pos)
+        && t4_starts_with_at(s, pos, word)
+        && t4_ident_boundary_after(s, pos + word.len())
+}
+
+priv fn t4_skip_line_comment(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos
+    while i < n && s.byte(i) != '\n' {
+        i = t4_step(s, i)
+    }
+    i
+}
+
+priv fn t4_skip_block_comment(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos + 2
+    let depth: u64 = 1
+    while i < n && depth > 0 {
+        if i + 1 < n && s.byte(i) == '/' && s.byte(i + 1) == '*' {
+            depth += 1
+            i += 2
+        } else if i + 1 < n && s.byte(i) == '*' && s.byte(i + 1) == '/' {
+            depth -= 1
+            i += 2
+        } else {
+            i = t4_step(s, i)
+        }
+    }
+    i
+}
+
+priv fn t4_skip_quoted_str(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos + 1
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' {
+            if i + 1 < n {
+                i = t4_step(s, i + 1)
+            } else {
+                i = n
+            }
+        } else if b == '"' {
+            return i + 1
+        } else {
+            i = t4_step(s, i)
+        }
+    }
+    n
+}
+
+priv fn t4_raw_str_end(s: str, pos: u64) -> Option<u64> {
+    let n = s.len()
+    let i = pos
+    if i >= n {
+        return .None
+    }
+    if s.byte(i) == 'b' {
+        if i + 1 >= n || s.byte(i + 1) != 'r' {
+            return .None
+        }
+        i += 2
+    } else if s.byte(i) == 'r' {
+        i += 1
+    } else {
+        return .None
+    }
+    let hashes: u64 = 0
+    while i < n && s.byte(i) == '#' {
+        hashes += 1
+        i += 1
+    }
+    if i >= n || s.byte(i) != '"' {
+        return .None
+    }
+    i += 1
+    while i < n {
+        if s.byte(i) == '"' {
+            let ok = true
+            if i + 1 + hashes > n {
+                ok = false
+            } else {
+                for h in 0..hashes {
+                    if s.byte(i + 1 + h) != '#' {
+                        ok = false
+                    }
+                }
+            }
+            if ok {
+                return .Some(i + 1 + hashes)
+            }
+        }
+        i = t4_step(s, i)
+    }
+    .Some(n)
+}
+
+priv fn t4_skip_char_lit(s: str, pos: u64) -> Option<u64> {
+    let n = s.len()
+    if pos >= n || s.byte(pos) != '\'' {
+        return .None
+    }
+    let i = pos + 1
+    if i >= n {
+        return .None
+    }
+    if s.byte(i) == '\\' {
+        i += 1
+        if i >= n {
+            return .None
+        }
+        let esc = s.byte(i)
+        if esc == 'u' && i + 1 < n && s.byte(i + 1) == '{' {
+            i += 2
+            while i < n && s.byte(i) != '}' && s.byte(i) != '\n' {
+                i = t4_step(s, i)
+            }
+            if i < n && s.byte(i) == '}' {
+                i += 1
+            }
+        } else if esc == 'x' {
+            let k: u64 = 0
+            i += 1
+            while k < 2 && i < n {
+                i += 1
+                k += 1
+            }
+        } else {
+            i = t4_step(s, i)
+        }
+        if i < n && s.byte(i) == '\'' {
+            return .Some(i + 1)
+        }
+        return .None
+    }
+    let next = t4_step(s, i)
+    if next < n && s.byte(next) == '\'' {
+        return .Some(next + 1)
+    }
+    .None
+}
+
+// Returns the index immediately after a comment, string, raw string, or
+// char/byte literal starting at `pos`, or `.None` if `pos` starts code.
+// Rust lifetimes (`'a`, `'static`) return `.None`.
+priv fn t4_skip_trivia(s: str, pos: u64) -> Option<u64> {
+    let n = s.len()
+    if pos >= n {
+        return .None
+    }
+    let b = s.byte(pos)
+    if b == '/' && pos + 1 < n {
+        let b2 = s.byte(pos + 1)
+        if b2 == '/' {
+            return .Some(t4_skip_line_comment(s, pos + 2))
+        }
+        if b2 == '*' {
+            return .Some(t4_skip_block_comment(s, pos))
+        }
+    }
+    if b == '"' {
+        return .Some(t4_skip_quoted_str(s, pos))
+    }
+    if b == 'b' && pos + 1 < n && s.byte(pos + 1) == '"' {
+        return .Some(t4_skip_quoted_str(s, pos + 1))
+    }
+    if b == 'b' && pos + 1 < n && s.byte(pos + 1) == '\'' {
+        if t4_skip_char_lit(s, pos + 1) is .Some(end) {
+            return .Some(end)
+        }
+    }
+    if b == 'r' || b == 'b' {
+        if t4_raw_str_end(s, pos) is .Some(end) {
+            return .Some(end)
+        }
+    }
+    if b == '\'' {
+        if t4_skip_char_lit(s, pos) is .Some(end) {
+            return .Some(end)
+        }
+    }
+    .None
+}
+
+priv fn t4_find_matching(s: str, open_pos: u64, open_ch: u8, close_ch: u8) -> Option<u64> {
+    let n = s.len()
+    if open_pos >= n || s.byte(open_pos) != open_ch {
+        return .None
+    }
+    let depth: u64 = 1
+    let i = open_pos + 1
+    while i < n {
+        if t4_skip_trivia(s, i) is .Some(next) {
+            i = next
+            continue
+        }
+        let b = s.byte(i)
+        if b == open_ch {
+            depth += 1
+        } else if b == close_ch {
+            depth -= 1
+            if depth == 0 {
+                return .Some(i + 1)
+            }
+        }
+        i = t4_step(s, i)
+    }
+    .None
+}
+
+priv fn t4_split_top_level_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let start: u64 = 0
+    let p_depth: u64 = 0
+    let b_depth: u64 = 0
+    let c_depth: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if t4_skip_trivia(s, i) is .Some(next) {
+            i = next
+            continue
+        }
+        let b = s.byte(i)
+        if b == '(' {
+            p_depth += 1
+        } else if b == ')' && p_depth > 0 {
+            p_depth -= 1
+        } else if b == '[' {
+            b_depth += 1
+        } else if b == ']' && b_depth > 0 {
+            b_depth -= 1
+        } else if b == '{' {
+            c_depth += 1
+        } else if b == '}' && c_depth > 0 {
+            c_depth -= 1
+        } else if b == ',' && p_depth == 0 && b_depth == 0 && c_depth == 0 {
+            let part = t4_trim(t4_slice(s, start, i))
+            if !part.is_empty() {
+                out.push(part)
+            }
+            start = i + 1
+        }
+        i = t4_step(s, i)
+    }
+    let tail = t4_trim(t4_slice(s, start, n))
+    if !tail.is_empty() {
+        out.push(tail)
+    }
+    out
+}
+
+priv fn t4_find_top_level_semi(s: str) -> Option<u64> {
+    let n = s.len()
+    let p_depth: u64 = 0
+    let b_depth: u64 = 0
+    let c_depth: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if t4_skip_trivia(s, i) is .Some(next) {
+            i = next
+            continue
+        }
+        let b = s.byte(i)
+        if b == '(' {
+            p_depth += 1
+        } else if b == ')' && p_depth > 0 {
+            p_depth -= 1
+        } else if b == '[' {
+            b_depth += 1
+        } else if b == ']' && b_depth > 0 {
+            b_depth -= 1
+        } else if b == '{' {
+            c_depth += 1
+        } else if b == '}' && c_depth > 0 {
+            c_depth -= 1
+        } else if b == ';' && p_depth == 0 && b_depth == 0 && c_depth == 0 {
+            return .Some(i)
+        }
+        i = t4_step(s, i)
+    }
+    .None
+}
+
+// Detects upstream `byteorder`, `log`, `subtle`, and `smallvec` crate
+// definition files outside comments and string literals so they are never
+// rewritten or corrupted.
+priv fn t4_is_upstream_tier4_source(src: str) -> bool {
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        if t4_skip_trivia(src, i) is .Some(next) {
+            i = next
+            continue
+        }
+        if t4_match_word_at(src, i, "pub") {
+            let j = t4_skip_ws(src, i + 3)
+            if t4_match_word_at(src, j, "trait") {
+                let k = t4_skip_ws(src, j + 5)
+                let end = t4_scan_ident(src, k)
+                let name = t4_slice(src, k, end)
+                if name == "ByteOrder"
+                    || name == "ReadBytesExt"
+                    || name == "WriteBytesExt"
+                    || name == "Log"
+                    || name == "ConstantTimeEq"
+                    || name == "ConditionallySelectable"
+                {
+                    return true
+                }
+            } else if t4_match_word_at(src, j, "enum") {
+                let k = t4_skip_ws(src, j + 4)
+                let end = t4_scan_ident(src, k)
+                let name = t4_slice(src, k, end)
+                if name == "LittleEndian"
+                    || name == "BigEndian"
+                    || name == "NativeEndian"
+                    || name == "Level"
+                    || name == "LevelFilter"
+                {
+                    return true
+                }
+            } else if t4_match_word_at(src, j, "struct") {
+                let k = t4_skip_ws(src, j + 6)
+                let end = t4_scan_ident(src, k)
+                let name = t4_slice(src, k, end)
+                if name == "Choice"
+                    || name == "CtOption"
+                    || name == "SmallVec"
+                    || name == "Drain"
+                {
+                    if name != "Drain" {
+                        return true
+                    }
+                }
+            } else if t4_match_word_at(src, j, "unsafe") {
+                let k = t4_skip_ws(src, j + 6)
+                if t4_match_word_at(src, k, "trait") {
+                    let m = t4_skip_ws(src, k + 5)
+                    let end = t4_scan_ident(src, m)
+                    if t4_slice(src, m, end) == "Array" {
+                        return true
+                    }
+                }
+            }
+        } else if t4_match_word_at(src, i, "macro_rules") {
+            let j = t4_skip_ws(src, i + 11)
+            if j < n && src.byte(j) == '!' {
+                let k = t4_skip_ws(src, j + 1)
+                let end = t4_scan_ident(src, k)
+                if t4_slice(src, k, end) == "smallvec" {
+                    return true
+                }
+            }
+        }
+        i = t4_step(src, i)
+    }
+    false
+}
+
+priv fn t4_scan_facts(src: str, mut st: T4State) {
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        if t4_skip_trivia(src, i) is .Some(next) {
+            i = next
+            continue
+        }
+        if t4_match_word_at(src, i, "enum") {
+            let k = t4_skip_ws(src, i + 4)
+            let end = t4_scan_ident(src, k)
+            let name = t4_slice(src, k, end)
+            if name == "Level" {
+                st.has_log_level = true
+            } else if name == "LevelFilter" {
+                st.has_log_filter = true
+            }
+        } else if t4_match_word_at(src, i, "struct") {
+            let k = t4_skip_ws(src, i + 6)
+            let end = t4_scan_ident(src, k)
+            let name = t4_slice(src, k, end)
+            if name == "Choice" {
+                st.has_subtle_choice = true
+            } else if name == "SmallVec" {
+                st.has_smallvec = true
+            }
+        } else if t4_match_word_at(src, i, "byteorder")
+            || t4_match_word_at(src, i, "LittleEndian")
+            || t4_match_word_at(src, i, "BigEndian")
+            || t4_match_word_at(src, i, "NativeEndian")
+            || t4_match_word_at(src, i, "log")
+            || t4_match_word_at(src, i, "Level")
+            || t4_match_word_at(src, i, "LevelFilter")
+            || t4_match_word_at(src, i, "subtle")
+            || t4_match_word_at(src, i, "Choice")
+            || t4_match_word_at(src, i, "ConstantTimeEq")
+            || t4_match_word_at(src, i, "ConditionallySelectable")
+            || t4_match_word_at(src, i, "smallvec")
+            || t4_match_word_at(src, i, "SmallVec")
+        {
+            st.saw_tier4_ref = true
+        }
+        i = t4_step(src, i)
+    }
+}
+
+priv fn t4_is_tier4_crate_name(name: str) -> bool {
+    name == "byteorder" || name == "log" || name == "subtle" || name == "smallvec"
+}
+
+// Strips top-level `use {byteorder,log,subtle,smallvec}::...;` statements
+// (outside trivia) so rewritten consumer code does not reference unloaded
+// crate paths.
+priv fn t4_strip_tier4_imports(src: str) -> str {
+    let out = ""
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        if t4_skip_trivia(src, i) is .Some(next) {
+            out.push(t4_slice(src, i, next))
+            i = next
+            continue
+        }
+        if t4_match_word_at(src, i, "use") {
+            let j = t4_skip_ws(src, i + 3)
+            let cname_start = j
+            if t4_starts_with_at(src, j, "::") {
+                cname_start = t4_skip_ws(src, j + 2)
+            }
+            let cname_end = t4_scan_ident(src, cname_start)
+            let cname = t4_slice(src, cname_start, cname_end)
+            if t4_is_tier4_crate_name(cname) {
+                let after = t4_skip_ws(src, cname_end)
+                if after < n && src.byte(after) == ':' && after + 1 < n && src.byte(after + 1) == ':' {
+                    let k = after + 2
+                    let found_semi = false
+                    while k < n {
+                        if t4_skip_trivia(src, k) is .Some(next) {
+                            k = next
+                            continue
+                        }
+                        if src.byte(k) == ';' {
+                            k += 1
+                            found_semi = true
+                            break
+                        }
+                        k = t4_step(src, k)
+                    }
+                    if found_semi {
+                        i = k
+                        continue
+                    }
+                }
+            }
+        }
+        let next = t4_step(src, i)
+        out.push(t4_slice(src, i, next))
+        i = next
+    }
+    out
+}
+
+priv fn t4_record_byteorder_fn(is_be: bool, method: str, mut st: T4State) -> Option<str> {
+    if is_be {
+        if method == "read_u16" {
+            st.need_be_read_u16 = true
+            return .Some("__t4_be_read_u16(")
+        }
+        if method == "read_u32" {
+            st.need_be_read_u32 = true
+            return .Some("__t4_be_read_u32(")
+        }
+        if method == "read_u64" {
+            st.need_be_read_u64 = true
+            return .Some("__t4_be_read_u64(")
+        }
+        if method == "read_i32" {
+            st.need_be_read_u32 = true
+            st.need_be_read_i32 = true
+            return .Some("__t4_be_read_i32(")
+        }
+        if method == "read_i64" {
+            st.need_be_read_u64 = true
+            st.need_be_read_i64 = true
+            return .Some("__t4_be_read_i64(")
+        }
+        if method == "write_u16" {
+            st.need_be_write_u16 = true
+            return .Some("__t4_be_write_u16(")
+        }
+        if method == "write_u32" {
+            st.need_be_write_u32 = true
+            return .Some("__t4_be_write_u32(")
+        }
+        if method == "write_u64" {
+            st.need_be_write_u64 = true
+            return .Some("__t4_be_write_u64(")
+        }
+    } else {
+        if method == "read_u16" {
+            st.need_le_read_u16 = true
+            return .Some("__t4_le_read_u16(")
+        }
+        if method == "read_u32" {
+            st.need_le_read_u32 = true
+            return .Some("__t4_le_read_u32(")
+        }
+        if method == "read_u64" {
+            st.need_le_read_u64 = true
+            return .Some("__t4_le_read_u64(")
+        }
+        if method == "read_i32" {
+            st.need_le_read_u32 = true
+            st.need_le_read_i32 = true
+            return .Some("__t4_le_read_i32(")
+        }
+        if method == "read_i64" {
+            st.need_le_read_u64 = true
+            st.need_le_read_i64 = true
+            return .Some("__t4_le_read_i64(")
+        }
+        if method == "write_u16" {
+            st.need_le_write_u16 = true
+            return .Some("__t4_le_write_u16(")
+        }
+        if method == "write_u32" {
+            st.need_le_write_u32 = true
+            return .Some("__t4_le_write_u32(")
+        }
+        if method == "write_u64" {
+            st.need_le_write_u64 = true
+            return .Some("__t4_le_write_u64(")
+        }
+    }
+    .None
+}
+
+priv fn t4_strip_ref(s: str) -> str {
+    let t = t4_trim(s)
+    if t4_starts_with_at(t, 0, "&mut") {
+        let rest = t4_skip_ws(t, 4)
+        return t4_trim(t4_slice(t, rest, t.len()))
+    }
+    if t.len() > 0 && t.byte(0) == '&' {
+        return t4_trim(t4_slice(t, 1, t.len()))
+    }
+    t
+}
+
+priv fn t4_inline_byteorder_read(is_be: bool, method: str, b: str) -> Option<str> {
+    if method == "read_u16" {
+        if is_be {
+            return .Some("((($b[0] as u16) << 8) | ($b[1] as u16))")
+        }
+        return .Some("(($b[0] as u16) | (($b[1] as u16) << 8))")
+    }
+    if method == "read_u32" {
+        if is_be {
+            return .Some("((($b[0] as u32) << 24) | (($b[1] as u32) << 16) | (($b[2] as u32) << 8) | ($b[3] as u32))")
+        }
+        return .Some("(($b[0] as u32) | (($b[1] as u32) << 8) | (($b[2] as u32) << 16) | (($b[3] as u32) << 24))")
+    }
+    if method == "read_u64" {
+        if is_be {
+            return .Some("((($b[0] as u64) << 56) | (($b[1] as u64) << 48) | (($b[2] as u64) << 40) | (($b[3] as u64) << 32) | (($b[4] as u64) << 24) | (($b[5] as u64) << 16) | (($b[6] as u64) << 8) | ($b[7] as u64))")
+        }
+        return .Some("(($b[0] as u64) | (($b[1] as u64) << 8) | (($b[2] as u64) << 16) | (($b[3] as u64) << 24) | (($b[4] as u64) << 32) | (($b[5] as u64) << 40) | (($b[6] as u64) << 48) | (($b[7] as u64) << 56))")
+    }
+    if method == "read_i32" {
+        if t4_inline_byteorder_read(is_be, "read_u32", b) is .Some(u) {
+            return .Some("($u as i32)")
+        }
+    }
+    if method == "read_i64" {
+        if t4_inline_byteorder_read(is_be, "read_u64", b) is .Some(u) {
+            return .Some("($u as i64)")
+        }
+    }
+    .None
+}
+
+priv fn t4_inline_byteorder_write(is_be: bool, method: str, b: str, val: str) -> Option<str> {
+    if method == "write_u16" {
+        if is_be {
+            return .Some("{ let __t4_v: u16 = ($val) as u16; $b[0] = ((__t4_v >> 8) & 0xFF) as u8; $b[1] = (__t4_v & 0xFF) as u8; }")
+        }
+        return .Some("{ let __t4_v: u16 = ($val) as u16; $b[0] = (__t4_v & 0xFF) as u8; $b[1] = ((__t4_v >> 8) & 0xFF) as u8; }")
+    }
+    if method == "write_u32" {
+        if is_be {
+            return .Some("{ let __t4_v: u32 = ($val) as u32; $b[0] = ((__t4_v >> 24) & 0xFF) as u8; $b[1] = ((__t4_v >> 16) & 0xFF) as u8; $b[2] = ((__t4_v >> 8) & 0xFF) as u8; $b[3] = (__t4_v & 0xFF) as u8; }")
+        }
+        return .Some("{ let __t4_v: u32 = ($val) as u32; $b[0] = (__t4_v & 0xFF) as u8; $b[1] = ((__t4_v >> 8) & 0xFF) as u8; $b[2] = ((__t4_v >> 16) & 0xFF) as u8; $b[3] = ((__t4_v >> 24) & 0xFF) as u8; }")
+    }
+    if method == "write_u64" {
+        if is_be {
+            return .Some("{ let __t4_v: u64 = ($val) as u64; $b[0] = ((__t4_v >> 56) & 0xFF) as u8; $b[1] = ((__t4_v >> 48) & 0xFF) as u8; $b[2] = ((__t4_v >> 40) & 0xFF) as u8; $b[3] = ((__t4_v >> 32) & 0xFF) as u8; $b[4] = ((__t4_v >> 24) & 0xFF) as u8; $b[5] = ((__t4_v >> 16) & 0xFF) as u8; $b[6] = ((__t4_v >> 8) & 0xFF) as u8; $b[7] = (__t4_v & 0xFF) as u8; }")
+        }
+        return .Some("{ let __t4_v: u64 = ($val) as u64; $b[0] = (__t4_v & 0xFF) as u8; $b[1] = ((__t4_v >> 8) & 0xFF) as u8; $b[2] = ((__t4_v >> 16) & 0xFF) as u8; $b[3] = ((__t4_v >> 24) & 0xFF) as u8; $b[4] = ((__t4_v >> 32) & 0xFF) as u8; $b[5] = ((__t4_v >> 40) & 0xFF) as u8; $b[6] = ((__t4_v >> 48) & 0xFF) as u8; $b[7] = ((__t4_v >> 56) & 0xFF) as u8; }")
+    }
+    .None
+}
+
+// Matches `[byteorder::](LittleEndian|BigEndian|NativeEndian)::<method>(`.
+// Inlines read/write operations on stripped buffer expressions so `[u8; N]`
+// and `&[u8]` / `&mut [u8]` work identically on ELF64 and WASM without
+// fat-slice coercion crashes.
+// Returns `(replacement, next_pos)` on match.
+priv fn t4_try_byteorder_call(src: str, pos: u64, mut st: T4State) -> Option<(str, u64)> {
+    let n = src.len()
+    let i = pos
+    if t4_starts_with_at(src, i, "byteorder::") {
+        i += 11
+    }
+    let is_be = false
+    if t4_starts_with_at(src, i, "LittleEndian::") {
+        i += 14
+        is_be = false
+    } else if t4_starts_with_at(src, i, "NativeEndian::") {
+        i += 14
+        is_be = false
+    } else if t4_starts_with_at(src, i, "BigEndian::") {
+        i += 11
+        is_be = true
+    } else {
+        return .None
+    }
+    let m_end = t4_scan_ident(src, i)
+    if m_end == i {
+        return .None
+    }
+    let after = t4_skip_ws(src, m_end)
+    if after >= n || src.byte(after) != '(' {
+        return .None
+    }
+    let method = t4_slice(src, i, m_end)
+    if t4_find_matching(src, after, '(', ')') is .Some(close_end) {
+        let inner = t4_slice(src, after + 1, close_end - 1)
+        let args = t4_split_top_level_commas(inner)
+        if args.len() == 1 {
+            let b = t4_strip_ref(args[0].clone())
+            if t4_inline_byteorder_read(is_be, method, b) is .Some(inl) {
+                return .Some((inl, close_end))
+            }
+        } else if args.len() == 2 {
+            let b = t4_strip_ref(args[0].clone())
+            let val = t4_trim(args[1].clone())
+            if t4_inline_byteorder_write(is_be, method, b, val) is .Some(inl) {
+                return .Some((inl, close_end))
+            }
+        }
+    }
+    if t4_record_byteorder_fn(is_be, method, mut st) is .Some(rep) {
+        return .Some((rep, after + 1))
+    }
+    .None
+}
+
+// Extracts inline capacity `N` from `::<[T; N]>` at `pos`, returning
+// `(cap_str, end_pos)` when present.
+priv fn t4_try_smallvec_turbofish(src: str, pos: u64) -> Option<(str, u64)> {
+    let n = src.len()
+    if !t4_starts_with_at(src, pos, "::<") {
+        return .None
+    }
+    let i = pos + 3
+    let depth: u64 = 1
+    while i < n && depth > 0 {
+        if t4_skip_trivia(src, i) is .Some(next) {
+            i = next
+            continue
+        }
+        let b = src.byte(i)
+        if b == '<' {
+            depth += 1
+        } else if b == '>' {
+            depth -= 1
+            if depth == 0 {
+                let inner = t4_trim(t4_slice(src, pos + 3, i))
+                if inner.len() >= 2 && inner.byte(0) == '[' && inner.byte(inner.len() - 1) == ']' {
+                    let arr_inner = t4_slice(inner, 1, inner.len() - 1)
+                    if t4_find_top_level_semi(arr_inner) is .Some(semi) {
+                        let cap_str = t4_trim(t4_slice(arr_inner, semi + 1, arr_inner.len()))
+                        if !cap_str.is_empty() && t4_is_digit(cap_str.byte(0)) {
+                            return .Some((cap_str, i + 1))
+                        }
+                    }
+                }
+                return .Some(("", i + 1))
+            }
+        }
+        i = t4_step(src, i)
+    }
+    .None
+}
+
+priv fn t4_expand_smallvec_macro(body: str) -> str {
+    let trimmed = t4_trim(body)
+    if trimmed.is_empty() {
+        return "SmallVec::new()"
+    }
+    if t4_find_top_level_semi(trimmed) is .Some(semi) {
+        let val = t4_trim(t4_slice(trimmed, 0, semi))
+        let count = t4_trim(t4_slice(trimmed, semi + 1, trimmed.len()))
+        return "{ let mut __sv: SmallVec = SmallVec::new(); let mut __sv_i = 0; while __sv_i < $count { __sv.push($val); __sv_i += 1; } __sv }"
+    }
+    let items = t4_split_top_level_commas(trimmed)
+    let out = "{ let mut __sv: SmallVec = SmallVec::new();"
+    for k in 0..items.len() {
+        let item = items[k].clone()
+        out.push(" __sv.push($item);")
+    }
+    out.push(" __sv }")
+    out
+}
+
+priv fn t4_lower_body(src: str, mut st: T4State) -> str {
+    let out = ""
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        if t4_skip_trivia(src, i) is .Some(next) {
+            out.push(t4_slice(src, i, next))
+            i = next
+            continue
+        }
+        if t4_ident_boundary_before(src, i) {
+            // byteorder::(Little|Big|Native)Endian::{read_*,write_*}(
+            if t4_try_byteorder_call(src, i, mut st) is .Some(pair) {
+                let (rep, next_pos) = pair
+                out.push(rep)
+                i = next_pos
+                continue
+            }
+            // log::LevelFilter / LevelFilter
+            if t4_starts_with_at(src, i, "log::LevelFilter")
+                && t4_ident_boundary_after(src, i + 16)
+            {
+                st.need_log_filter = true
+                out.push("LevelFilter")
+                i += 16
+                continue
+            }
+            if t4_match_word_at(src, i, "LevelFilter") {
+                st.need_log_filter = true
+                out.push("LevelFilter")
+                i += 11
+                continue
+            }
+            // log::Level / Level
+            if t4_starts_with_at(src, i, "log::Level")
+                && t4_ident_boundary_after(src, i + 10)
+            {
+                st.need_log_level = true
+                st.need_log_filter = true
+                out.push("Level")
+                i += 10
+                continue
+            }
+            if t4_match_word_at(src, i, "Level") {
+                st.need_log_level = true
+                st.need_log_filter = true
+                out.push("Level")
+                i += 5
+                continue
+            }
+            // subtle::ConstantTimeEq::ct_eq( / ConstantTimeEq::ct_eq(
+            if t4_starts_with_at(src, i, "subtle::ConstantTimeEq::ct_eq(") {
+                st.need_subtle_choice = true
+                st.need_ct_eq = true
+                out.push("__t4_ct_eq(")
+                i += 30
+                continue
+            }
+            if t4_starts_with_at(src, i, "ConstantTimeEq::ct_eq(") {
+                st.need_subtle_choice = true
+                st.need_ct_eq = true
+                out.push("__t4_ct_eq(")
+                i += 22
+                continue
+            }
+            // subtle::ConditionallySelectable::conditional_select( / ConditionallySelectable::conditional_select(
+            if t4_starts_with_at(src, i, "subtle::ConditionallySelectable::conditional_select(") {
+                st.need_subtle_choice = true
+                st.need_cond_select = true
+                out.push("__t4_conditional_select(")
+                i += 52
+                continue
+            }
+            if t4_starts_with_at(src, i, "ConditionallySelectable::conditional_select(") {
+                st.need_subtle_choice = true
+                st.need_cond_select = true
+                out.push("__t4_conditional_select(")
+                i += 44
+                continue
+            }
+            // subtle::Choice / Choice
+            if t4_starts_with_at(src, i, "subtle::Choice")
+                && t4_ident_boundary_after(src, i + 14)
+            {
+                st.need_subtle_choice = true
+                out.push("Choice")
+                i += 14
+                continue
+            }
+            if t4_match_word_at(src, i, "Choice") {
+                st.need_subtle_choice = true
+                out.push("Choice")
+                i += 6
+                continue
+            }
+            // bool::from(Choice)
+            if t4_starts_with_at(src, i, "bool::from(") {
+                st.need_subtle_choice = true
+                st.need_bool_from_choice = true
+                out.push("__t4_bool_from_choice(")
+                i += 11
+                continue
+            }
+            // smallvec::smallvec![...] / smallvec![...]
+            let sv_mac_pos = i
+            let has_sv_prefix = false
+            if t4_starts_with_at(src, i, "smallvec::smallvec!") {
+                sv_mac_pos = i + 19
+                has_sv_prefix = true
+            } else if t4_starts_with_at(src, i, "smallvec!") {
+                sv_mac_pos = i + 9
+                has_sv_prefix = true
+            }
+            if has_sv_prefix {
+                let open = t4_skip_ws(src, sv_mac_pos)
+                if open < n && src.byte(open) == '[' {
+                    if t4_find_matching(src, open, '[', ']') is .Some(end) {
+                        st.need_smallvec = true
+                        let inner = t4_slice(src, open + 1, end - 1)
+                        out.push(t4_expand_smallvec_macro(inner))
+                        i = end
+                        continue
+                    }
+                }
+            }
+            // smallvec::SmallVec / SmallVec (with optional ::<[T; N]>::new())
+            let sv_after: u64 = 0
+            let is_sv_type = false
+            if t4_starts_with_at(src, i, "smallvec::SmallVec")
+                && t4_ident_boundary_after(src, i + 18)
+            {
+                sv_after = i + 18
+                is_sv_type = true
+            } else if t4_match_word_at(src, i, "SmallVec") {
+                sv_after = i + 8
+                is_sv_type = true
+            }
+            if is_sv_type {
+                st.need_smallvec = true
+                if t4_try_smallvec_turbofish(src, sv_after) is .Some(tf) {
+                    let (cap_str, after_tf) = tf
+                    if t4_starts_with_at(src, after_tf, "::new()") && !cap_str.is_empty() {
+                        out.push("SmallVec::with_inline_cap($cap_str)")
+                        i = after_tf + 7
+                        continue
+                    }
+                    out.push("SmallVec")
+                    i = after_tf
+                    continue
+                }
+                out.push("SmallVec")
+                i = sv_after
+                continue
+            }
+        }
+        let next = t4_step(src, i)
+        out.push(t4_slice(src, i, next))
+        i = next
+    }
+    out
+}
+
+priv fn t4_emit_helpers(st: T4State) -> str {
+    let h = ""
+    // --- byteorder ---
+    if st.need_le_read_u16 {
+        h.push("""
+fn __t4_le_read_u16(buf: &[u8]) -> u16 {
+    (buf[0] as u16) | ((buf[1] as u16) << 8)
+}
+""")
+    }
+    if st.need_be_read_u16 {
+        h.push("""
+fn __t4_be_read_u16(buf: &[u8]) -> u16 {
+    ((buf[0] as u16) << 8) | (buf[1] as u16)
+}
+""")
+    }
+    if st.need_le_read_u32 {
+        h.push("""
+fn __t4_le_read_u32(buf: &[u8]) -> u32 {
+    (buf[0] as u32) | ((buf[1] as u32) << 8) | ((buf[2] as u32) << 16) | ((buf[3] as u32) << 24)
+}
+""")
+    }
+    if st.need_be_read_u32 {
+        h.push("""
+fn __t4_be_read_u32(buf: &[u8]) -> u32 {
+    ((buf[0] as u32) << 24) | ((buf[1] as u32) << 16) | ((buf[2] as u32) << 8) | (buf[3] as u32)
+}
+""")
+    }
+    if st.need_le_read_u64 {
+        h.push("""
+fn __t4_le_read_u64(buf: &[u8]) -> u64 {
+    (buf[0] as u64)
+        | ((buf[1] as u64) << 8)
+        | ((buf[2] as u64) << 16)
+        | ((buf[3] as u64) << 24)
+        | ((buf[4] as u64) << 32)
+        | ((buf[5] as u64) << 40)
+        | ((buf[6] as u64) << 48)
+        | ((buf[7] as u64) << 56)
+}
+""")
+    }
+    if st.need_be_read_u64 {
+        h.push("""
+fn __t4_be_read_u64(buf: &[u8]) -> u64 {
+    ((buf[0] as u64) << 56)
+        | ((buf[1] as u64) << 48)
+        | ((buf[2] as u64) << 40)
+        | ((buf[3] as u64) << 32)
+        | ((buf[4] as u64) << 24)
+        | ((buf[5] as u64) << 16)
+        | ((buf[6] as u64) << 8)
+        | (buf[7] as u64)
+}
+""")
+    }
+    if st.need_le_read_i32 {
+        h.push("""
+fn __t4_le_read_i32(buf: &[u8]) -> i32 {
+    __t4_le_read_u32(buf) as i32
+}
+""")
+    }
+    if st.need_be_read_i32 {
+        h.push("""
+fn __t4_be_read_i32(buf: &[u8]) -> i32 {
+    __t4_be_read_u32(buf) as i32
+}
+""")
+    }
+    if st.need_le_read_i64 {
+        h.push("""
+fn __t4_le_read_i64(buf: &[u8]) -> i64 {
+    __t4_le_read_u64(buf) as i64
+}
+""")
+    }
+    if st.need_be_read_i64 {
+        h.push("""
+fn __t4_be_read_i64(buf: &[u8]) -> i64 {
+    __t4_be_read_u64(buf) as i64
+}
+""")
+    }
+    if st.need_le_write_u16 {
+        h.push("""
+fn __t4_le_write_u16(buf: &mut [u8], n: u16) {
+    buf[0] = (n & 0xFF) as u8;
+    buf[1] = ((n >> 8) & 0xFF) as u8;
+}
+""")
+    }
+    if st.need_be_write_u16 {
+        h.push("""
+fn __t4_be_write_u16(buf: &mut [u8], n: u16) {
+    buf[0] = ((n >> 8) & 0xFF) as u8;
+    buf[1] = (n & 0xFF) as u8;
+}
+""")
+    }
+    if st.need_le_write_u32 {
+        h.push("""
+fn __t4_le_write_u32(buf: &mut [u8], n: u32) {
+    buf[0] = (n & 0xFF) as u8;
+    buf[1] = ((n >> 8) & 0xFF) as u8;
+    buf[2] = ((n >> 16) & 0xFF) as u8;
+    buf[3] = ((n >> 24) & 0xFF) as u8;
+}
+""")
+    }
+    if st.need_be_write_u32 {
+        h.push("""
+fn __t4_be_write_u32(buf: &mut [u8], n: u32) {
+    buf[0] = ((n >> 24) & 0xFF) as u8;
+    buf[1] = ((n >> 16) & 0xFF) as u8;
+    buf[2] = ((n >> 8) & 0xFF) as u8;
+    buf[3] = (n & 0xFF) as u8;
+}
+""")
+    }
+    if st.need_le_write_u64 {
+        h.push("""
+fn __t4_le_write_u64(buf: &mut [u8], n: u64) {
+    buf[0] = (n & 0xFF) as u8;
+    buf[1] = ((n >> 8) & 0xFF) as u8;
+    buf[2] = ((n >> 16) & 0xFF) as u8;
+    buf[3] = ((n >> 24) & 0xFF) as u8;
+    buf[4] = ((n >> 32) & 0xFF) as u8;
+    buf[5] = ((n >> 40) & 0xFF) as u8;
+    buf[6] = ((n >> 48) & 0xFF) as u8;
+    buf[7] = ((n >> 56) & 0xFF) as u8;
+}
+""")
+    }
+    if st.need_be_write_u64 {
+        h.push("""
+fn __t4_be_write_u64(buf: &mut [u8], n: u64) {
+    buf[0] = ((n >> 56) & 0xFF) as u8;
+    buf[1] = ((n >> 48) & 0xFF) as u8;
+    buf[2] = ((n >> 40) & 0xFF) as u8;
+    buf[3] = ((n >> 32) & 0xFF) as u8;
+    buf[4] = ((n >> 24) & 0xFF) as u8;
+    buf[5] = ((n >> 16) & 0xFF) as u8;
+    buf[6] = ((n >> 8) & 0xFF) as u8;
+    buf[7] = (n & 0xFF) as u8;
+}
+""")
+    }
+    // --- log ---
+    if st.need_log_filter && !st.has_log_filter {
+        h.push("""
+enum LevelFilter {
+    Off = 0,
+    Error = 1,
+    Warn = 2,
+    Info = 3,
+    Debug = 4,
+    Trace = 5,
+}
+fn __t4_filter_as_str(f: LevelFilter) -> &str {
+    match f {
+        LevelFilter::Off => "OFF",
+        LevelFilter::Error => "ERROR",
+        LevelFilter::Warn => "WARN",
+        LevelFilter::Info => "INFO",
+        LevelFilter::Debug => "DEBUG",
+        LevelFilter::Trace => "TRACE",
+    }
+}
+
+""")
+    }
+    if st.need_log_level && !st.has_log_level {
+        h.push("""
+enum Level {
+    Error = 1,
+    Warn = 2,
+    Info = 3,
+    Debug = 4,
+    Trace = 5,
+}
+fn __t4_level_to_filter(l: Level) -> LevelFilter {
+    match l {
+        Level::Error => LevelFilter::Error,
+        Level::Warn => LevelFilter::Warn,
+        Level::Info => LevelFilter::Info,
+        Level::Debug => LevelFilter::Debug,
+        Level::Trace => LevelFilter::Trace,
+    }
+}
+fn __t4_level_as_str(l: Level) -> &str {
+    match l {
+        Level::Error => "ERROR",
+        Level::Warn => "WARN",
+        Level::Info => "INFO",
+        Level::Debug => "DEBUG",
+        Level::Trace => "TRACE",
+    }
+}
+""")
+    }
+    // --- subtle ---
+    if st.need_subtle_choice && !st.has_subtle_choice {
+        h.push("""
+#[derive(Clone, Copy, Debug)]
+struct Choice(u8);
+impl Choice {
+    fn from(input: u8) -> Choice {
+        Choice(input & 1)
+    }
+    fn unwrap_u8(&self) -> u8 {
+        self.0
+    }
+}
+""")
+    }
+    if st.need_bool_from_choice {
+        h.push("""
+fn __t4_bool_from_choice(c: Choice) -> bool {
+    c.0 != 0
+}
+""")
+    }
+    if st.need_ct_eq {
+        h.push("""
+fn __t4_ct_eq(a: u64, b: u64) -> Choice {
+    let mut x = a ^ b;
+    x |= x >> 32;
+    x |= x >> 16;
+    x |= x >> 8;
+    x |= x >> 4;
+    x |= x >> 2;
+    x |= x >> 1;
+    Choice(((x & 1) ^ 1) as u8)
+}
+""")
+    }
+    if st.need_cond_select {
+        h.push("""
+fn __t4_conditional_select(a: u64, b: u64, choice: Choice) -> u64 {
+    let mask = ((choice.0 as i64) * -1i64) as u64;
+    (a & !mask) | (b & mask)
+}
+""")
+    }
+    // --- smallvec ---
+    if st.need_smallvec && !st.has_smallvec {
+        h.push("""
+struct SmallVec {
+    len: usize,
+    inline_cap: usize,
+    data: [i64; 16],
+}
+impl SmallVec {
+    fn new() -> SmallVec {
+        SmallVec { len: 0, inline_cap: 8, data: [0; 16] }
+    }
+    fn with_inline_cap(cap: usize) -> SmallVec {
+        SmallVec { len: 0, inline_cap: cap, data: [0; 16] }
+    }
+    fn push(&mut self, value: i64) {
+        if self.len < 16 {
+            self.data[self.len] = value;
+        }
+        self.len += 1;
+    }
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    fn spilled(&self) -> bool {
+        self.len > self.inline_cap
+    }
+}
+""")
+    }
+    h
+}
+
+priv fn t4_lower_log_methods(src: str) -> str {
+    let level_vars: Vec<str> = []
+    let filter_vars: Vec<str> = []
+    let n = src.len()
+    // Pass 1: track local variables initialized from `Level::` / `LevelFilter::`
+    let i: u64 = 0
+    while i < n {
+        if t4_skip_trivia(src, i) is .Some(next) {
+            i = next
+            continue
+        }
+        if t4_match_word_at(src, i, "let") {
+            let p = t4_skip_ws(src, i + 3)
+            if t4_match_word_at(src, p, "mut") {
+                p = t4_skip_ws(src, p + 3)
+            }
+            let ve = t4_scan_ident(src, p)
+            if ve > p {
+                let vname = t4_slice(src, p, ve)
+                let q = t4_skip_ws(src, ve)
+                if q < n && src.byte(q) == ':' {
+                    let t = t4_skip_ws(src, q + 1)
+                    if t4_match_word_at(src, t, "LevelFilter") {
+                        filter_vars.push(vname)
+                    } else if t4_match_word_at(src, t, "Level") {
+                        level_vars.push(vname)
+                    }
+                } else if q < n && src.byte(q) == '=' {
+                    let rhs = t4_skip_ws(src, q + 1)
+                    if t4_starts_with_at(src, rhs, "LevelFilter::") {
+                        filter_vars.push(vname)
+                    } else if t4_starts_with_at(src, rhs, "Level::") {
+                        level_vars.push(vname)
+                    }
+                }
+            }
+        }
+        i = t4_step(src, i)
+    }
+
+    // Pass 2: rewrite `<recv>.to_level_filter()` and known `<recv>.as_str()`
+    let out = ""
+    i = 0
+    while i < n {
+        if t4_skip_trivia(src, i) is .Some(next) {
+            out.push(t4_slice(src, i, next))
+            i = next
+            continue
+        }
+        // `LevelFilter::Variant.as_str()`
+        if t4_ident_boundary_before(src, i) && t4_starts_with_at(src, i, "LevelFilter::") {
+            let ve = t4_scan_ident(src, i + 13)
+            let after = t4_skip_ws(src, ve)
+            if ve > i + 13 && t4_starts_with_at(src, after, ".as_str()") {
+                let expr = t4_slice(src, i, ve)
+                out.push("__t4_filter_as_str($expr)")
+                i = after + 9
+                continue
+            }
+        }
+        // `Level::Variant.to_level_filter()` / `Level::Variant.as_str()`
+        if t4_ident_boundary_before(src, i) && t4_starts_with_at(src, i, "Level::") {
+            let ve = t4_scan_ident(src, i + 7)
+            let after = t4_skip_ws(src, ve)
+            if ve > i + 7 && t4_starts_with_at(src, after, ".to_level_filter()") {
+                let expr = t4_slice(src, i, ve)
+                out.push("__t4_level_to_filter($expr)")
+                i = after + 18
+                continue
+            }
+            if ve > i + 7 && t4_starts_with_at(src, after, ".as_str()") {
+                let expr = t4_slice(src, i, ve)
+                out.push("__t4_level_as_str($expr)")
+                i = after + 9
+                continue
+            }
+        }
+        // `ident.to_level_filter()` / `ident.as_str()`
+        if t4_ident_boundary_before(src, i) && t4_is_ident_start(src.byte(i)) {
+            let ve = t4_scan_ident(src, i)
+            let vname = t4_slice(src, i, ve)
+            let after = t4_skip_ws(src, ve)
+            if t4_starts_with_at(src, after, ".to_level_filter()") {
+                out.push("__t4_level_to_filter($vname)")
+                i = after + 18
+                continue
+            }
+            if t4_starts_with_at(src, after, ".as_str()") {
+                let is_filter = false
+                for k in 0..filter_vars.len() {
+                    if filter_vars[k] == vname {
+                        is_filter = true
+                    }
+                }
+                if is_filter {
+                    out.push("__t4_filter_as_str($vname)")
+                    i = after + 9
+                    continue
+                }
+                let is_level = false
+                for k in 0..level_vars.len() {
+                    if level_vars[k] == vname {
+                        is_level = true
+                    }
+                }
+                if is_level {
+                    out.push("__t4_level_as_str($vname)")
+                    i = after + 9
+                    continue
+                }
+            }
+        }
+        let next = t4_step(src, i)
+        out.push(t4_slice(src, i, next))
+        i = next
+    }
+    out
+}
+
+priv fn lower_tier4_crates(src: str) -> str {
+    if t4_is_upstream_tier4_source(src) {
+        return src.clone()
+    }
+    let st = t4_new_state()
+    t4_scan_facts(src, mut st)
+    if !st.saw_tier4_ref {
+        return src.clone()
+    }
+    let no_imports = t4_strip_tier4_imports(src)
+    let body0 = t4_lower_body(no_imports, mut st)
+    let body = if (st.need_log_level && !st.has_log_level) || (st.need_log_filter && !st.has_log_filter) {
+        t4_lower_log_methods(body0)
+    } else {
+        body0
+    }
+    if !t4_any_helper_needed(st) {
+        return body
+    }
+    let helpers = t4_emit_helpers(st)
+    "$helpers\n$body"
+}
