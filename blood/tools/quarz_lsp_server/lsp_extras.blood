@@ -1,0 +1,899 @@
+namespace quarz_lsp_server
+
+// Extra LSP & rust-analyzer extension handlers:
+// - `textDocument/onTypeFormatting` (`\n`, `}`, `;` via `quarz_fmt.format_source`)
+// - `textDocument/moniker` (LSIF-compatible scheme/identifier/unique/kind)
+// - `rust-analyzer/viewSyntaxTree` (deterministic indented syntax tree with byte spans)
+// - `rust-analyzer/parentModule` (locates declaring `mod <stem>;` in parent file)
+
+priv fn ex_bytes_to_str(move b: std.bytes.Bytes, fallback: str) -> str {
+    (try b.to_str()).ok() ?? fallback
+}
+
+priv fn ex_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn ex_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn ex_is_ident_char(b: u8) -> bool {
+    ex_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn ex_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn ex_is_keyword(word: str) -> bool {
+    match word {
+        "as" | "async" | "await" | "break" | "const" | "continue" | "crate" | "dyn"
+        | "else" | "enum" | "extern" | "false" | "fn" | "for" | "if" | "impl"
+        | "in" | "let" | "loop" | "match" | "mod" | "move" | "mut" | "priv"
+        | "pub" | "ref" | "return" | "self" | "Self" | "static" | "struct" | "super"
+        | "trait" | "true" | "type" | "unsafe" | "use" | "where" | "while" => true,
+        _ => false,
+    }
+}
+
+priv fn ex_empty_array_response(id_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":[]}"
+}
+
+priv fn ex_push_json_str(mut b: std.bytes.Bytes, s: str) {
+    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut b, s, opts)
+}
+
+priv fn ex_push_text_edit_json(mut b: std.bytes.Bytes, range: quarz_lsp_core.Range, new_text: str) {
+    b.push_str("{\"range\":")
+    quarz_lsp_core.push_range_json(mut b, range)
+    b.push_str(",\"newText\":")
+    ex_push_json_str(mut b, new_text)
+    b.push_byte('}')
+}
+
+priv fn ex_skip_line_comment(text: str, pos: u64) -> u64 {
+    let n = text.len()
+    let i = pos
+    while i < n && text.byte(i) != '\n' {
+        i += 1
+    }
+    i
+}
+
+priv fn ex_skip_block_comment(text: str, pos: u64) -> u64 {
+    let n = text.len()
+    let i = pos + 2
+    let depth: u64 = 1
+    while i < n && depth > 0 {
+        let ch = text.byte(i)
+        if ch == '/' && i + 1 < n && text.byte(i + 1) == '*' {
+            depth += 1
+            i += 2
+        } else if ch == '*' && i + 1 < n && text.byte(i + 1) == '/' {
+            depth -= 1
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    i
+}
+
+priv fn ex_skip_string(text: str, pos: u64) -> u64 {
+    let n = text.len()
+    let i = pos + 1
+    while i < n {
+        let ch = text.byte(i)
+        if ch == '\\' {
+            i = if i + 1 < n { i + 2 } else { n }
+        } else if ch == '"' {
+            return i + 1
+        } else {
+            i += 1
+        }
+    }
+    n
+}
+
+priv fn ex_try_raw_string_end(text: str, pos: u64) -> Option<u64> {
+    let n = text.len()
+    let p = pos
+    if p >= n { return .None }
+    if text.byte(p) == 'b' { p += 1 }
+    if p >= n || text.byte(p) != 'r' { return .None }
+    p += 1
+    let hashes: u64 = 0
+    while p < n && text.byte(p) == '#' {
+        hashes += 1
+        p += 1
+    }
+    if p >= n || text.byte(p) != '"' { return .None }
+    p += 1
+    while p < n {
+        if text.byte(p) == '"' {
+            let matched = true
+            let h: u64 = 0
+            while h < hashes {
+                if p + 1 + h >= n || text.byte(p + 1 + h) != '#' {
+                    matched = false
+                    break
+                }
+                h += 1
+            }
+            if matched {
+                return .Some(p + 1 + hashes)
+            }
+        }
+        p += 1
+    }
+    .Some(n)
+}
+
+priv fn ex_try_char_lit_end(text: str, pos: u64) -> Option<u64> {
+    let n = text.len()
+    if pos + 2 >= n || text.byte(pos) != '\'' { return .None }
+    let i = pos + 1
+    let b = text.byte(i)
+    if b == '\\' {
+        let j = i + 1
+        if j >= n { return .None }
+        let esc = text.byte(j)
+        if esc == 'u' && j + 1 < n && text.byte(j + 1) == '{' {
+            let k = j + 2
+            while k < n && text.byte(k) != '}' && text.byte(k) != '\n' {
+                k += 1
+            }
+            if k + 1 < n && text.byte(k) == '}' && text.byte(k + 1) == '\'' {
+                return .Some(k + 2)
+            }
+            return .None
+        }
+        if esc == 'x' {
+            if j + 3 < n && text.byte(j + 3) == '\'' {
+                return .Some(j + 4)
+            }
+            return .None
+        }
+        if j + 1 < n && text.byte(j + 1) == '\'' {
+            return .Some(j + 2)
+        }
+        return .None
+    }
+    if b == '\n' { return .None }
+    let step: u64 = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+    if i + step < n && text.byte(i + step) == '\'' {
+        return .Some(i + step + 1)
+    }
+    .None
+}
+
+// =========================================================================
+// 1. textDocument/onTypeFormatting
+// =========================================================================
+
+priv fn ex_line_bounds(text: str, target_line: u64) -> Option<(u64, u64)> {
+    let n = text.len()
+    let line: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while line < target_line {
+        if i >= n { return .None }
+        if text.byte(i) == '\n' {
+            line += 1
+            start = i + 1
+        }
+        i += 1
+    }
+    let end = start
+    while end < n && text.byte(end) != '\n' {
+        end += 1
+    }
+    // Exclude trailing '\r' for CRLF documents so line comparisons are clean.
+    if end > start && text.byte(end - 1) == '\r' {
+        end -= 1
+    }
+    .Some((start, end))
+}
+
+priv fn ex_leading_ws(line: str) -> str {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        i += 1
+    }
+    line[0..i].clone()
+}
+
+priv fn ex_utf16_len(s: str) -> u64 {
+    let n = s.len()
+    let i: u64 = 0
+    let col: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b < 0x80 {
+            col += 1
+            i += 1
+        } else if b < 0xE0 {
+            col += 1
+            i += 2
+        } else if b < 0xF0 {
+            col += 1
+            i += 3
+        } else {
+            col += 2
+            i += 4
+        }
+    }
+    col
+}
+
+/// Provides `textDocument/onTypeFormatting` for `\n`, `}`, and `;` triggers.
+/// Uses `quarz_fmt.format_source` to compute a minimal `[TextEdit]` for the edited line.
+pub fn handle_on_type_formatting(
+    doc_text: str,
+    pos: quarz_lsp_core.Position,
+    ch: str,
+    id_json: str,
+) -> str {
+    if ch != "\n" && ch != "}" && ch != ";" {
+        return ex_empty_array_response(id_json)
+    }
+    if doc_text.is_empty() {
+        return ex_empty_array_response(id_json)
+    }
+    let target_line: u64 = if ch == "\n" && pos.line > 0 {
+        pos.line - 1
+    } else {
+        pos.line
+    }
+    let .Some((line_start, line_end)) = ex_line_bounds(doc_text, target_line) else {
+        return ex_empty_array_response(id_json)
+    }
+    let orig_line = doc_text[line_start..line_end].clone()
+    if ch == "\n" && orig_line.trim().is_empty() && pos.line > 0 {
+        // Fallback to current line if the line before '\n' was blank.
+        let .Some((cur_start, cur_end)) = ex_line_bounds(doc_text, pos.line) else {
+            return ex_empty_array_response(id_json)
+        }
+        if !doc_text[cur_start..cur_end].trim().is_empty() {
+            target_line = pos.line
+            line_start = cur_start
+            line_end = cur_end
+            orig_line = doc_text[line_start..line_end].clone()
+        }
+    }
+    if orig_line.trim().is_empty() {
+        return ex_empty_array_response(id_json)
+    }
+
+    let cfg = quarz_fmt.FormatConfig.defaults()
+    let formatted_line: str = orig_line.clone()
+
+    // Prefer full-document formatting when status is Formatted so indentation matches context.
+    let full_res = quarz_fmt.format_source(doc_text, cfg)
+    let got_from_full = false
+    if full_res.status == .Formatted {
+        if ex_line_bounds(full_res.output, target_line) is .Some((fs, fe)) {
+            formatted_line = full_res.output[fs..fe].clone()
+            got_from_full = true
+        }
+    }
+
+    // Fallback: format only the target line while preserving its leading indentation.
+    if !got_from_full {
+        let indent = ex_leading_ws(orig_line)
+        let trimmed = orig_line.trim()
+        let line_res = quarz_fmt.format_source(trimmed, cfg)
+        let cand = line_res.output.clone()
+        while cand.ends_with("\n") || cand.ends_with("\r") {
+            cand = cand[0..cand.len() - 1].clone()
+        }
+        if !cand.is_empty() && !cand.contains("\n") {
+            let rebuilt = indent.clone()
+            rebuilt.push(cand)
+            formatted_line = rebuilt
+        }
+    }
+
+    if formatted_line == orig_line {
+        return ex_empty_array_response(id_json)
+    }
+
+    let edit_range = quarz_lsp_core.Range {
+        start: quarz_lsp_core.Position { line: target_line, character: 0 },
+        end: quarz_lsp_core.Position { line: target_line, character: ex_utf16_len(orig_line) },
+    }
+    let b = std.bytes.Bytes.with_capacity(formatted_line.len() + 128)
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_str(id_json)
+    b.push_str(",\"result\":[")
+    ex_push_text_edit_json(mut b, edit_range, formatted_line)
+    b.push_str("]}")
+    ex_bytes_to_str(move b, ex_empty_array_response(id_json))
+}
+
+// =========================================================================
+// 2. textDocument/moniker (LSIF)
+// =========================================================================
+
+priv fn ex_uri_module_stem(uri: str) -> str {
+    let path = quarz_lsp_core.uri_to_path(uri)
+    let slash: u64 = 0
+    let found_slash = false
+    for i in 0..path.len() {
+        let ch = path.byte(i)
+        if ch == '/' || ch == '\\' {
+            slash = i
+            found_slash = true
+        }
+    }
+    let base = if found_slash { path[slash + 1..path.len()].clone() } else { path }
+    if base == "mod.rs" && found_slash && slash > 0 {
+        let dir = path[0..slash].clone()
+        let pslash: u64 = 0
+        let found_p = false
+        for i in 0..dir.len() {
+            let ch = dir.byte(i)
+            if ch == '/' || ch == '\\' {
+                pslash = i
+                found_p = true
+            }
+        }
+        return if found_p { dir[pslash + 1..dir.len()].clone() } else { dir }
+    }
+    if base == "lib.rs" || base == "main.rs" {
+        return ""
+    }
+    if base.ends_with(".rs") && base.len() > 3 {
+        return base[0..base.len() - 3].clone()
+    }
+    base
+}
+
+/// Provides `textDocument/moniker` emitting LSIF-compatible `[Moniker]`.
+pub fn handle_moniker(
+    idx: quarz_lsp_core.WorkspaceIndex,
+    doc_text: str,
+    uri: str,
+    pos: quarz_lsp_core.Position,
+    id_json: str,
+) -> str {
+    let .Some((word, _range)) = quarz_lsp_core.word_at_position(doc_text, pos) else {
+        return ex_empty_array_response(id_json)
+    }
+    if word.is_empty() || ex_is_keyword(word) {
+        return ex_empty_array_response(id_json)
+    }
+
+    let kind = "local"
+    let mod_path = ""
+    let container = ""
+    let matched = false
+
+    if idx.sym_ids_for_name(word) is .Some(ids) {
+        let chosen: Option<u32> = .None
+        for j in 0..ids.len() {
+            let sid = ids[j]
+            let sr = idx.sym_pool[sid.to_u64()]
+            if sr.file_id.to_u64() >= idx.file_recs.len() { continue }
+            let fr = idx.file_recs[sr.file_id.to_u64()]
+            if !fr.alive { continue }
+            let f_uri = idx.strings.get(fr.uri_id)
+            if f_uri == uri {
+                chosen = .Some(sid)
+                break
+            }
+            if chosen.is_none() {
+                chosen = .Some(sid)
+            } else if (sr.flags & quarz_lsp_core.SYM_FLAG_PUB) != 0 {
+                let .Some(prev_id) = chosen else { continue }
+                let prev_sr = idx.sym_pool[prev_id.to_u64()]
+                if (prev_sr.flags & quarz_lsp_core.SYM_FLAG_PUB) == 0 {
+                    chosen = .Some(sid)
+                }
+            }
+        }
+        if chosen is .Some(sid) {
+            let sr = idx.sym_pool[sid.to_u64()]
+            let fr = idx.file_recs[sr.file_id.to_u64()]
+            mod_path = idx.strings.get(fr.mod_id)
+            container = idx.strings.get(sr.container_id)
+            if (sr.flags & quarz_lsp_core.SYM_FLAG_PUB) != 0 {
+                kind = "export"
+            } else {
+                kind = "local"
+            }
+            matched = true
+        }
+    }
+
+    if !matched {
+        mod_path = ex_uri_module_stem(uri)
+    }
+
+    let ident_buf = std.bytes.Bytes.with_capacity(mod_path.len() + container.len() + word.len() + 8)
+    if !mod_path.is_empty() {
+        ident_buf.push_str(mod_path)
+        ident_buf.push_str("::")
+    }
+    if !container.is_empty() {
+        ident_buf.push_str(container)
+        ident_buf.push_str("::")
+    }
+    ident_buf.push_str(word)
+    let identifier = ex_bytes_to_str(move ident_buf, word)
+
+    let b = std.bytes.Bytes.with_capacity(identifier.len() + 128)
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_str(id_json)
+    b.push_str(",\"result\":[{\"scheme\":\"rust\",\"identifier\":")
+    ex_push_json_str(mut b, identifier)
+    b.push_str(",\"unique\":\"scheme\",\"kind\":\"")
+    b.push_str(kind)
+    b.push_str("\"}]}")
+    ex_bytes_to_str(move b, ex_empty_array_response(id_json))
+}
+
+// =========================================================================
+// 3. rust-analyzer/viewSyntaxTree
+// =========================================================================
+
+priv fn ex_push_indent(mut b: std.bytes.Bytes, depth: u64) {
+    let d: u64 = 0
+    while d < depth {
+        b.push_str("  ")
+        d += 1
+    }
+}
+
+priv fn ex_push_tree_node(mut b: std.bytes.Bytes, depth: u64, kind: str, start: u64, end: u64) {
+    ex_push_indent(mut b, depth)
+    b.push_str(kind)
+    b.push_byte('@')
+    b.push_u64(start)
+    b.push_str("..")
+    b.push_u64(end)
+    b.push_byte('\n')
+}
+
+priv fn ex_push_tree_leaf(
+    mut b: std.bytes.Bytes,
+    depth: u64,
+    kind: str,
+    start: u64,
+    end: u64,
+    text: str,
+) {
+    ex_push_indent(mut b, depth)
+    b.push_str(kind)
+    b.push_byte('@')
+    b.push_u64(start)
+    b.push_str("..")
+    b.push_u64(end)
+    b.push_str(" \"")
+    let limit = if text.len() > 40 { 40 } else { text.len() }
+    for i in 0..limit {
+        let ch = text.byte(i)
+        if ch == '\n' {
+            b.push_str("\\n")
+        } else if ch == '\r' {
+            b.push_str("\\r")
+        } else if ch == '\t' {
+            b.push_str("\\t")
+        } else if ch == '"' {
+            b.push_str("\\\"")
+        } else if ch == '\\' {
+            b.push_str("\\\\")
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.push_str("\"\n")
+}
+
+priv fn ex_keyword_node_kind(word: str) -> str {
+    match word {
+        "fn" => "FN_KW",
+        "struct" => "STRUCT_KW",
+        "enum" => "ENUM_KW",
+        "trait" => "TRAIT_KW",
+        "impl" => "IMPL_KW",
+        "mod" => "MOD_KW",
+        "use" => "USE_KW",
+        "let" => "LET_KW",
+        "const" => "CONST_KW",
+        "static" => "STATIC_KW",
+        "type" => "TYPE_KW",
+        "pub" => "PUB_KW",
+        "if" => "IF_KW",
+        "else" => "ELSE_KW",
+        "match" => "MATCH_KW",
+        "for" => "FOR_KW",
+        "while" => "WHILE_KW",
+        "loop" => "LOOP_KW",
+        "return" => "RETURN_KW",
+        _ => if ex_is_keyword(word) { "KEYWORD" } else { "IDENT" },
+    }
+}
+
+priv fn ex_find_matching_delim(text: str, open_pos: u64, open_ch: u8, close_ch: u8) -> u64 {
+    let n = text.len()
+    let i = open_pos + 1
+    let depth: u64 = 1
+    while i < n && depth > 0 {
+        let ch = text.byte(i)
+        if ch == '/' && i + 1 < n {
+            let nxt = text.byte(i + 1)
+            if nxt == '/' {
+                i = ex_skip_line_comment(text, i + 2)
+                continue
+            } else if nxt == '*' {
+                i = ex_skip_block_comment(text, i)
+                continue
+            }
+        }
+        if ch == '"' {
+            i = ex_skip_string(text, i)
+            continue
+        }
+        if ch == 'r' || ch == 'b' {
+            if ex_try_raw_string_end(text, i) is .Some(end_raw) {
+                i = end_raw
+                continue
+            }
+        }
+        if ch == '\'' {
+            if ex_try_char_lit_end(text, i) is .Some(end_ch) {
+                i = end_ch
+                continue
+            }
+        }
+        if ch == open_ch {
+            depth += 1
+        } else if ch == close_ch {
+            depth -= 1
+            if depth == 0 {
+                return i + 1
+            }
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn ex_emit_syntax_range(
+    text: str,
+    start: u64,
+    end: u64,
+    depth: u64,
+    mut b: std.bytes.Bytes,
+) {
+    let i = start
+    while i < end {
+        let ch = text.byte(i)
+        if ex_is_space(ch) {
+            i += 1
+            continue
+        }
+        if ch == '/' && i + 1 < end {
+            let nxt = text.byte(i + 1)
+            if nxt == '/' {
+                let c_end = ex_skip_line_comment(text, i + 2)
+                if c_end > end { c_end = end }
+                ex_push_tree_node(mut b, depth, "COMMENT", i, c_end)
+                i = c_end
+                continue
+            } else if nxt == '*' {
+                let c_end = ex_skip_block_comment(text, i)
+                if c_end > end { c_end = end }
+                ex_push_tree_node(mut b, depth, "COMMENT", i, c_end)
+                i = c_end
+                continue
+            }
+        }
+        if ch == '"' {
+            let s_end = ex_skip_string(text, i)
+            if s_end > end { s_end = end }
+            ex_push_tree_node(mut b, depth, "STRING", i, s_end)
+            i = s_end
+            continue
+        }
+        if ch == 'r' || ch == 'b' {
+            if ex_try_raw_string_end(text, i) is .Some(r_end) {
+                let clamped = if r_end > end { end } else { r_end }
+                ex_push_tree_node(mut b, depth, "RAW_STRING", i, clamped)
+                i = clamped
+                continue
+            }
+        }
+        if ch == '\'' {
+            if ex_try_char_lit_end(text, i) is .Some(c_end) {
+                let clamped = if c_end > end { end } else { c_end }
+                ex_push_tree_node(mut b, depth, "CHAR", i, clamped)
+                i = clamped
+                continue
+            }
+            if i + 1 < end && ex_is_ident_start(text.byte(i + 1)) {
+                let l_end = i + 2
+                while l_end < end && ex_is_ident_char(text.byte(l_end)) {
+                    l_end += 1
+                }
+                ex_push_tree_leaf(mut b, depth, "LIFETIME", i, l_end, text[i..l_end])
+                i = l_end
+                continue
+            }
+        }
+        if ex_is_ident_start(ch) {
+            let w_end = i + 1
+            while w_end < end && ex_is_ident_char(text.byte(w_end)) {
+                w_end += 1
+            }
+            let word = text[i..w_end]
+            let kind = ex_keyword_node_kind(word)
+            ex_push_tree_leaf(mut b, depth, kind, i, w_end, word)
+            i = w_end
+            continue
+        }
+        if ex_is_digit(ch) {
+            let num_end = i + 1
+            while num_end < end && (ex_is_ident_char(text.byte(num_end)) || text.byte(num_end) == '.') {
+                num_end += 1
+            }
+            ex_push_tree_leaf(mut b, depth, "NUMBER", i, num_end, text[i..num_end])
+            i = num_end
+            continue
+        }
+        if ch == '{' {
+            let close_end = ex_find_matching_delim(text, i, '{', '}')
+            if close_end > end { close_end = end }
+            ex_push_tree_node(mut b, depth, "BLOCK", i, close_end)
+            if close_end > i + 1 {
+                let inner_end = if text.byte(close_end - 1) == '}' { close_end - 1 } else { close_end }
+                ex_emit_syntax_range(text, i + 1, inner_end, depth + 1, mut b)
+            }
+            i = close_end
+            continue
+        }
+        if ch == '(' {
+            let close_end = ex_find_matching_delim(text, i, '(', ')')
+            if close_end > end { close_end = end }
+            ex_push_tree_node(mut b, depth, "PAREN_LIST", i, close_end)
+            if close_end > i + 1 {
+                let inner_end = if text.byte(close_end - 1) == ')' { close_end - 1 } else { close_end }
+                ex_emit_syntax_range(text, i + 1, inner_end, depth + 1, mut b)
+            }
+            i = close_end
+            continue
+        }
+        if ch == '[' {
+            let close_end = ex_find_matching_delim(text, i, '[', ']')
+            if close_end > end { close_end = end }
+            ex_push_tree_node(mut b, depth, "BRACKET_LIST", i, close_end)
+            if close_end > i + 1 {
+                let inner_end = if text.byte(close_end - 1) == ']' { close_end - 1 } else { close_end }
+                ex_emit_syntax_range(text, i + 1, inner_end, depth + 1, mut b)
+            }
+            i = close_end
+            continue
+        }
+        if ch == ';' {
+            ex_push_tree_node(mut b, depth, "SEMI", i, i + 1)
+            i += 1
+            continue
+        }
+        // Skip multi-byte UTF-8 punctuation/symbols cleanly as a single span.
+        let step: u64 = if ch < 0x80 { 1 } else if ch < 0xE0 { 2 } else if ch < 0xF0 { 3 } else { 4 }
+        let p_end = if i + step <= end { i + step } else { end }
+        if ch == ':' && i + 1 < end && text.byte(i + 1) == ':' {
+            ex_push_tree_leaf(mut b, depth, "COLON2", i, i + 2, "::")
+            i += 2
+        } else if ch == '-' && i + 1 < end && text.byte(i + 1) == '>' {
+            ex_push_tree_leaf(mut b, depth, "THIN_ARROW", i, i + 2, "->")
+            i += 2
+        } else if ch == '=' && i + 1 < end && text.byte(i + 1) == '>' {
+            ex_push_tree_leaf(mut b, depth, "FAT_ARROW", i, i + 2, "=>")
+            i += 2
+        } else {
+            ex_push_tree_leaf(mut b, depth, "PUNCT", i, p_end, text[i..p_end])
+            i = p_end
+        }
+    }
+}
+
+/// Provides `rust-analyzer/viewSyntaxTree` returning a deterministic indented
+/// syntax tree dump with byte spans `0..N` as a JSON string result.
+pub fn handle_view_syntax_tree(doc_text: str, id_json: str) -> str {
+    let tree = std.bytes.Bytes.with_capacity(doc_text.len() * 2 + 64)
+    ex_push_tree_node(mut tree, 0, "SOURCE_FILE", 0, doc_text.len())
+    if !doc_text.is_empty() {
+        ex_emit_syntax_range(doc_text, 0, doc_text.len(), 1, mut tree)
+    }
+    let tree_str = ex_bytes_to_str(move tree, "SOURCE_FILE@0..0\n")
+
+    let b = std.bytes.Bytes.with_capacity(tree_str.len() + 64)
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_str(id_json)
+    b.push_str(",\"result\":")
+    ex_push_json_str(mut b, tree_str)
+    b.push_byte('}')
+    ex_bytes_to_str(move b, "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":\"SOURCE_FILE@0..0\\n\"}")
+}
+
+// =========================================================================
+// 4. rust-analyzer/parentModule
+// =========================================================================
+
+priv fn ex_split_last_sep(path: str) -> (str, str) {
+    let last: u64 = 0
+    let found = false
+    for i in 0..path.len() {
+        let ch = path.byte(i)
+        if ch == '/' || ch == '\\' {
+            last = i
+            found = true
+        }
+    }
+    if !found {
+        return ("", path.clone())
+    }
+    let dir = if last == 0 { "/" } else { path[0..last].clone() }
+    let base = path[last + 1..path.len()].clone()
+    (dir, base)
+}
+
+priv fn ex_push_unique_str(mut out: Vec<str>, cand: str) {
+    if cand.is_empty() { return }
+    for i in 0..out.len() {
+        if out[i] == cand { return }
+    }
+    out.push(cand.clone())
+}
+
+priv fn ex_skip_ws(text: str, pos: u64) -> u64 {
+    let n = text.len()
+    let i = pos
+    while i < n && ex_is_space(text.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+/// Searches `text` for a file-backed `mod <stem>;` declaration (skipping comments, strings,
+/// and inline `mod <stem> { ... }` blocks). Returns the byte range `(start, end)` of `<stem>`.
+priv fn ex_find_mod_decl(text: str, stem: str) -> Option<(u64, u64)> {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = text.byte(i)
+        if ex_is_space(ch) {
+            i += 1
+            continue
+        }
+        if ch == '/' && i + 1 < n {
+            let nxt = text.byte(i + 1)
+            if nxt == '/' {
+                i = ex_skip_line_comment(text, i + 2)
+                continue
+            } else if nxt == '*' {
+                i = ex_skip_block_comment(text, i)
+                continue
+            }
+        }
+        if ch == '"' {
+            i = ex_skip_string(text, i)
+            continue
+        }
+        if ch == 'r' || ch == 'b' {
+            if ex_try_raw_string_end(text, i) is .Some(r_end) {
+                i = r_end
+                continue
+            }
+        }
+        if ch == '\'' {
+            if ex_try_char_lit_end(text, i) is .Some(c_end) {
+                i = c_end
+                continue
+            }
+        }
+        if ex_is_ident_start(ch) {
+            let w_end = i + 1
+            while w_end < n && ex_is_ident_char(text.byte(w_end)) {
+                w_end += 1
+            }
+            if text[i..w_end] == "mod" {
+                let p = ex_skip_ws(text, w_end)
+                if p < n && ex_is_ident_start(text.byte(p)) {
+                    let name_start = p
+                    let name_end = p + 1
+                    while name_end < n && ex_is_ident_char(text.byte(name_end)) {
+                        name_end += 1
+                    }
+                    if text[name_start..name_end] == stem {
+                        let after = ex_skip_ws(text, name_end)
+                        if after < n && text.byte(after) == ';' {
+                            return .Some((name_start, name_end))
+                        }
+                    }
+                    i = name_end
+                    continue
+                }
+            }
+            i = w_end
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Provides `rust-analyzer/parentModule`, locating the declaring `mod <stem>;`
+/// in parent `lib.rs`, `main.rs`, `mod.rs`, or `<parent>.rs` and returning `[Location]`.
+pub fn handle_parent_module(
+    idx: quarz_lsp_core.WorkspaceIndex,
+    uri: str,
+    id_json: str,
+) -> str needs { std.sys.Fs } {
+    let path = quarz_lsp_core.uri_to_path(uri)
+    if path.is_empty() {
+        return ex_empty_array_response(id_json)
+    }
+    let _ = idx.root_dir
+    let (dir, base) = ex_split_last_sep(path)
+    if dir.is_empty() || base == "lib.rs" || base == "main.rs" {
+        return ex_empty_array_response(id_json)
+    }
+
+    let stem = ""
+    let search_dir = ""
+    if base == "mod.rs" {
+        let (parent_dir, dir_name) = ex_split_last_sep(dir)
+        if parent_dir.is_empty() || dir_name.is_empty() {
+            return ex_empty_array_response(id_json)
+        }
+        stem = dir_name
+        search_dir = parent_dir
+    } else if base.ends_with(".rs") && base.len() > 3 {
+        stem = base[0..base.len() - 3].clone()
+        search_dir = dir
+    } else {
+        return ex_empty_array_response(id_json)
+    }
+
+    let candidates: Vec<str> = []
+    ex_push_unique_str(mut candidates, std.path.join(search_dir, "lib.rs"))
+    ex_push_unique_str(mut candidates, std.path.join(search_dir, "main.rs"))
+    ex_push_unique_str(mut candidates, std.path.join(search_dir, "mod.rs"))
+    let (grand_dir, search_name) = ex_split_last_sep(search_dir)
+    if !grand_dir.is_empty() && !search_name.is_empty() && search_name != "/" {
+        ex_push_unique_str(mut candidates, std.path.join(grand_dir, "${search_name}.rs"))
+    }
+
+    for i in 0..candidates.len() {
+        let cand = candidates[i]
+        if cand == path { continue }
+        let exists = (try std.sys.Fs.exists(cand)).ok() ?? false
+        if !exists { continue }
+        let .Some(text) = (try std.sys.Fs.read_text(cand)).ok() else { continue }
+        if ex_find_mod_decl(text, stem) is .Some((s_off, e_off)) {
+            let loc = quarz_lsp_core.Location {
+                uri: quarz_lsp_core.path_to_uri(cand),
+                range: quarz_lsp_core.Range {
+                    start: quarz_lsp_core.byte_to_utf16_pos(text, s_off),
+                    end: quarz_lsp_core.byte_to_utf16_pos(text, e_off),
+                },
+            }
+            let b = std.bytes.Bytes.with_capacity(cand.len() + 128)
+            b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+            b.push_str(id_json)
+            b.push_str(",\"result\":[")
+            quarz_lsp_core.push_location_json(mut b, loc)
+            b.push_str("]}")
+            return ex_bytes_to_str(move b, ex_empty_array_response(id_json))
+        }
+    }
+
+    ex_empty_array_response(id_json)
+}
