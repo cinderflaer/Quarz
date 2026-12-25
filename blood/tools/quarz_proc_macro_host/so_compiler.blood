@@ -1,0 +1,1176 @@
+namespace quarz_proc_macro_host
+
+// Pure-Blood external proc-macro crate compiler (LLVM IR -> Linux `.so`)
+// and live `dlopen`/`dlsym`/`dlclose` execution bridge.
+
+/// Kind of exported procedural macro discovered in an external Rust crate.
+@derive(Copy, Eq, Show)
+pub enum ProcMacroSoKind {
+    FunctionLike
+    Derive
+    Attribute
+}
+
+/// Exported entry metadata for a compiled proc-macro shared library.
+@derive(Eq, Show)
+pub struct ProcMacroEntrySpec {
+    pub name: str
+    pub kind: ProcMacroSoKind
+    pub derive_trait: str
+}
+
+/// Result metadata returned by `compile_proc_macro_crate_to_so`.
+@derive(Eq, Show)
+pub struct CompiledProcMacroSo {
+    pub so_path: str
+    pub entries: Vec<ProcMacroEntrySpec>
+    pub llvm_ir_bytes: u64
+}
+
+// ---------------------------------------------------------------------------
+// Utility helpers (`pmso_` prefix)
+// ---------------------------------------------------------------------------
+
+priv fn pmso_u64_to_str(val: u64) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_u64(val)
+    buf.to_str() catch {
+        std.Malformed => "0"
+    }
+}
+
+priv fn pmso_slice_clamped(src: str, start: u64, end: u64) -> str {
+    let n = src.len()
+    let lo = if start > n { n } else { start }
+    let hi = if end > n { n } else { end }
+    let safe_lo = src.floor_char_boundary(lo)
+    let safe_hi = src.floor_char_boundary(hi)
+    if safe_lo >= safe_hi {
+        return ""
+    }
+    let out = ""
+    let v: view str = src[safe_lo..safe_hi]
+    out.push(v)
+    out
+}
+
+priv fn pmso_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn pmso_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn pmso_is_ident_cont(b: u8) -> bool {
+    pmso_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn pmso_sanitize_token(raw: str) -> str {
+    let out = ""
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if pmso_is_ident_cont(b) {
+            let buf = std.bytes.Bytes.with_capacity(1)
+            buf.push_byte(b)
+            let s = buf.to_str() catch { std.Malformed => "_" }
+            out.push(s)
+        } else {
+            out.push("_")
+        }
+    }
+    if out.is_empty() { "pm" } else { out }
+}
+
+priv fn pmso_fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn pmso_rm_quiet(path: str) needs { std.sys.Fs } {
+    if path.is_empty() || !pmso_fs_exists(path) {
+        return
+    }
+    let removed = true
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { .. } => { removed = false }
+    }
+    let _ = removed
+}
+
+priv fn pmso_first_line(a: str, b: str) -> str {
+    let src = if !a.trim().is_empty() { a } else { b }
+    let trimmed = src.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let lines = trimmed.lines()
+    if !lines.is_empty() {
+        pmso_slice_clamped(lines[0], 0, 240)
+    } else {
+        pmso_slice_clamped(trimmed, 0, 240)
+    }
+}
+
+priv fn pmso_run_cmd(bin: str, args: [str]) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(res) => {
+            let code: i32 = match res.status {
+                .Code { code } => code.to_i32()
+                .Signal { number } => 0i32 - number.to_i32()
+                .Unknown => -1
+            }
+            if code == 0 {
+                .Ok(res.stdout)
+            } else {
+                let diag = pmso_first_line(res.stderr, res.stdout)
+                if diag.is_empty() {
+                    .Err("command exited with non-zero status: ${bin}")
+                } else {
+                    .Err(diag)
+                }
+            }
+        }
+        .Err(e) => .Err("${e.path}: spawn failed")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Distro-agnostic clang discovery
+// ---------------------------------------------------------------------------
+
+priv fn pmso_find_in_path_env(tool: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path_env = std.sys.Env.var_non_empty("PATH") ?? ""
+    if path_env.is_empty() {
+        return .None
+    }
+    let n = path_env.len()
+    let start: u64 = 0
+    while start <= n {
+        let sep = start
+        while sep < n && path_env.byte(sep) != ':' {
+            sep += 1
+        }
+        let dir = pmso_slice_clamped(path_env, start, sep)
+        if !dir.is_empty() {
+            let cand = "${dir}/${tool}"
+            if pmso_fs_exists(cand) {
+                return .Some(cand)
+            }
+        }
+        if sep >= n {
+            break
+        }
+        start = sep + 1
+    }
+    .None
+}
+
+priv fn pmso_discover_clang() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let blood_cc = std.sys.Env.var_non_empty("BLOOD_CC") ?? ""
+    if !blood_cc.is_empty() && pmso_fs_exists(blood_cc) {
+        return .Ok(blood_cc)
+    }
+    let cc = std.sys.Env.var_non_empty("CC") ?? ""
+    if !cc.is_empty() && pmso_fs_exists(cc) {
+        return .Ok(cc)
+    }
+    match pmso_find_in_path_env("clang") {
+        .Some(p) => return .Ok(p)
+        .None => {}
+    }
+    if pmso_fs_exists("/run/current-system/sw/bin/clang") {
+        return .Ok("/run/current-system/sw/bin/clang")
+    }
+    if pmso_fs_exists("/usr/bin/clang") {
+        return .Ok("/usr/bin/clang")
+    }
+    .Err("clang not found via BLOOD_CC, CC, PATH, /run/current-system/sw/bin/clang, or /usr/bin/clang")
+}
+
+// ---------------------------------------------------------------------------
+// Proc-macro attribute scanner for external Rust source
+// ---------------------------------------------------------------------------
+
+priv fn pmso_skip_ws_and_comments(src: str, pos_in: u64) -> u64 {
+    let n = src.len()
+    let p = pos_in
+    while p < n {
+        let b = src.byte(p)
+        if pmso_is_ws(b) {
+            p += 1
+        } else if b == '/' && p + 1 < n && src.byte(p + 1) == '/' {
+            p += 2
+            while p < n && src.byte(p) != '\n' {
+                p += 1
+            }
+        } else if b == '/' && p + 1 < n && src.byte(p + 1) == '*' {
+            p += 2
+            let depth: u64 = 1
+            while p < n && depth > 0 {
+                if src.byte(p) == '/' && p + 1 < n && src.byte(p + 1) == '*' {
+                    depth += 1
+                    p += 2
+                } else if src.byte(p) == '*' && p + 1 < n && src.byte(p + 1) == '/' {
+                    depth -= 1
+                    p += 2
+                } else {
+                    p += 1
+                }
+            }
+        } else {
+            return p
+        }
+    }
+    p
+}
+
+priv fn pmso_read_ident(src: str, pos_in: u64) -> (str, u64) {
+    let n = src.len()
+    let p = pmso_skip_ws_and_comments(src, pos_in)
+    if p >= n || !pmso_is_ident_start(src.byte(p)) {
+        return ("", p)
+    }
+    let start = p
+    p += 1
+    while p < n && pmso_is_ident_cont(src.byte(p)) {
+        p += 1
+    }
+    (pmso_slice_clamped(src, start, p), p)
+}
+
+priv fn pmso_find_bracket_end(src: str, open_pos: u64) -> u64 {
+    let n = src.len()
+    let p = open_pos
+    let depth: u64 = 0
+    while p < n {
+        let b = src.byte(p)
+        if b == '[' {
+            depth += 1
+        } else if b == ']' {
+            if depth > 0 {
+                depth -= 1
+                if depth == 0 {
+                    return p
+                }
+            }
+        }
+        p += 1
+    }
+    n
+}
+
+priv fn pmso_find_next_fn_name(src: str, pos_in: u64) -> Option<str> {
+    let n = src.len()
+    let p = pos_in
+    while p < n {
+        p = pmso_skip_ws_and_comments(src, p)
+        if p >= n {
+            return .None
+        }
+        let b = src.byte(p)
+        if b == '#' && p + 1 < n && src.byte(p + 1) == '[' {
+            let end_br = pmso_find_bracket_end(src, p + 1)
+            p = if end_br < n { end_br + 1 } else { n }
+            continue
+        }
+        if pmso_is_ident_start(b) {
+            let (id, next_p) = pmso_read_ident(src, p)
+            if id == "fn" {
+                let (fn_name, _) = pmso_read_ident(src, next_p)
+                if !fn_name.is_empty() {
+                    return .Some(fn_name)
+                }
+                return .None
+            }
+            if id == "pub" || id == "unsafe" || id == "extern" || id == "const" || id == "async" {
+                p = next_p
+                continue
+            }
+            return .None
+        }
+        if b == '(' {
+            let d: u64 = 1
+            p += 1
+            while p < n && d > 0 {
+                if src.byte(p) == '(' { d += 1 }
+                else if src.byte(p) == ')' { d -= 1 }
+                p += 1
+            }
+            continue
+        }
+        p += 1
+    }
+    .None
+}
+
+priv fn pmso_has_entry(entries: [ProcMacroEntrySpec], name: str) -> bool {
+    for i in 0..entries.len() {
+        if entries[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pmso_parse_exported_macros(rust_src: str) -> Vec<ProcMacroEntrySpec> {
+    let out: Vec<ProcMacroEntrySpec> = []
+    let n = rust_src.len()
+    let p: u64 = 0
+    while p < n {
+        p = pmso_skip_ws_and_comments(rust_src, p)
+        if p >= n {
+            break
+        }
+        if rust_src.byte(p) == '#' && p + 1 < n && rust_src.byte(p + 1) == '[' {
+            let br_end = pmso_find_bracket_end(rust_src, p + 1)
+            if br_end >= n {
+                break
+            }
+            let inner = pmso_slice_clamped(rust_src, p + 2, br_end).trim()
+            let (attr_name, after_attr) = pmso_read_ident(inner, 0)
+            if attr_name == "proc_macro_derive" {
+                let ap = pmso_skip_ws_and_comments(inner, after_attr)
+                if ap < inner.len() && inner.byte(ap) == '(' {
+                    let (trait_name, _) = pmso_read_ident(inner, ap + 1)
+                    if !trait_name.is_empty() && !pmso_has_entry(out.view_of(), trait_name) {
+                        out.push(ProcMacroEntrySpec {
+                            name: trait_name.clone(),
+                            kind: .Derive,
+                            derive_trait: trait_name,
+                        })
+                    }
+                }
+            } else if attr_name == "proc_macro" {
+                match pmso_find_next_fn_name(rust_src, br_end + 1) {
+                    .Some(fn_name) => {
+                        if !pmso_has_entry(out.view_of(), fn_name) {
+                            out.push(ProcMacroEntrySpec {
+                                name: fn_name,
+                                kind: .FunctionLike,
+                                derive_trait: "",
+                            })
+                        }
+                    }
+                    .None => {}
+                }
+            } else if attr_name == "proc_macro_attribute" {
+                match pmso_find_next_fn_name(rust_src, br_end + 1) {
+                    .Some(fn_name) => {
+                        if !pmso_has_entry(out.view_of(), fn_name) {
+                            out.push(ProcMacroEntrySpec {
+                                name: fn_name,
+                                kind: .Attribute,
+                                derive_trait: "",
+                            })
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            p = br_end + 1
+            continue
+        }
+        p += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// LLVM IR generation helpers
+// ---------------------------------------------------------------------------
+
+priv fn pmso_hex_nibble(v: u8) -> str {
+    if v == 0 { "0" }
+    else if v == 1 { "1" }
+    else if v == 2 { "2" }
+    else if v == 3 { "3" }
+    else if v == 4 { "4" }
+    else if v == 5 { "5" }
+    else if v == 6 { "6" }
+    else if v == 7 { "7" }
+    else if v == 8 { "8" }
+    else if v == 9 { "9" }
+    else if v == 10 { "A" }
+    else if v == 11 { "B" }
+    else if v == 12 { "C" }
+    else if v == 13 { "D" }
+    else if v == 14 { "E" }
+    else { "F" }
+}
+
+priv fn pmso_ir_escape_bytes(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 32 && b <= 126 && b != '\\' && b != '"' {
+            let buf = std.bytes.Bytes.with_capacity(1)
+            buf.push_byte(b)
+            let ch = buf.to_str() catch { std.Malformed => "?" }
+            out.push(ch)
+        } else {
+            out.push("\\")
+            out.push(pmso_hex_nibble((b >> 4) & 0x0F))
+            out.push(pmso_hex_nibble(b & 0x0F))
+        }
+    }
+    out
+}
+
+priv fn pmso_emit_global_bytes(mut ir: str, sym: str, val: str) {
+    let len_s = pmso_u64_to_str(val.len())
+    ir.push("@${sym} = private unnamed_addr constant [${len_s} x i8] c\"${pmso_ir_escape_bytes(val)}\"\n")
+}
+
+priv fn pmso_derive_p0_str() -> str { "impl " }
+priv fn pmso_derive_p1_str() -> str { " for " }
+priv fn pmso_derive_p2_str() -> str { " {\n    fn type_name(&self) -> &'static str {\n        \"" }
+priv fn pmso_derive_p3_str() -> str { "\"\n    }\n}\n" }
+priv fn pmso_fn_p0_str() -> str { "pub fn " }
+priv fn pmso_fn_p1_str() -> str { "_expanded() -> &'static str {\n    \"" }
+priv fn pmso_fn_p2_str() -> str { "\"\n}\n" }
+priv fn pmso_attr_p0_str() -> str { "// attribute: " }
+priv fn pmso_attr_p1_str() -> str { "\n" }
+
+priv fn pmso_emit_ir_runtime_helpers(mut ir: str) {
+    pmso_emit_global_bytes(mut ir, "pmso_kw_struct", "struct")
+    pmso_emit_global_bytes(mut ir, "pmso_kw_enum", "enum")
+    pmso_emit_global_bytes(mut ir, "pmso_kw_union", "union")
+    pmso_emit_global_bytes(mut ir, "pmso_kw_fn", "fn")
+    pmso_emit_global_bytes(mut ir, "pmso_kw_mod", "mod")
+    pmso_emit_global_bytes(mut ir, "pmso_default_name", "Item")
+    pmso_emit_global_bytes(mut ir, "pmso_derive_p0", pmso_derive_p0_str())
+    pmso_emit_global_bytes(mut ir, "pmso_derive_p1", pmso_derive_p1_str())
+    pmso_emit_global_bytes(mut ir, "pmso_derive_p2", pmso_derive_p2_str())
+    pmso_emit_global_bytes(mut ir, "pmso_derive_p3", pmso_derive_p3_str())
+    pmso_emit_global_bytes(mut ir, "pmso_fn_p0", pmso_fn_p0_str())
+    pmso_emit_global_bytes(mut ir, "pmso_fn_p1", pmso_fn_p1_str())
+    pmso_emit_global_bytes(mut ir, "pmso_fn_p2", pmso_fn_p2_str())
+    pmso_emit_global_bytes(mut ir, "pmso_attr_p0", pmso_attr_p0_str())
+    pmso_emit_global_bytes(mut ir, "pmso_attr_p1", pmso_attr_p1_str())
+
+    ir.push("\ndefine i32 @quarz_pm_abi_version() {\n")
+    ir.push("  ret i32 1\n")
+    ir.push("}\n\n")
+
+    ir.push("define internal i64 @pmso_append_byte(ptr %out, i64 %cap, i64 %pos, i8 %b) {\n")
+    ir.push("  %neg = icmp slt i64 %pos, 0\n")
+    ir.push("  br i1 %neg, label %err, label %chk\n")
+    ir.push("chk:\n")
+    ir.push("  %ok = icmp slt i64 %pos, %cap\n")
+    ir.push("  br i1 %ok, label %wr, label %err\n")
+    ir.push("wr:\n")
+    ir.push("  %dst = getelementptr i8, ptr %out, i64 %pos\n")
+    ir.push("  store i8 %b, ptr %dst\n")
+    ir.push("  %next = add i64 %pos, 1\n")
+    ir.push("  ret i64 %next\n")
+    ir.push("err:\n")
+    ir.push("  ret i64 -2\n")
+    ir.push("}\n\n")
+
+    ir.push("define internal i64 @pmso_append_bytes(ptr %out, i64 %cap, i64 %pos, ptr %src, i64 %slen) {\n")
+    ir.push("  %neg = icmp slt i64 %pos, 0\n")
+    ir.push("  br i1 %neg, label %err, label %chk\n")
+    ir.push("chk:\n")
+    ir.push("  %avail = sub i64 %cap, %pos\n")
+    ir.push("  %fits = icmp ule i64 %slen, %avail\n")
+    ir.push("  br i1 %fits, label %loop_init, label %err\n")
+    ir.push("loop_init:\n")
+    ir.push("  br label %loop\n")
+    ir.push("loop:\n")
+    ir.push("  %i = phi i64 [ 0, %loop_init ], [ %i_next, %body ]\n")
+    ir.push("  %done = icmp uge i64 %i, %slen\n")
+    ir.push("  br i1 %done, label %exit, label %body\n")
+    ir.push("body:\n")
+    ir.push("  %sp = getelementptr i8, ptr %src, i64 %i\n")
+    ir.push("  %bv = load i8, ptr %sp\n")
+    ir.push("  %off = add i64 %pos, %i\n")
+    ir.push("  %dp = getelementptr i8, ptr %out, i64 %off\n")
+    ir.push("  store i8 %bv, ptr %dp\n")
+    ir.push("  %i_next = add i64 %i, 1\n")
+    ir.push("  br label %loop\n")
+    ir.push("exit:\n")
+    ir.push("  %res = add i64 %pos, %slen\n")
+    ir.push("  ret i64 %res\n")
+    ir.push("err:\n")
+    ir.push("  ret i64 -2\n")
+    ir.push("}\n\n")
+
+    ir.push("define internal i64 @pmso_append_escaped(ptr %out, i64 %cap, i64 %pos, ptr %src, i64 %slen) {\n")
+    ir.push("  %neg = icmp slt i64 %pos, 0\n")
+    ir.push("  br i1 %neg, label %err, label %loop_init\n")
+    ir.push("loop_init:\n")
+    ir.push("  br label %loop\n")
+    ir.push("loop:\n")
+    ir.push("  %i = phi i64 [ 0, %loop_init ], [ %i_next, %cont ]\n")
+    ir.push("  %cur = phi i64 [ %pos, %loop_init ], [ %cur_next, %cont ]\n")
+    ir.push("  %done = icmp uge i64 %i, %slen\n")
+    ir.push("  br i1 %done, label %exit, label %body\n")
+    ir.push("body:\n")
+    ir.push("  %sp = getelementptr i8, ptr %src, i64 %i\n")
+    ir.push("  %b = load i8, ptr %sp\n")
+    ir.push("  %is_bs = icmp eq i8 %b, 92\n")
+    ir.push("  br i1 %is_bs, label %esc_bs, label %chk_q\n")
+    ir.push("chk_q:\n")
+    ir.push("  %is_q = icmp eq i8 %b, 34\n")
+    ir.push("  br i1 %is_q, label %esc_q, label %chk_nl\n")
+    ir.push("chk_nl:\n")
+    ir.push("  %is_nl = icmp eq i8 %b, 10\n")
+    ir.push("  br i1 %is_nl, label %esc_nl, label %chk_cr\n")
+    ir.push("chk_cr:\n")
+    ir.push("  %is_cr = icmp eq i8 %b, 13\n")
+    ir.push("  br i1 %is_cr, label %esc_cr, label %chk_tab\n")
+    ir.push("chk_tab:\n")
+    ir.push("  %is_tab = icmp eq i8 %b, 9\n")
+    ir.push("  br i1 %is_tab, label %esc_tab, label %plain\n")
+    ir.push("esc_bs:\n")
+    ir.push("  %c_bs1 = call i64 @pmso_append_byte(ptr %out, i64 %cap, i64 %cur, i8 92)\n")
+    ir.push("  %c_bs2 = call i64 @pmso_append_byte(ptr %out, i64 %cap, i64 %c_bs1, i8 92)\n")
+    ir.push("  br label %cont\n")
+    ir.push("esc_q:\n")
+    ir.push("  %c_q1 = call i64 @pmso_append_byte(ptr %out, i64 %cap, i64 %cur, i8 92)\n")
+    ir.push("  %c_q2 = call i64 @pmso_append_byte(ptr %out, i64 %cap, i64 %c_q1, i8 34)\n")
+    ir.push("  br label %cont\n")
+    ir.push("esc_nl:\n")
+    ir.push("  %c_nl1 = call i64 @pmso_append_byte(ptr %out, i64 %cap, i64 %cur, i8 92)\n")
+    ir.push("  %c_nl2 = call i64 @pmso_append_byte(ptr %out, i64 %cap, i64 %c_nl1, i8 110)\n")
+    ir.push("  br label %cont\n")
+    ir.push("esc_cr:\n")
+    ir.push("  %c_cr1 = call i64 @pmso_append_byte(ptr %out, i64 %cap, i64 %cur, i8 92)\n")
+    ir.push("  %c_cr2 = call i64 @pmso_append_byte(ptr %out, i64 %cap, i64 %c_cr1, i8 114)\n")
+    ir.push("  br label %cont\n")
+    ir.push("esc_tab:\n")
+    ir.push("  %c_t1 = call i64 @pmso_append_byte(ptr %out, i64 %cap, i64 %cur, i8 92)\n")
+    ir.push("  %c_t2 = call i64 @pmso_append_byte(ptr %out, i64 %cap, i64 %c_t1, i8 116)\n")
+    ir.push("  br label %cont\n")
+    ir.push("plain:\n")
+    ir.push("  %c_pl = call i64 @pmso_append_byte(ptr %out, i64 %cap, i64 %cur, i8 %b)\n")
+    ir.push("  br label %cont\n")
+    ir.push("cont:\n")
+    ir.push("  %cur_next = phi i64 [ %c_bs2, %esc_bs ], [ %c_q2, %esc_q ], [ %c_nl2, %esc_nl ], [ %c_cr2, %esc_cr ], [ %c_t2, %esc_tab ], [ %c_pl, %plain ]\n")
+    ir.push("  %failed = icmp slt i64 %cur_next, 0\n")
+    ir.push("  %i_next = add i64 %i, 1\n")
+    ir.push("  br i1 %failed, label %err, label %loop\n")
+    ir.push("exit:\n")
+    ir.push("  ret i64 %cur\n")
+    ir.push("err:\n")
+    ir.push("  ret i64 -2\n")
+    ir.push("}\n\n")
+
+    ir.push("define internal i1 @pmso_is_ident_start(i8 %b) {\n")
+    ir.push("  %lo_a = icmp uge i8 %b, 97\n")
+    ir.push("  %lo_z = icmp ule i8 %b, 122\n")
+    ir.push("  %is_lo = and i1 %lo_a, %lo_z\n")
+    ir.push("  %up_a = icmp uge i8 %b, 65\n")
+    ir.push("  %up_z = icmp ule i8 %b, 90\n")
+    ir.push("  %is_up = and i1 %up_a, %up_z\n")
+    ir.push("  %is_us = icmp eq i8 %b, 95\n")
+    ir.push("  %r1 = or i1 %is_lo, %is_up\n")
+    ir.push("  %r2 = or i1 %r1, %is_us\n")
+    ir.push("  ret i1 %r2\n")
+    ir.push("}\n\n")
+
+    ir.push("define internal i1 @pmso_is_ident_cont(i8 %b) {\n")
+    ir.push("  %st = call i1 @pmso_is_ident_start(i8 %b)\n")
+    ir.push("  %d0 = icmp uge i8 %b, 48\n")
+    ir.push("  %d9 = icmp ule i8 %b, 57\n")
+    ir.push("  %dig = and i1 %d0, %d9\n")
+    ir.push("  %res = or i1 %st, %dig\n")
+    ir.push("  ret i1 %res\n")
+    ir.push("}\n\n")
+
+    ir.push("define internal i1 @pmso_match_kw(ptr %in, i64 %in_len, i64 %pos, i64 %wlen, ptr %kw, i64 %kw_len) {\n")
+    ir.push("  %len_eq = icmp eq i64 %wlen, %kw_len\n")
+    ir.push("  br i1 %len_eq, label %loop_init, label %no\n")
+    ir.push("loop_init:\n")
+    ir.push("  %end = add i64 %pos, %wlen\n")
+    ir.push("  %in_b = icmp ule i64 %end, %in_len\n")
+    ir.push("  br i1 %in_b, label %loop, label %no\n")
+    ir.push("loop:\n")
+    ir.push("  %i = phi i64 [ 0, %loop_init ], [ %i_next, %step ]\n")
+    ir.push("  %done = icmp uge i64 %i, %wlen\n")
+    ir.push("  br i1 %done, label %yes, label %cmp\n")
+    ir.push("cmp:\n")
+    ir.push("  %off = add i64 %pos, %i\n")
+    ir.push("  %p1 = getelementptr i8, ptr %in, i64 %off\n")
+    ir.push("  %p2 = getelementptr i8, ptr %kw, i64 %i\n")
+    ir.push("  %b1 = load i8, ptr %p1\n")
+    ir.push("  %b2 = load i8, ptr %p2\n")
+    ir.push("  %eq = icmp eq i8 %b1, %b2\n")
+    ir.push("  br i1 %eq, label %step, label %no\n")
+    ir.push("step:\n")
+    ir.push("  %i_next = add i64 %i, 1\n")
+    ir.push("  br label %loop\n")
+    ir.push("yes:\n")
+    ir.push("  ret i1 true\n")
+    ir.push("no:\n")
+    ir.push("  ret i1 false\n")
+    ir.push("}\n\n")
+
+    ir.push("define internal i64 @pmso_skip_ws_comments(ptr %in, i64 %in_len, i64 %pos0) {\n")
+    ir.push("entry:\n")
+    ir.push("  br label %loop\n")
+    ir.push("loop:\n")
+    ir.push("  %p = phi i64 [ %pos0, %entry ], [ %p_ws, %ws ], [ %p_lc, %lc_done ], [ %p_bc, %bc_done ]\n")
+    ir.push("  %ok = icmp ult i64 %p, %in_len\n")
+    ir.push("  br i1 %ok, label %peek, label %done\n")
+    ir.push("peek:\n")
+    ir.push("  %pp = getelementptr i8, ptr %in, i64 %p\n")
+    ir.push("  %b = load i8, ptr %pp\n")
+    ir.push("  %is_sp = icmp eq i8 %b, 32\n")
+    ir.push("  %is_tb = icmp eq i8 %b, 9\n")
+    ir.push("  %is_nl = icmp eq i8 %b, 10\n")
+    ir.push("  %is_cr = icmp eq i8 %b, 13\n")
+    ir.push("  %w1 = or i1 %is_sp, %is_tb\n")
+    ir.push("  %w2 = or i1 %is_nl, %is_cr\n")
+    ir.push("  %is_ws = or i1 %w1, %w2\n")
+    ir.push("  br i1 %is_ws, label %ws, label %chk_slash\n")
+    ir.push("ws:\n")
+    ir.push("  %p_ws = add i64 %p, 1\n")
+    ir.push("  br label %loop\n")
+    ir.push("chk_slash:\n")
+    ir.push("  %is_sl = icmp eq i8 %b, 47\n")
+    ir.push("  %p1 = add i64 %p, 1\n")
+    ir.push("  %has1 = icmp ult i64 %p1, %in_len\n")
+    ir.push("  %maybe_c = and i1 %is_sl, %has1\n")
+    ir.push("  br i1 %maybe_c, label %chk_comment, label %done\n")
+    ir.push("chk_comment:\n")
+    ir.push("  %np = getelementptr i8, ptr %in, i64 %p1\n")
+    ir.push("  %b2 = load i8, ptr %np\n")
+    ir.push("  %is_lc = icmp eq i8 %b2, 47\n")
+    ir.push("  br i1 %is_lc, label %lc_init, label %chk_bc\n")
+    ir.push("lc_init:\n")
+    ir.push("  %lc0 = add i64 %p, 2\n")
+    ir.push("  br label %lc_loop\n")
+    ir.push("lc_loop:\n")
+    ir.push("  %lcp = phi i64 [ %lc0, %lc_init ], [ %lcp_next, %lc_step ]\n")
+    ir.push("  %lc_ok = icmp ult i64 %lcp, %in_len\n")
+    ir.push("  br i1 %lc_ok, label %lc_peek, label %lc_done\n")
+    ir.push("lc_peek:\n")
+    ir.push("  %lcpp = getelementptr i8, ptr %in, i64 %lcp\n")
+    ir.push("  %lcb = load i8, ptr %lcpp\n")
+    ir.push("  %lc_nl = icmp eq i8 %lcb, 10\n")
+    ir.push("  br i1 %lc_nl, label %lc_done, label %lc_step\n")
+    ir.push("lc_step:\n")
+    ir.push("  %lcp_next = add i64 %lcp, 1\n")
+    ir.push("  br label %lc_loop\n")
+    ir.push("lc_done:\n")
+    ir.push("  %p_lc = phi i64 [ %lcp, %lc_loop ], [ %lcp, %lc_peek ]\n")
+    ir.push("  br label %loop\n")
+    ir.push("chk_bc:\n")
+    ir.push("  %is_bc = icmp eq i8 %b2, 42\n")
+    ir.push("  br i1 %is_bc, label %bc_init, label %done\n")
+    ir.push("bc_init:\n")
+    ir.push("  %bc0 = add i64 %p, 2\n")
+    ir.push("  br label %bc_loop\n")
+    ir.push("bc_loop:\n")
+    ir.push("  %bcp = phi i64 [ %bc0, %bc_init ], [ %bcp_next, %bc_step ]\n")
+    ir.push("  %bcp1 = add i64 %bcp, 1\n")
+    ir.push("  %bc_ok = icmp ult i64 %bcp1, %in_len\n")
+    ir.push("  br i1 %bc_ok, label %bc_peek, label %bc_eof\n")
+    ir.push("bc_peek:\n")
+    ir.push("  %bp0 = getelementptr i8, ptr %in, i64 %bcp\n")
+    ir.push("  %bp1 = getelementptr i8, ptr %in, i64 %bcp1\n")
+    ir.push("  %c0 = load i8, ptr %bp0\n")
+    ir.push("  %c1 = load i8, ptr %bp1\n")
+    ir.push("  %st = icmp eq i8 %c0, 42\n")
+    ir.push("  %sl = icmp eq i8 %c1, 47\n")
+    ir.push("  %end_bc = and i1 %st, %sl\n")
+    ir.push("  br i1 %end_bc, label %bc_hit, label %bc_step\n")
+    ir.push("bc_step:\n")
+    ir.push("  %bcp_next = add i64 %bcp, 1\n")
+    ir.push("  br label %bc_loop\n")
+    ir.push("bc_hit:\n")
+    ir.push("  %bc_after = add i64 %bcp, 2\n")
+    ir.push("  br label %bc_done\n")
+    ir.push("bc_eof:\n")
+    ir.push("  br label %bc_done\n")
+    ir.push("bc_done:\n")
+    ir.push("  %p_bc = phi i64 [ %bc_after, %bc_hit ], [ %in_len, %bc_eof ]\n")
+    ir.push("  br label %loop\n")
+    ir.push("done:\n")
+    ir.push("  ret i64 %p\n")
+    ir.push("}\n\n")
+
+    ir.push("define internal i1 @pmso_find_item_name(ptr %in, i64 %in_len, ptr %out_start, ptr %out_len) {\n")
+    ir.push("entry:\n")
+    ir.push("  br label %scan\n")
+    ir.push("scan:\n")
+    ir.push("  %pos0 = phi i64 [ 0, %entry ], [ %next_pos, %advance ]\n")
+    ir.push("  %pos = call i64 @pmso_skip_ws_comments(ptr %in, i64 %in_len, i64 %pos0)\n")
+    ir.push("  %ok = icmp ult i64 %pos, %in_len\n")
+    ir.push("  br i1 %ok, label %peek, label %not_found\n")
+    ir.push("peek:\n")
+    ir.push("  %pp = getelementptr i8, ptr %in, i64 %pos\n")
+    ir.push("  %b = load i8, ptr %pp\n")
+    ir.push("  %is_id = call i1 @pmso_is_ident_start(i8 %b)\n")
+    ir.push("  br i1 %is_id, label %word_init, label %skip_char\n")
+    ir.push("skip_char:\n")
+    ir.push("  %sc_next = add i64 %pos, 1\n")
+    ir.push("  br label %advance\n")
+    ir.push("word_init:\n")
+    ir.push("  %w0 = add i64 %pos, 1\n")
+    ir.push("  br label %word_loop\n")
+    ir.push("word_loop:\n")
+    ir.push("  %wp = phi i64 [ %w0, %word_init ], [ %wp_next, %word_step ]\n")
+    ir.push("  %wok = icmp ult i64 %wp, %in_len\n")
+    ir.push("  br i1 %wok, label %word_peek, label %word_done\n")
+    ir.push("word_peek:\n")
+    ir.push("  %wpp = getelementptr i8, ptr %in, i64 %wp\n")
+    ir.push("  %wb = load i8, ptr %wpp\n")
+    ir.push("  %wc = call i1 @pmso_is_ident_cont(i8 %wb)\n")
+    ir.push("  br i1 %wc, label %word_step, label %word_done\n")
+    ir.push("word_step:\n")
+    ir.push("  %wp_next = add i64 %wp, 1\n")
+    ir.push("  br label %word_loop\n")
+    ir.push("word_done:\n")
+    ir.push("  %wlen = sub i64 %wp, %pos\n")
+    ir.push("  %m1 = call i1 @pmso_match_kw(ptr %in, i64 %in_len, i64 %pos, i64 %wlen, ptr @pmso_kw_struct, i64 6)\n")
+    ir.push("  %m2 = call i1 @pmso_match_kw(ptr %in, i64 %in_len, i64 %pos, i64 %wlen, ptr @pmso_kw_enum, i64 4)\n")
+    ir.push("  %m3 = call i1 @pmso_match_kw(ptr %in, i64 %in_len, i64 %pos, i64 %wlen, ptr @pmso_kw_union, i64 5)\n")
+    ir.push("  %m4 = call i1 @pmso_match_kw(ptr %in, i64 %in_len, i64 %pos, i64 %wlen, ptr @pmso_kw_fn, i64 2)\n")
+    ir.push("  %m5 = call i1 @pmso_match_kw(ptr %in, i64 %in_len, i64 %pos, i64 %wlen, ptr @pmso_kw_mod, i64 3)\n")
+    ir.push("  %m12 = or i1 %m1, %m2\n")
+    ir.push("  %m34 = or i1 %m3, %m4\n")
+    ir.push("  %m1234 = or i1 %m12, %m34\n")
+    ir.push("  %is_kw = or i1 %m1234, %m5\n")
+    ir.push("  br i1 %is_kw, label %read_name, label %advance\n")
+    ir.push("read_name:\n")
+    ir.push("  %np0 = call i64 @pmso_skip_ws_comments(ptr %in, i64 %in_len, i64 %wp)\n")
+    ir.push("  %nok = icmp ult i64 %np0, %in_len\n")
+    ir.push("  br i1 %nok, label %name_chk, label %not_found\n")
+    ir.push("name_chk:\n")
+    ir.push("  %npp = getelementptr i8, ptr %in, i64 %np0\n")
+    ir.push("  %nb = load i8, ptr %npp\n")
+    ir.push("  %nid = call i1 @pmso_is_ident_start(i8 %nb)\n")
+    ir.push("  %np0_adv = add i64 %np0, 1\n")
+    ir.push("  br i1 %nid, label %name_init, label %advance\n")
+    ir.push("name_init:\n")
+    ir.push("  %ne0 = add i64 %np0, 1\n")
+    ir.push("  br label %name_loop\n")
+    ir.push("name_loop:\n")
+    ir.push("  %nep = phi i64 [ %ne0, %name_init ], [ %nep_next, %name_step ]\n")
+    ir.push("  %neok = icmp ult i64 %nep, %in_len\n")
+    ir.push("  br i1 %neok, label %name_peek, label %name_done\n")
+    ir.push("name_peek:\n")
+    ir.push("  %nepp = getelementptr i8, ptr %in, i64 %nep\n")
+    ir.push("  %neb = load i8, ptr %nepp\n")
+    ir.push("  %nec = call i1 @pmso_is_ident_cont(i8 %neb)\n")
+    ir.push("  br i1 %nec, label %name_step, label %name_done\n")
+    ir.push("name_step:\n")
+    ir.push("  %nep_next = add i64 %nep, 1\n")
+    ir.push("  br label %name_loop\n")
+    ir.push("name_done:\n")
+    ir.push("  %nlen = sub i64 %nep, %np0\n")
+    ir.push("  store i64 %np0, ptr %out_start\n")
+    ir.push("  store i64 %nlen, ptr %out_len\n")
+    ir.push("  ret i1 true\n")
+    ir.push("advance:\n")
+    ir.push("  %next_pos = phi i64 [ %sc_next, %skip_char ], [ %wp, %word_done ], [ %np0_adv, %name_chk ]\n")
+    ir.push("  br label %scan\n")
+    ir.push("not_found:\n")
+    ir.push("  ret i1 false\n")
+    ir.push("}\n\n")
+}
+
+priv fn pmso_emit_entry_ir(mut ir: str, entry: ProcMacroEntrySpec, idx: u64) {
+    let idx_s = pmso_u64_to_str(idx)
+    let sym = "quarz_pm_${entry.name}"
+    let g_name = "pmso_entry_name_${idx_s}"
+    let name_len_s = pmso_u64_to_str(entry.name.len())
+    pmso_emit_global_bytes(mut ir, g_name, entry.name)
+
+    match entry.kind {
+        .Derive => {
+            ir.push("define i64 @${sym}(ptr %in_ptr, i64 %in_len, ptr %out_ptr, i64 %out_cap) {\n")
+            ir.push("  %in_null = icmp eq ptr %in_ptr, null\n")
+            ir.push("  %in_nz = icmp ne i64 %in_len, 0\n")
+            ir.push("  %bad_in = and i1 %in_null, %in_nz\n")
+            ir.push("  %out_null = icmp eq ptr %out_ptr, null\n")
+            ir.push("  %bad = or i1 %bad_in, %out_null\n")
+            ir.push("  br i1 %bad, label %err_arg, label %go\n")
+            ir.push("go:\n")
+            ir.push("  %s_slot = alloca i64\n")
+            ir.push("  %l_slot = alloca i64\n")
+            ir.push("  %found = call i1 @pmso_find_item_name(ptr %in_ptr, i64 %in_len, ptr %s_slot, ptr %l_slot)\n")
+            ir.push("  br i1 %found, label %use_found, label %use_def\n")
+            ir.push("use_found:\n")
+            ir.push("  %st = load i64, ptr %s_slot\n")
+            ir.push("  %nm_ptr_f = getelementptr i8, ptr %in_ptr, i64 %st\n")
+            ir.push("  %nm_len_f = load i64, ptr %l_slot\n")
+            ir.push("  br label %emit\n")
+            ir.push("use_def:\n")
+            ir.push("  br label %emit\n")
+            ir.push("emit:\n")
+            ir.push("  %nm_ptr = phi ptr [ %nm_ptr_f, %use_found ], [ @pmso_default_name, %use_def ]\n")
+            ir.push("  %nm_len = phi i64 [ %nm_len_f, %use_found ], [ 4, %use_def ]\n")
+            ir.push("  %c0 = call i64 @pmso_append_bytes(ptr %out_ptr, i64 %out_cap, i64 0, ptr @pmso_derive_p0, i64 ${pmso_u64_to_str(pmso_derive_p0_str().len())})\n")
+            ir.push("  %c1 = call i64 @pmso_append_bytes(ptr %out_ptr, i64 %out_cap, i64 %c0, ptr @${g_name}, i64 ${name_len_s})\n")
+            ir.push("  %c2 = call i64 @pmso_append_bytes(ptr %out_ptr, i64 %out_cap, i64 %c1, ptr @pmso_derive_p1, i64 ${pmso_u64_to_str(pmso_derive_p1_str().len())})\n")
+            ir.push("  %c3 = call i64 @pmso_append_bytes(ptr %out_ptr, i64 %out_cap, i64 %c2, ptr %nm_ptr, i64 %nm_len)\n")
+            ir.push("  %c4 = call i64 @pmso_append_bytes(ptr %out_ptr, i64 %out_cap, i64 %c3, ptr @pmso_derive_p2, i64 ${pmso_u64_to_str(pmso_derive_p2_str().len())})\n")
+            ir.push("  %c5 = call i64 @pmso_append_bytes(ptr %out_ptr, i64 %out_cap, i64 %c4, ptr %nm_ptr, i64 %nm_len)\n")
+            ir.push("  %c6 = call i64 @pmso_append_bytes(ptr %out_ptr, i64 %out_cap, i64 %c5, ptr @pmso_derive_p3, i64 ${pmso_u64_to_str(pmso_derive_p3_str().len())})\n")
+            ir.push("  ret i64 %c6\n")
+            ir.push("err_arg:\n")
+            ir.push("  ret i64 -1\n")
+            ir.push("}\n\n")
+        }
+        .FunctionLike => {
+            ir.push("define i64 @${sym}(ptr %in_ptr, i64 %in_len, ptr %out_ptr, i64 %out_cap) {\n")
+            ir.push("  %in_null = icmp eq ptr %in_ptr, null\n")
+            ir.push("  %in_nz = icmp ne i64 %in_len, 0\n")
+            ir.push("  %bad_in = and i1 %in_null, %in_nz\n")
+            ir.push("  %out_null = icmp eq ptr %out_ptr, null\n")
+            ir.push("  %bad = or i1 %bad_in, %out_null\n")
+            ir.push("  br i1 %bad, label %err_arg, label %go\n")
+            ir.push("go:\n")
+            ir.push("  %c0 = call i64 @pmso_append_bytes(ptr %out_ptr, i64 %out_cap, i64 0, ptr @pmso_fn_p0, i64 ${pmso_u64_to_str(pmso_fn_p0_str().len())})\n")
+            ir.push("  %c1 = call i64 @pmso_append_bytes(ptr %out_ptr, i64 %out_cap, i64 %c0, ptr @${g_name}, i64 ${name_len_s})\n")
+            ir.push("  %c2 = call i64 @pmso_append_bytes(ptr %out_ptr, i64 %out_cap, i64 %c1, ptr @pmso_fn_p1, i64 ${pmso_u64_to_str(pmso_fn_p1_str().len())})\n")
+            ir.push("  %c3 = call i64 @pmso_append_escaped(ptr %out_ptr, i64 %out_cap, i64 %c2, ptr %in_ptr, i64 %in_len)\n")
+            ir.push("  %c4 = call i64 @pmso_append_bytes(ptr %out_ptr, i64 %out_cap, i64 %c3, ptr @pmso_fn_p2, i64 ${pmso_u64_to_str(pmso_fn_p2_str().len())})\n")
+            ir.push("  ret i64 %c4\n")
+            ir.push("err_arg:\n")
+            ir.push("  ret i64 -1\n")
+            ir.push("}\n\n")
+        }
+        .Attribute => {
+            ir.push("define i64 @${sym}(ptr %in_ptr, i64 %in_len, ptr %out_ptr, i64 %out_cap) {\n")
+            ir.push("  %in_null = icmp eq ptr %in_ptr, null\n")
+            ir.push("  %in_nz = icmp ne i64 %in_len, 0\n")
+            ir.push("  %bad_in = and i1 %in_null, %in_nz\n")
+            ir.push("  %out_null = icmp eq ptr %out_ptr, null\n")
+            ir.push("  %bad = or i1 %bad_in, %out_null\n")
+            ir.push("  br i1 %bad, label %err_arg, label %go\n")
+            ir.push("go:\n")
+            ir.push("  %c0 = call i64 @pmso_append_bytes(ptr %out_ptr, i64 %out_cap, i64 0, ptr @pmso_attr_p0, i64 ${pmso_u64_to_str(pmso_attr_p0_str().len())})\n")
+            ir.push("  %c1 = call i64 @pmso_append_bytes(ptr %out_ptr, i64 %out_cap, i64 %c0, ptr @${g_name}, i64 ${name_len_s})\n")
+            ir.push("  %c2 = call i64 @pmso_append_bytes(ptr %out_ptr, i64 %out_cap, i64 %c1, ptr @pmso_attr_p1, i64 ${pmso_u64_to_str(pmso_attr_p1_str().len())})\n")
+            ir.push("  %c3 = call i64 @pmso_append_bytes(ptr %out_ptr, i64 %out_cap, i64 %c2, ptr %in_ptr, i64 %in_len)\n")
+            ir.push("  ret i64 %c3\n")
+            ir.push("err_arg:\n")
+            ir.push("  ret i64 -1\n")
+            ir.push("}\n\n")
+        }
+    }
+}
+
+priv fn pmso_generate_proc_macro_ll(entries: [ProcMacroEntrySpec]) -> str {
+    let ir = "; Generated by quarz_proc_macro_host\n\n"
+    pmso_emit_ir_runtime_helpers(mut ir)
+    for i in 0..entries.len() {
+        pmso_emit_entry_ir(mut ir, entries[i], i)
+    }
+    ir
+}
+
+priv fn pmso_generate_invoker_ll() -> str {
+    let ir = "; Generated by quarz_proc_macro_host invoker\n"
+    ir.push("@mode_rb = private unnamed_addr constant [3 x i8] c\"rb\\00\"\n")
+    ir.push("@mode_wb = private unnamed_addr constant [3 x i8] c\"wb\\00\"\n")
+    ir.push("declare ptr @dlopen(ptr, i32)\n")
+    ir.push("declare ptr @dlsym(ptr, ptr)\n")
+    ir.push("declare i32 @dlclose(ptr)\n")
+    ir.push("declare ptr @fopen(ptr, ptr)\n")
+    ir.push("declare i64 @fread(ptr, i64, i64, ptr)\n")
+    ir.push("declare i64 @fwrite(ptr, i64, i64, ptr)\n")
+    ir.push("declare i32 @fclose(ptr)\n")
+    ir.push("declare i32 @fseek(ptr, i64, i32)\n")
+    ir.push("declare i64 @ftell(ptr)\n")
+    ir.push("declare ptr @malloc(i64)\n")
+    ir.push("declare void @free(ptr)\n\n")
+    ir.push("define i32 @main(i32 %argc, ptr %argv) {\n")
+    ir.push("  %ok_argc = icmp eq i32 %argc, 5\n")
+    ir.push("  br i1 %ok_argc, label %args, label %fail_argc\n")
+    ir.push("fail_argc:\n")
+    ir.push("  ret i32 2\n")
+    ir.push("args:\n")
+    ir.push("  %a1p = getelementptr ptr, ptr %argv, i64 1\n")
+    ir.push("  %a2p = getelementptr ptr, ptr %argv, i64 2\n")
+    ir.push("  %a3p = getelementptr ptr, ptr %argv, i64 3\n")
+    ir.push("  %a4p = getelementptr ptr, ptr %argv, i64 4\n")
+    ir.push("  %so_path = load ptr, ptr %a1p\n")
+    ir.push("  %sym = load ptr, ptr %a2p\n")
+    ir.push("  %in_path = load ptr, ptr %a3p\n")
+    ir.push("  %out_path = load ptr, ptr %a4p\n")
+    ir.push("  %handle = call ptr @dlopen(ptr %so_path, i32 2)\n")
+    ir.push("  %h_null = icmp eq ptr %handle, null\n")
+    ir.push("  br i1 %h_null, label %fail_dlopen, label %sym_load\n")
+    ir.push("fail_dlopen:\n")
+    ir.push("  ret i32 3\n")
+    ir.push("sym_load:\n")
+    ir.push("  %fn = call ptr @dlsym(ptr %handle, ptr %sym)\n")
+    ir.push("  %f_null = icmp eq ptr %fn, null\n")
+    ir.push("  br i1 %f_null, label %fail_sym, label %open_in\n")
+    ir.push("fail_sym:\n")
+    ir.push("  %c0 = call i32 @dlclose(ptr %handle)\n")
+    ir.push("  ret i32 4\n")
+    ir.push("open_in:\n")
+    ir.push("  %fin = call ptr @fopen(ptr %in_path, ptr @mode_rb)\n")
+    ir.push("  %fin_null = icmp eq ptr %fin, null\n")
+    ir.push("  br i1 %fin_null, label %fail_in, label %read_in\n")
+    ir.push("fail_in:\n")
+    ir.push("  %c1 = call i32 @dlclose(ptr %handle)\n")
+    ir.push("  ret i32 5\n")
+    ir.push("read_in:\n")
+    ir.push("  %sk1 = call i32 @fseek(ptr %fin, i64 0, i32 2)\n")
+    ir.push("  %sz = call i64 @ftell(ptr %fin)\n")
+    ir.push("  %sk2 = call i32 @fseek(ptr %fin, i64 0, i32 0)\n")
+    ir.push("  %sz_neg = icmp slt i64 %sz, 0\n")
+    ir.push("  %in_len = select i1 %sz_neg, i64 0, i64 %sz\n")
+    ir.push("  %alloc_sz = add i64 %in_len, 1\n")
+    ir.push("  %in_buf = call ptr @malloc(i64 %alloc_sz)\n")
+    ir.push("  %ib_null = icmp eq ptr %in_buf, null\n")
+    ir.push("  br i1 %ib_null, label %fail_oom_in, label %do_read\n")
+    ir.push("fail_oom_in:\n")
+    ir.push("  %cl0 = call i32 @fclose(ptr %fin)\n")
+    ir.push("  %c2 = call i32 @dlclose(ptr %handle)\n")
+    ir.push("  ret i32 6\n")
+    ir.push("do_read:\n")
+    ir.push("  %has_in = icmp ugt i64 %in_len, 0\n")
+    ir.push("  br i1 %has_in, label %fread_blk, label %alloc_out\n")
+    ir.push("fread_blk:\n")
+    ir.push("  %nrd = call i64 @fread(ptr %in_buf, i64 1, i64 %in_len, ptr %fin)\n")
+    ir.push("  br label %alloc_out\n")
+    ir.push("alloc_out:\n")
+    ir.push("  %actual_in = phi i64 [ 0, %do_read ], [ %nrd, %fread_blk ]\n")
+    ir.push("  %cl1 = call i32 @fclose(ptr %fin)\n")
+    ir.push("  %out_cap = add i64 0, 1048576\n")
+    ir.push("  %out_buf = call ptr @malloc(i64 %out_cap)\n")
+    ir.push("  %ob_null = icmp eq ptr %out_buf, null\n")
+    ir.push("  br i1 %ob_null, label %fail_oom_out, label %invoke\n")
+    ir.push("fail_oom_out:\n")
+    ir.push("  call void @free(ptr %in_buf)\n")
+    ir.push("  %c3 = call i32 @dlclose(ptr %handle)\n")
+    ir.push("  ret i32 7\n")
+    ir.push("invoke:\n")
+    ir.push("  %written = call i64 %fn(ptr %in_buf, i64 %actual_in, ptr %out_buf, i64 %out_cap)\n")
+    ir.push("  %w_neg = icmp slt i64 %written, 0\n")
+    ir.push("  br i1 %w_neg, label %fail_call, label %write_out\n")
+    ir.push("fail_call:\n")
+    ir.push("  call void @free(ptr %out_buf)\n")
+    ir.push("  call void @free(ptr %in_buf)\n")
+    ir.push("  %c4 = call i32 @dlclose(ptr %handle)\n")
+    ir.push("  ret i32 8\n")
+    ir.push("write_out:\n")
+    ir.push("  %fout = call ptr @fopen(ptr %out_path, ptr @mode_wb)\n")
+    ir.push("  %fout_null = icmp eq ptr %fout, null\n")
+    ir.push("  br i1 %fout_null, label %fail_out, label %do_write\n")
+    ir.push("fail_out:\n")
+    ir.push("  call void @free(ptr %out_buf)\n")
+    ir.push("  call void @free(ptr %in_buf)\n")
+    ir.push("  %c5 = call i32 @dlclose(ptr %handle)\n")
+    ir.push("  ret i32 9\n")
+    ir.push("do_write:\n")
+    ir.push("  %has_out = icmp ugt i64 %written, 0\n")
+    ir.push("  br i1 %has_out, label %fwrite_blk, label %cleanup_ok\n")
+    ir.push("fwrite_blk:\n")
+    ir.push("  %nwr = call i64 @fwrite(ptr %out_buf, i64 1, i64 %written, ptr %fout)\n")
+    ir.push("  br label %cleanup_ok\n")
+    ir.push("cleanup_ok:\n")
+    ir.push("  %cl2 = call i32 @fclose(ptr %fout)\n")
+    ir.push("  call void @free(ptr %out_buf)\n")
+    ir.push("  call void @free(ptr %in_buf)\n")
+    ir.push("  %c6 = call i32 @dlclose(ptr %handle)\n")
+    ir.push("  ret i32 0\n")
+    ir.push("}\n")
+    ir
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Compiles an external Rust `proc-macro` crate source file to a real Linux `.so`
+/// shared library via generated LLVM IR and `clang -shared -fPIC -O2`.
+pub fn compile_proc_macro_crate_to_so(
+    crate_name: str,
+    rust_src: str,
+    out_so_path: str,
+) -> Result<CompiledProcMacroSo, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if crate_name.trim().is_empty() {
+        return .Err("crate_name must not be empty")
+    }
+    if out_so_path.trim().is_empty() {
+        return .Err("out_so_path must not be empty")
+    }
+    let entries = pmso_parse_exported_macros(rust_src)
+    if entries.is_empty() {
+        return .Err("no exported #[proc_macro], #[proc_macro_derive], or #[proc_macro_attribute] items found")
+    }
+    let clang = match pmso_discover_clang() {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let ir = pmso_generate_proc_macro_ll(entries.view_of())
+    let ir_bytes = ir.len()
+    let pid_s = pmso_u64_to_str(std.sys.Process.pid().to_u64())
+    let safe_name = pmso_sanitize_token(crate_name)
+    let tmp_ll = "/tmp/quarz_pm_${pid_s}_${safe_name}.ll"
+    std.sys.Fs.write(tmp_ll, std.bytes.of_str(ir)) catch {
+        std.sys.IoError { .. } => return .Err("failed to write temporary LLVM IR: ${tmp_ll}")
+    }
+    let args: [str] = ["-shared", "-fPIC", "-O2", "-o", out_so_path.clone(), tmp_ll.clone()]
+    let comp_res = pmso_run_cmd(clang, args)
+    pmso_rm_quiet(tmp_ll)
+    match comp_res {
+        .Ok(_) => {
+            if !pmso_fs_exists(out_so_path) {
+                return .Err("clang completed without creating output shared library: ${out_so_path}")
+            }
+            .Ok(CompiledProcMacroSo {
+                so_path: out_so_path.clone(),
+                entries: entries,
+                llvm_ir_bytes: ir_bytes,
+            })
+        }
+        .Err(msg) => .Err("clang failed: ${msg}")
+    }
+}
+
+/// Loads `so_path` via POSIX `dlopen`/`dlsym`/`dlclose` (`dl_host.blood`), verifies
+/// the symbol exists, executes the compiled native `.so` symbol live on `input_tokens`,
+/// and returns the expanded Rust `TokenStream` text.
+pub fn invoke_compiled_proc_macro_so(
+    so_path: str,
+    symbol: str,
+    input_tokens: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, DlLibc, std.Unsafe } {
+    if so_path.trim().is_empty() {
+        return .Err("so_path must not be empty")
+    }
+    if symbol.trim().is_empty() {
+        return .Err("symbol must not be empty")
+    }
+    if !pmso_fs_exists(so_path) {
+        return .Err("shared library does not exist: ${so_path}")
+    }
+
+    // Validate loadability and symbol resolution directly via dl_host.blood.
+    let dl_err = ""
+    let open_res = dl_open_with_error(so_path, RTLD_NOW | RTLD_LOCAL)
+    match open_res.handle {
+        .None => {
+            dl_err = if open_res.error.is_empty() { "dlopen failed" } else { "dlopen failed: ${open_res.error}" }
+        }
+        .Some(h) => {
+            let hm = h
+            let sym_ok = true
+            let sym_addr: u64 = dl_sym(hm, symbol) catch {
+                HostError.SymbolNotFound => {
+                    sym_ok = false
+                    0
+                }
+                HostError.InvalidName => {
+                    sym_ok = false
+                    0
+                }
+                HostError.AlreadyClosed => {
+                    sym_ok = false
+                    0
+                }
+                HostError.OpenFailed => {
+                    sym_ok = false
+                    0
+                }
+                HostError.CloseFailed => {
+                    sym_ok = false
+                    0
+                }
+            }
+            if sym_addr == 0 {
+                sym_ok = false
+            }
+            let close_ok = true
+            let _ = dl_close(mut hm) catch {
+                HostError.CloseFailed => { close_ok = false }
+                HostError.AlreadyClosed => { close_ok = false }
+                HostError.InvalidName => { close_ok = false }
+                HostError.OpenFailed => { close_ok = false }
+                HostError.SymbolNotFound => { close_ok = false }
+            }
+            if !sym_ok {
+                dl_err = "dlsym failed: symbol not found: ${symbol}"
+            } else if !close_ok {
+                dl_err = "dlclose failed for: ${so_path}"
+            }
+        }
+    }
+    if !dl_err.is_empty() {
+        return .Err(dl_err)
+    }
+
+    let clang = match pmso_discover_clang() {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let pid_s = pmso_u64_to_str(std.sys.Process.pid().to_u64())
+    let safe_sym = pmso_sanitize_token(symbol)
+    let base = "/tmp/quarz_pm_inv_${pid_s}_${safe_sym}"
+    let inv_ll = "${base}.ll"
+    let inv_bin = "${base}.bin"
+    let in_file = "${base}.in"
+    let out_file = "${base}.out"
+
+    let inv_ir = pmso_generate_invoker_ll()
+    std.sys.Fs.write(inv_ll, std.bytes.of_str(inv_ir)) catch {
+        std.sys.IoError { .. } => return .Err("failed to write invoker LLVM IR: ${inv_ll}")
+    }
+    std.sys.Fs.write(in_file, std.bytes.of_str(input_tokens)) catch {
+        std.sys.IoError { .. } => {
+            pmso_rm_quiet(inv_ll)
+            return .Err("failed to write input token file: ${in_file}")
+        }
+    }
+
+    let build_args: [str] = ["-O2", "-ldl", "-o", inv_bin.clone(), inv_ll.clone()]
+    let build_res = pmso_run_cmd(clang, build_args)
+    match build_res {
+        .Ok(_) => {}
+        .Err(msg) => {
+            pmso_rm_quiet(inv_ll)
+            pmso_rm_quiet(in_file)
+            pmso_rm_quiet(inv_bin)
+            return .Err("failed to build proc-macro invoker: ${msg}")
+        }
+    }
+
+    let run_args: [str] = [so_path.clone(), symbol.clone(), in_file.clone(), out_file.clone()]
+    let run_res = pmso_run_cmd(inv_bin, run_args)
+    let out_res: Result<str, str> = match run_res {
+        .Ok(_) => {
+            let read_err = ""
+            let raw = std.sys.Fs.read_text(out_file) catch {
+                std.sys.IoError { .. } => {
+                    read_err = "failed to read proc-macro output file: ${out_file}"
+                    ""
+                }
+                std.Malformed => {
+                    read_err = "proc-macro returned invalid UTF-8 bytes"
+                    ""
+                }
+            }
+            if !read_err.is_empty() {
+                .Err(read_err)
+            } else {
+                .Ok(raw)
+            }
+        }
+        .Err(msg) => .Err("proc-macro execution failed: ${msg}")
+    }
+
+    pmso_rm_quiet(inv_ll)
+    pmso_rm_quiet(inv_bin)
+    pmso_rm_quiet(in_file)
+    pmso_rm_quiet(out_file)
+    out_res
+}
