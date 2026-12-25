@@ -7,7 +7,7 @@ All **11** packages are workspace members via `"utils/*"` in [`/blood/workspace.
 ## Quickstart
 
 ```sh
-export BLOOD_CC=/run/current-system/sw/bin/clang
+export BLOOD_CC=clang
 cd blood
 blood check
 blood lint
@@ -34,7 +34,7 @@ Every `.blood` file declares `namespace <pkg_name>` on line 1. All packages decl
 
 ## Related Documentation
 
-- [`/blood/README.md`](/blood/README.md) - Workspace inventory and NixOS quickstart
-- [`/docs/LSP.md`](/docs/LSP.md) - LSP architecture built on `quarz_lsp_core` and `quarz_lsp_server`
-- [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md) - Measured benchmark summary
-- [`/blood/tools/README.md`](/blood/tools/README.md) - Core tooling consumers (`quarz_lsp_server`, `quarz_cargo_ops`, `quarz_fuzz_bench`)
+- [`/blood/README.md`](/blood/README.md): Workspace inventory and NixOS quickstart
+- [`/docs/LSP.md`](/docs/LSP.md): LSP architecture built on `quarz_lsp_core` and `quarz_lsp_server`
+- [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md): Measured benchmark summary
+- [`/blood/tools/README.md`](/blood/tools/README.md): Core tooling consumers (`quarz_lsp_server`, `quarz_cargo_ops`, `quarz_fuzz_bench`)

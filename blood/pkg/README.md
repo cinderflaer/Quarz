@@ -7,7 +7,7 @@ All **17** packages are workspace members via `"pkg/*"` in [`/blood/workspace.bl
 ## Quickstart
 
 ```sh
-export BLOOD_CC=/run/current-system/sw/bin/clang
+export BLOOD_CC=clang
 cd blood
 blood check
 blood lint
@@ -67,7 +67,7 @@ Every `.blood` file declares `namespace <pkg_name>` on line 1. All packages decl
 
 ## Related Documentation
 
-- [`/blood/README.md`](/blood/README.md) - Workspace inventory and NixOS quickstart
-- [`/docs/ARCHITECTURE.md`](/docs/ARCHITECTURE.md) - System architecture and storage layer (Wave 22: **134** packages, **1,759** tests)
-- [`/blood/compiler/README.md`](/blood/compiler/README.md) - Full compiler frontend/IR/codegen pipeline
-- [`/blood/tools/README.md`](/blood/tools/README.md) - Daemon server and tooling consumers
+- [`/blood/README.md`](/blood/README.md): Workspace inventory and NixOS quickstart
+- [`/docs/ARCHITECTURE.md`](/docs/ARCHITECTURE.md): System architecture and storage layer (Wave 22: **134** packages, **1,759** tests)
+- [`/blood/compiler/README.md`](/blood/compiler/README.md): Full compiler frontend/IR/codegen pipeline
+- [`/blood/tools/README.md`](/blood/tools/README.md): Daemon server and tooling consumers

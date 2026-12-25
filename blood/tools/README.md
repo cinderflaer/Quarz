@@ -7,7 +7,7 @@ All **46** packages are workspace members via `"tools/*"` in [`/blood/workspace.
 ## Quickstart
 
 ```sh
-export BLOOD_CC=/run/current-system/sw/bin/clang
+export BLOOD_CC=clang
 cd blood
 blood check
 blood lint
@@ -126,8 +126,8 @@ Every `.blood` file declares `namespace <pkg_name>` on line 1. All packages decl
 
 ## Related Documentation
 
-- [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md) - Rust ecosystem tool replacement matrix (**37+** tools landed in W22)
-- [`/blood/README.md`](/blood/README.md) - Workspace inventory and NixOS quickstart
-- [`/docs/CLI.md`](/docs/CLI.md) - Unified `quarz-blood` CLI reference
-- [`/docs/LSP.md`](/docs/LSP.md) - LSP server architecture and editor configs
-- [`/blood/utils/README.md`](/blood/utils/README.md) - Shared utility packages (`quarz_lsp_core`, `quarz_fmt`, `quarz_diff`)
+- [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md): Rust ecosystem tool replacement matrix (**37+** tools landed in W22)
+- [`/blood/README.md`](/blood/README.md): Workspace inventory and NixOS quickstart
+- [`/docs/CLI.md`](/docs/CLI.md): Unified `quarz-blood` CLI reference
+- [`/docs/LSP.md`](/docs/LSP.md): LSP server architecture and editor configs
+- [`/blood/utils/README.md`](/blood/utils/README.md): Shared utility packages (`quarz_lsp_core`, `quarz_fmt`, `quarz_diff`)

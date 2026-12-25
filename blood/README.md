@@ -18,31 +18,31 @@ All **107** member packages share `/blood/workspace.blood` and form the 100% Pur
 
 ## Complete Package Inventory (107 Packages)
 
-### Root (`blood/*` - 5 packages)
-- `quarz_daemon_test` - Unix-socket daemon E2E test runner (replaces `/compiler/tools/daemon/main.zig`)
-- `quarz_doctor` - Store bucket inspector + NixOS environment health + zero-alloc FNV-1a bench CLI
-- `quarz_ffi` - `@export` C-ABI `staticlib` proof (`quarz_ffi_version`, `quarz_ffi_hash_bytes`, `quarz_ffi_validate_pkg_name`)
-- `quarz_replay` - Deterministic replay harness (replaces `/compiler/tools/merge_replay.zig`)
-- `quarz_rules` - Repo invariant checker (replaces `/compiler/tools/dev/rules.zig` checks)
+### Root (`blood/*`: 5 packages)
+- `quarz_daemon_test`: Unix-socket daemon E2E test runner (replaces `/compiler/tools/daemon/main.zig`)
+- `quarz_doctor`: Store bucket inspector + NixOS environment health + zero-alloc FNV-1a bench CLI
+- `quarz_ffi`: `@export` C-ABI `staticlib` proof (`quarz_ffi_version`, `quarz_ffi_hash_bytes`, `quarz_ffi_validate_pkg_name`)
+- `quarz_replay`: Deterministic replay harness (replaces `/compiler/tools/merge_replay.zig`)
+- `quarz_rules`: Repo invariant checker (replaces `/compiler/tools/dev/rules.zig` checks)
 
-### Ecosystem Packages (`blood/pkg/*` - 17 packages)
+### Ecosystem Packages (`blood/pkg/*`: 17 packages)
 - `cargo_manifest`, `quarz_bundle`, `quarz_cas`, `quarz_deps`, `quarz_diag_render`, `quarz_glob`, `quarz_hash`, `quarz_lock`, `quarz_lz4`, `quarz_pins`, `quarz_semver`, `quarz_watch`, `rust_ast_expr`, `rust_ast_items`, `rust_cfg`, `rust_cst`, `rust_lex`
 
-### Standalone Utilities (`blood/utils/*` - 11 packages)
+### Standalone Utilities (`blood/utils/*`: 11 packages)
 - `quarz_bench`, `quarz_daemon_client`, `quarz_diag_parse`, `quarz_diff`, `quarz_find`, `quarz_fmt`, `quarz_lsp_core`, `quarz_perf_suite`, `quarz_scaffold`, `quarz_store_gc`, `quarz_union_find`
 
-### Extra Tools (`blood/tools_extra/*` - 2 packages)
+### Extra Tools (`blood/tools_extra/*`: 2 packages)
 - `quarz_mcp`, `quarz_store_audit`
 
-### Compiler Modules (`blood/compiler/*` - 20 packages, 151/151 isolated tests)
+### Compiler Modules (`blood/compiler/*`: 20 packages, 151/151 isolated tests)
 - **Frontend & Semantic (10):** `quarz_rust_parser`, `quarz_rust_ast`, `quarz_rust_macros`, `quarz_rust_resolve`, `quarz_rust_types`, `quarz_rust_unify`, `quarz_rust_traits`, `quarz_rust_borrow`, `quarz_rust_const`, `quarz_rust_layout`
 - **IR & Optimization (4):** `quarz_rust_mir`, `quarz_rust_ssa`, `quarz_rust_opt`, `quarz_rust_mono`
 - **Object Formats & Codegen (6):** `quarz_elf64`, `quarz_macho64`, `quarz_pe64`, `quarz_x86_64`, `quarz_aarch64`, `quarz_wasm_emit`
 
-### Core Tooling (`blood/tools/*` - 16 packages, 121/121 isolated tests)
+### Core Tooling (`blood/tools/*`: 16 packages, 121/121 isolated tests)
 - `quarz_ar`, `quarz_cli_router`, `quarz_daemon_session`, `quarz_doc_gen`, `quarz_flow_ok`, `quarz_lint_cli`, `quarz_lint_core`, `quarz_nm`, `quarz_pkg_solve`, `quarz_pkg_targets`, `quarz_pkg_workspace`, `quarz_staticlib_bundle` (`libquarz_blood.a`, 10 `@export("quarz_blood_*")` symbols), `quarz_store_extents`, `quarz_store_flate`, `quarz_store_journal`, `quarz_test_runner`
 
-### Standard Companion Libraries (`blood/libs/*` - 20 packages, 113/113 isolated tests)
+### Standard Companion Libraries (`blood/libs/*`: 20 packages, 113/113 isolated tests)
 - `quarz_ansi`, `quarz_args`, `quarz_base64`, `quarz_bitset`, `quarz_bpe`, `quarz_crc`, `quarz_csv`, `quarz_graph`, `quarz_hex`, `quarz_ini`, `quarz_interner`, `quarz_json_patch`, `quarz_lru`, `quarz_regex`, `quarz_rope`, `quarz_tar`, `quarz_toml`, `quarz_utf8`, `quarz_varint`, `quarz_zip`
 
 ## NixOS Quickstart (`BLOOD_CC` & `/nix/blood.nix`)
@@ -57,7 +57,7 @@ All **107** member packages share `/blood/workspace.blood` and form the 100% Pur
 With `blood` and `BLOOD_CC` available:
 
 ```sh
-export BLOOD_CC=/run/current-system/sw/bin/clang
+export BLOOD_CC=clang
 cd blood
 blood check
 blood lint
