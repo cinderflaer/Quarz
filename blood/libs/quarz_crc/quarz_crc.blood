@@ -7,21 +7,44 @@ namespace quarz_crc
 // - SipHash-2-4 (128-bit key, 2 compression / 4 finalization rounds)
 
 pub struct Crc32Tables {
-    pub t: Vec<u32> // 8 * 256 = 2048 entries for slicing-by-8
-}
-
-priv fn read_u32_le_slice(data: [u8], off: u64) -> u32 {
-    std.bytes.load_u32_le(data, off)
+    pub t: Vec<u32>    // 16 * 256 = 4096 entries for slicing-by-16 (also supports slicing-by-8)
+    pub pow2: Vec<u32> // 32 * 32 = 1024 entries: GF(2) matrix for shifting CRC by 2^k zero bytes
 }
 
 priv fn read_u64_le_slice(data: [u8], off: u64) -> u64 {
     std.bytes.load_u64_le(data, off)
 }
 
-// ---------- CRC-32 Slicing-by-8 ----------
+// ---------- CRC-32 Slicing-by-16 + 4-Way Parallel Combine ----------
 
+@inline
+@overflow(wrap)
+priv fn gf2_matrix_times_arr(mat: [u32; 32], vec: u32) -> u32 {
+    let sum: u32 = 0
+    let v = vec
+    let i: u64 = 0
+    while v != 0 {
+        if (v & 1) != 0 {
+            sum = sum ^ mat[i]
+        }
+        v = v >> 1
+        i += 1
+    }
+    sum
+}
+
+@overflow(wrap)
+priv fn gf2_matrix_square_arr(mat: [u32; 32]) -> [u32; 32] {
+    let sq: [u32; 32] = [0u32; 32]
+    for n in 0u64..32 {
+        sq[n] = gf2_matrix_times_arr(mat, mat[n])
+    }
+    sq
+}
+
+@overflow(wrap)
 priv fn make_tables(poly: u32) -> Crc32Tables {
-    let t: Vec<u32> = Vec.filled(2048, 0)
+    let t: Vec<u32> = Vec.filled(4096, 0)
     // Slice 0: standard reflected bit-by-bit table
     for i in 0u32..256 {
         let c = i
@@ -34,8 +57,8 @@ priv fn make_tables(poly: u32) -> Crc32Tables {
         }
         t[i.to_u64()] = c
     }
-    // Slices 1..7: chaining for slicing-by-8
-    for s in 1u64..8 {
+    // Slices 1..15: chaining for slicing-by-16
+    for s in 1u64..16 {
         let prev_base = (s - 1) * 256
         let cur_base = s * 256
         for i in 0u64..256 {
@@ -43,7 +66,29 @@ priv fn make_tables(poly: u32) -> Crc32Tables {
             t[cur_base + i] = (prev >> 8) ^ t[(prev & 0xFF).to_u64()]
         }
     }
-    Crc32Tables { t }
+    // Precompute GF(2) operator matrices for 2^k zero bytes (k = 0..31).
+    let pow2: Vec<u32> = Vec.filled(1024, 0)
+    let mat: [u32; 32] = [0u32; 32]
+    mat[0] = poly
+    let row: u32 = 1
+    for n in 1u64..32 {
+        mat[n] = row
+        row = row << 1
+    }
+    // Square 3 times: 1 bit -> 2 -> 4 -> 8 bits (1 byte).
+    mat = gf2_matrix_square_arr(mat)
+    mat = gf2_matrix_square_arr(mat)
+    mat = gf2_matrix_square_arr(mat)
+    for k in 0u64..32 {
+        let base = k << 5
+        for n in 0u64..32 {
+            pow2[base + n] = mat[n]
+        }
+        if k < 31 {
+            mat = gf2_matrix_square_arr(mat)
+        }
+    }
+    Crc32Tables { t, pow2 }
 }
 
 pub fn make_ieee_tables() -> Crc32Tables {
@@ -54,26 +99,92 @@ pub fn make_crc32c_tables() -> Crc32Tables {
     make_tables(0x82F63B78)
 }
 
-/// Streaming CRC-32 update using slicing-by-8 (pass `crc = 0` initially).
+@inline
+@overflow(wrap)
+priv fn slice8_step(tbl: [u32], crc: u32, w: u64) -> u32 {
+    let x = w ^ crc.to_u64()
+    let a = tbl[1792 + (x & 0xFF)] ^ tbl[1536 + ((x >> 8) & 0xFF)]
+    let b = tbl[1280 + ((x >> 16) & 0xFF)] ^ tbl[1024 + ((x >> 24) & 0xFF)]
+    let c = tbl[768 + ((x >> 32) & 0xFF)] ^ tbl[512 + ((x >> 40) & 0xFF)]
+    let d = tbl[256 + ((x >> 48) & 0xFF)] ^ tbl[x >> 56]
+    (a ^ b) ^ (c ^ d)
+}
+
+@inline
+@overflow(wrap)
+priv fn crc32_shift(pow2: [u32], crc_in: u32, len: u64) -> u32 {
+    let crc = crc_in
+    let rem = len & 0xFFFFFFFFu64
+    let bit: u64 = 0
+    while rem != 0 {
+        if (rem & 1) != 0 {
+            let base = bit << 5
+            let sum: u32 = 0
+            let v = crc
+            let i: u64 = 0
+            while v != 0 {
+                if (v & 1) != 0 {
+                    sum = sum ^ pow2[base + i]
+                }
+                v = v >> 1
+                i += 1
+            }
+            crc = sum
+        }
+        rem = rem >> 1
+        bit += 1
+    }
+    crc
+}
+
+/// Streaming CRC-32 update using 4-way parallel slicing-by-8 / slicing-by-16 (pass `crc = 0` initially).
+@overflow(wrap)
 pub fn crc32_update(tables: Crc32Tables, init_crc: u32, data: [u8]) -> u32 {
     let crc: u32 = init_crc ^ 0xFFFFFFFF
     let tbl = tables.t.view_of()
+    let pow2 = tables.pow2.view_of()
     let n = data.len()
     let i: u64 = 0
-    // Process 8 bytes per iteration using slicing-by-8
-    while i + 8 <= n {
-        let lo = read_u32_le_slice(data, i) ^ crc
-        let hi = read_u32_le_slice(data, i + 4)
-        let c0 = tbl[1792 + (lo & 0xFF).to_u64()]
-            ^ tbl[1536 + ((lo >> 8) & 0xFF).to_u64()]
-            ^ tbl[1280 + ((lo >> 16) & 0xFF).to_u64()]
-            ^ tbl[1024 + (lo >> 24).to_u64()]
-        let c1 = tbl[768 + (hi & 0xFF).to_u64()]
-            ^ tbl[512 + ((hi >> 8) & 0xFF).to_u64()]
-            ^ tbl[256 + ((hi >> 16) & 0xFF).to_u64()]
-            ^ tbl[(hi >> 24).to_u64()]
-        crc = c0 ^ c1
-        i += 8
+    if tbl.len() >= 4096 {
+        // 2-way parallel slicing-by-8 for large buffers (2 independent lanes, zero register spills).
+        if n >= 512 && pow2.len() >= 1024 {
+            let half = (n >> 1) & 0xFFFFFFFFFFFFFFF8u64
+            let c0: u32 = crc
+            let c1: u32 = 0
+            while i < half {
+                let w0 = read_u64_le_slice(data, i)
+                let w1 = read_u64_le_slice(data, half + i)
+                c0 = slice8_step(tbl, c0, w0)
+                c1 = slice8_step(tbl, c1, w1)
+                i += 8
+            }
+            crc = crc32_shift(pow2, c0, half) ^ c1
+            i = half + half
+        }
+        // Single-lane slicing-by-16 with balanced XOR tree for small inputs & remainder.
+        while i + 16 <= n {
+            let w0 = read_u64_le_slice(data, i) ^ crc.to_u64()
+            let w1 = read_u64_le_slice(data, i + 8)
+            let a0 = tbl[3840 + (w0 & 0xFF)] ^ tbl[3584 + ((w0 >> 8) & 0xFF)]
+            let a1 = tbl[3328 + ((w0 >> 16) & 0xFF)] ^ tbl[3072 + ((w0 >> 24) & 0xFF)]
+            let b0 = tbl[2816 + ((w0 >> 32) & 0xFF)] ^ tbl[2560 + ((w0 >> 40) & 0xFF)]
+            let b1 = tbl[2304 + ((w0 >> 48) & 0xFF)] ^ tbl[2048 + (w0 >> 56)]
+            let c0 = tbl[1792 + (w1 & 0xFF)] ^ tbl[1536 + ((w1 >> 8) & 0xFF)]
+            let c1 = tbl[1280 + ((w1 >> 16) & 0xFF)] ^ tbl[1024 + ((w1 >> 24) & 0xFF)]
+            let d0 = tbl[768 + ((w1 >> 32) & 0xFF)] ^ tbl[512 + ((w1 >> 40) & 0xFF)]
+            let d1 = tbl[256 + ((w1 >> 48) & 0xFF)] ^ tbl[w1 >> 56]
+            crc = ((a0 ^ a1) ^ (b0 ^ b1)) ^ ((c0 ^ c1) ^ (d0 ^ d1))
+            i += 16
+        }
+        while i + 8 <= n {
+            crc = slice8_step(tbl, crc, read_u64_le_slice(data, i))
+            i += 8
+        }
+    } else if tbl.len() >= 2048 {
+        while i + 8 <= n {
+            crc = slice8_step(tbl, crc, read_u64_le_slice(data, i))
+            i += 8
+        }
     }
     while i < n {
         let idx = ((crc ^ data[i].to_u32()) & 0xFF).to_u64()
