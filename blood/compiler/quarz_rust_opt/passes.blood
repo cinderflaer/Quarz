@@ -1,0 +1,1389 @@
+namespace quarz_rust_opt
+
+// Advanced optimization passes and pass manager:
+// - OptLevel (O0/O1/O2/O3) + PipelineReport
+// - Cooper-Harvey-Kennedy dominator tree over Function CFG
+// - SCCP (Wegman-Zadeck sparse conditional constant propagation)
+// - Global GVN / CSE (dominator-tree scoped value numbering)
+// - LICM (natural loop detection + preheader hoisting)
+// - Tail-call detection (self-recursive & sibling)
+// - Small-function inlining (single- & multi-block cloning + cycle/depth guard)
+
+/// Optimization level for the pass manager.
+@derive(Copy, Eq, Show)
+pub enum OptLevel {
+    O0
+    O1
+    O2
+    O3
+}
+
+/// Detailed statistics reported by `optimize_with_level`.
+@derive(Eq)
+pub struct PipelineReport {
+    pub level: OptLevel
+    pub stats: PassStats
+    pub sccp_folded: u32
+    pub sccp_branches_folded: u32
+    pub sccp_blocks_unreachable: u32
+    pub global_gvn_deduped: u32
+    pub licm_hoisted: u32
+    pub tail_calls_marked: u32
+    pub inlined_calls: u32
+    pub passes_run: u32
+}
+
+/// Collection of functions for interprocedural optimization.
+pub struct Module {
+    pub funcs: Vec<Function>
+}
+
+/// Aggregate report from `optimize_module`.
+@derive(Copy, Eq)
+pub struct ModuleReport {
+    pub level: OptLevel
+    pub total_inlined: u32
+    pub total_tail_calls: u32
+    pub total_licm_hoisted: u32
+    pub total_sccp_folded: u32
+    pub total_gvn_deduped: u32
+}
+
+pub fn Module.new() -> Module {
+    Module { funcs: [] }
+}
+
+pub fn Module.add_func(mut m: Module, move f: Function) -> u64 {
+    let idx = m.funcs.len()
+    m.funcs.push(move f)
+    idx
+}
+
+// ---------------------------------------------------------------------------
+// CFG + Cooper-Harvey-Kennedy Dominator Tree for Function
+// ---------------------------------------------------------------------------
+
+pub struct DomTree {
+    pub preds: Vec<Vec<u32>>
+    pub succs: Vec<Vec<u32>>
+    pub idom: Vec<u32>
+    pub rpo: Vec<u32>
+    pub rpo_pos: Vec<u32>
+    pub dom_children: Vec<Vec<u32>>
+    pub reachable: Vec<bool>
+}
+
+priv fn vec_contains_u32(xs: Vec<u32>, target: u32) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn term_succs(f: Function, bi: u64) -> Vec<u32> {
+    let nb = f.blocks.len().to_u32()
+    match f.blocks[bi].term {
+        .Jump { target } => {
+            if target.raw < nb && f.blocks[target.raw.to_u64()].reachable {
+                [target.raw]
+            } else {
+                []
+            }
+        }
+        .Branch { then_bb, else_bb, .. } => {
+            let out: Vec<u32> = []
+            if then_bb.raw < nb && f.blocks[then_bb.raw.to_u64()].reachable {
+                out.push(then_bb.raw)
+            }
+            if else_bb.raw < nb && else_bb.raw != then_bb.raw && f.blocks[else_bb.raw.to_u64()].reachable {
+                out.push(else_bb.raw)
+            }
+            out
+        }
+        .Ret { .. } => []
+        .Unreachable => []
+    }
+}
+
+priv fn intersect_u32(idom: Vec<u32>, rpo_pos: Vec<u32>, b1: u32, b2: u32) -> u32 {
+    let f1 = b1
+    let f2 = b2
+    while f1 != f2 {
+        while rpo_pos[f1.to_u64()] > rpo_pos[f2.to_u64()] {
+            f1 = idom[f1.to_u64()]
+        }
+        while rpo_pos[f2.to_u64()] > rpo_pos[f1.to_u64()] {
+            f2 = idom[f2.to_u64()]
+        }
+    }
+    f1
+}
+
+/// Compute CFG predecessors/successors and Cooper-Harvey-Kennedy dominators.
+pub fn compute_cfg_dom(f: Function) -> DomTree {
+    let nb = f.blocks.len()
+    let preds: Vec<Vec<u32>> = []
+    let succs: Vec<Vec<u32>> = []
+    let dom_children: Vec<Vec<u32>> = []
+    for _ in 0..nb {
+        preds.push([])
+        succs.push([])
+        dom_children.push([])
+    }
+    for bi in 0..nb {
+        if !f.blocks[bi].reachable { continue }
+        let s = term_succs(f, bi)
+        for t in s {
+            succs[bi].push(t)
+            preds[t.to_u64()].push(bi.to_u32())
+        }
+    }
+
+    let reachable: Vec<bool> = Vec.filled(nb, false)
+    let postorder: Vec<u32> = Vec.with_capacity(nb)
+    let entry_i = f.entry.raw.to_u64()
+    if nb > 0 && entry_i < nb && f.blocks[entry_i].reachable {
+        let stack_bb: Vec<u32> = [f.entry.raw]
+        let stack_idx: Vec<u64> = [0]
+        reachable[entry_i] = true
+        while !stack_bb.is_empty() {
+            let top = stack_bb.len() - 1
+            let bb = stack_bb[top]
+            let idx = stack_idx[top]
+            let slen = succs[bb.to_u64()].len()
+            if idx < slen {
+                stack_idx[top] = idx + 1
+                let nxt = succs[bb.to_u64()][idx]
+                if !reachable[nxt.to_u64()] {
+                    reachable[nxt.to_u64()] = true
+                    stack_bb.push(nxt)
+                    stack_idx.push(0)
+                }
+            } else {
+                stack_bb.truncate(top)
+                stack_idx.truncate(top)
+                postorder.push(bb)
+            }
+        }
+    }
+
+    let rpo_len = postorder.len()
+    let rpo: Vec<u32> = Vec.with_capacity(rpo_len)
+    for k in 0..rpo_len {
+        rpo.push(postorder[rpo_len - 1 - k])
+    }
+    let rpo_pos: Vec<u32> = Vec.filled(nb, NONE_U32)
+    for pos in 0..rpo_len {
+        rpo_pos[rpo[pos].to_u64()] = pos.to_u32()
+    }
+
+    let idom: Vec<u32> = Vec.filled(nb, NONE_U32)
+    if rpo_len > 0 {
+        idom[rpo[0].to_u64()] = rpo[0]
+        let changed = true
+        while changed {
+            changed = false
+            for ri in 1..rpo_len {
+                let b = rpo[ri]
+                let new_idom = NONE_U32
+                for p in preds[b.to_u64()] {
+                    if !reachable[p.to_u64()] { continue }
+                    if idom[p.to_u64()] == NONE_U32 { continue }
+                    if new_idom == NONE_U32 {
+                        new_idom = p
+                    } else {
+                        new_idom = intersect_u32(idom, rpo_pos, p, new_idom)
+                    }
+                }
+                if new_idom != NONE_U32 && idom[b.to_u64()] != new_idom {
+                    idom[b.to_u64()] = new_idom
+                    changed = true
+                }
+            }
+        }
+    }
+
+    for bi in 0..nb {
+        if reachable[bi] && idom[bi] != NONE_U32 && idom[bi] != bi.to_u32() {
+            dom_children[idom[bi].to_u64()].push(bi.to_u32())
+        }
+    }
+
+    DomTree {
+        preds: preds
+        succs: succs
+        idom: idom
+        rpo: rpo
+        rpo_pos: rpo_pos
+        dom_children: dom_children
+        reachable: reachable
+    }
+}
+
+/// Return true if block `a` dominates block `b`.
+pub fn dom_dominates(dom: DomTree, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    let nb = dom.reachable.len().to_u32()
+    if a >= nb || b >= nb { return false }
+    if !dom.reachable[a.to_u64()] || !dom.reachable[b.to_u64()] { return false }
+    let cur = b
+    while cur != NONE_U32 {
+        let next = dom.idom[cur.to_u64()]
+        if next == a { return true }
+        if next == cur { return false }
+        cur = next
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// SCCP — Wegman-Zadeck Sparse Conditional Constant Propagation
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum Lattice {
+    Undef
+    Const { val: i64 }
+    Overdef
+}
+
+priv fn lat_meet(a: Lattice, b: Lattice) -> Lattice {
+    match a {
+        .Undef => b
+        .Overdef => .Overdef
+        .Const { val: va } => match b {
+            .Undef => a
+            .Overdef => .Overdef
+            .Const { val: vb } => if va == vb { a } else { .Overdef }
+        }
+    }
+}
+
+priv fn sccp_eval_val(lat: Vec<Lattice>, v: ValId) -> Lattice {
+    if v.raw == NONE_U32 { return .Undef }
+    if v.raw >= PARAM_BASE { return .Overdef }
+    let idx = v.raw.to_u64()
+    if idx >= lat.len() { return .Overdef }
+    lat[idx]
+}
+
+priv fn sccp_edge_exec(exec_from: Vec<Vec<u32>>, pred: u32, target: u32) -> bool {
+    let ti = target.to_u64()
+    if ti >= exec_from.len() { return false }
+    vec_contains_u32(exec_from[ti], pred)
+}
+
+priv fn sccp_enqueue_edge(
+    from_bb: u32,
+    to_bb: u32,
+    mut exec_from: Vec<Vec<u32>>,
+    mut block_exec: Vec<bool>,
+    mut cfg_wl: Vec<u32>,
+    nb: u64,
+) {
+    let ti = to_bb.to_u64()
+    if ti >= nb { return }
+    if !vec_contains_u32(exec_from[ti], from_bb) {
+        exec_from[ti].push(from_bb)
+        block_exec[ti] = true
+        cfg_wl.push(to_bb)
+    }
+}
+
+/// Wegman-Zadeck SCCP: returns `(constants_folded, branches_folded, blocks_removed)`.
+pub fn sccp(mut f: Function) -> (u32, u32, u32) {
+    let nb = f.blocks.len()
+    let ni = f.insts.len()
+    if nb == 0 || ni == 0 { return (0, 0, 0) }
+    let entry_i = f.entry.raw.to_u64()
+    if entry_i >= nb || !f.blocks[entry_i].reachable { return (0, 0, 0) }
+
+    // Precompute def-block and use lists (instruction indices and terminator blocks).
+    let def_bb: Vec<u32> = Vec.filled(ni, NONE_U32)
+    let inst_uses: Vec<Vec<u32>> = []
+    let term_uses: Vec<Vec<u32>> = []
+    for _ in 0..ni {
+        inst_uses.push([])
+        term_uses.push([])
+    }
+    for bi in 0..nb {
+        if !f.blocks[bi].reachable { continue }
+        for j in 0..f.blocks[bi].insts.len() {
+            let iid = f.blocks[bi].insts[j]
+            let idx = iid.to_u64()
+            def_bb[idx] = bi.to_u32()
+            let inst = f.insts[idx]
+            if inst.op is .Phi { id: pid } {
+                let pn = f.phi_nodes[pid.to_u64()]
+                let ps = pn.start.to_u64()
+                let pl = pn.len.to_u64()
+                for k in 0..pl {
+                    let av = f.phi_args[ps + k].val
+                    if av.raw != NONE_U32 && av.raw < PARAM_BASE && av.raw.to_u64() < ni {
+                        inst_uses[av.raw.to_u64()].push(iid)
+                    }
+                }
+            } else {
+                if inst.lhs.raw != NONE_U32 && inst.lhs.raw < PARAM_BASE && inst.lhs.raw.to_u64() < ni {
+                    inst_uses[inst.lhs.raw.to_u64()].push(iid)
+                }
+                if inst.rhs.raw != NONE_U32 && inst.rhs.raw < PARAM_BASE && inst.rhs.raw.to_u64() < ni {
+                    inst_uses[inst.rhs.raw.to_u64()].push(iid)
+                }
+            }
+        }
+        if f.blocks[bi].term is .Branch { cond, .. } {
+            if cond.raw != NONE_U32 && cond.raw < PARAM_BASE && cond.raw.to_u64() < ni {
+                term_uses[cond.raw.to_u64()].push(bi.to_u32())
+            }
+        }
+    }
+
+    let lat: Vec<Lattice> = Vec.filled(ni, .Undef)
+    let block_exec: Vec<bool> = Vec.filled(nb, false)
+    let exec_from: Vec<Vec<u32>> = []
+    for _ in 0..nb {
+        exec_from.push([])
+    }
+    let cfg_wl: Vec<u32> = [f.entry.raw]
+    let ssa_wl: Vec<u32> = []
+    block_exec[entry_i] = true
+
+    while !cfg_wl.is_empty() || !ssa_wl.is_empty() {
+        while !cfg_wl.is_empty() {
+            let top = cfg_wl.len() - 1
+            let bb = cfg_wl[top]
+            cfg_wl.truncate(top)
+            let bi = bb.to_u64()
+            for j in 0..f.blocks[bi].insts.len() {
+                let iid = f.blocks[bi].insts[j]
+                let idx = iid.to_u64()
+                let inst = f.insts[idx]
+                let new_l: Lattice = match inst.op {
+                    .Nop => lat[idx]
+                    .ConstInt { val } => .Const { val: val }
+                    .Copy => sccp_eval_val(lat, inst.lhs)
+                    .Call { .. } | .TailCall { .. } => .Overdef
+                    .Phi { id: pid } => {
+                        let pn = f.phi_nodes[pid.to_u64()]
+                        let ps = pn.start.to_u64()
+                        let pl = pn.len.to_u64()
+                        let acc: Lattice = .Undef
+                        for k in 0..pl {
+                            let pa = f.phi_args[ps + k]
+                            if sccp_edge_exec(exec_from, pa.pred.raw, bb) {
+                                acc = lat_meet(acc, sccp_eval_val(lat, pa.val))
+                            }
+                        }
+                        acc
+                    }
+                    .Neg | .Not => {
+                        let lv = sccp_eval_val(lat, inst.lhs)
+                        match lv {
+                            .Undef => .Undef
+                            .Overdef => .Overdef
+                            .Const { val: a } => match fold_unop(inst.op, a) {
+                                .Some(r) => .Const { val: r }
+                                .None => .Overdef
+                            }
+                        }
+                    }
+                    op => {
+                        let lv = sccp_eval_val(lat, inst.lhs)
+                        let rv = sccp_eval_val(lat, inst.rhs)
+                        if lv is .Const { val: a } && rv is .Const { val: b } {
+                            match fold_binop(op, a, b) {
+                                .Some(r) => .Const { val: r }
+                                .None => .Overdef
+                            }
+                        } else if lv is .Overdef || rv is .Overdef {
+                            .Overdef
+                        } else {
+                            .Undef
+                        }
+                    }
+                }
+                let merged = lat_meet(lat[idx], new_l)
+                if merged != lat[idx] {
+                    lat[idx] = merged
+                    ssa_wl.push(iid)
+                }
+            }
+            match f.blocks[bi].term {
+                .Jump { target } => {
+                    sccp_enqueue_edge(bb, target.raw, mut exec_from, mut block_exec, mut cfg_wl, nb)
+                }
+                .Branch { cond, then_bb, else_bb } => {
+                    match sccp_eval_val(lat, cond) {
+                        .Const { val: c } => {
+                            let target = if c != 0 { then_bb.raw } else { else_bb.raw }
+                            sccp_enqueue_edge(bb, target, mut exec_from, mut block_exec, mut cfg_wl, nb)
+                        }
+                        .Overdef => {
+                            sccp_enqueue_edge(bb, then_bb.raw, mut exec_from, mut block_exec, mut cfg_wl, nb)
+                            sccp_enqueue_edge(bb, else_bb.raw, mut exec_from, mut block_exec, mut cfg_wl, nb)
+                        }
+                        .Undef => {}
+                    }
+                }
+                .Ret { .. } => {}
+                .Unreachable => {}
+            }
+        }
+
+        while !ssa_wl.is_empty() {
+            let top = ssa_wl.len() - 1
+            let def_v = ssa_wl[top]
+            ssa_wl.truncate(top)
+            let du = def_v.to_u64()
+            for uid in inst_uses[du] {
+                let ubb = def_bb[uid.to_u64()]
+                if ubb == NONE_U32 || !block_exec[ubb.to_u64()] { continue }
+                let idx = uid.to_u64()
+                let inst = f.insts[idx]
+                let new_l: Lattice = match inst.op {
+                    .Nop => lat[idx]
+                    .ConstInt { val } => .Const { val: val }
+                    .Copy => sccp_eval_val(lat, inst.lhs)
+                    .Call { .. } | .TailCall { .. } => .Overdef
+                    .Phi { id: pid } => {
+                        let pn = f.phi_nodes[pid.to_u64()]
+                        let ps = pn.start.to_u64()
+                        let pl = pn.len.to_u64()
+                        let acc: Lattice = .Undef
+                        for k in 0..pl {
+                            let pa = f.phi_args[ps + k]
+                            if sccp_edge_exec(exec_from, pa.pred.raw, ubb) {
+                                acc = lat_meet(acc, sccp_eval_val(lat, pa.val))
+                            }
+                        }
+                        acc
+                    }
+                    .Neg | .Not => {
+                        let lv = sccp_eval_val(lat, inst.lhs)
+                        match lv {
+                            .Undef => .Undef
+                            .Overdef => .Overdef
+                            .Const { val: a } => match fold_unop(inst.op, a) {
+                                .Some(r) => .Const { val: r }
+                                .None => .Overdef
+                            }
+                        }
+                    }
+                    op => {
+                        let lv = sccp_eval_val(lat, inst.lhs)
+                        let rv = sccp_eval_val(lat, inst.rhs)
+                        if lv is .Const { val: a } && rv is .Const { val: b } {
+                            match fold_binop(op, a, b) {
+                                .Some(r) => .Const { val: r }
+                                .None => .Overdef
+                            }
+                        } else if lv is .Overdef || rv is .Overdef {
+                            .Overdef
+                        } else {
+                            .Undef
+                        }
+                    }
+                }
+                let merged = lat_meet(lat[idx], new_l)
+                if merged != lat[idx] {
+                    lat[idx] = merged
+                    ssa_wl.push(uid)
+                }
+            }
+            for tb in term_uses[du] {
+                if !block_exec[tb.to_u64()] { continue }
+                if f.blocks[tb.to_u64()].term is .Branch { cond, then_bb, else_bb } {
+                    match sccp_eval_val(lat, cond) {
+                        .Const { val: c } => {
+                            let target = if c != 0 { then_bb.raw } else { else_bb.raw }
+                            sccp_enqueue_edge(tb, target, mut exec_from, mut block_exec, mut cfg_wl, nb)
+                        }
+                        .Overdef => {
+                            sccp_enqueue_edge(tb, then_bb.raw, mut exec_from, mut block_exec, mut cfg_wl, nb)
+                            sccp_enqueue_edge(tb, else_bb.raw, mut exec_from, mut block_exec, mut cfg_wl, nb)
+                        }
+                        .Undef => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // Materialize folded constants and branches; prune unreachable blocks.
+    let folded: u32 = 0
+    let branches_folded: u32 = 0
+    let blocks_removed: u32 = 0
+    let nv = no_val()
+
+    for bi in 0..nb {
+        if !f.blocks[bi].reachable { continue }
+        if !block_exec[bi] {
+            f.blocks[bi].reachable = false
+            f.blocks[bi].insts = []
+            f.blocks[bi].term = .Unreachable
+            blocks_removed += 1
+            continue
+        }
+        for j in 0..f.blocks[bi].insts.len() {
+            let iid = f.blocks[bi].insts[j].to_u64()
+            let inst = f.insts[iid]
+            if inst.op is .ConstInt { .. } | .Nop | .Call { .. } | .TailCall { .. } { continue }
+            if lat[iid] is .Const { val } {
+                set_inst(mut f.insts, iid, Inst { op: .ConstInt { val: val }, lhs: nv, rhs: nv })
+                folded += 1
+            }
+        }
+        if f.blocks[bi].term is .Branch { cond, then_bb, else_bb } {
+            if sccp_eval_val(lat, cond) is .Const { val: c } {
+                let target = if c != 0 { then_bb } else { else_bb }
+                f.blocks[bi].term = .Jump { target: target }
+                branches_folded += 1
+            }
+        }
+    }
+
+    // Clean Phi nodes in surviving blocks to drop arguments from unreachable predecessors.
+    if blocks_removed > 0 || branches_folded > 0 {
+        for bi in 0..nb {
+            if !f.blocks[bi].reachable { continue }
+            let bb = bi.to_u32()
+            for j in 0..f.blocks[bi].insts.len() {
+                let iid = f.blocks[bi].insts[j].to_u64()
+                if f.insts[iid].op is .Phi { id: pid } {
+                    let pn = f.phi_nodes[pid.to_u64()]
+                    let ps = pn.start.to_u64()
+                    let pl = pn.len.to_u64()
+                    let new_start = f.phi_args.len().to_u32()
+                    let kept: u32 = 0
+                    for k in 0..pl {
+                        let pa = f.phi_args[ps + k]
+                        if sccp_edge_exec(exec_from, pa.pred.raw, bb) {
+                            f.phi_args.push(pa)
+                            kept += 1
+                        }
+                    }
+                    f.phi_nodes[pid.to_u64()] = PhiNode { start: new_start, len: kept }
+                }
+            }
+        }
+    }
+
+    (folded, branches_folded, blocks_removed)
+}
+
+// ---------------------------------------------------------------------------
+// Global GVN / CSE across dominated blocks
+// ---------------------------------------------------------------------------
+
+/// Scoped dominator-tree Global Value Numbering / CSE.
+pub fn global_gvn_cse(mut f: Function) -> u32 {
+    let dom = compute_cfg_dom(f)
+    if dom.rpo.is_empty() { return 0 }
+    let table: Map<u64, Vec<u32>> = Map.new()
+    let undo_keys: Vec<u64> = []
+    let marks: Vec<u64> = []
+    let dfs_bb: Vec<u32> = [dom.rpo[0]]
+    let dfs_st: Vec<u64> = [0]
+    let deduped: u32 = 0
+    let nv = no_val()
+
+    while !dfs_bb.is_empty() {
+        let top = dfs_bb.len() - 1
+        let bb = dfs_bb[top]
+        let st = dfs_st[top]
+        let bi = bb.to_u64()
+        if st == 0 {
+            marks.push(undo_keys.len())
+            for j in 0..f.blocks[bi].insts.len() {
+                let iid_u32 = f.blocks[bi].insts[j]
+                let iid = iid_u32.to_u64()
+                let inst = f.insts[iid]
+                if !op_is_pure(inst.op) || (inst.op is .Copy) { continue }
+                let key = if inst.op is .ConstInt { val } {
+                    let lo = (val.to_u64() & 0xffffffffu64).to_u32()
+                    let hi = (val.to_u64() >> 32).to_u32()
+                    GvnKey { op_tag: 1, lhs: lo, rhs: hi }
+                } else {
+                    let a = inst.lhs.raw
+                    let b = inst.rhs.raw
+                    if op_is_commutative(inst.op) && b < a {
+                        GvnKey { op_tag: op_tag(inst.op), lhs: b, rhs: a }
+                    } else {
+                        GvnKey { op_tag: op_tag(inst.op), lhs: a, rhs: b }
+                    }
+                }
+                let h = hash_gvn(key)
+                let found_leader = NONE_U32
+                if table.lookup(h) is .Some(bucket) {
+                    for cand in bucket {
+                        let cinst = f.insts[cand.to_u64()]
+                        let ckey = if cinst.op is .ConstInt { val } {
+                            let lo = (val.to_u64() & 0xffffffffu64).to_u32()
+                            let hi = (val.to_u64() >> 32).to_u32()
+                            GvnKey { op_tag: 1, lhs: lo, rhs: hi }
+                        } else {
+                            let ca = cinst.lhs.raw
+                            let cb = cinst.rhs.raw
+                            if op_is_commutative(cinst.op) && cb < ca {
+                                GvnKey { op_tag: op_tag(cinst.op), lhs: cb, rhs: ca }
+                            } else {
+                                GvnKey { op_tag: op_tag(cinst.op), lhs: ca, rhs: cb }
+                            }
+                        }
+                        if ckey == key {
+                            found_leader = cand
+                            break
+                        }
+                    }
+                }
+                if found_leader != NONE_U32 {
+                    set_inst(mut f.insts, iid, Inst { op: .Copy, lhs: ValId { raw: found_leader }, rhs: nv })
+                    deduped += 1
+                } else {
+                    let bucket = table.lookup(h) ?? []
+                    bucket.push(iid_u32)
+                    table.insert(h, bucket)
+                    undo_keys.push(h)
+                }
+            }
+            dfs_st[top] = 1
+        } else {
+            let cidx = st - 1
+            if cidx < dom.dom_children[bi].len() {
+                dfs_st[top] = st + 1
+                dfs_bb.push(dom.dom_children[bi][cidx])
+                dfs_st.push(0)
+            } else {
+                let mtop = marks.len() - 1
+                let mark = marks[mtop]
+                marks.truncate(mtop)
+                while undo_keys.len() > mark {
+                    let utop = undo_keys.len() - 1
+                    let hk = undo_keys[utop]
+                    undo_keys.truncate(utop)
+                    if table.lookup(hk) is .Some(bkt) {
+                        if !bkt.is_empty() {
+                            bkt.truncate(bkt.len() - 1)
+                        }
+                        if bkt.is_empty() {
+                            let _ = table.remove(hk)
+                        } else {
+                            table.insert(hk, bkt)
+                        }
+                    }
+                }
+                dfs_bb.truncate(top)
+                dfs_st.truncate(top)
+            }
+        }
+    }
+    deduped
+}
+
+// ---------------------------------------------------------------------------
+// LICM — Natural Loop Detection + Preheader Hoisting
+// ---------------------------------------------------------------------------
+
+priv fn collect_natural_loop(dom: DomTree, header: u32, latch: u32) -> Vec<u32> {
+    let nb = dom.reachable.len()
+    let in_loop: Vec<bool> = Vec.filled(nb, false)
+    let out: Vec<u32> = [header]
+    in_loop[header.to_u64()] = true
+    if latch != header {
+        let wl: Vec<u32> = [latch]
+        in_loop[latch.to_u64()] = true
+        out.push(latch)
+        while !wl.is_empty() {
+            let top = wl.len() - 1
+            let cur = wl[top]
+            wl.truncate(top)
+            for p in dom.preds[cur.to_u64()] {
+                if !in_loop[p.to_u64()] {
+                    in_loop[p.to_u64()] = true
+                    out.push(p)
+                    wl.push(p)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn op_safe_to_hoist(f: Function, inst: Inst) -> bool {
+    match inst.op {
+        .Call { .. } | .TailCall { .. } | .Phi { .. } | .Nop => false
+        .SDiv | .SRem => {
+            if get_const_int(f, inst.rhs) is .Some(d) {
+                d != 0 && d != -1
+            } else {
+                false
+            }
+        }
+        _ => true
+    }
+}
+
+priv fn val_is_loop_invariant(v: ValId, def_bb: Vec<u32>, in_loop: Vec<bool>, inv_val: Vec<bool>) -> bool {
+    if v.raw == NONE_U32 || v.raw >= PARAM_BASE { return true }
+    let idx = v.raw.to_u64()
+    if idx >= def_bb.len() { return false }
+    if inv_val[idx] { return true }
+    let dbb = def_bb[idx]
+    if dbb == NONE_U32 { return true }
+    !in_loop[dbb.to_u64()]
+}
+
+priv fn find_or_create_preheader(mut f: Function, dom: DomTree, header: u32, in_loop: Vec<bool>) -> Option<BlockId> {
+    let outside: Vec<u32> = []
+    for p in dom.preds[header.to_u64()] {
+        if !in_loop[p.to_u64()] {
+            outside.push(p)
+        }
+    }
+    if outside.is_empty() { return .None }
+    if outside.len() == 1 {
+        let p = outside[0]
+        if f.blocks[p.to_u64()].term is .Jump { target } {
+            if target.raw == header {
+                return .Some(BlockId { raw: p })
+            }
+        }
+    }
+    // Create a new preheader block redirecting all outside predecessors to it.
+    let ph = f.add_block()
+    let hdr_id = BlockId { raw: header }
+    f.blocks[ph.raw.to_u64()].term = .Jump { target: hdr_id }
+    for p in outside {
+        let pi = p.to_u64()
+        match f.blocks[pi].term {
+            .Jump { target } => {
+                if target == hdr_id {
+                    f.blocks[pi].term = .Jump { target: ph }
+                }
+            }
+            .Branch { cond, then_bb, else_bb } => {
+                let nt = if then_bb == hdr_id { ph } else { then_bb }
+                let ne = if else_bb == hdr_id { ph } else { else_bb }
+                f.blocks[pi].term = .Branch { cond: cond, then_bb: nt, else_bb: ne }
+            }
+            _ => {}
+        }
+    }
+    // Rewrite Phi nodes in header: merge multiple outside edges into preheader if needed.
+    let hi = header.to_u64()
+    for j in 0..f.blocks[hi].insts.len() {
+        let iid = f.blocks[hi].insts[j].to_u64()
+        if f.insts[iid].op is .Phi { id: pid } {
+            let pn = f.phi_nodes[pid.to_u64()]
+            let ps = pn.start.to_u64()
+            let pl = pn.len.to_u64()
+            if outside.len() == 1 {
+                for k in 0..pl {
+                    if f.phi_args[ps + k].pred.raw == outside[0] {
+                        f.phi_args[ps + k].pred = ph
+                    }
+                }
+            } else {
+                let out_args: Vec<PhiArg> = []
+                let kept_args: Vec<PhiArg> = []
+                for k in 0..pl {
+                    let pa = f.phi_args[ps + k]
+                    if vec_contains_u32(outside, pa.pred.raw) {
+                        out_args.push(pa)
+                    } else {
+                        kept_args.push(pa)
+                    }
+                }
+                if !out_args.is_empty() {
+                    let ph_val = if out_args.len() == 1 {
+                        out_args[0].val
+                    } else {
+                        let start = f.phi_args.len().to_u32()
+                        let len = out_args.len().to_u32()
+                        for oa in out_args {
+                            f.phi_args.push(oa)
+                        }
+                        let new_pid = f.phi_nodes.len().to_u32()
+                        f.phi_nodes.push(PhiNode { start: start, len: len })
+                        let new_vid = f.insts.len().to_u32()
+                        f.insts.push(Inst { op: .Phi { id: new_pid }, lhs: no_val(), rhs: no_val() })
+                        f.blocks[ph.raw.to_u64()].insts.push(new_vid)
+                        ValId { raw: new_vid }
+                    }
+                    kept_args.push(PhiArg { pred: ph, val: ph_val })
+                    let nstart = f.phi_args.len().to_u32()
+                    let nlen = kept_args.len().to_u32()
+                    for ka in kept_args {
+                        f.phi_args.push(ka)
+                    }
+                    f.phi_nodes[pid.to_u64()] = PhiNode { start: nstart, len: nlen }
+                }
+            }
+        }
+    }
+    if f.entry == hdr_id {
+        f.entry = ph
+    }
+    .Some(ph)
+}
+
+/// Loop-Invariant Code Motion via natural loop detection and preheader hoisting.
+pub fn licm(mut f: Function) -> u32 {
+    let hoisted_total: u32 = 0
+    let dom = compute_cfg_dom(f)
+    let nb = f.blocks.len()
+    let headers: Vec<u32> = []
+    let latches: Vec<u32> = []
+    for bi in 0..nb {
+        if !dom.reachable[bi] { continue }
+        let u = bi.to_u32()
+        for succ in dom.succs[bi] {
+            if dom_dominates(dom, succ, u) {
+                headers.push(succ)
+                latches.push(u)
+            }
+        }
+    }
+    for li in 0..headers.len() {
+        let header = headers[li]
+        let latch = latches[li]
+        let dom2 = compute_cfg_dom(f)
+        if !dom2.reachable[header.to_u64()] || !dom2.reachable[latch.to_u64()] { continue }
+        if !dom_dominates(dom2, header, latch) { continue }
+        let loop_blocks = collect_natural_loop(dom2, header, latch)
+        let in_loop: Vec<bool> = Vec.filled(f.blocks.len(), false)
+        for lb in loop_blocks {
+            in_loop[lb.to_u64()] = true
+        }
+        let ni = f.insts.len()
+        let def_bb: Vec<u32> = Vec.filled(ni, NONE_U32)
+        for bi in 0..f.blocks.len() {
+            if !f.blocks[bi].reachable { continue }
+            for j in 0..f.blocks[bi].insts.len() {
+                let iid = f.blocks[bi].insts[j].to_u64()
+                def_bb[iid] = bi.to_u32()
+            }
+        }
+
+        let inv_val: Vec<bool> = Vec.filled(ni, false)
+        let hoisted_order: Vec<u32> = []
+        let changed = true
+        while changed {
+            changed = false
+            for lb in loop_blocks {
+                let lbi = lb.to_u64()
+                for j in 0..f.blocks[lbi].insts.len() {
+                    let iid_u32 = f.blocks[lbi].insts[j]
+                    let iid = iid_u32.to_u64()
+                    if inv_val[iid] { continue }
+                    let inst = f.insts[iid]
+                    if !op_safe_to_hoist(f, inst) { continue }
+                    if val_is_loop_invariant(inst.lhs, def_bb, in_loop, inv_val) &&
+                       val_is_loop_invariant(inst.rhs, def_bb, in_loop, inv_val) {
+                        inv_val[iid] = true
+                        hoisted_order.push(iid_u32)
+                        changed = true
+                    }
+                }
+            }
+        }
+        if hoisted_order.is_empty() { continue }
+        let ph_opt = find_or_create_preheader(mut f, dom2, header, in_loop)
+        if ph_opt is .Some(ph) {
+            let phi = ph.raw.to_u64()
+            // Remove hoisted instructions from their loop blocks.
+            for lb in loop_blocks {
+                let lbi = lb.to_u64()
+                let kept: Vec<u32> = []
+                for j in 0..f.blocks[lbi].insts.len() {
+                    let iid_u32 = f.blocks[lbi].insts[j]
+                    if !inv_val[iid_u32.to_u64()] {
+                        kept.push(iid_u32)
+                    }
+                }
+                f.blocks[lbi].insts = kept
+            }
+            // Append hoisted instructions to preheader in dependency order.
+            for hid in hoisted_order {
+                f.blocks[phi].insts.push(hid)
+                hoisted_total += 1
+            }
+        }
+    }
+    hoisted_total
+}
+
+// ---------------------------------------------------------------------------
+// Tail-Call Detection
+// ---------------------------------------------------------------------------
+
+/// Mark eligible self-recursive & sibling tail `Call`s as `TailCall`.
+pub fn detect_tail_calls(mut f: Function) -> u32 {
+    let marked: u32 = 0
+    for bi in 0..f.blocks.len() {
+        if !f.blocks[bi].reachable { continue }
+        if f.blocks[bi].term is .Ret { val } {
+            if val.raw == NONE_U32 || val.raw >= PARAM_BASE { continue }
+            let ret_iid = val.raw
+            let ilen = f.blocks[bi].insts.len()
+            let call_pos = NONE_U32
+            for j in 0..ilen {
+                if f.blocks[bi].insts[j] == ret_iid {
+                    call_pos = j.to_u32()
+                    break
+                }
+            }
+            if call_pos == NONE_U32 { continue }
+            let cidx = ret_iid.to_u64()
+            if f.insts[cidx].op is .Call { callee } {
+                let safe = for j in (call_pos.to_u64() + 1)..ilen {
+                    let op = f.insts[f.blocks[bi].insts[j].to_u64()].op
+                    if op is .Call { .. } | .TailCall { .. } {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if safe {
+                    let inst = f.insts[cidx]
+                    set_inst(mut f.insts, cidx, Inst { op: .TailCall { callee: callee }, lhs: inst.lhs, rhs: inst.rhs })
+                    marked += 1
+                }
+            }
+        }
+    }
+    marked
+}
+
+/// Count all `TailCall` instructions in reachable blocks.
+pub fn count_tail_calls(f: Function) -> u32 {
+    let n: u32 = 0
+    for bi in 0..f.blocks.len() {
+        if !f.blocks[bi].reachable { continue }
+        for j in 0..f.blocks[bi].insts.len() {
+            let iid = f.blocks[bi].insts[j].to_u64()
+            if f.insts[iid].op is .TailCall { .. } { n += 1 }
+        }
+    }
+    n
+}
+
+/// Count self-recursive `TailCall` instructions in reachable blocks.
+pub fn count_self_tail_calls(f: Function) -> u32 {
+    let n: u32 = 0
+    for bi in 0..f.blocks.len() {
+        if !f.blocks[bi].reachable { continue }
+        for j in 0..f.blocks[bi].insts.len() {
+            let iid = f.blocks[bi].insts[j].to_u64()
+            if f.insts[iid].op is .TailCall { callee } {
+                if callee == f.id { n += 1 }
+            }
+        }
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Small-Function Inlining (with cloning & cycle/depth guard)
+// ---------------------------------------------------------------------------
+
+priv fn remap_val(v: ValId, arg0: ValId, arg1: ValId, inst_map: Vec<u32>) -> ValId {
+    if v.raw == NONE_U32 { return no_val() }
+    if v.raw >= PARAM_BASE {
+        let p = v.raw - PARAM_BASE
+        if p == 0 { return arg0 }
+        if p == 1 { return arg1 }
+        return v
+    }
+    let idx = v.raw.to_u64()
+    if idx < inst_map.len() && inst_map[idx] != NONE_U32 {
+        ValId { raw: inst_map[idx] }
+    } else {
+        v
+    }
+}
+
+priv fn count_call_sites_in(f: Function, callee_id: u32) -> u32 {
+    let n: u32 = 0
+    for bi in 0..f.blocks.len() {
+        if !f.blocks[bi].reachable { continue }
+        for j in 0..f.blocks[bi].insts.len() {
+            let iid = f.blocks[bi].insts[j].to_u64()
+            match f.insts[iid].op {
+                .Call { callee } | .TailCall { callee } => {
+                    if callee == callee_id { n += 1 }
+                }
+                _ => {}
+            }
+        }
+    }
+    n
+}
+
+priv fn find_callee_func(callees: Vec<Function>, cid: u32) -> Option<u64> {
+    for i in 0..callees.len() {
+        if callees[i].id == cid { return .Some(i) }
+    }
+    .None
+}
+
+/// Inline eligible small calls into `f` from `callees` with cycle and depth guards.
+pub fn inline_small_calls(mut f: Function, callees: Vec<Function>, cfg: InlineConfig, max_depth: u32) -> u32 {
+    let inlined: u32 = 0
+    let nv = no_val()
+    let depth: u32 = 0
+    while depth < max_depth {
+        let did_any = false
+        let nb = f.blocks.len()
+        for bi in 0..nb {
+            if !f.blocks[bi].reachable { continue }
+            let ilen = f.blocks[bi].insts.len()
+            let call_j = NONE_U32
+            for j in 0..ilen {
+                let iid = f.blocks[bi].insts[j].to_u64()
+                if f.insts[iid].op is .Call { callee: cid } {
+                    // Never self-inline.
+                    if cid == f.id { continue }
+                    if find_callee_func(callees, cid) is .Some(ci) {
+                        let sites = count_call_sites_in(f, cid)
+                        if inline_decision(callees[ci], cfg, sites) is .Inline { .. } {
+                            call_j = j.to_u32()
+                            break
+                        }
+                    }
+                }
+            }
+            if call_j == NONE_U32 { continue }
+            let j_idx = call_j.to_u64()
+            let call_iid_u32 = f.blocks[bi].insts[j_idx]
+            let call_iid = call_iid_u32.to_u64()
+            let call_inst = f.insts[call_iid]
+            let cid = match call_inst.op {
+                .Call { callee } => callee
+                _ => continue
+            }
+            let c_idx = match find_callee_func(callees, cid) {
+                .Some(i) => i
+                .None => continue
+            }
+            let callee = callees[c_idx]
+            let c_entry = callee.entry.raw.to_u64()
+            if c_entry >= callee.blocks.len() { continue }
+
+            // Collect reachable blocks of callee.
+            let c_reach: Vec<u32> = []
+            for cbi in 0..callee.blocks.len() {
+                if callee.blocks[cbi].reachable {
+                    c_reach.push(cbi.to_u32())
+                }
+            }
+            if c_reach.is_empty() { continue }
+
+            if c_reach.len() == 1 && callee.blocks[c_entry].term is .Ret { val: ret_val } {
+                // Fast path: single-block callee inline directly into `bi`.
+                let inst_map: Vec<u32> = Vec.filled(callee.insts.len(), NONE_U32)
+                let cloned: Vec<u32> = []
+                for k in 0..callee.blocks[c_entry].insts.len() {
+                    let old_id = callee.blocks[c_entry].insts[k].to_u64()
+                    let oinst = callee.insts[old_id]
+                    if oinst.op is .Nop { continue }
+                    let nl = remap_val(oinst.lhs, call_inst.lhs, call_inst.rhs, inst_map)
+                    let nr = remap_val(oinst.rhs, call_inst.lhs, call_inst.rhs, inst_map)
+                    let new_id = f.insts.len().to_u32()
+                    f.insts.push(Inst { op: oinst.op, lhs: nl, rhs: nr })
+                    inst_map[old_id] = new_id
+                    cloned.push(new_id)
+                }
+                let mapped_ret = remap_val(ret_val, call_inst.lhs, call_inst.rhs, inst_map)
+                set_inst(mut f.insts, call_iid, Inst { op: .Copy, lhs: mapped_ret, rhs: nv })
+                let rebuilt: Vec<u32> = []
+                for k in 0..j_idx {
+                    rebuilt.push(f.blocks[bi].insts[k])
+                }
+                for cid2 in cloned {
+                    rebuilt.push(cid2)
+                }
+                for k in j_idx..ilen {
+                    rebuilt.push(f.blocks[bi].insts[k])
+                }
+                f.blocks[bi].insts = rebuilt
+                inlined += 1
+                did_any = true
+                break
+            } else {
+                // Multi-block callee: split caller block at call site, clone callee CFG, join returns.
+                let cont_bb = f.add_block()
+                let tail_insts: Vec<u32> = []
+                for k in (j_idx + 1)..ilen {
+                    tail_insts.push(f.blocks[bi].insts[k])
+                }
+                let orig_term = f.blocks[bi].term
+                f.blocks[cont_bb.raw.to_u64()].term = orig_term
+
+                // Update Phi predecessors in successors of `bi` from `bi` to `cont_bb`.
+                let orig_succs: Vec<BlockId> = match orig_term {
+                    .Jump { target } => [target]
+                    .Branch { then_bb, else_bb, .. } => [then_bb, else_bb]
+                    .Ret { .. } => []
+                    .Unreachable => []
+                }
+                let bi_id = f.blocks[bi].id
+                for sc in orig_succs {
+                    let si = sc.raw.to_u64()
+                    if si >= f.blocks.len() { continue }
+                    for sj in 0..f.blocks[si].insts.len() {
+                        let siid = f.blocks[si].insts[sj].to_u64()
+                        if f.insts[siid].op is .Phi { id: pid } {
+                            let pn = f.phi_nodes[pid.to_u64()]
+                            let ps = pn.start.to_u64()
+                            let pl = pn.len.to_u64()
+                            for pk in 0..pl {
+                                if f.phi_args[ps + pk].pred == bi_id {
+                                    f.phi_args[ps + pk].pred = cont_bb
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Truncate caller block before call instruction.
+                let head_insts: Vec<u32> = []
+                for k in 0..j_idx {
+                    head_insts.push(f.blocks[bi].insts[k])
+                }
+                f.blocks[bi].insts = head_insts
+
+                // Allocate new blocks for every reachable callee block.
+                let bb_map: Vec<u32> = Vec.filled(callee.blocks.len(), NONE_U32)
+                for cb in c_reach {
+                    let new_b = f.add_block()
+                    bb_map[cb.to_u64()] = new_b.raw
+                }
+                let mapped_entry = BlockId { raw: bb_map[c_entry] }
+                f.blocks[bi].term = .Jump { target: mapped_entry }
+
+                // Allocate new instruction ids for all non-Nop callee instructions first (handles Phis).
+                let inst_map: Vec<u32> = Vec.filled(callee.insts.len(), NONE_U32)
+                for cb in c_reach {
+                    let cbi = cb.to_u64()
+                    for k in 0..callee.blocks[cbi].insts.len() {
+                        let old_id = callee.blocks[cbi].insts[k].to_u64()
+                        if callee.insts[old_id].op is .Nop { continue }
+                        let new_id = f.insts.len().to_u32()
+                        f.insts.push(Inst { op: .Nop, lhs: nv, rhs: nv })
+                        inst_map[old_id] = new_id
+                        f.blocks[bb_map[cbi].to_u64()].insts.push(new_id)
+                    }
+                }
+
+                // Fill cloned instruction contents and terminators.
+                let ret_args: Vec<PhiArg> = []
+                for cb in c_reach {
+                    let cbi = cb.to_u64()
+                    let new_bi = bb_map[cbi].to_u64()
+                    for k in 0..callee.blocks[cbi].insts.len() {
+                        let old_id = callee.blocks[cbi].insts[k].to_u64()
+                        let oinst = callee.insts[old_id]
+                        if oinst.op is .Nop { continue }
+                        let new_id = inst_map[old_id].to_u64()
+                        if oinst.op is .Phi { id: pid } {
+                            let pn = callee.phi_nodes[pid.to_u64()]
+                            let ps = pn.start.to_u64()
+                            let pl = pn.len.to_u64()
+                            let nstart = f.phi_args.len().to_u32()
+                            let nlen: u32 = 0
+                            for pk in 0..pl {
+                                let pa = callee.phi_args[ps + pk]
+                                let mp = bb_map[pa.pred.raw.to_u64()]
+                                if mp != NONE_U32 {
+                                    let mv = remap_val(pa.val, call_inst.lhs, call_inst.rhs, inst_map)
+                                    f.phi_args.push(PhiArg { pred: BlockId { raw: mp }, val: mv })
+                                    nlen += 1
+                                }
+                            }
+                            let npid = f.phi_nodes.len().to_u32()
+                            f.phi_nodes.push(PhiNode { start: nstart, len: nlen })
+                            set_inst(mut f.insts, new_id, Inst { op: .Phi { id: npid }, lhs: nv, rhs: nv })
+                        } else {
+                            let nl = remap_val(oinst.lhs, call_inst.lhs, call_inst.rhs, inst_map)
+                            let nr = remap_val(oinst.rhs, call_inst.lhs, call_inst.rhs, inst_map)
+                            set_inst(mut f.insts, new_id, Inst { op: oinst.op, lhs: nl, rhs: nr })
+                        }
+                    }
+                    match callee.blocks[cbi].term {
+                        .Ret { val } => {
+                            let mv = remap_val(val, call_inst.lhs, call_inst.rhs, inst_map)
+                            ret_args.push(PhiArg { pred: BlockId { raw: new_bi.to_u32() }, val: mv })
+                            f.blocks[new_bi].term = .Jump { target: cont_bb }
+                        }
+                        .Jump { target } => {
+                            f.blocks[new_bi].term = .Jump { target: BlockId { raw: bb_map[target.raw.to_u64()] } }
+                        }
+                        .Branch { cond, then_bb, else_bb } => {
+                            let mc = remap_val(cond, call_inst.lhs, call_inst.rhs, inst_map)
+                            let mt = BlockId { raw: bb_map[then_bb.raw.to_u64()] }
+                            let me = BlockId { raw: bb_map[else_bb.raw.to_u64()] }
+                            f.blocks[new_bi].term = .Branch { cond: mc, then_bb: mt, else_bb: me }
+                        }
+                        .Unreachable => {
+                            f.blocks[new_bi].term = .Unreachable
+                        }
+                    }
+                }
+
+                // Populate continuation block with merged return value + call_iid as Copy + tail instructions.
+                let ci = cont_bb.raw.to_u64()
+                if ret_args.len() == 1 {
+                    set_inst(mut f.insts, call_iid, Inst { op: .Copy, lhs: ret_args[0].val, rhs: nv })
+                } else if ret_args.len() > 1 {
+                    let nstart = f.phi_args.len().to_u32()
+                    let nlen = ret_args.len().to_u32()
+                    for ra in ret_args {
+                        f.phi_args.push(ra)
+                    }
+                    let npid = f.phi_nodes.len().to_u32()
+                    f.phi_nodes.push(PhiNode { start: nstart, len: nlen })
+                    let phi_vid = f.insts.len().to_u32()
+                    f.insts.push(Inst { op: .Phi { id: npid }, lhs: nv, rhs: nv })
+                    f.blocks[ci].insts.push(phi_vid)
+                    set_inst(mut f.insts, call_iid, Inst { op: .Copy, lhs: ValId { raw: phi_vid }, rhs: nv })
+                } else {
+                    set_inst(mut f.insts, call_iid, Inst { op: .ConstInt { val: 0 }, lhs: nv, rhs: nv })
+                }
+                f.blocks[ci].insts.push(call_iid_u32)
+                for tid in tail_insts {
+                    f.blocks[ci].insts.push(tid)
+                }
+                inlined += 1
+                did_any = true
+                break
+            }
+        }
+        if !did_any { break }
+        depth += 1
+    }
+    inlined
+}
+
+// ---------------------------------------------------------------------------
+// Pass Manager (OptLevel::O0 / O1 / O2 / O3)
+// ---------------------------------------------------------------------------
+
+/// Run the optimization pipeline configured by `level`.
+pub fn optimize_with_level(mut f: Function, level: OptLevel) -> PipelineReport {
+    let report = PipelineReport {
+        level: level
+        stats: PassStats {
+            folded: 0
+            strength_reduced: 0
+            gvn_deduped: 0
+            copies_prop: 0
+            dce_removed: 0
+            branches_folded: 0
+            blocks_removed: 0
+            blocks_merged: 0
+            rounds: 0
+        }
+        sccp_folded: 0
+        sccp_branches_folded: 0
+        sccp_blocks_unreachable: 0
+        global_gvn_deduped: 0
+        licm_hoisted: 0
+        tail_calls_marked: 0
+        inlined_calls: 0
+        passes_run: 0
+    }
+    match level {
+        .O0 => report
+        .O1 => {
+            report.stats = optimize_function(mut f, 4)
+            report.passes_run = 1
+            report
+        }
+        .O2 => {
+            let (sf, sbf, sbr) = sccp(mut f)
+            report.sccp_folded += sf
+            report.sccp_branches_folded += sbf
+            report.sccp_blocks_unreachable += sbr
+            let gg = global_gvn_cse(mut f)
+            report.global_gvn_deduped += gg
+            report.stats = optimize_function(mut f, 6)
+            let lh = licm(mut f)
+            report.licm_hoisted += lh
+            let tc = detect_tail_calls(mut f)
+            report.tail_calls_marked += tc
+            let dc = dead_code_elim(mut f)
+            report.stats.dce_removed += dc
+            report.passes_run = 5
+            report
+        }
+        .O3 => {
+            for _r in 0..2u32 {
+                let (sf, sbf, sbr) = sccp(mut f)
+                report.sccp_folded += sf
+                report.sccp_branches_folded += sbf
+                report.sccp_blocks_unreachable += sbr
+                let gg = global_gvn_cse(mut f)
+                report.global_gvn_deduped += gg
+                let lh = licm(mut f)
+                report.licm_hoisted += lh
+                let st = optimize_function(mut f, 8)
+                report.stats.folded += st.folded
+                report.stats.strength_reduced += st.strength_reduced
+                report.stats.gvn_deduped += st.gvn_deduped
+                report.stats.copies_prop += st.copies_prop
+                report.stats.dce_removed += st.dce_removed
+                report.stats.branches_folded += st.branches_folded
+                report.stats.blocks_removed += st.blocks_removed
+                report.stats.blocks_merged += st.blocks_merged
+                report.stats.rounds += st.rounds
+                let tc = detect_tail_calls(mut f)
+                report.tail_calls_marked += tc
+                report.passes_run += 5
+            }
+            report
+        }
+    }
+}
+
+/// Optimize an entire `Module`, performing cross-function inlining at O2/O3.
+pub fn optimize_module(mut m: Module, level: OptLevel) -> ModuleReport {
+    let out = ModuleReport {
+        level: level
+        total_inlined: 0
+        total_tail_calls: 0
+        total_licm_hoisted: 0
+        total_sccp_folded: 0
+        total_gvn_deduped: 0
+    }
+    if level is .O0 { return out }
+    let cfg = InlineConfig {
+        base_threshold: if level is .O3 { 24 } else { 12 }
+        call_penalty: 8
+        branch_penalty: 4
+        single_caller_bonus: 10
+    }
+    let max_depth: u32 = if level is .O3 { 4 } else { 2 }
+    // Snapshot callees before inlining to avoid aliasing during mutation.
+    if level is .O2 | .O3 {
+        let snapshot = m.funcs.clone()
+        let nf = m.funcs.len()
+        for i in 0..nf {
+            let f_copy = m.funcs[i].clone()
+            let inl = inline_small_calls(mut f_copy, snapshot, cfg, max_depth)
+            m.funcs[i] = move f_copy
+            out.total_inlined += inl
+        }
+    }
+    for slot in mut m.funcs {
+        let f_copy = slot.clone()
+        let rep = optimize_with_level(mut f_copy, level)
+        slot = move f_copy
+        out.total_tail_calls += rep.tail_calls_marked
+        out.total_licm_hoisted += rep.licm_hoisted
+        out.total_sccp_folded += rep.sccp_folded
+        out.total_gvn_deduped += rep.global_gvn_deduped
+    }
+    out
+}

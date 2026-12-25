@@ -1,0 +1,382 @@
+namespace quarz_daemon_server
+
+priv fn custom_test_dispatch(req: RunRequest) -> RunResult {
+    RunResult {
+        stdout: "checked:${req.dir}\n",
+        stderr: "note:cached\n",
+        exit_code: 3,
+        cached_hit: true,
+    }
+}
+
+priv fn ping_client_fd(move fd: std.os.Fd, iters: u64) -> u64 needs { std.sys.Clock, std.sys.Net } {
+    defer { let _ = try std.sys.Net.close(move fd) }
+    let ok_count: u64 = 0
+    for i in 0..iters {
+        let empty: [u8; 0] = []
+        let hdr = FrameHeader { version: PROTOCOL_VERSION, kind: .Ping, flags: 0, len: 0, seq: i.to_u32() }
+        if (try write_all_framed(fd, hdr, empty)) is .Err(_) { break }
+        let reply = (try recv_frame(fd)).ok() ?? break
+        if reply.header.kind == .Pong && reply.header.seq == i.to_u32() {
+            ok_count += 1
+        }
+    }
+    ok_count
+}
+
+test "wire framing roundtrips QRZD/BLZD and rejects malformed headers" {
+    let hdr = FrameHeader { version: PROTOCOL_VERSION, kind: .Run, flags: 0, len: 256, seq: 7 }
+    let buf = std.bytes.Bytes.with_capacity(HEADER_SIZE)
+    assert encode_header(mut buf, hdr) is .Ok(())
+    assert decode_header(buf.view_of()) == .Ok(hdr)
+
+    let blzd = std.bytes.Bytes.with_capacity(HEADER_SIZE)
+    blzd.push_bytes(MAGIC_BLZD)
+    blzd.push_u16_le(PROTOCOL_VERSION)
+    blzd.push_byte(kind_to_u8(.Ping))
+    blzd.push_byte(0)
+    blzd.push_u32_le(0)
+    blzd.push_u32_le(13)
+    assert decode_header(blzd.view_of()) is .Ok(d) && d.kind == .Ping && d.seq == 13
+
+    let bad = std.bytes.Bytes.with_capacity(HEADER_SIZE)
+    bad.push_str("NOPE")
+    bad.push_u16_le(1)
+    bad.push_byte(3)
+    bad.push_byte(0)
+    bad.push_u32_le(0)
+    bad.push_u32_le(0)
+    assert decode_header(bad.view_of()) is .Err(_)
+
+    let bad_flags = std.bytes.Bytes.with_capacity(HEADER_SIZE)
+    bad_flags.push_bytes(MAGIC_QRZD)
+    bad_flags.push_u16_le(1)
+    bad_flags.push_byte(3)
+    bad_flags.push_byte(1)
+    bad_flags.push_u32_le(0)
+    bad_flags.push_u32_le(0)
+    assert decode_header(bad_flags.view_of()) is .Err(_)
+
+    let bad_ver = std.bytes.Bytes.with_capacity(HEADER_SIZE)
+    bad_ver.push_bytes(MAGIC_QRZD)
+    bad_ver.push_u16_le(99)
+    bad_ver.push_byte(3)
+    bad_ver.push_byte(0)
+    bad_ver.push_u32_le(0)
+    bad_ver.push_u32_le(0)
+    assert decode_header(bad_ver.view_of()) is .Err(_)
+}
+
+test "cli arg parsing handles start stop status __serve and flags" {
+    assert parse_cli_args(["start"]) is .Ok(c) && c.command == "start"
+    assert parse_cli_args(["--socket", "/tmp/x.sock", "--idle-secs", "42", "--json", "status"]) is .Ok(c) &&
+        c.socket_override == "/tmp/x.sock" && c.idle_secs == 42 && c.json && c.command == "status"
+    assert parse_cli_args(["__serve", "--socket", "/tmp/y.sock"]) is .Ok(c) && c.command == "__serve"
+    assert parse_cli_args(["stop"]) is .Ok(c) && c.command == "stop"
+    assert parse_cli_args([]) is .Err(_)
+    assert parse_cli_args(["--socket"]) is .Err(_)
+    assert parse_cli_args(["--idle-secs", "abc", "start"]) is .Err(_)
+}
+
+test "compiler stat digest and flock lifecycle work on real files" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("qrzd-stat")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let file = std.path.join(tmp.path(), "compiler.bin")
+        std.sys.write_text(file, "v1")?
+        let d1 = compiler_stat_digest(file)
+        let d2 = compiler_stat_digest(file)
+        assert d1 == d2
+        std.sys.write_text(file, "v2-longer-binary")?
+        let d3 = compiler_stat_digest(file)
+        assert d1 != d3
+
+        if std.os.linux() {
+            assert read_self_rss_bytes() > 0
+        }
+
+        let lock_file = std.path.join(tmp.path(), "daemon.lock")
+        let l1 = acquire_daemon_lock(lock_file)?
+        match l1 {
+            .Some(fd1) => {
+                defer { let _ = try std.sys.Fs.close(move fd1) }
+                let l2 = acquire_daemon_lock(lock_file)?
+                match l2 {
+                    .Some(fd2) => {
+                        std.sys.Fs.close(move fd2)?
+                        assert false
+                    },
+                    .None => {},
+                }
+            },
+            .None => assert false,
+        }
+        let l3 = acquire_daemon_lock(lock_file)?
+        match l3 {
+            .Some(fd3) => std.sys.Fs.close(move fd3)?,
+            .None => assert false,
+        }
+    }
+}
+
+priv fn run_e2e_client(sock_path: str, cd: [u8; 32], ed: [u8; 32]) -> Result<(), str> needs { std.sys.Clock, std.sys.Net, std.sys.Unix } {
+    let fd = match try std.sys.Unix.connect(sock_path) {
+        .Ok(f) => f,
+        .Err(e) => return .Err("connect failed: ${e.kind}"),
+    }
+    defer { let _ = try std.sys.Net.close(move fd) }
+
+    try {
+        // 1. Ping -> Pong
+        let empty: [u8; 0] = []
+        write_all_framed(fd, FrameHeader { version: PROTOCOL_VERSION, kind: .Ping, flags: 0, len: 0, seq: 1 }, empty)?
+        let pong = recv_frame(fd)?
+        assert pong.header.kind == .Pong && pong.header.seq == 1
+
+        // 2. Hello -> Welcome
+        let hello = Hello { compiler_digest: cd, env_digest: ed, protocol_version: PROTOCOL_VERSION, pid: 99, abi_tag: abi_tag() }
+        let hp = encode_hello(hello)
+        write_all_framed(fd, FrameHeader { version: PROTOCOL_VERSION, kind: .Hello, flags: 0, len: hp.len().to_u32(), seq: 2 }, hp.view_of())?
+        let welcome = recv_frame(fd)?
+        assert welcome.header.kind == .Welcome && welcome.header.seq == 2
+        assert decode_hello(welcome.payload.view_of()) is .Ok(w) && w.compiler_digest == cd && w.env_digest == ed
+
+        // 3. Run -> StdoutChunk + StderrChunk + Done
+        let req = RunRequest { cmd: .Check, cwd: "/work", dir: "/work/pkg" }
+        let rp = match encode_run_request(req) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(e),
+        }
+        write_all_framed(fd, FrameHeader { version: PROTOCOL_VERSION, kind: .Run, flags: 0, len: rp.len().to_u32(), seq: 3 }, rp.view_of())?
+        let c1 = recv_frame(fd)?
+        assert c1.header.kind == .StdoutChunk
+        assert ((try c1.payload.to_str()).ok() ?? "") == "checked:/work/pkg\n"
+        let c2 = recv_frame(fd)?
+        assert c2.header.kind == .StderrChunk
+        assert ((try c2.payload.to_str()).ok() ?? "") == "note:cached\n"
+        let done = recv_frame(fd)?
+        assert done.header.kind == .Done
+        assert decode_done(done.payload.view_of()) is .Ok(d) && d.exit_code == 3 && d.cached_hit
+
+        // 4. Status -> StatusReply
+        write_all_framed(fd, FrameHeader { version: PROTOCOL_VERSION, kind: .Status, flags: 0, len: 0, seq: 4 }, empty)?
+        let st_frame = recv_frame(fd)?
+        assert st_frame.header.kind == .StatusReply
+        assert decode_status_reply(st_frame.payload.view_of()) is .Ok(s) &&
+            s.requests == 1 && s.cache_hits == 1 && s.workspaces == 1 && s.compiler_digest == cd
+
+        // 5. Malformed frame -> Err(.BadFrame), connection still usable
+        let garbage = std.bytes.Bytes.with_capacity(HEADER_SIZE)
+        garbage.push_str("XXXX000000000000")
+        let _ = std.sys.Net.send_from(fd, garbage, 0)?
+        let err_frame = recv_frame(fd)?
+        assert err_frame.header.kind == .Err
+        assert decode_err(err_frame.payload.view_of()) is .Ok(er) && er.code == .BadFrame
+
+        // 6. Stop -> Done
+        write_all_framed(fd, FrameHeader { version: PROTOCOL_VERSION, kind: .Stop, flags: 0, len: 0, seq: 5 }, empty)?
+        let stop_reply = recv_frame(fd)?
+        assert stop_reply.header.kind == .Done
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => .Err("$path: $kind"),
+    }
+}
+
+priv fn push_fd(ch: std.sync.Channel<std.os.Fd>, move fd: std.os.Fd) needs { std.sys.Net } {
+    match ch.try_send(move fd) {
+        .Ok(()) => {},
+        .Err(.Full { item }) => { let _ = try std.sys.Net.close(move item) },
+        .Err(.Closed { item }) => { let _ = try std.sys.Net.close(move item) },
+    }
+}
+
+priv fn run_stress_clients(sock_path: str) -> Result<(), str> needs { std.sys.Clock, std.sys.Net, std.sys.Unix, std.tasks.Tasks } {
+    let cch = std.sync.Channel.new<std.os.Fd>(4)
+    defer { std.sync.Channel.close_drain(move cch) { move f => let _ = try std.sys.Net.close(move f) } }
+    let ok = try {
+        let fd1 = std.sys.Unix.connect(sock_path)?
+        push_fd(cch, move fd1)
+        let fd2 = std.sys.Unix.connect(sock_path)?
+        push_fd(cch, move fd2)
+        let fd3 = std.sys.Unix.connect(sock_path)?
+        push_fd(cch, move fd3)
+        let fd4 = std.sys.Unix.connect(sock_path)?
+        push_fd(cch, move fd4)
+        scope {
+            let t1 = fork { match try cch.recv() { .Ok(f) => ping_client_fd(move f, 10), .Err(_) => 0 } }
+            let t2 = fork { match try cch.recv() { .Ok(f) => ping_client_fd(move f, 10), .Err(_) => 0 } }
+            let t3 = fork { match try cch.recv() { .Ok(f) => ping_client_fd(move f, 10), .Err(_) => 0 } }
+            let t4 = fork { match try cch.recv() { .Ok(f) => ping_client_fd(move f, 10), .Err(_) => 0 } }
+            assert std.tasks.Task.join_ok(move t1) == 10
+            assert std.tasks.Task.join_ok(move t2) == 10
+            assert std.tasks.Task.join_ok(move t3) == 10
+            assert std.tasks.Task.join_ok(move t4) == 10
+        }
+        let stop_fd = std.sys.Unix.connect(sock_path)?
+        defer { let _ = try std.sys.Net.close(move stop_fd) }
+        let empty: [u8; 0] = []
+        write_all_framed(stop_fd, FrameHeader { version: PROTOCOL_VERSION, kind: .Stop, flags: 0, len: 0, seq: 99 }, empty)?
+        let stop_reply = recv_frame(stop_fd)?
+        assert stop_reply.header.kind == .Done
+    }
+    match ok {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err("${e.path}: ${e.kind}"),
+    }
+}
+
+test "live Unix socket E2E covers Hello Ping Status Run malformed frame and Stop" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pid = std.os.current_pid()
+        let sock_path = "/tmp/qd-$pid-e2e.sock"
+        let lock_path = lock_path_for_socket(sock_path)
+        defer {
+            remove_if_exists(sock_path)
+            remove_if_exists(lock_path)
+        }
+        let cd: [u8; 32] = [0x5A; 32]
+        let ed: [u8; 32] = [0xA5; 32]
+
+        let lock_fd = match acquire_daemon_lock(lock_path)? {
+            .Some(f) => f,
+            .None => { assert false; return },
+        }
+        defer { let _ = try std.sys.Fs.close(move lock_fd) }
+
+        let listener = std.sys.Unix.listen_with_mode(sock_path, 64, 0o600)?
+        let cfg = ServerConfig {
+            socket_path: sock_path.clone(),
+            lock_path: lock_path.clone(),
+            compiler_digest: cd,
+            env_digest: ed,
+        }
+
+        let lch = std.sync.Channel.new<std.os.Fd>(1)
+        defer { std.sync.Channel.close_drain(move lch) { move f => let _ = try std.sys.Net.close(move f) } }
+        push_fd(lch, move listener)
+        scope {
+            let server_task = fork {
+                match try lch.recv() {
+                    .Ok(l) => serve_listener(move l, cfg, custom_test_dispatch),
+                    .Err(_) => {},
+                }
+            }
+            let res = run_e2e_client(sock_path, cd, ed)
+            std.tasks.Task.join_ok(move server_task)
+            assert res is .Ok(())
+        }
+        assert !std.sys.Fs.exists(sock_path)?
+    }
+}
+
+test "stale socket recovery and concurrent multi-client stress" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pid = std.os.current_pid()
+        let sock_path = "/tmp/qd-$pid-str.sock"
+        let lock_path = lock_path_for_socket(sock_path)
+        defer {
+            remove_if_exists(sock_path)
+            remove_if_exists(lock_path)
+        }
+
+        // Create a stale file at socket path with no lock held.
+        std.sys.write_text(sock_path, "stale")?
+        assert std.sys.Fs.exists(sock_path)?
+
+        let lock_fd = match acquire_daemon_lock(lock_path)? {
+            .Some(f) => f,
+            .None => { assert false; return },
+        }
+        defer { let _ = try std.sys.Fs.close(move lock_fd) }
+
+        remove_if_exists(sock_path)
+        let listener = std.sys.Unix.listen_with_mode(sock_path, 64, 0o600)?
+        let cfg = ServerConfig { socket_path: sock_path.clone(), lock_path: lock_path.clone() }
+
+        let lch = std.sync.Channel.new<std.os.Fd>(1)
+        defer { std.sync.Channel.close_drain(move lch) { move f => let _ = try std.sys.Net.close(move f) } }
+        push_fd(lch, move listener)
+        scope {
+            let server_task = fork {
+                match try lch.recv() {
+                    .Ok(l) => serve_listener(move l, cfg, default_dispatch_run),
+                    .Err(_) => {},
+                }
+            }
+            let res = run_stress_clients(sock_path)
+            std.tasks.Task.join_ok(move server_task)
+            assert res is .Ok(())
+        }
+        assert !std.sys.Fs.exists(sock_path)?
+    }
+}
+
+test "idle timeout cleanly stops server and removes socket" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pid = std.os.current_pid()
+        let sock_path = "/tmp/qd-$pid-idl.sock"
+        let lock_path = lock_path_for_socket(sock_path)
+        defer {
+            remove_if_exists(sock_path)
+            remove_if_exists(lock_path)
+        }
+        let cfg = ServerConfig {
+            socket_path: sock_path.clone(),
+            lock_path: lock_path.clone(),
+            idle_timeout_ns: 50_000_000,
+        }
+        assert run_server(cfg, default_dispatch_run) is .Ok(())
+        assert !std.sys.Fs.exists(sock_path)?
+    }
+}
+
+test "workspace integration: cold -> inotify warm hit -> body splice -> sig invalidate -> CAS" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, quarz_watch.InotifyLibc } {
+        let tmp = std.r#test.TempDir.with_prefix("qrzd-ws")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let ws = std.path.join(tmp.path(), "ws")
+        let cas = std.path.join(tmp.path(), "cas")
+        let crate_dir = std.path.join(ws, "alpha/src")
+        std.sys.Fs.make_dir_all(crate_dir)?
+        let lib_rs = std.path.join(crate_dir, "lib.rs")
+        std.sys.write_text(lib_rs, "pub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n")?
+
+        let mgr = workspace_manager_default(cas)
+        defer { workspace_manager_close(mut mgr) }
+
+        // 1. Cold check arms inotify watches and writes compact v2 CAS artifact.
+        let r1 = check_workspace_dir(mut mgr, ws)
+        assert r1.exit_code == 0 && !r1.cached_hit
+        assert mgr.last_path_kind == .Cold
+        assert mgr.last_files_parsed == 1
+        assert !mgr.last_cas_key.is_empty()
+        let stored: Option<Vec<u8>> = try quarz_cas.cas_get_compact(cas, mgr.last_cas_key)
+        assert stored is .Some(_)
+
+        // 2. Unchanged second check -> WarmHit (0 parsed, 0 checked, cached_hit=true).
+        let r2 = check_workspace_dir(mut mgr, ws)
+        assert r2.exit_code == 0 && r2.cached_hit
+        assert mgr.last_path_kind == .WarmHit
+        assert mgr.last_files_parsed == 0
+        assert mgr.last_files_checked == 0
+
+        // 3. Body-only edit on disk -> inotify detects -> BodySplice.
+        std.sys.write_text(lib_rs, "pub fn add(a: i64, b: i64) -> i64 {\n    a + b + 1\n}\n")?
+        let r3 = check_workspace_dir(mut mgr, ws)
+        assert r3.exit_code == 0 && !r3.cached_hit
+        assert mgr.last_path_kind == .BodySplice
+        assert mgr.last_files_parsed == 1
+
+        // 4. Signature change on disk -> inotify detects -> SigInvalidate.
+        std.sys.write_text(lib_rs, "pub fn add(a: i64, b: i64, c: i64) -> i64 {\n    a + b + c\n}\n")?
+        let r4 = check_workspace_dir(mut mgr, ws)
+        assert r4.exit_code == 0 && !r4.cached_hit
+        assert mgr.last_path_kind == .SigInvalidate
+    }
+}

@@ -1,0 +1,816 @@
+namespace quarz_tar
+
+// Pure Blood POSIX ustar + PAX (`typeflag` `'x'`/`'g'`) tar archive reader & writer
+// with GNU longname/longlink (`'L'`/`'K'`) read support, header checksum verification,
+// and strict path-traversal / symlink-escape validation.
+
+pub const BLOCK_SIZE: u64 = 512
+pub const DEFAULT_MAX_ENTRIES: u64 = 65_536
+pub const DEFAULT_MAX_ENTRY_BYTES: u64 = 268_435_456
+priv const DEFAULT_MODE: u32 = 420
+priv const DIR_MODE: u32 = 493
+priv const OCTAL_MAX_11: u64 = 8_589_934_591
+priv const DEFAULT_BENCH_ENTRIES: u64 = 128
+priv const DEFAULT_BENCH_ENTRY_BYTES: u64 = 8_192
+
+@derive(Copy, Eq, Show)
+pub enum EntryKind {
+    File
+    Dir
+    Symlink
+    Hardlink
+    Other
+}
+
+@derive(Copy, Eq, Show)
+pub enum TarError {
+    TruncatedHeader
+    BadChecksum
+    BadOctal
+    BadMagic
+    BadPaxHeader
+    UnsafePath
+    EntryTooLarge
+    TooManyEntries
+    TruncatedPayload
+    InvalidUtf8
+}
+
+@derive(Copy, Eq, Show)
+pub struct ParseLimits {
+    pub max_entries: u64 = DEFAULT_MAX_ENTRIES
+    pub max_entry_bytes: u64 = DEFAULT_MAX_ENTRY_BYTES
+    pub allow_unsafe_paths: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Entry {
+    pub path: str
+    pub kind: EntryKind = .File
+    pub mode: u32 = DEFAULT_MODE
+    pub uid: u32 = 0
+    pub gid: u32 = 0
+    pub mtime: u64 = 0
+    pub uname: str = ""
+    pub gname: str = ""
+    pub linkname: str = ""
+    pub data: Vec<u8> = []
+}
+
+@derive(Eq, Show)
+pub struct Archive {
+    pub entries: Vec<Entry>
+}
+
+priv struct PaxAttrs {
+    path: Option<str> = .None
+    linkpath: Option<str> = .None
+    uname: Option<str> = .None
+    gname: Option<str> = .None
+    size: Option<u64> = .None
+    mtime: Option<u64> = .None
+    uid: Option<u32> = .None
+    gid: Option<u32> = .None
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_all_zero_block(block: [u8]) -> bool {
+    for i in 0..block.len() {
+        if block[i] != 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn align_block(n: u64) -> u64 {
+    let rem = n & (BLOCK_SIZE - 1)
+    if rem == 0 { n } else { n + (BLOCK_SIZE - rem) }
+}
+
+priv fn compute_header_checksum(hdr: [u8]) -> u64 {
+    let sum: u64 = 0
+    for i in 0..BLOCK_SIZE {
+        if i >= 148 && i < 156 {
+            sum += 32
+        } else {
+            sum += hdr[i].to_u64()
+        }
+    }
+    sum
+}
+
+priv fn parse_octal_field(field: [u8]) -> Result<u64, TarError> {
+    let n = field.len()
+    let start = loop (i: u64 = 0) {
+        if i >= n { break i }
+        let b = field[i]
+        if b == ' ' || b == 0 { continue(i + 1) }
+        break i
+    }
+    if start == n {
+        return .Ok(0)
+    }
+    loop (i: u64 = start, acc: u64 = 0) {
+        if i >= n { break .Ok(acc) }
+        let b = field[i]
+        if b == 0 || b == ' ' {
+            break .Ok(acc)
+        }
+        if b < '0' || b > '7' {
+            break .Err(.BadOctal)
+        }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 8 {
+            break .Err(.BadOctal)
+        }
+        continue(i + 1, acc * 8 + d)
+    }
+}
+
+priv fn decode_utf8_bytes(bytes: [u8]) -> Result<str, TarError> {
+    let b = std.bytes.Bytes.with_capacity(bytes.len())
+    b.push_bytes(bytes)
+    match try b.to_str() {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err(.InvalidUtf8),
+    }
+}
+
+priv fn read_cstr(field: [u8]) -> Result<str, TarError> {
+    let end = loop (i: u64 = 0) {
+        if i >= field.len() || field[i] == 0 { break i }
+        continue(i + 1)
+    }
+    decode_utf8_bytes(field[0..end])
+}
+
+// Strict path-traversal guard for tar entry paths: rejects empty, absolute,
+// Windows drive letters, backslashes, NUL/control bytes, and `..` segments.
+pub fn validate_entry_path(path: str) -> Result<(), TarError> {
+    let n = path.len()
+    if n == 0 {
+        return .Err(.UnsafePath)
+    }
+    if path.byte(0) == '/' {
+        return .Err(.UnsafePath)
+    }
+    if n >= 2 && is_ascii_alpha(path.byte(0)) && path.byte(1) == ':' {
+        return .Err(.UnsafePath)
+    }
+    let seg_start: u64 = 0
+    for i in 0..n {
+        let b = path.byte(i)
+        if b == '\\' || b < 0x20 || b == 0x7F {
+            return .Err(.UnsafePath)
+        }
+        if b == '/' {
+            if i == seg_start {
+                return .Err(.UnsafePath)
+            }
+            let seg: view str = path[seg_start..i]
+            if seg == ".." {
+                return .Err(.UnsafePath)
+            }
+            seg_start = i + 1
+        }
+    }
+    if seg_start < n {
+        let tail: view str = path[seg_start..n]
+        if tail == ".." {
+            return .Err(.UnsafePath)
+        }
+    }
+    .Ok(())
+}
+
+// Strict validation for symlink and hardlink targets: rejects empty, absolute,
+// drive prefixes, backslashes, NUL/control bytes, and `..` traversal segments.
+pub fn validate_link_target(target: str) -> Result<(), TarError> {
+    if target.is_empty() {
+        return .Err(.UnsafePath)
+    }
+    validate_entry_path(target)
+}
+
+priv fn parse_dec_u64(s: str) -> Result<u64, TarError> {
+    if s.is_empty() {
+        return .Err(.BadPaxHeader)
+    }
+    loop (i: u64 = 0, acc: u64 = 0) {
+        if i >= s.len() { break .Ok(acc) }
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            break .Err(.BadPaxHeader)
+        }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10 {
+            break .Err(.BadPaxHeader)
+        }
+        continue(i + 1, acc * 10 + d)
+    }
+}
+
+priv fn parse_pax_mtime(s: str) -> Result<u64, TarError> {
+    // PAX mtime may carry fractional seconds (e.g. "1700000000.123456"); take whole seconds.
+    let dot = loop (i: u64 = 0) {
+        if i >= s.len() || s.byte(i) == '.' { break i }
+        continue(i + 1)
+    }
+    let whole: view str = s[0..dot]
+    parse_dec_u64(whole.to_owned())
+}
+
+priv fn parse_pax_records(payload: [u8], mut attrs: PaxAttrs) -> Result<(), TarError> {
+    let n = payload.len()
+    loop (pos: u64 = 0) {
+        if pos == n { break .Ok(()) }
+        let sp: Option<u64> = loop (i: u64 = pos) {
+            if i >= n { break .None }
+            if payload[i] == ' ' { break .Some(i) }
+            if payload[i] < '0' || payload[i] > '9' { break .None }
+            continue(i + 1)
+        }
+        let .Some(space_at) = sp else {
+            break .Err(.BadPaxHeader)
+        }
+        if space_at == pos {
+            break .Err(.BadPaxHeader)
+        }
+        let len_str = match decode_utf8_bytes(payload[pos..space_at]) {
+            .Ok(s) => s,
+            .Err(_) => break .Err(.BadPaxHeader),
+        }
+        let rec_len = match parse_dec_u64(len_str) {
+            .Ok(v) => v,
+            .Err(e) => break .Err(e),
+        }
+        if rec_len < 5 || rec_len > n - pos {
+            break .Err(.BadPaxHeader)
+        }
+        let rec_end = pos + rec_len
+        if payload[rec_end - 1] != '\n' {
+            break .Err(.BadPaxHeader)
+        }
+        let kv_start = space_at + 1
+        let kv_end = rec_end - 1
+        if kv_start >= kv_end {
+            break .Err(.BadPaxHeader)
+        }
+        let eq: Option<u64> = loop (i: u64 = kv_start) {
+            if i >= kv_end { break .None }
+            if payload[i] == '=' { break .Some(i) }
+            continue(i + 1)
+        }
+        let .Some(eq_at) = eq else {
+            break .Err(.BadPaxHeader)
+        }
+        let key = match decode_utf8_bytes(payload[kv_start..eq_at]) {
+            .Ok(s) => s,
+            .Err(e) => break .Err(e),
+        }
+        let val = match decode_utf8_bytes(payload[eq_at + 1..kv_end]) {
+            .Ok(s) => s,
+            .Err(e) => break .Err(e),
+        }
+        if key == "path" {
+            attrs.path = .Some(val)
+        } else if key == "linkpath" {
+            attrs.linkpath = .Some(val)
+        } else if key == "uname" {
+            attrs.uname = .Some(val)
+        } else if key == "gname" {
+            attrs.gname = .Some(val)
+        } else if key == "size" {
+            match parse_dec_u64(val) {
+                .Ok(v) => { attrs.size = .Some(v) },
+                .Err(e) => break .Err(e),
+            }
+        } else if key == "mtime" {
+            match parse_pax_mtime(val) {
+                .Ok(v) => { attrs.mtime = .Some(v) },
+                .Err(e) => break .Err(e),
+            }
+        } else if key == "uid" {
+            match parse_dec_u64(val) {
+                .Ok(v) => { attrs.uid = .Some(v.to_u32()) },
+                .Err(e) => break .Err(e),
+            }
+        } else if key == "gid" {
+            match parse_dec_u64(val) {
+                .Ok(v) => { attrs.gid = .Some(v.to_u32()) },
+                .Err(e) => break .Err(e),
+            }
+        }
+        continue(rec_end)
+    }
+}
+
+priv fn clone_pax(a: PaxAttrs) -> PaxAttrs {
+    PaxAttrs {
+        path: match a.path { .Some(s) => .Some(s.clone()), .None => .None },
+        linkpath: match a.linkpath { .Some(s) => .Some(s.clone()), .None => .None },
+        uname: match a.uname { .Some(s) => .Some(s.clone()), .None => .None },
+        gname: match a.gname { .Some(s) => .Some(s.clone()), .None => .None },
+        size: a.size,
+        mtime: a.mtime,
+        uid: a.uid,
+        gid: a.gid,
+    }
+}
+
+priv fn check_ustar_magic(hdr: [u8]) -> bool {
+    let m = hdr[257..263]
+    let ustar_nul = std.bytes.of_str("ustar\0")
+    let ustar_sp = std.bytes.of_str("ustar ")
+    // Accept standard POSIX ustar, old GNU ("ustar "), and all-zero legacy v7 magic.
+    m == ustar_nul.view_of() || m == ustar_sp.view_of() || is_all_zero_block(m)
+}
+
+priv fn decode_kind(flag: u8) -> EntryKind {
+    if flag == '0' || flag == 0 {
+        .File
+    } else if flag == '5' {
+        .Dir
+    } else if flag == '2' {
+        .Symlink
+    } else if flag == '1' {
+        .Hardlink
+    } else {
+        .Other
+    }
+}
+
+// Parses a POSIX ustar / PAX / GNU-longname tar archive using default strict limits.
+pub fn parse(data: [u8]) -> Result<Archive, TarError> {
+    parse_with_limits(data, ParseLimits {})
+}
+
+// Parses a tar archive enforcing entry count, size, and path-traversal policies.
+pub fn parse_with_limits(data: [u8], limits: ParseLimits) -> Result<Archive, TarError> {
+    let total = data.len()
+    let entries: Vec<Entry> = []
+    let global_pax = PaxAttrs {}
+    let next_pax: Option<PaxAttrs> = .None
+    let gnu_long_name: Option<str> = .None
+    let gnu_long_link: Option<str> = .None
+
+    let res: Result<(), TarError> = loop (pos: u64 = 0) {
+        if pos == total {
+            break .Ok(())
+        }
+        if total - pos < BLOCK_SIZE {
+            break .Err(.TruncatedHeader)
+        }
+        let hdr = data[pos..pos + BLOCK_SIZE]
+        if is_all_zero_block(hdr) {
+            break .Ok(())
+        }
+        let stored_sum = match parse_octal_field(hdr[148..156]) {
+            .Ok(v) => v,
+            .Err(e) => break .Err(e),
+        }
+        if compute_header_checksum(hdr) != stored_sum {
+            break .Err(.BadChecksum)
+        }
+        if !check_ustar_magic(hdr) {
+            break .Err(.BadMagic)
+        }
+
+        let raw_size = match parse_octal_field(hdr[124..136]) {
+            .Ok(v) => v,
+            .Err(e) => break .Err(e),
+        }
+        let raw_mode = match parse_octal_field(hdr[100..108]) {
+            .Ok(v) => v,
+            .Err(e) => break .Err(e),
+        }
+        let raw_uid = match parse_octal_field(hdr[108..116]) {
+            .Ok(v) => v,
+            .Err(e) => break .Err(e),
+        }
+        let raw_gid = match parse_octal_field(hdr[116..124]) {
+            .Ok(v) => v,
+            .Err(e) => break .Err(e),
+        }
+        let raw_mtime = match parse_octal_field(hdr[136..148]) {
+            .Ok(v) => v,
+            .Err(e) => break .Err(e),
+        }
+        let typeflag = hdr[156]
+        let is_meta = typeflag == 'x' || typeflag == 'g' || typeflag == 'L' || typeflag == 'K'
+
+        let effective_size = if !is_meta {
+            match next_pax {
+                .Some(np) => np.size ?? global_pax.size ?? raw_size,
+                .None => global_pax.size ?? raw_size,
+            }
+        } else {
+            raw_size
+        }
+        if effective_size > limits.max_entry_bytes {
+            break .Err(.EntryTooLarge)
+        }
+
+        let payload_start = pos + BLOCK_SIZE
+        let padded = align_block(effective_size)
+        if effective_size > total - payload_start || padded > total - payload_start {
+            break .Err(.TruncatedPayload)
+        }
+        let payload = data[payload_start..payload_start + effective_size]
+        let next_pos = payload_start + padded
+
+        if typeflag == 'g' {
+            if parse_pax_records(payload, mut global_pax) is .Err(e) {
+                break .Err(e)
+            }
+            continue(next_pos)
+        }
+        if typeflag == 'x' {
+            let cur_pax = match std.mem.replace(mut next_pax, .None) {
+                .Some(p) => p,
+                .None => clone_pax(global_pax),
+            }
+            if parse_pax_records(payload, mut cur_pax) is .Err(e) {
+                break .Err(e)
+            }
+            next_pax = .Some(cur_pax)
+            continue(next_pos)
+        }
+        if typeflag == 'L' {
+            let s = match read_cstr(payload) {
+                .Ok(v) => v,
+                .Err(e) => break .Err(e),
+            }
+            gnu_long_name = .Some(s)
+            continue(next_pos)
+        }
+        if typeflag == 'K' {
+            let s = match read_cstr(payload) {
+                .Ok(v) => v,
+                .Err(e) => break .Err(e),
+            }
+            gnu_long_link = .Some(s)
+            continue(next_pos)
+        }
+
+        if entries.len() >= limits.max_entries {
+            break .Err(.TooManyEntries)
+        }
+
+        let base_name = match read_cstr(hdr[0..100]) {
+            .Ok(v) => v,
+            .Err(e) => break .Err(e),
+        }
+        let prefix = match read_cstr(hdr[345..500]) {
+            .Ok(v) => v,
+            .Err(e) => break .Err(e),
+        }
+        let hdr_path = if prefix.is_empty() {
+            base_name
+        } else {
+            prefix.push("/")
+            prefix.push(base_name)
+            prefix
+        }
+        let hdr_link = match read_cstr(hdr[157..257]) {
+            .Ok(v) => v,
+            .Err(e) => break .Err(e),
+        }
+        let hdr_uname = match read_cstr(hdr[265..297]) {
+            .Ok(v) => v,
+            .Err(e) => break .Err(e),
+        }
+        let hdr_gname = match read_cstr(hdr[297..329]) {
+            .Ok(v) => v,
+            .Err(e) => break .Err(e),
+        }
+
+        let pax = std.mem.replace(mut next_pax, .None) ?? clone_pax(global_pax)
+        let gname_override = std.mem.replace(mut gnu_long_name, .None)
+        let glink_override = std.mem.replace(mut gnu_long_link, .None)
+
+        let path = pax.path ?? gname_override ?? hdr_path
+        let linkname = pax.linkpath ?? glink_override ?? hdr_link
+        let uname = pax.uname ?? hdr_uname
+        let gname = pax.gname ?? hdr_gname
+        let uid = pax.uid ?? raw_uid.to_u32()
+        let gid = pax.gid ?? raw_gid.to_u32()
+        let mtime = pax.mtime ?? raw_mtime
+        let kind = decode_kind(typeflag)
+
+        if !limits.allow_unsafe_paths {
+            if validate_entry_path(path) is .Err(e) {
+                break .Err(e)
+            }
+            if (kind == .Symlink || kind == .Hardlink) && validate_link_target(linkname) is .Err(e) {
+                break .Err(e)
+            }
+        }
+
+        let body: Vec<u8> = Vec.with_capacity(effective_size)
+        for i in 0..effective_size {
+            body.push(payload[i])
+        }
+        entries.push(Entry {
+            path: path,
+            kind: kind,
+            mode: raw_mode.to_u32(),
+            uid: uid,
+            gid: gid,
+            mtime: mtime,
+            uname: uname,
+            gname: gname,
+            linkname: linkname,
+            data: body,
+        })
+        continue(next_pos)
+    }
+
+    match res {
+        .Ok(()) => .Ok(Archive { entries: entries }),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn find_entry(arch: Archive, path: str) -> Option<u64> {
+    for i in 0..arch.entries.len() {
+        if arch.entries[i].path == path {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn decimal_len(v: u64) -> u64 {
+    if v == 0 { return 1 }
+    loop (x: u64 = v, digits: u64 = 0) {
+        if x == 0 { break digits }
+        continue(x / 10, digits + 1)
+    }
+}
+
+priv fn push_pax_kv(mut buf: std.bytes.Bytes, key: str, value: str) {
+    // "<total_len> <key>=<value>\n", iterating once if adding digits crosses a power of 10.
+    let body_len = 1 + key.len() + 1 + value.len() + 1
+    let guess = body_len + decimal_len(body_len)
+    let total = if guess == body_len + decimal_len(guess) {
+        guess
+    } else {
+        body_len + decimal_len(guess)
+    }
+    let rec: str = ""
+    std.text.push_u64(mut rec, total)
+    rec.push(" ")
+    rec.push(key)
+    rec.push("=")
+    rec.push(value)
+    rec.push("\n")
+    buf.push_str(rec)
+}
+
+priv fn write_octal_field(mut hdr: [u8], offset: u64, width: u64, val: u64) {
+    for i in 0..width {
+        hdr[offset + i] = '0'
+    }
+    hdr[offset + width - 1] = 0
+    loop (v: u64 = val, idx: u64 = width - 1) {
+        if idx == 0 { break }
+        hdr[offset + idx - 1] = '0' + (v & 7).to_u8()
+        let next_v = v >> 3
+        if next_v == 0 { break }
+        continue(next_v, idx - 1)
+    }
+}
+
+priv fn write_str_field(mut hdr: [u8], offset: u64, width: u64, s: str) {
+    let take = if s.len() < width { s.len() } else { width }
+    for i in 0..take {
+        hdr[offset + i] = s.byte(i)
+    }
+}
+
+priv fn pad_to_block(mut out: std.bytes.Bytes, size: u64) {
+    let rem = size & (BLOCK_SIZE - 1)
+    if rem != 0 {
+        let pad = BLOCK_SIZE - rem
+        for _ in 0..pad {
+            out.push_byte(0)
+        }
+    }
+}
+
+priv fn emit_header_block(
+    mut out: std.bytes.Bytes,
+    name: str,
+    typeflag: u8,
+    size: u64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    mtime: u64,
+    uname: str,
+    gname: str,
+    linkname: str,
+) {
+    let hdr: Vec<u8> = Vec.filled(BLOCK_SIZE, 0)
+    let hbuf = hdr.items.slice_mut(0, BLOCK_SIZE)
+    write_str_field(mut hbuf, 0, 100, name)
+    write_octal_field(mut hbuf, 100, 8, mode.to_u64())
+    write_octal_field(mut hbuf, 108, 8, uid.to_u64())
+    write_octal_field(mut hbuf, 116, 8, gid.to_u64())
+    write_octal_field(mut hbuf, 124, 12, size)
+    write_octal_field(mut hbuf, 136, 12, mtime)
+    hbuf[156] = typeflag
+    write_str_field(mut hbuf, 157, 100, linkname)
+    write_str_field(mut hbuf, 257, 6, "ustar\0")
+    write_str_field(mut hbuf, 263, 2, "00")
+    write_str_field(mut hbuf, 265, 32, uname)
+    write_str_field(mut hbuf, 297, 32, gname)
+
+    // Checksum field: 6 octal digits + NUL + space.
+    let sum = compute_header_checksum(hbuf)
+    for i in 148..156 {
+        hbuf[i] = ' '
+    }
+    write_octal_field(mut hbuf, 148, 7, sum)
+    hbuf[155] = ' '
+    out.push_bytes(hbuf)
+}
+
+priv fn kind_to_flag(kind: EntryKind) -> u8 {
+    match kind {
+        .File => '0',
+        .Dir => '5',
+        .Symlink => '2',
+        .Hardlink => '1',
+        .Other => '0',
+    }
+}
+
+// Writes a deterministic POSIX ustar/PAX archive with automatic `'x'` extended headers
+// for paths/linknames > 100 bytes, uname/gname > 32 bytes, or sizes exceeding 8 GiB.
+pub fn write_tar(entries: Vec<Entry>) -> Result<std.bytes.Bytes, TarError> {
+    let out = std.bytes.Bytes.new()
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if validate_entry_path(e.path) is .Err(err) {
+            return .Err(err)
+        }
+        if (e.kind == .Symlink || e.kind == .Hardlink) && validate_link_target(e.linkname) is .Err(err) {
+            return .Err(err)
+        }
+
+        let pax_buf = std.bytes.Bytes.new()
+        let data_len = if e.kind == .Dir { 0 } else { e.data.len() }
+        if e.path.len() > 100 {
+            push_pax_kv(mut pax_buf, "path", e.path)
+        }
+        if e.linkname.len() > 100 {
+            push_pax_kv(mut pax_buf, "linkpath", e.linkname)
+        }
+        if e.uname.len() > 32 {
+            push_pax_kv(mut pax_buf, "uname", e.uname)
+        }
+        if e.gname.len() > 32 {
+            push_pax_kv(mut pax_buf, "gname", e.gname)
+        }
+        if data_len > OCTAL_MAX_11 {
+            let sz_s: str = ""
+            std.text.push_u64(mut sz_s, data_len)
+            push_pax_kv(mut pax_buf, "size", sz_s)
+        }
+        if pax_buf.len() > 0 {
+            let pax_name = "PaxHeader/entry"
+            emit_header_block(mut out, pax_name, 'x', pax_buf.len(), DEFAULT_MODE, 0, 0, 0, "", "", "")
+            out.push_bytes(pax_buf.view_of())
+            pad_to_block(mut out, pax_buf.len())
+        }
+
+        let hdr_mode = if e.kind == .Dir && e.mode == 0 { DIR_MODE } else { e.mode }
+        let hdr_size = if data_len > OCTAL_MAX_11 { 0 } else { data_len }
+        emit_header_block(
+            mut out,
+            e.path,
+            kind_to_flag(e.kind),
+            hdr_size,
+            hdr_mode,
+            e.uid,
+            e.gid,
+            e.mtime,
+            e.uname,
+            e.gname,
+            e.linkname,
+        )
+        if data_len > 0 {
+            out.push_bytes(e.data.view_of())
+            pad_to_block(mut out, data_len)
+        }
+    }
+
+    // Two 512-byte zero blocks terminate the archive.
+    let zeros: [u8; 512] = [0; 512]
+    out.push_bytes(zeros)
+    out.push_bytes(zeros)
+    .Ok(out)
+}
+
+priv fn make_bench_entries(count: u64, entry_bytes: u64) -> Vec<Entry> {
+    let out: Vec<Entry> = Vec.with_capacity(count)
+    for i in 0..count {
+        let p: str = if (i & 3) == 0 {
+            "very/deeply/nested/workspace/package/module/directory/structure/exceeding/one/hundred/bytes/source_file_"
+        } else {
+            "crates/core/src/mod_"
+        }
+        std.text.push_u64(mut p, i)
+        p.push(".rs")
+        let body: Vec<u8> = Vec.with_capacity(entry_bytes)
+        let seed = (i & 0xFF).to_u8()
+        for j in 0..entry_bytes {
+            body.push(seed ^ (j & 0xFF).to_u8())
+        }
+        out.push(Entry {
+            path: p,
+            kind: .File,
+            mode: DEFAULT_MODE,
+            uid: 1000,
+            gid: 1000,
+            mtime: 1_700_000_000 + i,
+            uname: "quarz",
+            gname: "users",
+            data: body,
+        })
+    }
+    out
+}
+
+priv fn parse_bench_entries(args: Vec<str>) -> u64 {
+    let n = args.len()
+    loop (i: u64 = 0) {
+        if i >= n { break DEFAULT_BENCH_ENTRIES }
+        let a = args[i]
+        if a == "--bench" {
+            if i + 1 < n {
+                break (try std.num.parse_u64(args[i + 1])).ok() ?? DEFAULT_BENCH_ENTRIES
+            }
+            break DEFAULT_BENCH_ENTRIES
+        }
+        if !a.starts_with("-") {
+            break (try std.num.parse_u64(a)).ok() ?? DEFAULT_BENCH_ENTRIES
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn run_bench(entry_count: u64) -> str needs { std.sys.Clock } {
+    let entries = make_bench_entries(entry_count, DEFAULT_BENCH_ENTRY_BYTES)
+    let rounds: u64 = 16
+
+    let t0 = std.sys.Clock.now()
+    let last_buf = std.bytes.Bytes.new()
+    for _ in 0..rounds {
+        match write_tar(entries) {
+            .Ok(b) => { last_buf = b },
+            .Err(_) => { return "quarz-tar bench: ERROR write_tar failed\n" },
+        }
+    }
+    let t1 = std.sys.Clock.now()
+
+    let tar_bytes = last_buf.len()
+    let tar_view = last_buf.view_of()
+    let sink: u64 = 0
+    let t2 = std.sys.Clock.now()
+    for _ in 0..rounds {
+        match parse(tar_view) {
+            .Ok(arch) => {
+                sink += arch.entries.len() + (find_entry(arch, "crates/core/src/mod_1.rs") ?? 0)
+            },
+            .Err(_) => { return "quarz-tar bench: ERROR parse failed\n" },
+        }
+    }
+    let t3 = std.sys.Clock.now()
+
+    let smoke_ok: u64 = match parse_with_limits(tar_view, ParseLimits {}) {
+        .Ok(a) => a.entries.len(),
+        .Err(_) => 0,
+    }
+    let total_bytes = tar_bytes * rounds
+    let write_ns = if t1 > t0 { t1 - t0 } else { 1 }
+    let parse_ns = if t3 > t2 { t3 - t2 } else { 1 }
+    let write_mbs = (total_bytes * 1_000) / write_ns
+    let parse_mbs = (total_bytes * 1_000) / parse_ns
+    "quarz-tar bench: entries=$entry_count archive_bytes=$tar_bytes rounds=$rounds write_mbs=$write_mbs parse_mbs=$parse_mbs sink=${sink + smoke_ok}\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let count = parse_bench_entries(std.os.args())
+    let line = run_bench(count)
+    if (try std.sys.Stdio.write_out(line)).is_err() {
+        return 1
+    }
+    0
+}

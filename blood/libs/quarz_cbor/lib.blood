@@ -1,0 +1,801 @@
+namespace quarz_cbor
+
+// Pure Blood RFC 8949 CBOR deterministic encoder and decoder.
+// Supports all major types: 0 (uint), 1 (negint), 2 (bstr), 3 (tstr),
+// 4 (array), 5 (map), 6 (tag), 7 (bool, null, undefined, f16/f32/f64).
+// Deterministic encoding conforms to RFC 8949 §4.2.1: shortest integer args,
+// definite lengths only, shortest lossless IEEE 754 float with canonical NaN
+// (0xF9 0x7E 0x00), and map keys sorted by bytewise lexicographic order of
+// their deterministic CBOR encoding.
+
+pub const MAX_DEPTH: u64 = 64
+priv const DEFAULT_BENCH_ITERS: u64 = 20_000
+
+@derive(Copy, Eq, Show)
+pub enum CborError {
+    UnexpectedEof
+    InvalidAdditionalInfo
+    InvalidSimpleValue
+    InvalidUtf8
+    NonCanonicalInteger
+    NonCanonicalFloat
+    IndefiniteLengthForbidden
+    UnsortedMapKey
+    DuplicateMapKey
+    DepthLimitExceeded
+    TrailingData
+    UnexpectedBreak
+    InvalidIndefiniteChunk
+}
+
+pub enum CborValue {
+    Uint(u64)
+    // Represents negative integer (-1 - n), covering full RFC 8949 range [-2^64, -1].
+    NegInt(u64)
+    Bytes(Vec<u8>)
+    Text(str)
+    Array(Vec<CborValue>)
+    Map(Vec<CborEntry>)
+    Tag(u64, CborValue)
+    Bool(bool)
+    Null
+    Undefined
+    Float(f64)
+}
+
+pub struct CborEntry {
+    pub key: CborValue
+    pub val: CborValue
+}
+
+// Convenience constructor for negative integers in standard i64 range (`v < 0`).
+pub fn neg_i64(v: i64) -> CborValue {
+    let encoded: u64 = if v == std.i64.MIN {
+        0x7FFFFFFFFFFFFFFF
+    } else {
+        (-1 - v).to_u64()
+    }
+    .NegInt(encoded)
+}
+
+// Structural equality matching RFC 8949 value semantics (bitwise for f64 so -0.0 != +0.0 and NaN == NaN).
+pub fn value_eq(a: CborValue, b: CborValue) -> bool {
+    match a {
+        .Uint(x) => match b { .Uint(y) => x == y, _ => false },
+        .NegInt(x) => match b { .NegInt(y) => x == y, _ => false },
+        .Bytes(x) => match b { .Bytes(y) => x.view_of() == y.view_of(), _ => false },
+        .Text(x) => match b { .Text(y) => x == y, _ => false },
+        .Bool(x) => match b { .Bool(y) => x == y, _ => false },
+        .Null => match b { .Null => true, _ => false },
+        .Undefined => match b { .Undefined => true, _ => false },
+        .Float(x) => match b {
+            .Float(y) => {
+                if std.f64.is_nan(x) && std.f64.is_nan(y) {
+                    true
+                } else {
+                    std.f64.to_bits(x) == std.f64.to_bits(y)
+                }
+            },
+            _ => false,
+        },
+        .Tag(tx, vx) => match b {
+            .Tag(ty, vy) => tx == ty && value_eq(vx, vy),
+            _ => false,
+        },
+        .Array(xs) => match b {
+            .Array(ys) => {
+                if xs.len() != ys.len() {
+                    return false
+                }
+                for i in 0..xs.len() {
+                    if !value_eq(xs[i], ys[i]) {
+                        return false
+                    }
+                }
+                true
+            },
+            _ => false,
+        },
+        .Map(xs) => match b {
+            .Map(ys) => {
+                if xs.len() != ys.len() {
+                    return false
+                }
+                for i in 0..xs.len() {
+                    if !value_eq(xs[i].key, ys[i].key) || !value_eq(xs[i].val, ys[i].val) {
+                        return false
+                    }
+                }
+                true
+            },
+            _ => false,
+        },
+    }
+}
+
+// Writes an RFC 8949 major-type header with preferred (shortest) argument encoding.
+priv fn write_head(mut out: std.bytes.Bytes, major: u8, val: u64) {
+    let mt = major << 5
+    if val < 24 {
+        out.push_byte(mt | val.to_u8())
+    } else if val <= 0xFF {
+        out.push_byte(mt | 24)
+        out.push_byte(val.to_u8())
+    } else if val <= 0xFFFF {
+        out.push_byte(mt | 25)
+        out.push_u16_be(val.to_u16())
+    } else if val <= 0xFFFFFFFF {
+        out.push_byte(mt | 26)
+        out.push_u32_be(val.to_u32())
+    } else {
+        out.push_byte(mt | 27)
+        out.push_u64_be(val)
+    }
+}
+
+// Decodes IEEE 754 binary16 (half precision) to f64 per RFC 8949 Appendix A.
+priv fn f16_bits_to_f64(bits: u16) -> f64 {
+    let sign = ((bits >> 15) & 1).to_u64()
+    let exp = ((bits >> 10) & 0x1F).to_u64()
+    let mant = (bits & 0x3FF).to_u64()
+    let out_bits: u64 = if exp == 0 {
+        if mant == 0 {
+            sign << 63
+        } else {
+            // Subnormal binary16 -> normalized binary64.
+            let m = mant
+            let e: i64 = -14
+            while (m & 0x400) == 0 {
+                m = m << 1
+                e -= 1
+            }
+            m = m & 0x3FF
+            let out_exp = (e + 1023).to_u64()
+            (sign << 63) | (out_exp << 52) | (m << 42)
+        }
+    } else if exp == 0x1F {
+        if mant == 0 {
+            (sign << 63) | 0x7FF0000000000000
+        } else {
+            0x7FF8000000000000
+        }
+    } else {
+        let out_exp = (exp + 1023 - 15)
+        (sign << 63) | (out_exp << 52) | (mant << 42)
+    }
+    std.f64.from_bits(out_bits)
+}
+
+// Attempts exact lossless conversion of finite non-zero/zero f64 bits to IEEE 754 binary16.
+priv fn f64_to_exact_f16_bits(bits: u64) -> Option<u16> {
+    let sign = ((bits >> 63) & 1).to_u16()
+    let exp = ((bits >> 52) & 0x7FF).to_i64()
+    let mant = bits & 0x000FFFFFFFFFFFFF
+    if exp == 0 {
+        if mant == 0 {
+            return .Some(sign << 15)
+        }
+        return .None
+    }
+    if exp == 0x7FF {
+        if mant == 0 {
+            return .Some((sign << 15) | 0x7C00)
+        }
+        return .Some(0x7E00)
+    }
+    let unb = exp - 1023
+    if unb >= -14 && unb <= 15 {
+        if (mant & 0x000003FFFFFFFFFF) != 0 {
+            return .None
+        }
+        let hexp = (unb + 15).to_u16()
+        let hmant = (mant >> 42).to_u16()
+        return .Some((sign << 15) | (hexp << 10) | hmant)
+    }
+    if unb >= -24 && unb <= -15 {
+        let full = mant | 0x0010000000000000
+        let shift = (-14 - unb + 42).to_u64()
+        let low_mask = (1 << shift) - 1
+        if (full & low_mask) != 0 {
+            return .None
+        }
+        let hmant = (full >> shift).to_u16()
+        return .Some((sign << 15) | hmant)
+    }
+    .None
+}
+
+// Encodes an f64 using RFC 8949 §4.2.1 shortest lossless IEEE 754 representation.
+priv fn write_float_det(mut out: std.bytes.Bytes, v: f64) {
+    if std.f64.is_nan(v) {
+        // Canonical quiet NaN (binary16 0x7E00).
+        out.push_byte(0xF9)
+        out.push_u16_be(0x7E00)
+        return
+    }
+    let bits64 = std.f64.to_bits(v)
+    if f64_to_exact_f16_bits(bits64) is .Some(hbits) {
+        out.push_byte(0xF9)
+        out.push_u16_be(hbits)
+        return
+    }
+    let f32v = std.f64.to_f32(v)
+    let back = std.f32.to_f64(f32v)
+    if std.f64.to_bits(back) == bits64 {
+        out.push_byte(0xFA)
+        out.push_u32_be(std.f32.to_bits(f32v))
+        return
+    }
+    out.push_byte(0xFB)
+    out.push_u64_be(bits64)
+}
+
+// Compares two byte slices in bytewise lexicographic order (RFC 8949 §4.2.1).
+priv fn cmp_bytes_lex(a: [u8], b: [u8]) -> Ordering {
+    let al = a.len()
+    let bl = b.len()
+    let minl = if al < bl { al } else { bl }
+    for i in 0..minl {
+        if a[i] < b[i] {
+            return .Less
+        }
+        if a[i] > b[i] {
+            return .Greater
+        }
+    }
+    if al < bl {
+        .Less
+    } else if al > bl {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn encode_value_into(val: CborValue, mut out: std.bytes.Bytes) {
+    match val {
+        .Uint(n) => { write_head(mut out, 0, n) },
+        .NegInt(n) => { write_head(mut out, 1, n) },
+        .Bytes(bs) => {
+            write_head(mut out, 2, bs.len())
+            out.push_bytes(bs.view_of())
+        },
+        .Text(s) => {
+            let n = s.len()
+            write_head(mut out, 3, n)
+            out.push_str(s)
+        },
+        .Array(items) => {
+            write_head(mut out, 4, items.len())
+            for i in 0..items.len() {
+                encode_value_into(items[i], mut out)
+            }
+        },
+        .Map(entries) => {
+            let n = entries.len()
+            let key_bytes: Vec<std.bytes.Bytes> = Vec.with_capacity(n)
+            let order: Vec<u64> = Vec.with_capacity(n)
+            for i in 0..n {
+                let kb = std.bytes.Bytes.new()
+                encode_value_into(entries[i].key, mut kb)
+                key_bytes.push(kb)
+                order.push(i)
+            }
+            // Insertion sort indices by RFC 8949 §4.2.1 bytewise lexicographic encoded key order.
+            for i in 1..n {
+                let idx = order[i]
+                let j = i
+                while j > 0 && cmp_bytes_lex(key_bytes[order[j - 1]].view_of(), key_bytes[idx].view_of()) == .Greater {
+                    order[j] = order[j - 1]
+                    j -= 1
+                }
+                order[j] = idx
+            }
+            write_head(mut out, 5, n)
+            for i in 0..n {
+                let idx = order[i]
+                out.push_bytes(key_bytes[idx].view_of())
+                encode_value_into(entries[idx].val, mut out)
+            }
+        },
+        .Tag(tag_num, inner) => {
+            write_head(mut out, 6, tag_num)
+            encode_value_into(inner, mut out)
+        },
+        .Bool(b) => {
+            out.push_byte(if b { 0xF5 } else { 0xF4 })
+        },
+        .Null => { out.push_byte(0xF6) },
+        .Undefined => { out.push_byte(0xF7) },
+        .Float(f) => { write_float_det(mut out, f) },
+    }
+}
+
+// Encodes a `CborValue` into deterministic RFC 8949 §4.2.1 CBOR bytes.
+pub fn encode(val: CborValue) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(64)
+    encode_value_into(val, mut out)
+    out
+}
+
+priv fn read_u8(data: [u8], mut pos: u64) -> Result<u8, CborError> {
+    if pos >= data.len() {
+        return .Err(.UnexpectedEof)
+    }
+    let b = data[pos]
+    pos += 1
+    .Ok(b)
+}
+
+priv fn read_u16_be(data: [u8], mut pos: u64) -> Result<u16, CborError> {
+    if pos + 2 > data.len() {
+        return .Err(.UnexpectedEof)
+    }
+    let v = (data[pos].to_u16() << 8) | data[pos + 1].to_u16()
+    pos += 2
+    .Ok(v)
+}
+
+priv fn read_u32_be(data: [u8], mut pos: u64) -> Result<u32, CborError> {
+    if pos + 4 > data.len() {
+        return .Err(.UnexpectedEof)
+    }
+    let v = (data[pos].to_u32() << 24) |
+        (data[pos + 1].to_u32() << 16) |
+        (data[pos + 2].to_u32() << 8) |
+        data[pos + 3].to_u32()
+    pos += 4
+    .Ok(v)
+}
+
+priv fn read_u64_be(data: [u8], mut pos: u64) -> Result<u64, CborError> {
+    if pos + 8 > data.len() {
+        return .Err(.UnexpectedEof)
+    }
+    let hi = match read_u32_be(data, mut pos) {
+        .Ok(v) => v.to_u64(),
+        .Err(e) => return .Err(e),
+    }
+    let lo = match read_u32_be(data, mut pos) {
+        .Ok(v) => v.to_u64(),
+        .Err(e) => return .Err(e),
+    }
+    .Ok((hi << 32) | lo)
+}
+
+priv fn read_arg(data: [u8], mut pos: u64, ai: u8, strict: bool) -> Result<u64, CborError> {
+    if ai < 24 {
+        .Ok(ai.to_u64())
+    } else if ai == 24 {
+        let v = match read_u8(data, mut pos) {
+            .Ok(x) => x.to_u64(),
+            .Err(e) => return .Err(e),
+        }
+        if strict && v < 24 {
+            return .Err(.NonCanonicalInteger)
+        }
+        .Ok(v)
+    } else if ai == 25 {
+        let v = match read_u16_be(data, mut pos) {
+            .Ok(x) => x.to_u64(),
+            .Err(e) => return .Err(e),
+        }
+        if strict && v <= 0xFF {
+            return .Err(.NonCanonicalInteger)
+        }
+        .Ok(v)
+    } else if ai == 26 {
+        let v = match read_u32_be(data, mut pos) {
+            .Ok(x) => x.to_u64(),
+            .Err(e) => return .Err(e),
+        }
+        if strict && v <= 0xFFFF {
+            return .Err(.NonCanonicalInteger)
+        }
+        .Ok(v)
+    } else if ai == 27 {
+        let v = match read_u64_be(data, mut pos) {
+            .Ok(x) => x,
+            .Err(e) => return .Err(e),
+        }
+        if strict && v <= 0xFFFFFFFF {
+            return .Err(.NonCanonicalInteger)
+        }
+        .Ok(v)
+    } else if ai == 31 {
+        .Err(.IndefiniteLengthForbidden)
+    } else {
+        .Err(.InvalidAdditionalInfo)
+    }
+}
+
+priv fn decode_at(data: [u8], mut pos: u64, depth: u64, strict: bool) -> Result<CborValue, CborError> {
+    if depth > MAX_DEPTH {
+        return .Err(.DepthLimitExceeded)
+    }
+    let init = match read_u8(data, mut pos) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    let major = init >> 5
+    let ai = init & 0x1F
+
+    if major == 0 {
+        let n = match read_arg(data, mut pos, ai, strict) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(.Uint(n))
+    }
+    if major == 1 {
+        let n = match read_arg(data, mut pos, ai, strict) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(.NegInt(n))
+    }
+    if major == 2 {
+        if ai == 31 {
+            if strict {
+                return .Err(.IndefiniteLengthForbidden)
+            }
+            let acc = std.bytes.Bytes.new()
+            return loop {
+                if pos >= data.len() { break .Err(.UnexpectedEof) }
+                if data[pos] == 0xFF {
+                    pos += 1
+                    break .Ok(.Bytes(std.bytes.Bytes.into_vec(move acc)))
+                }
+                let ch_init = data[pos]
+                pos += 1
+                if (ch_init >> 5) != 2 || (ch_init & 0x1F) == 31 {
+                    break .Err(.InvalidIndefiniteChunk)
+                }
+                let clen = match read_arg(data, mut pos, ch_init & 0x1F, false) {
+                    .Ok(v) => v,
+                    .Err(e) => break .Err(e),
+                }
+                if clen > data.len() - pos {
+                    break .Err(.UnexpectedEof)
+                }
+                acc.push_bytes(data[pos..pos + clen])
+                pos += clen
+                continue
+            }
+        } else {
+            let n = match read_arg(data, mut pos, ai, strict) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            if n > data.len() - pos {
+                return .Err(.UnexpectedEof)
+            }
+            let out: Vec<u8> = Vec.with_capacity(n)
+            for i in 0..n {
+                out.push(data[pos + i])
+            }
+            pos += n
+            return .Ok(.Bytes(out))
+        }
+    }
+    if major == 3 {
+        if ai == 31 {
+            if strict {
+                return .Err(.IndefiniteLengthForbidden)
+            }
+            let acc: str = ""
+            return loop {
+                if pos >= data.len() { break .Err(.UnexpectedEof) }
+                if data[pos] == 0xFF {
+                    pos += 1
+                    break .Ok(.Text(acc))
+                }
+                let ch_init = data[pos]
+                pos += 1
+                if (ch_init >> 5) != 3 || (ch_init & 0x1F) == 31 {
+                    break .Err(.InvalidIndefiniteChunk)
+                }
+                let clen = match read_arg(data, mut pos, ch_init & 0x1F, false) {
+                    .Ok(v) => v,
+                    .Err(e) => break .Err(e),
+                }
+                if clen > data.len() - pos {
+                    break .Err(.UnexpectedEof)
+                }
+                let s = match (try std.text.from_utf8_slice(data[pos..pos + clen])) {
+                    .Ok(v) => v,
+                    .Err(_) => break .Err(.InvalidUtf8),
+                }
+                acc.push(s)
+                pos += clen
+                continue
+            }
+        } else {
+            let n = match read_arg(data, mut pos, ai, strict) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            if n > data.len() - pos {
+                return .Err(.UnexpectedEof)
+            }
+            let s = match (try std.text.from_utf8_slice(data[pos..pos + n])) {
+                .Ok(v) => v,
+                .Err(_) => return .Err(.InvalidUtf8),
+            }
+            pos += n
+            return .Ok(.Text(s))
+        }
+    }
+    if major == 4 {
+        if ai == 31 {
+            if strict {
+                return .Err(.IndefiniteLengthForbidden)
+            }
+            let items: Vec<CborValue> = []
+            return loop {
+                if pos >= data.len() { break .Err(.UnexpectedEof) }
+                if data[pos] == 0xFF {
+                    pos += 1
+                    break .Ok(.Array(items))
+                }
+                let v = match decode_at(data, mut pos, depth + 1, false) {
+                    .Ok(x) => x,
+                    .Err(e) => break .Err(e),
+                }
+                items.push(v)
+                continue
+            }
+        } else {
+            let n = match read_arg(data, mut pos, ai, strict) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let items: Vec<CborValue> = Vec.with_capacity(if n > 4096 { 4096 } else { n })
+            for _ in 0..n {
+                let v = match decode_at(data, mut pos, depth + 1, strict) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e),
+                }
+                items.push(v)
+            }
+            return .Ok(.Array(items))
+        }
+    }
+    if major == 5 {
+        if ai == 31 {
+            if strict {
+                return .Err(.IndefiniteLengthForbidden)
+            }
+            let entries: Vec<CborEntry> = []
+            return loop {
+                if pos >= data.len() { break .Err(.UnexpectedEof) }
+                if data[pos] == 0xFF {
+                    pos += 1
+                    break .Ok(.Map(entries))
+                }
+                let k = match decode_at(data, mut pos, depth + 1, false) {
+                    .Ok(x) => x,
+                    .Err(e) => break .Err(e),
+                }
+                let v = match decode_at(data, mut pos, depth + 1, false) {
+                    .Ok(x) => x,
+                    .Err(e) => break .Err(e),
+                }
+                entries.push(CborEntry { key: k, val: v })
+                continue
+            }
+        } else {
+            let n = match read_arg(data, mut pos, ai, strict) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let entries: Vec<CborEntry> = Vec.with_capacity(if n > 4096 { 4096 } else { n })
+            let prev_key_slice: Option<[u8]> = .None
+            for _ in 0..n {
+                let kstart = pos
+                let k = match decode_at(data, mut pos, depth + 1, strict) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e),
+                }
+                let kend = pos
+                if strict {
+                    let cur_key = data[kstart..kend]
+                    if prev_key_slice is .Some(pk) {
+                        let ord = cmp_bytes_lex(pk, cur_key)
+                        if ord == .Equal {
+                            return .Err(.DuplicateMapKey)
+                        }
+                        if ord == .Greater {
+                            return .Err(.UnsortedMapKey)
+                        }
+                    }
+                    prev_key_slice = .Some(cur_key)
+                }
+                let v = match decode_at(data, mut pos, depth + 1, strict) {
+                    .Ok(x) => x,
+                    .Err(e) => return .Err(e),
+                }
+                entries.push(CborEntry { key: k, val: v })
+            }
+            return .Ok(.Map(entries))
+        }
+    }
+    if major == 6 {
+        let tag_num = match read_arg(data, mut pos, ai, strict) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let inner = match decode_at(data, mut pos, depth + 1, strict) {
+            .Ok(x) => x,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(.Tag(tag_num, inner))
+    }
+    // Major type 7: simple values & IEEE 754 floats.
+    if ai == 20 {
+        return .Ok(.Bool(false))
+    }
+    if ai == 21 {
+        return .Ok(.Bool(true))
+    }
+    if ai == 22 {
+        return .Ok(.Null)
+    }
+    if ai == 23 {
+        return .Ok(.Undefined)
+    }
+    if ai == 25 {
+        let hbits = match read_u16_be(data, mut pos) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let f = f16_bits_to_f64(hbits)
+        if strict && std.f64.is_nan(f) && hbits != 0x7E00 {
+            return .Err(.NonCanonicalFloat)
+        }
+        return .Ok(.Float(f))
+    }
+    if ai == 26 {
+        let fbits = match read_u32_be(data, mut pos) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let f = std.f32.to_f64(std.f32.from_bits(fbits))
+        if strict {
+            if std.f64.is_nan(f) || f64_to_exact_f16_bits(std.f64.to_bits(f)) is .Some(_) {
+                return .Err(.NonCanonicalFloat)
+            }
+        }
+        return .Ok(.Float(f))
+    }
+    if ai == 27 {
+        let dbits = match read_u64_be(data, mut pos) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let f = std.f64.from_bits(dbits)
+        if strict {
+            if std.f64.is_nan(f) || f64_to_exact_f16_bits(dbits) is .Some(_) {
+                return .Err(.NonCanonicalFloat)
+            }
+            let f32v = std.f64.to_f32(f)
+            if std.f64.to_bits(std.f32.to_f64(f32v)) == dbits {
+                return .Err(.NonCanonicalFloat)
+            }
+        }
+        return .Ok(.Float(f))
+    }
+    if ai == 31 {
+        return .Err(.UnexpectedBreak)
+    }
+    .Err(.InvalidSimpleValue)
+}
+
+// Decodes an RFC 8949 CBOR item, accepting indefinite lengths and rejecting trailing bytes.
+pub fn decode(data: [u8]) -> Result<CborValue, CborError> {
+    let pos: u64 = 0
+    let val = match decode_at(data, mut pos, 0, false) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if pos != data.len() {
+        return .Err(.TrailingData)
+    }
+    .Ok(val)
+}
+
+// Strictly decodes deterministic RFC 8949 §4.2.1 CBOR, rejecting non-minimal ints/floats,
+// indefinite lengths, unsorted/duplicate map keys, invalid UTF-8, and trailing bytes.
+pub fn decode_deterministic(data: [u8]) -> Result<CborValue, CborError> {
+    let pos: u64 = 0
+    let val = match decode_at(data, mut pos, 0, true) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if pos != data.len() {
+        return .Err(.TrailingData)
+    }
+    .Ok(val)
+}
+
+priv fn build_bench_value() -> CborValue {
+    let entries: Vec<CborEntry> = [
+        CborEntry { key: .Text("name"), val: .Text("quarz-cbor-bench") },
+        CborEntry { key: .Text("version"), val: .Uint(10) },
+        CborEntry { key: .Text("ok"), val: .Bool(true) },
+        CborEntry { key: .Text("score"), val: .Float(3.141592653589793) },
+        CborEntry { key: .Text("offset"), val: neg_i64(-42) },
+        CborEntry { key: .Text("tags"), val: .Array([.Text("rfc8949"), .Text("deterministic"), .Uint(2026)]) },
+        CborEntry { key: .Text("digest"), val: .Bytes(Vec.filled(32, 0xAB)) },
+        CborEntry { key: .Text("extra"), val: .Null },
+    ]
+    .Map(entries)
+}
+
+priv fn checksum_value(v: CborValue) -> u64 {
+    match v {
+        .Uint(n) => n,
+        .NegInt(n) => n,
+        .Bytes(b) => b.len(),
+        .Text(s) => s.len(),
+        .Bool(b) => if b { 1 } else { 0 },
+        .Null => 2,
+        .Undefined => 3,
+        .Float(f) => std.f64.to_bits(f) & 0xFFFF,
+        .Tag(t, inner) => t + checksum_value(inner),
+        .Array(xs) => {
+            let acc: u64 = 0
+            for i in 0..xs.len() {
+                acc += checksum_value(xs[i])
+            }
+            acc
+        },
+        .Map(es) => {
+            let acc: u64 = 0
+            for i in 0..es.len() {
+                acc += checksum_value(es[i].key) + checksum_value(es[i].val)
+            }
+            acc
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let val = build_bench_value()
+    let iters = DEFAULT_BENCH_ITERS
+
+    let t0 = std.sys.Clock.now()
+    let last = std.bytes.Bytes.new()
+    let enc_bytes: u64 = 0
+    for _ in 0..iters {
+        last = encode(val)
+        enc_bytes += last.len()
+    }
+    let t1 = std.sys.Clock.now()
+
+    let encoded = last.view_of()
+    let sink: u64 = 0
+    let t2 = std.sys.Clock.now()
+    for _ in 0..iters {
+        match decode_deterministic(encoded) {
+            .Ok(v) => { sink += checksum_value(v) },
+            .Err(_) => {
+                if (try std.sys.Stdio.write_out("quarz-cbor bench: ERROR decode failed\n")).is_err() {
+                    return 1
+                }
+                return 1
+            },
+        }
+    }
+    let t3 = std.sys.Clock.now()
+
+    let enc_ns = if t1 > t0 { t1 - t0 } else { 1 }
+    let dec_ns = if t3 > t2 { t3 - t2 } else { 1 }
+    let enc_mbs = (enc_bytes * 1_000) / enc_ns
+    let dec_mbs = (enc_bytes * 1_000) / dec_ns
+    let msg = "quarz-cbor bench: item_bytes=${encoded.len()} iters=$iters enc_mbs=$enc_mbs dec_mbs=$dec_mbs sink=$sink\n"
+    if (try std.sys.Stdio.write_out(msg)).is_err() {
+        return 1
+    }
+    0
+}

@@ -1,0 +1,864 @@
+namespace quarz_aarch64
+
+// Pure Blood AArch64 (ARMv8-A / A64) 32-bit little-endian instruction encoder
+// with ADD/SUB/CMP/LOGICAL/MUL/MOVZ/MOVK/MOVN/LDR/STR/LDP/STP/B/BL/B.cond/CBZ/CBNZ/
+// BR/BLR/RET/ADR/ADRP, label binding, and range-checked fixup patching.
+
+@derive(Copy, Eq)
+pub enum Width {
+    W32
+    W64
+}
+
+@derive(Copy, Eq)
+pub enum ShiftKind {
+    Lsl
+    Lsr
+    Asr
+}
+
+@derive(Copy, Eq)
+pub enum Cond {
+    Eq
+    Ne
+    Cs
+    Cc
+    Mi
+    Pl
+    Vs
+    Vc
+    Hi
+    Ls
+    Ge
+    Lt
+    Gt
+    Le
+    Al
+    Nv
+}
+
+@derive(Copy, Eq)
+pub enum FixupKind {
+    Branch26   // B / BL (word offset, signed 26-bit)
+    Cond19     // B.cond / CBZ / CBNZ (word offset, signed 19-bit)
+    Adr21      // ADR (byte offset, signed 21-bit)
+    Adrp21     // ADRP (4 KiB page offset, signed 21-bit)
+}
+
+@derive(Copy, Eq)
+pub enum EncErr {
+    InvalidReg
+    InvalidImm
+    InvalidShift
+    InvalidLabel
+    DuplicateLabel
+    UnboundLabel
+    MisalignedOffset
+    BranchOutOfRange
+}
+
+@derive(Copy, Eq)
+pub struct Fixup {
+    pub offset: u64
+    pub label: u64
+    pub kind: FixupKind
+}
+
+@derive(Copy, Eq)
+priv enum LastIns {
+    None
+    StoreUimm { w: Width, rt: u8, rn: u8, offset: u64 }
+}
+
+pub struct Asm {
+    pub code: Vec<u8>
+    pub base_addr: u64
+    pub labels: Vec<Option<u64>>
+    pub fixups: Vec<Fixup>
+    pub peephole_enabled: bool
+    pub peephole_saved: u64
+    pub relocs: Vec<Reloc>
+    pub symbols: Vec<ObjSymbol>
+    last_ins: LastIns
+}
+
+// Register constants (0..=30 general purpose, 31 = SP or XZR/WZR by context)
+pub const SP: u8 = 31
+pub const XZR: u8 = 31
+pub const FP: u8 = 29
+pub const LR: u8 = 30
+
+pub fn asm_new(base_addr: u64) -> Asm {
+    Asm {
+        code: [],
+        base_addr,
+        labels: [],
+        fixups: [],
+        peephole_enabled: false,
+        peephole_saved: 0,
+        relocs: [],
+        symbols: [],
+        last_ins: .None,
+    }
+}
+
+/// Enable or disable local peephole optimizations (safe across label binds).
+pub fn set_peephole(mut a: Asm, enabled: bool) {
+    a.peephole_enabled = enabled
+    a.last_ins = .None
+}
+
+/// Total machine-code bytes saved by peephole optimizations.
+pub fn peephole_saved_bytes(a: Asm) -> u64 {
+    a.peephole_saved
+}
+
+priv fn clear_peephole(mut a: Asm) {
+    a.last_ins = .None
+}
+
+pub fn asm_pos(a: Asm) -> u64 {
+    a.code.len()
+}
+
+pub fn cond_code(c: Cond) -> u32 {
+    match c {
+        .Eq => 0
+        .Ne => 1
+        .Cs => 2
+        .Cc => 3
+        .Mi => 4
+        .Pl => 5
+        .Vs => 6
+        .Vc => 7
+        .Hi => 8
+        .Ls => 9
+        .Ge => 10
+        .Lt => 11
+        .Gt => 12
+        .Le => 13
+        .Al => 14
+        .Nv => 15
+    }
+}
+
+priv fn shift_bits(s: ShiftKind) -> u32 {
+    match s {
+        .Lsl => 0
+        .Lsr => 1
+        .Asr => 2
+    }
+}
+
+priv fn check_reg(r: u8) fails { EncErr } {
+    if r > 31 {
+        fail EncErr.InvalidReg
+    }
+}
+
+priv fn emit_u32(mut a: Asm, word: u32) {
+    a.code.push((word & 0xFF).to_u8())
+    a.code.push(((word >> 8) & 0xFF).to_u8())
+    a.code.push(((word >> 16) & 0xFF).to_u8())
+    a.code.push(((word >> 24) & 0xFF).to_u8())
+}
+
+priv fn patch_u32(mut a: Asm, offset: u64, word: u32) {
+    a.code[offset] = (word & 0xFF).to_u8()
+    a.code[offset + 1] = ((word >> 8) & 0xFF).to_u8()
+    a.code[offset + 2] = ((word >> 16) & 0xFF).to_u8()
+    a.code[offset + 3] = ((word >> 24) & 0xFF).to_u8()
+}
+
+pub fn read_u32_le(bytes: Vec<u8>, offset: u64) -> u32 {
+    let b0: u32 = bytes[offset].to_u32()
+    let b1: u32 = bytes[offset + 1].to_u32()
+    let b2: u32 = bytes[offset + 2].to_u32()
+    let b3: u32 = bytes[offset + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn sf_bit(w: Width) -> u32 {
+    match w {
+        .W32 => 0
+        .W64 => 0x80000000
+    }
+}
+
+// ---------- Labels ----------
+
+pub fn create_label(mut a: Asm) -> u64 {
+    let id = a.labels.len()
+    a.labels.push(.None)
+    id
+}
+
+pub fn bind_label(mut a: Asm, label: u64) fails { EncErr } {
+    if label >= a.labels.len() {
+        fail EncErr.InvalidLabel
+    }
+    if a.labels[label] is .Some(_) {
+        fail EncErr.DuplicateLabel
+    }
+    a.labels[label] = .Some(a.code.len())
+    clear_peephole(mut a)
+}
+
+// ---------- Misc / System ----------
+
+pub fn emit_nop(mut a: Asm) {
+    emit_u32(mut a, 0xD503201F)
+}
+
+pub fn emit_ret(mut a: Asm, rn: u8) fails { EncErr } {
+    check_reg(rn)?
+    emit_u32(mut a, 0xD65F0000 | (rn.to_u32() << 5))
+}
+
+pub fn emit_br(mut a: Asm, rn: u8) fails { EncErr } {
+    check_reg(rn)?
+    emit_u32(mut a, 0xD61F0000 | (rn.to_u32() << 5))
+}
+
+pub fn emit_blr(mut a: Asm, rn: u8) fails { EncErr } {
+    check_reg(rn)?
+    emit_u32(mut a, 0xD63F0000 | (rn.to_u32() << 5))
+}
+
+/// Emits `SVC #imm16` (supervisor call, e.g. Linux syscall `svc #0` = 0xD4000001).
+pub fn emit_svc(mut a: Asm, imm16: u16) {
+    emit_u32(mut a, 0xD4000001 | (imm16.to_u32() << 5))
+}
+
+// ---------- Add / Sub / Cmp (Immediate) ----------
+
+priv fn emit_addsub_imm(mut a: Asm, base: u32, w: Width, rd: u8, rn: u8, imm12: u32, shift12: bool) fails { EncErr } {
+    check_reg(rd)?
+    check_reg(rn)?
+    if imm12 > 0xFFF {
+        fail EncErr.InvalidImm
+    }
+    let sh: u32 = if shift12 { 1 << 22 } else { 0 }
+    emit_u32(mut a, sf_bit(w) | base | sh | (imm12 << 10) | (rn.to_u32() << 5) | rd.to_u32())
+}
+
+pub fn emit_add_imm(mut a: Asm, w: Width, rd: u8, rn: u8, imm12: u32, shift12: bool) fails { EncErr } {
+    if a.peephole_enabled && imm12 == 0 && rd == rn && rd != SP && rn != SP {
+        a.peephole_saved += 4
+        return
+    }
+    clear_peephole(mut a)
+    emit_addsub_imm(mut a, 0x11000000, w, rd, rn, imm12, shift12)?
+}
+
+pub fn emit_adds_imm(mut a: Asm, w: Width, rd: u8, rn: u8, imm12: u32, shift12: bool) fails { EncErr } {
+    emit_addsub_imm(mut a, 0x31000000, w, rd, rn, imm12, shift12)?
+}
+
+pub fn emit_sub_imm(mut a: Asm, w: Width, rd: u8, rn: u8, imm12: u32, shift12: bool) fails { EncErr } {
+    if a.peephole_enabled && imm12 == 0 && rd == rn && rd != SP && rn != SP {
+        a.peephole_saved += 4
+        return
+    }
+    clear_peephole(mut a)
+    emit_addsub_imm(mut a, 0x51000000, w, rd, rn, imm12, shift12)?
+}
+
+pub fn emit_subs_imm(mut a: Asm, w: Width, rd: u8, rn: u8, imm12: u32, shift12: bool) fails { EncErr } {
+    emit_addsub_imm(mut a, 0x71000000, w, rd, rn, imm12, shift12)?
+}
+
+pub fn emit_cmp_imm(mut a: Asm, w: Width, rn: u8, imm12: u32) fails { EncErr } {
+    emit_subs_imm(mut a, w, XZR, rn, imm12, false)?
+}
+
+// ---------- Data Processing (Shifted Register) ----------
+
+priv fn emit_dp_reg(mut a: Asm, base: u32, w: Width, rd: u8, rn: u8, rm: u8, shift: ShiftKind, amount: u8) fails { EncErr } {
+    check_reg(rd)?
+    check_reg(rn)?
+    check_reg(rm)?
+    let max_amt: u8 = match w {
+        .W32 => 31
+        .W64 => 63
+    }
+    if amount > max_amt {
+        fail EncErr.InvalidShift
+    }
+    let word = sf_bit(w)
+        | base
+        | (shift_bits(shift) << 22)
+        | (rm.to_u32() << 16)
+        | (amount.to_u32() << 10)
+        | (rn.to_u32() << 5)
+        | rd.to_u32()
+    emit_u32(mut a, word)
+}
+
+pub fn emit_add_reg(mut a: Asm, w: Width, rd: u8, rn: u8, rm: u8, shift: ShiftKind, amount: u8) fails { EncErr } {
+    emit_dp_reg(mut a, 0x0B000000, w, rd, rn, rm, shift, amount)?
+}
+
+pub fn emit_sub_reg(mut a: Asm, w: Width, rd: u8, rn: u8, rm: u8, shift: ShiftKind, amount: u8) fails { EncErr } {
+    emit_dp_reg(mut a, 0x4B000000, w, rd, rn, rm, shift, amount)?
+}
+
+pub fn emit_subs_reg(mut a: Asm, w: Width, rd: u8, rn: u8, rm: u8, shift: ShiftKind, amount: u8) fails { EncErr } {
+    emit_dp_reg(mut a, 0x6B000000, w, rd, rn, rm, shift, amount)?
+}
+
+pub fn emit_cmp_reg(mut a: Asm, w: Width, rn: u8, rm: u8) fails { EncErr } {
+    emit_subs_reg(mut a, w, XZR, rn, rm, .Lsl, 0)?
+}
+
+pub fn emit_and_reg(mut a: Asm, w: Width, rd: u8, rn: u8, rm: u8) fails { EncErr } {
+    emit_dp_reg(mut a, 0x0A000000, w, rd, rn, rm, .Lsl, 0)?
+}
+
+pub fn emit_orr_reg(mut a: Asm, w: Width, rd: u8, rn: u8, rm: u8) fails { EncErr } {
+    if a.peephole_enabled && ((rd == rn && rm == XZR) || (rd == rm && rn == XZR)) {
+        a.peephole_saved += 4
+        return
+    }
+    clear_peephole(mut a)
+    emit_dp_reg(mut a, 0x2A000000, w, rd, rn, rm, .Lsl, 0)?
+}
+
+pub fn emit_eor_reg(mut a: Asm, w: Width, rd: u8, rn: u8, rm: u8) fails { EncErr } {
+    if a.peephole_enabled && rd == rn && rm == XZR {
+        a.peephole_saved += 4
+        return
+    }
+    clear_peephole(mut a)
+    emit_dp_reg(mut a, 0x4A000000, w, rd, rn, rm, .Lsl, 0)?
+}
+
+pub fn emit_mov_reg(mut a: Asm, w: Width, rd: u8, rm: u8) fails { EncErr } {
+    if a.peephole_enabled && rd == rm {
+        a.peephole_saved += 4
+        return
+    }
+    emit_orr_reg(mut a, w, rd, XZR, rm)?
+}
+
+/// Emits `MOV rd, rn` when either operand may be SP (encoded as `ADD rd, rn, #0`).
+pub fn emit_mov_sp(mut a: Asm, rd: u8, rn: u8) fails { EncErr } {
+    emit_add_imm(mut a, .W64, rd, rn, 0, false)?
+}
+
+pub fn emit_neg(mut a: Asm, w: Width, rd: u8, rm: u8) fails { EncErr } {
+    emit_sub_reg(mut a, w, rd, XZR, rm, .Lsl, 0)?
+}
+
+pub fn emit_mul(mut a: Asm, w: Width, rd: u8, rn: u8, rm: u8) fails { EncErr } {
+    check_reg(rd)?
+    check_reg(rn)?
+    check_reg(rm)?
+    let word = sf_bit(w) | 0x1B007C00 | (rm.to_u32() << 16) | (rn.to_u32() << 5) | rd.to_u32()
+    emit_u32(mut a, word)
+}
+
+/// Emits `MSUB rd, rn, rm, ra` (`rd = ra - rn * rm`).
+pub fn emit_msub(mut a: Asm, w: Width, rd: u8, rn: u8, rm: u8, ra: u8) fails { EncErr } {
+    check_reg(rd)?
+    check_reg(rn)?
+    check_reg(rm)?
+    check_reg(ra)?
+    let word = sf_bit(w) | 0x1B008000 | (rm.to_u32() << 16) | (ra.to_u32() << 10) | (rn.to_u32() << 5) | rd.to_u32()
+    emit_u32(mut a, word)
+}
+
+pub fn emit_sdiv(mut a: Asm, w: Width, rd: u8, rn: u8, rm: u8) fails { EncErr } {
+    check_reg(rd)?
+    check_reg(rn)?
+    check_reg(rm)?
+    emit_u32(mut a, sf_bit(w) | 0x1AC00C00 | (rm.to_u32() << 16) | (rn.to_u32() << 5) | rd.to_u32())
+}
+
+pub fn emit_lslv(mut a: Asm, w: Width, rd: u8, rn: u8, rm: u8) fails { EncErr } {
+    check_reg(rd)?
+    check_reg(rn)?
+    check_reg(rm)?
+    emit_u32(mut a, sf_bit(w) | 0x1AC02000 | (rm.to_u32() << 16) | (rn.to_u32() << 5) | rd.to_u32())
+}
+
+pub fn emit_asrv(mut a: Asm, w: Width, rd: u8, rn: u8, rm: u8) fails { EncErr } {
+    check_reg(rd)?
+    check_reg(rn)?
+    check_reg(rm)?
+    emit_u32(mut a, sf_bit(w) | 0x1AC02800 | (rm.to_u32() << 16) | (rn.to_u32() << 5) | rd.to_u32())
+}
+
+/// Emits `CSET rd, cond` (alias of `CSINC rd, XZR, XZR, invert(cond)`).
+pub fn emit_cset(mut a: Asm, w: Width, rd: u8, cond: Cond) fails { EncErr } {
+    check_reg(rd)?
+    let inv = cond_code(cond) ^ 1
+    emit_u32(mut a, sf_bit(w) | 0x1A9F07E0 | (inv << 12) | rd.to_u32())
+}
+
+// ---------- Move Wide (MOVZ / MOVK / MOVN) ----------
+
+priv fn emit_mov_wide(mut a: Asm, base: u32, w: Width, rd: u8, imm16: u16, hw: u8) fails { EncErr } {
+    check_reg(rd)?
+    let max_hw: u8 = match w {
+        .W32 => 1
+        .W64 => 3
+    }
+    if hw > max_hw {
+        fail EncErr.InvalidShift
+    }
+    let word = sf_bit(w) | base | (hw.to_u32() << 21) | (imm16.to_u32() << 5) | rd.to_u32()
+    emit_u32(mut a, word)
+}
+
+pub fn emit_movz(mut a: Asm, w: Width, rd: u8, imm16: u16, hw: u8) fails { EncErr } {
+    emit_mov_wide(mut a, 0x52800000, w, rd, imm16, hw)?
+}
+
+pub fn emit_movk(mut a: Asm, w: Width, rd: u8, imm16: u16, hw: u8) fails { EncErr } {
+    emit_mov_wide(mut a, 0x72800000, w, rd, imm16, hw)?
+}
+
+pub fn emit_movn(mut a: Asm, w: Width, rd: u8, imm16: u16, hw: u8) fails { EncErr } {
+    emit_mov_wide(mut a, 0x12800000, w, rd, imm16, hw)?
+}
+
+/// Emits the minimal MOVZ + MOVK sequence to materialize any 64-bit constant into `rd`.
+pub fn emit_mov_imm64(mut a: Asm, rd: u8, val: u64) fails { EncErr } {
+    check_reg(rd)?
+    if val == 0 {
+        emit_movz(mut a, .W64, rd, 0, 0)?
+        return
+    }
+    let emitted = false
+    for hw in 0u8..4 {
+        let part: u16 = ((val >> (hw.to_u64() * 16)) & 0xFFFF).to_u16()
+        if part != 0 {
+            if !emitted {
+                emit_movz(mut a, .W64, rd, part, hw)?
+                emitted = true
+            } else {
+                emit_movk(mut a, .W64, rd, part, hw)?
+            }
+        }
+    }
+}
+
+// ---------- Loads & Stores ----------
+
+priv fn emit_ldst_uimm(mut a: Asm, base: u32, scale: u64, rt: u8, rn: u8, offset: u64) fails { EncErr } {
+    check_reg(rt)?
+    check_reg(rn)?
+    if (offset % scale) != 0 {
+        fail EncErr.MisalignedOffset
+    }
+    let scaled = offset / scale
+    if scaled > 0xFFF {
+        fail EncErr.InvalidImm
+    }
+    emit_u32(mut a, base | (scaled.to_u32() << 10) | (rn.to_u32() << 5) | rt.to_u32())
+}
+
+pub fn emit_ldr(mut a: Asm, w: Width, rt: u8, rn: u8, offset: u64) fails { EncErr } {
+    if a.peephole_enabled {
+        match a.last_ins {
+            .StoreUimm { w: sw, rt: srt, rn: srn, offset: soff } => {
+                if sw == w && srt == rt && srn == rn && soff == offset {
+                    a.peephole_saved += 4
+                    return
+                }
+            }
+            _ => {}
+        }
+    }
+    clear_peephole(mut a)
+    match w {
+        .W32 => emit_ldst_uimm(mut a, 0xB9400000, 4, rt, rn, offset)?
+        .W64 => emit_ldst_uimm(mut a, 0xF9400000, 8, rt, rn, offset)?
+    }
+}
+
+pub fn emit_str(mut a: Asm, w: Width, rt: u8, rn: u8, offset: u64) fails { EncErr } {
+    match w {
+        .W32 => emit_ldst_uimm(mut a, 0xB9000000, 4, rt, rn, offset)?
+        .W64 => emit_ldst_uimm(mut a, 0xF9000000, 8, rt, rn, offset)?
+    }
+    if a.peephole_enabled {
+        a.last_ins = .StoreUimm { w: w, rt: rt, rn: rn, offset: offset }
+    } else {
+        a.last_ins = .None
+    }
+}
+
+pub fn emit_ldrb(mut a: Asm, rt: u8, rn: u8, offset: u64) fails { EncErr } {
+    emit_ldst_uimm(mut a, 0x39400000, 1, rt, rn, offset)?
+}
+
+pub fn emit_strb(mut a: Asm, rt: u8, rn: u8, offset: u64) fails { EncErr } {
+    emit_ldst_uimm(mut a, 0x39000000, 1, rt, rn, offset)?
+}
+
+priv fn i64_low_u32(v: i64) -> u32 {
+    v.to_u32()
+}
+
+priv fn emit_pair_64(mut a: Asm, base: u32, rt1: u8, rt2: u8, rn: u8, byte_off: i64) fails { EncErr } {
+    check_reg(rt1)?
+    check_reg(rt2)?
+    check_reg(rn)?
+    if (byte_off % 8) != 0 {
+        fail EncErr.MisalignedOffset
+    }
+    let imm7 = byte_off / 8
+    if imm7 < -64 || imm7 > 63 {
+        fail EncErr.InvalidImm
+    }
+    let imm_bits: u32 = i64_low_u32(imm7) & 0x7F
+    let word = base | (imm_bits << 15) | (rt2.to_u32() << 10) | (rn.to_u32() << 5) | rt1.to_u32()
+    emit_u32(mut a, word)
+}
+
+priv fn emit_ldst_simm9(mut a: Asm, base: u32, rt: u8, rn: u8, byte_off: i64) fails { EncErr } {
+    check_reg(rt)?
+    check_reg(rn)?
+    if byte_off < -256 || byte_off > 255 {
+        fail EncErr.InvalidImm
+    }
+    let imm9 = i64_low_u32(byte_off) & 0x1FF
+    emit_u32(mut a, base | (imm9 << 12) | (rn.to_u32() << 5) | rt.to_u32())
+}
+
+/// Emits `LDUR Xt/Wt, [Xn, #simm9]` (unscaled signed 9-bit byte offset -256..255).
+pub fn emit_ldur(mut a: Asm, w: Width, rt: u8, rn: u8, byte_off: i64) fails { EncErr } {
+    match w {
+        .W32 => emit_ldst_simm9(mut a, 0xB8400000, rt, rn, byte_off)?
+        .W64 => emit_ldst_simm9(mut a, 0xF8400000, rt, rn, byte_off)?
+    }
+}
+
+/// Emits `STUR Xt/Wt, [Xn, #simm9]` (unscaled signed 9-bit byte offset -256..255).
+pub fn emit_stur(mut a: Asm, w: Width, rt: u8, rn: u8, byte_off: i64) fails { EncErr } {
+    match w {
+        .W32 => emit_ldst_simm9(mut a, 0xB8000000, rt, rn, byte_off)?
+        .W64 => emit_ldst_simm9(mut a, 0xF8000000, rt, rn, byte_off)?
+    }
+}
+
+/// Emits `STP Xt1, Xt2, [Xn, #byte_off]!` (pre-index, e.g. prologue `stp x29, x30, [sp, #-16]!`).
+pub fn emit_stp_pre(mut a: Asm, rt1: u8, rt2: u8, rn: u8, byte_off: i64) fails { EncErr } {
+    emit_pair_64(mut a, 0xA9800000, rt1, rt2, rn, byte_off)?
+}
+
+/// Emits `LDP Xt1, Xt2, [Xn], #byte_off` (post-index, e.g. epilogue `ldp x29, x30, [sp], #16`).
+pub fn emit_ldp_post(mut a: Asm, rt1: u8, rt2: u8, rn: u8, byte_off: i64) fails { EncErr } {
+    emit_pair_64(mut a, 0xA8C00000, rt1, rt2, rn, byte_off)?
+}
+
+// ---------- PC-Relative & Branch Encoding ----------
+
+priv fn encode_b26(is_bl: bool, word_off: i64) -> u32 {
+    let base: u32 = if is_bl { 0x94000000 } else { 0x14000000 }
+    base | ((word_off.to_u32()) & 0x03FFFFFF)
+}
+
+@overflow(wrap)
+priv fn encode_adr_word(is_adrp: bool, rd: u8, imm21: i64) -> u32 {
+    let base: u32 = if is_adrp { 0x90000000 } else { 0x10000000 }
+    let u: u32 = imm21.to_u32()
+    let immlo: u32 = u & 0x3
+    let immhi: u32 = (u >> 2) & 0x7FFFF
+    base | (immlo << 29) | (immhi << 5) | rd.to_u32()
+}
+
+pub fn emit_b_imm(mut a: Asm, byte_off: i64) fails { EncErr } {
+    if (byte_off % 4) != 0 {
+        fail EncErr.MisalignedOffset
+    }
+    let woff = byte_off / 4
+    if woff < -33554432 || woff > 33554431 {
+        fail EncErr.BranchOutOfRange
+    }
+    emit_u32(mut a, encode_b26(false, woff))
+}
+
+pub fn emit_bl_imm(mut a: Asm, byte_off: i64) fails { EncErr } {
+    if (byte_off % 4) != 0 {
+        fail EncErr.MisalignedOffset
+    }
+    let woff = byte_off / 4
+    if woff < -33554432 || woff > 33554431 {
+        fail EncErr.BranchOutOfRange
+    }
+    emit_u32(mut a, encode_b26(true, woff))
+}
+
+pub fn emit_bcond_imm(mut a: Asm, cond: Cond, byte_off: i64) fails { EncErr } {
+    if (byte_off % 4) != 0 {
+        fail EncErr.MisalignedOffset
+    }
+    let woff = byte_off / 4
+    if woff < -262144 || woff > 262143 {
+        fail EncErr.BranchOutOfRange
+    }
+    let word = 0x54000000 | ((i64_low_u32(woff) & 0x7FFFF) << 5) | cond_code(cond)
+    emit_u32(mut a, word)
+}
+
+pub fn emit_adr_imm(mut a: Asm, rd: u8, byte_off: i64) fails { EncErr } {
+    check_reg(rd)?
+    if byte_off < -1048576 || byte_off > 1048575 {
+        fail EncErr.BranchOutOfRange
+    }
+    emit_u32(mut a, encode_adr_word(false, rd, byte_off))
+}
+
+pub fn emit_adrp_imm(mut a: Asm, rd: u8, page_delta: i64) fails { EncErr } {
+    check_reg(rd)?
+    if page_delta < -1048576 || page_delta > 1048575 {
+        fail EncErr.BranchOutOfRange
+    }
+    emit_u32(mut a, encode_adr_word(true, rd, page_delta))
+}
+
+// ---------- Label-based branches & PC-relative fixups ----------
+
+priv fn emit_fixup_placeholder(mut a: Asm, label: u64, kind: FixupKind, template_word: u32) fails { EncErr } {
+    if label >= a.labels.len() {
+        fail EncErr.InvalidLabel
+    }
+    let off = a.code.len()
+    a.fixups.push(Fixup { offset: off, label, kind })
+    emit_u32(mut a, template_word)
+}
+
+pub fn emit_b_label(mut a: Asm, label: u64) fails { EncErr } {
+    emit_fixup_placeholder(mut a, label, .Branch26, 0x14000000)?
+}
+
+pub fn emit_bl_label(mut a: Asm, label: u64) fails { EncErr } {
+    emit_fixup_placeholder(mut a, label, .Branch26, 0x94000000)?
+}
+
+pub fn emit_bcond_label(mut a: Asm, cond: Cond, label: u64) fails { EncErr } {
+    emit_fixup_placeholder(mut a, label, .Cond19, 0x54000000 | cond_code(cond))?
+}
+
+pub fn emit_cbz_label(mut a: Asm, w: Width, rt: u8, label: u64) fails { EncErr } {
+    check_reg(rt)?
+    emit_fixup_placeholder(mut a, label, .Cond19, sf_bit(w) | 0x34000000 | rt.to_u32())?
+}
+
+pub fn emit_cbnz_label(mut a: Asm, w: Width, rt: u8, label: u64) fails { EncErr } {
+    check_reg(rt)?
+    emit_fixup_placeholder(mut a, label, .Cond19, sf_bit(w) | 0x35000000 | rt.to_u32())?
+}
+
+pub fn emit_adr_label(mut a: Asm, rd: u8, label: u64) fails { EncErr } {
+    check_reg(rd)?
+    emit_fixup_placeholder(mut a, label, .Adr21, 0x10000000 | rd.to_u32())?
+}
+
+pub fn emit_adrp_label(mut a: Asm, rd: u8, label: u64) fails { EncErr } {
+    check_reg(rd)?
+    emit_fixup_placeholder(mut a, label, .Adrp21, 0x90000000 | rd.to_u32())?
+}
+
+/// Resolves and patches all pending label fixups, returning the finalized machine code bytes.
+pub fn finalize(mut a: Asm) -> Vec<u8> fails { EncErr } {
+    for i in 0..a.fixups.len() {
+        let fx = a.fixups[i]
+        let target_off = match a.labels[fx.label] {
+            .Some(t) => t
+            .None => fail EncErr.UnboundLabel
+        }
+        let template = read_u32_le(a.code, fx.offset)
+        let site_addr = a.base_addr + fx.offset
+        let target_addr = a.base_addr + target_off
+        let byte_diff = target_addr.to_i64() - site_addr.to_i64()
+        let patched: u32 = match fx.kind {
+            .Branch26 => {
+                if (byte_diff % 4) != 0 { fail EncErr.MisalignedOffset }
+                let woff = byte_diff / 4
+                if woff < -33554432 || woff > 33554431 { fail EncErr.BranchOutOfRange }
+                (template & 0xFC000000) | (i64_low_u32(woff) & 0x03FFFFFF)
+            }
+            .Cond19 => {
+                if (byte_diff % 4) != 0 { fail EncErr.MisalignedOffset }
+                let woff = byte_diff / 4
+                if woff < -262144 || woff > 262143 { fail EncErr.BranchOutOfRange }
+                (template & 0xFF00001F) | ((i64_low_u32(woff) & 0x7FFFF) << 5)
+            }
+            .Adr21 => {
+                if byte_diff < -1048576 || byte_diff > 1048575 { fail EncErr.BranchOutOfRange }
+                let rd = (template & 0x1F).to_u8()
+                encode_adr_word(false, rd, byte_diff)
+            }
+            .Adrp21 => {
+                let page_mask: u64 = 0xFFFFFFFFFFFFF000
+                let site_page = (site_addr & page_mask).to_i64()
+                let tgt_page = (target_addr & page_mask).to_i64()
+                let page_diff = (tgt_page - site_page) / 4096
+                if page_diff < -1048576 || page_diff > 1048575 { fail EncErr.BranchOutOfRange }
+                let rd = (template & 0x1F).to_u8()
+                encode_adr_word(true, rd, page_diff)
+            }
+        }
+        patch_u32(mut a, fx.offset, patched)
+    }
+    a.code.clone()
+}
+
+// ---------- Self-check & benchmark ----------
+
+priv fn self_check() -> bool fails { EncErr } {
+    let a = asm_new(0x10000)
+    emit_nop(mut a)                                         // 0: 0xD503201F
+    emit_stp_pre(mut a, FP, LR, SP, -16)?                   // 4: 0xA9BF7BFD
+    emit_mov_reg(mut a, .W64, FP, SP)?                      // 8: 0xAA1F03FD (ORR x29, xzr, x31 — or mov)
+    emit_mov_reg(mut a, .W64, 0, 1)?                        // 12: 0xAA0103E0
+    emit_movz(mut a, .W64, 0, 42, 0)?                       // 16: 0xD2800540
+    emit_add_imm(mut a, .W64, 0, 0, 16, false)?             // 20: 0x91004000
+    emit_sub_imm(mut a, .W64, SP, SP, 32, false)?           // 24: 0xD10083FF
+    emit_ldr(mut a, .W64, 0, 1, 8)?                         // 28: 0xF9400420
+    emit_str(mut a, .W64, 0, 1, 8)?                         // 32: 0xF9000420
+    emit_bcond_imm(mut a, .Eq, 8)?                          // 36: 0x54000040
+    emit_bl_imm(mut a, 16)?                                 // 40: 0x94000004
+    emit_ldp_post(mut a, FP, LR, SP, 16)?                   // 44: 0xA8C17BFD
+    emit_ret(mut a, LR)?                                    // 48: 0xD65F03C0
+    emit_b_imm(mut a, 4)?                                   // 52: 0x14000001
+    emit_adr_imm(mut a, 2, 4)?                              // 56: 0x10000022
+    emit_adrp_imm(mut a, 1, 1)?                             // 60: 0xB0000001
+    let bytes = finalize(mut a)?
+    if asm_pos(a) != 64 { return false }
+
+    if read_u32_le(bytes, 0) != 0xD503201F { return false }
+    if read_u32_le(bytes, 4) != 0xA9BF7BFD { return false }
+    if read_u32_le(bytes, 12) != 0xAA0103E0 { return false }
+    if read_u32_le(bytes, 16) != 0xD2800540 { return false }
+    if read_u32_le(bytes, 20) != 0x91004000 { return false }
+    if read_u32_le(bytes, 24) != 0xD10083FF { return false }
+    if read_u32_le(bytes, 28) != 0xF9400420 { return false }
+    if read_u32_le(bytes, 32) != 0xF9000420 { return false }
+    if read_u32_le(bytes, 36) != 0x54000040 { return false }
+    if read_u32_le(bytes, 40) != 0x94000004 { return false }
+    if read_u32_le(bytes, 44) != 0xA8C17BFD { return false }
+    if read_u32_le(bytes, 48) != 0xD65F03C0 { return false }
+    if read_u32_le(bytes, 52) != 0x14000001 { return false }
+    if read_u32_le(bytes, 56) != 0x10000022 { return false }
+    if read_u32_le(bytes, 60) != 0xB0000001 { return false }
+    true
+}
+
+priv fn emit_sample_fn(mut a: Asm) fails { EncErr } {
+    let l_loop = create_label(mut a)
+    let l_done = create_label(mut a)
+    let l_data = create_label(mut a)
+    emit_stp_pre(mut a, FP, LR, SP, -16)?
+    emit_mov_imm64(mut a, 2, 0x0123456789ABCDEF)?
+    emit_movz(mut a, .W64, 0, 0, 0)?
+    emit_adrp_label(mut a, 3, l_data)?
+    emit_adr_label(mut a, 4, l_data)?
+    bind_label(mut a, l_loop)?
+    emit_cbz_label(mut a, .W64, 1, l_done)?
+    emit_add_reg(mut a, .W64, 0, 0, 1, .Lsl, 0)?
+    emit_mul(mut a, .W64, 0, 0, 2)?
+    emit_sub_imm(mut a, .W64, 1, 1, 1, false)?
+    emit_cmp_imm(mut a, .W64, 1, 0)?
+    emit_bcond_label(mut a, .Ne, l_loop)?
+    emit_b_label(mut a, l_done)?
+    bind_label(mut a, l_done)?
+    emit_adds_imm(mut a, .W64, 0, 0, 1, false)?
+    emit_sub_reg(mut a, .W64, 0, 0, 3, .Lsr, 1)?
+    emit_cmp_reg(mut a, .W64, 0, 4)?
+    emit_and_reg(mut a, .W64, 0, 0, 2)?
+    emit_eor_reg(mut a, .W64, 0, 0, 1)?
+    emit_movn(mut a, .W32, 5, 0, 0)?
+    emit_ldrb(mut a, 6, 3, 0)?
+    emit_strb(mut a, 6, 3, 1)?
+    emit_blr(mut a, 4)?
+    emit_br(mut a, 4)?
+    emit_bl_label(mut a, l_data)?
+    emit_cbnz_label(mut a, .W64, 0, l_loop)?
+    emit_ldp_post(mut a, FP, LR, SP, 16)?
+    emit_ret(mut a, LR)?
+    bind_label(mut a, l_data)?
+    emit_nop(mut a)
+}
+
+priv fn self_check_backend() -> bool fails { EncErr } {
+    let a = asm_new(0)
+    set_peephole(mut a, true)
+    let _args = aapcs64_arg_regs()
+    let _cs = aapcs64_callee_saved_regs()
+    let _is_cs = is_aapcs64_callee_saved(19)
+    let frame = aapcs64_frame_new([19u8, 20], 8, 1)
+    emit_aapcs64_prologue(mut a, frame)?
+    emit_aapcs64_load_arg(mut a, 0, 8)?
+    emit_ldr_q(mut a, 0, 1, 0)?
+    emit_str_q(mut a, 0, 1, 16)?
+    emit_vec_dup_4s(mut a, 0, 1)?
+    emit_vec_dup_2d(mut a, 0, 1)?
+    emit_vec_add_4s(mut a, 0, 1, 2)?
+    emit_vec_add_2d(mut a, 0, 1, 2)?
+    emit_vec_sub_4s(mut a, 0, 1, 2)?
+    emit_vec_mul_4s(mut a, 0, 1, 2)?
+    emit_vec_and_16b(mut a, 0, 1, 2)?
+    emit_vec_orr_16b(mut a, 0, 1, 2)?
+    emit_vec_eor_16b(mut a, 0, 1, 2)?
+    emit_vec_fadd_2d(mut a, 0, 1, 2)?
+    emit_vec_fmul_2d(mut a, 0, 1, 2)?
+    let _ = define_symbol(mut a, "self_check", true, ".text")
+    let _ = emit_bl_sym(mut a, "ext_call")
+    let _ = emit_b_sym(mut a, "ext_tail")
+    let _ = emit_adrp_sym(mut a, 1, "ro_data", 0)?
+    let _ = emit_add_lo12_sym(mut a, 1, 1, "ro_data", 0)?
+    let _ = emit_abs64_sym(mut a, "abs_ptr", 0)
+    let _rc = reloc_type_code(.R_AARCH64_CALL26)
+    let _saved = peephole_saved_bytes(a)
+    emit_aapcs64_epilogue(mut a, frame)?
+    let insts: Vec<InstConstraints> = [
+        InstConstraints { pos: 0, defs: [0], uses: [], fixed_defs: [], fixed_uses: [], clobbers: [] },
+        InstConstraints { pos: 1, defs: [1], uses: [0], fixed_defs: [FixedBinding { vreg: 1, reg: 0 }], fixed_uses: [], clobbers: [0u8] },
+    ]
+    let res = allocate_registers_default(insts.view_of())
+    let _ = location_of(res, 1, 1)
+    for m in 0..res.split_moves.len() {
+        emit_split_move(mut a, res.split_moves[m], 16)?
+    }
+    let obj = finalize_object(mut a)?
+    obj.relocs.len() == 5 && obj.code.len() > 0
+}
+
+priv fn run_bench(iters: u64) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, EncErr } {
+    let t0 = std.sys.Clock.now()
+    let total_bytes: u64 = 0
+    for _ in 0..iters {
+        let a = asm_new(0x400000)
+        emit_sample_fn(mut a)?
+        let code = finalize(mut a)?
+        total_bytes += code.len()
+    }
+    let t1 = std.sys.Clock.now()
+    let ns = if t1 > t0 { t1 - t0 } else { 1 }
+    let insts = total_bytes / 4
+    let m_inst_s = (insts * 1000) / ns
+    let mbs = (total_bytes * 1000) / ns
+    std.sys.Stdio.write_out("quarz_aarch64 self_check=ok iters=$iters insts=$insts rate=${m_inst_s}M_inst/s throughput=${mbs}MB/s\n")?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, EncErr } {
+    provide { std.sys.Host } {
+        let ok = self_check()? && self_check_backend()?
+        if !ok {
+            std.sys.Stdio.eprintln("error: quarz_aarch64 self_check failed")
+            return 1
+        }
+        let args = std.os.args()
+        if args.len() >= 1 && args[0] == "--check" {
+            std.sys.Stdio.write_out("quarz_aarch64 self_check=ok\n")?
+            return 0
+        }
+        run_bench(50000)?
+        0
+    }
+}

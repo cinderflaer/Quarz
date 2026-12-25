@@ -1,0 +1,420 @@
+namespace quarz_daemon_server
+
+// Workspace integration wiring `quarz_daemon_session` (`UpperSession`),
+// `quarz_watch` (`InotifyWatcher`), and `quarz_cas` (compact v2 + 4 GiB quota)
+// into the resident pure-Blood daemon server.
+
+priv const MAX_DISCOVERED_FILES: u64 = 4_096
+
+priv struct WorkspaceEntry {
+    root_dir: str
+    crates: Vec<quarz_daemon_session.CrateSpec>
+    file_cache: Map<str, str>
+    session: quarz_daemon_session.UpperSession
+    watcher: quarz_watch.InotifyWatcher
+    cas_key: str = ""
+    warm: bool = false
+}
+
+pub struct WorkspaceManager {
+    priv entries: Map<str, WorkspaceEntry>
+    priv cas_root: str
+    priv quota: quarz_cas.CasQuotaConfig
+    pub last_path_kind: quarz_daemon_session.CheckPathKind = .Cold
+    pub last_files_parsed: u64 = 0
+    pub last_files_checked: u64 = 0
+    pub last_cas_key: str = ""
+}
+
+pub fn workspace_manager_new(cas_root: str, max_cache_bytes: u64) -> WorkspaceManager {
+    WorkspaceManager {
+        entries: Map.new(),
+        cas_root: cas_root.clone(),
+        quota: quarz_cas.CasQuotaConfig { max_bytes: max_cache_bytes },
+    }
+}
+
+pub fn workspace_manager_default(cas_root: str) -> WorkspaceManager {
+    workspace_manager_new(cas_root, quarz_cas.DEFAULT_CACHE_MAX_BYTES)
+}
+
+pub fn workspace_manager_count(mgr: WorkspaceManager) -> u32 {
+    mgr.entries.len().to_u32()
+}
+
+pub fn workspace_manager_close(mut mgr: WorkspaceManager) needs { quarz_watch.InotifyLibc } {
+    let keys: Vec<str> = []
+    mgr.entries.for_each { k, _ => keys.push(k.clone()) }
+    for k in keys {
+        match mgr.entries.remove(k) {
+            .Some(entry) => {
+                quarz_watch.watcher_close(mut entry.watcher)
+            },
+            .None => {},
+        }
+    }
+}
+
+priv fn collect_rs_files(dir: str, mut out_files: Vec<str>, mut out_dirs: Vec<str>) needs { std.sys.Fs } {
+    if out_files.len() >= MAX_DISCOVERED_FILES { return }
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(list) => list,
+        .Err(_) => return,
+    }
+    out_dirs.push(dir.clone())
+    for ent in entries {
+        if out_files.len() >= MAX_DISCOVERED_FILES { break }
+        if ent.name == "target" || ent.name == ".git" || ent.name.starts_with(".") {
+            continue
+        }
+        let full = std.path.join(dir, ent.name)
+        let is_dir = match try std.sys.Fs.stat(full) {
+            .Ok(st) => st.kind == .Dir,
+            .Err(_) => false,
+        }
+        if is_dir {
+            collect_rs_files(full, mut out_files, mut out_dirs)
+        } else if ent.name.ends_with(".rs") {
+            out_files.push(full)
+        }
+    }
+}
+
+priv fn discover_crates_and_dirs(root_dir: str) -> (Vec<quarz_daemon_session.CrateSpec>, Vec<str>) needs { std.sys.Fs } {
+    let crates: Vec<quarz_daemon_session.CrateSpec> = []
+    let watch_dirs: Vec<str> = [root_dir.clone()]
+
+    let top = match try std.sys.Fs.list(root_dir) {
+        .Ok(list) => list,
+        .Err(_) => return (crates, watch_dirs),
+    }
+
+    let root_files: Vec<str> = []
+    let sub_crates: Vec<str> = []
+    for ent in top {
+        if ent.name == "target" || ent.name == ".git" || ent.name.starts_with(".") {
+            continue
+        }
+        let full = std.path.join(root_dir, ent.name)
+        let is_dir = match try std.sys.Fs.stat(full) {
+            .Ok(st) => st.kind == .Dir,
+            .Err(_) => false,
+        }
+        if is_dir {
+            let src_dir = std.path.join(full, "src")
+            let has_src = match try std.sys.Fs.exists(src_dir) { .Ok(b) => b, .Err(_) => false }
+            if has_src && ent.name != "src" {
+                sub_crates.push(ent.name.clone())
+            } else {
+                collect_rs_files(full, mut root_files, mut watch_dirs)
+            }
+        } else if ent.name.ends_with(".rs") {
+            root_files.push(full)
+        }
+    }
+
+    if !root_files.is_empty() {
+        let base_name = if root_dir.contains("/") {
+            let parts = root_dir.split("/")
+            let last = parts[parts.len() - 1]
+            if last.is_empty() { "workspace" } else { last.clone() }
+        } else {
+            root_dir.clone()
+        }
+        crates.push(quarz_daemon_session.CrateSpec {
+            name: base_name,
+            root_dir: root_dir.clone(),
+            files: root_files,
+            deps: [],
+        })
+    }
+
+    for cname in sub_crates {
+        let cdir = std.path.join(root_dir, cname)
+        let cfiles: Vec<str> = []
+        watch_dirs.push(cdir.clone())
+        let csrc = std.path.join(cdir, "src")
+        collect_rs_files(csrc, mut cfiles, mut watch_dirs)
+        if !cfiles.is_empty() {
+            crates.push(quarz_daemon_session.CrateSpec {
+                name: cname.clone(),
+                root_dir: cdir,
+                files: cfiles,
+                deps: [],
+            })
+        }
+    }
+
+    (crates, watch_dirs)
+}
+
+priv fn store_outcome_cas(
+    cas_root: str,
+    quota: quarz_cas.CasQuotaConfig,
+    outcome: quarz_daemon_session.CheckOutcome,
+) -> str needs { std.sys.Fs } {
+    if cas_root.is_empty() { return "" }
+    let buf = std.bytes.Bytes.with_capacity(64 + outcome.stdout.len() + outcome.stderr.len())
+    buf.push_byte(outcome.exit_code)
+    buf.push_u32_le(outcome.stdout.len().to_u32())
+    buf.push_str(outcome.stdout)
+    buf.push_u32_le(outcome.stderr.len().to_u32())
+    buf.push_str(outcome.stderr)
+    let res: Option<str> = try quarz_cas.cas_put_compact(cas_root, buf.view_of(), .Lz4, quota)
+    res ?? ""
+}
+
+priv fn outcome_to_run_result(outcome: quarz_daemon_session.CheckOutcome, cached_hit: bool) -> RunResult {
+    RunResult {
+        stdout: outcome.stdout.clone(),
+        stderr: outcome.stderr.clone(),
+        exit_code: outcome.exit_code,
+        cached_hit,
+    }
+}
+
+priv fn read_all_crate_files(crates: Vec<quarz_daemon_session.CrateSpec>) -> Map<str, str> needs { std.sys.Fs } {
+    let cache: Map<str, str> = Map.new()
+    for c in crates {
+        for f in c.files {
+            let res: Option<str> = try std.sys.Fs.read_text(f)
+            if res is .Some(text) {
+                cache.insert(f.clone(), text)
+            }
+        }
+    }
+    cache
+}
+
+/// Checks `dir` using watch-then-scan (`InotifyWatcher`) + in-RAM `UpperSession`
+/// incremental body-only splicing + compact v2 `quarz_cas` artifact caching.
+pub fn check_workspace_dir(
+    mut mgr: WorkspaceManager,
+    dir: str,
+) -> RunResult needs { std.sys.Fs, quarz_watch.InotifyLibc } {
+    let norm_dir = if dir.is_empty() { "." } else { dir }
+    let existing = mgr.entries.remove(norm_dir)
+
+    match existing {
+        .Some(entry) => {
+            let WorkspaceEntry { root_dir, crates, file_cache, session, watcher, cas_key, warm } = entry
+            // Drain kernel inotify queue without blocking.
+            let batch = match try quarz_watch.drain_events(mut watcher) {
+                .Ok(b) => b,
+                .Err(_) => {
+                    session.mark_overflow()
+                    quarz_watch.empty_batch()
+                },
+            }
+
+            if batch.overflow {
+                session.mark_overflow()
+                let refreshed = read_all_crate_files(crates)
+                let outcome = session.check_incremental([]) { p => refreshed.lookup(p) }
+                let new_cas = store_outcome_cas(mgr.cas_root, mgr.quota, outcome)
+                mgr.last_path_kind = outcome.path_kind
+                mgr.last_files_parsed = outcome.files_parsed
+                mgr.last_files_checked = outcome.files_checked
+                mgr.last_cas_key = new_cas.clone()
+                mgr.entries.insert(norm_dir.clone(), WorkspaceEntry {
+                    root_dir,
+                    crates,
+                    file_cache: refreshed,
+                    session,
+                    watcher,
+                    cas_key: new_cas,
+                    warm,
+                })
+                return outcome_to_run_result(outcome, false)
+            }
+
+            let dirty_rs: Vec<str> = []
+            for p in batch.dirty_files.items_view() {
+                if p.ends_with(".rs") {
+                    dirty_rs.push(p.clone())
+                    let res: Option<str> = try std.sys.Fs.read_text(p)
+                    match res {
+                        .Some(text) => file_cache.insert(p.clone(), text),
+                        .None => { let _ = file_cache.remove(p) },
+                    }
+                }
+            }
+
+            let outcome = session.check_incremental(dirty_rs) { p => file_cache.lookup(p) }
+            let is_warm_hit = outcome.path_kind == .WarmHit
+            let next_cas = if !is_warm_hit {
+                store_outcome_cas(mgr.cas_root, mgr.quota, outcome)
+            } else {
+                cas_key
+            }
+            mgr.last_path_kind = outcome.path_kind
+            mgr.last_files_parsed = outcome.files_parsed
+            mgr.last_files_checked = outcome.files_checked
+            mgr.last_cas_key = next_cas.clone()
+            mgr.entries.insert(norm_dir.clone(), WorkspaceEntry {
+                root_dir,
+                crates,
+                file_cache,
+                session,
+                watcher,
+                cas_key: next_cas,
+                warm,
+            })
+            outcome_to_run_result(outcome, is_warm_hit)
+        },
+        .None => {
+            // Watch-then-scan: arm kernel inotify watches BEFORE reading files to avoid races.
+            let (crates, watch_dirs) = discover_crates_and_dirs(norm_dir)
+            let watcher = match try quarz_watch.inotify_new() {
+                .Ok(w) => w,
+                .Err(_) => {
+                    return RunResult {
+                        stdout: "",
+                        stderr: "quarz-daemon-server: inotify_init1 failed\n",
+                        exit_code: 1,
+                        cached_hit: false,
+                    }
+                },
+            }
+            match try quarz_watch.watch_probe_dirs(mut watcher, watch_dirs) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+
+            let file_cache = read_all_crate_files(crates)
+            let session = quarz_daemon_session.UpperSession.new()
+            let outcome = session.check_cold(crates) { p => file_cache.lookup(p) }
+            let cas_key = store_outcome_cas(mgr.cas_root, mgr.quota, outcome)
+            mgr.last_path_kind = outcome.path_kind
+            mgr.last_files_parsed = outcome.files_parsed
+            mgr.last_files_checked = outcome.files_checked
+            mgr.last_cas_key = cas_key.clone()
+
+            let entry = WorkspaceEntry {
+                root_dir: norm_dir.clone(),
+                crates,
+                file_cache,
+                session,
+                watcher,
+                cas_key,
+                warm: true,
+            }
+            mgr.entries.insert(norm_dir.clone(), move entry)
+            outcome_to_run_result(outcome, false)
+        },
+    }
+}
+
+priv fn pct(samples: Vec<u64>, p: u64) -> u64 {
+    if samples.is_empty() { return 0 }
+    let idx = (samples.len() * p) / 100
+    let clamped = if idx >= samples.len() { samples.len() - 1 } else { idx }
+    samples[clamped]
+}
+
+priv fn fmt_ms_3(ns: u64) -> str {
+    let whole = ns / 1_000_000
+    let frac = (ns % 1_000_000) / 1_000
+    let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "$whole.$pad$frac"
+}
+
+priv fn make_bench_workspace(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(root, "crate_a/src"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, "crate_b/src"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, "crate_c/src"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, "crate_d/src"))?
+    let lib_a = std.path.join(root, "crate_a/src/lib.rs")
+    std.sys.write_text(lib_a, "pub fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n")?
+    std.sys.write_text(std.path.join(root, "crate_b/src/lib.rs"), "pub fn helper(x: i64) -> i64 {\n    x * 2\n}\n")?
+    std.sys.write_text(std.path.join(root, "crate_c/src/lib.rs"), "pub fn scale(x: i64) -> i64 {\n    x + 1\n}\n")?
+    std.sys.write_text(std.path.join(root, "crate_d/src/lib.rs"), "pub fn total(x: i64) -> i64 {\n    x - 1\n}\n")?
+    lib_a
+}
+
+priv fn send_bench_run(fd: std.os.Fd, dir: str, seq: u32) -> DoneReply needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    let req = RunRequest { cmd: .Check, cwd: ".", dir: dir.clone() }
+    let rp = match encode_run_request(req) {
+        .Ok(b) => b,
+        .Err(msg) => fail std.sys.io(std.sys.IoKind.Invalid, msg),
+    }
+    let hdr = FrameHeader { version: PROTOCOL_VERSION, kind: .Run, flags: 0, len: rp.len().to_u32(), seq }
+    write_all_framed(fd, hdr, rp.view_of())?
+    loop {
+        let frame = recv_frame(fd)?
+        if frame.header.kind == .Done {
+            match decode_done(frame.payload.view_of()) {
+                .Ok(d) => break d,
+                .Err(msg) => fail std.sys.io(std.sys.IoKind.Invalid, msg),
+            }
+        }
+        continue
+    }
+}
+
+/// Benchmarks cold, warm, and real disk body-edit + inotify + body-splice latency.
+/// If `sock_path` is non-empty, drives a live Unix-socket daemon over `QRZD` IPC;
+/// otherwise benchmarks `check_workspace_dir` in-process.
+pub fn run_workspace_bench(
+    iters: u64,
+    sock_path: str,
+) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, quarz_watch.InotifyLibc } fails { std.sys.IoError } {
+    let count = if iters == 0 { 20 } else { iters }
+    let pid = std.os.current_pid()
+    let ws_root = "/tmp/qrzd-bench-$pid"
+    let cas_root = "/tmp/qrzd-bench-cas-$pid"
+    defer {
+        match try std.sys.Fs.remove_tree(ws_root) { .Ok(()) => {}, .Err(_) => {} }
+        match try std.sys.Fs.remove_tree(cas_root) { .Ok(()) => {}, .Err(_) => {} }
+    }
+    match try std.sys.Fs.remove_tree(ws_root) { .Ok(()) => {}, .Err(_) => {} }
+    match try std.sys.Fs.remove_tree(cas_root) { .Ok(()) => {}, .Err(_) => {} }
+    let target_file = make_bench_workspace(ws_root)?
+
+    let warm_samples: Vec<u64> = Vec.with_capacity(count)
+    let splice_samples: Vec<u64> = Vec.with_capacity(count)
+    let cold_ns: u64 = 0
+
+    if !sock_path.is_empty() {
+        let fd = std.sys.Unix.connect(sock_path)?
+        defer { std.sys.Net.close_quiet(move fd) }
+        let t0 = std.sys.Clock.now()
+        let _ = send_bench_run(fd, ws_root, 1)?
+        cold_ns = std.sys.Clock.now() - t0
+
+        for i in 0..count {
+            let s0 = std.sys.Clock.now()
+            let _ = send_bench_run(fd, ws_root, (i + 2).to_u32())?
+            warm_samples.push(std.sys.Clock.now() - s0)
+        }
+        for i in 0..count {
+            std.sys.write_text(target_file, "pub fn add(a: i64, b: i64) -> i64 {\n    a + b + $i\n}\n")?
+            let s0 = std.sys.Clock.now()
+            let _ = send_bench_run(fd, ws_root, (count + i + 2).to_u32())?
+            splice_samples.push(std.sys.Clock.now() - s0)
+        }
+    } else {
+        let mgr = workspace_manager_default(cas_root)
+        defer { workspace_manager_close(mut mgr) }
+        let t0 = std.sys.Clock.now()
+        let _ = check_workspace_dir(mut mgr, ws_root)
+        cold_ns = std.sys.Clock.now() - t0
+
+        for _ in 0..count {
+            let s0 = std.sys.Clock.now()
+            let _ = check_workspace_dir(mut mgr, ws_root)
+            warm_samples.push(std.sys.Clock.now() - s0)
+        }
+        for i in 0..count {
+            std.sys.write_text(target_file, "pub fn add(a: i64, b: i64) -> i64 {\n    a + b + $i\n}\n")?
+            let s0 = std.sys.Clock.now()
+            let _ = check_workspace_dir(mut mgr, ws_root)
+            splice_samples.push(std.sys.Clock.now() - s0)
+        }
+    }
+
+    warm_samples.sort()
+    splice_samples.sort()
+    let mode = if sock_path.is_empty() { "inproc" } else { "unix-socket" }
+    "quarz-daemon-server bench ($mode, iters=$count): cold_ms=${fmt_ms_3(cold_ns)} warm_p50_ms=${fmt_ms_3(pct(warm_samples, 50))} warm_p99_ms=${fmt_ms_3(pct(warm_samples, 99))} splice_p50_ms=${fmt_ms_3(pct(splice_samples, 50))} splice_p99_ms=${fmt_ms_3(pct(splice_samples, 99))}\n"
+}

@@ -1,0 +1,178 @@
+namespace quarz_watch
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 24) & 255).to_u8())
+}
+
+test "parse_inotify_buffer decodes multiple events with padding" {
+    let raw: Vec<u8> = []
+    // Event 1: wd=7, mask=IN_CREATE, cookie=0, len=8, name="foo.rs\0\0"
+    push_u32_le(mut raw, 7)
+    push_u32_le(mut raw, IN_CREATE)
+    push_u32_le(mut raw, 0)
+    push_u32_le(mut raw, 8)
+    let fname = "foo.rs"
+    for i in 0..fname.len() {
+        raw.push(fname.byte(i))
+    }
+    raw.push(0)
+    raw.push(0)
+    // Event 2: wd=-1 (0xFFFFFFFF), mask=IN_Q_OVERFLOW, cookie=0, len=0
+    push_u32_le(mut raw, 4294967295)
+    push_u32_le(mut raw, IN_Q_OVERFLOW)
+    push_u32_le(mut raw, 0)
+    push_u32_le(mut raw, 0)
+
+    let evs = parse_inotify_buffer(raw.view_of())
+    assert evs.len() == 2
+    assert evs[0].wd == 7
+    assert evs[0].mask == IN_CREATE
+    assert evs[0].name == "foo.rs"
+    assert evs[1].wd == -1
+    assert evs[1].mask == IN_Q_OVERFLOW
+    assert evs[1].name == ""
+}
+
+test "debouncer coalesces rapid dirty bursts and flushes on overflow" {
+    let d = debouncer_new(50)
+    assert !debouncer_is_ready(d, 100000000)
+
+    let b1 = empty_batch()
+    let _ = b1.dirty_files.insert("/ws/a.rs")
+    let _ = b1.dirty_dirs.insert("/ws")
+    debouncer_push(mut d, b1, 100000000)
+    assert !debouncer_is_ready(d, 120000000)
+
+    let b2 = empty_batch()
+    let _ = b2.dirty_files.insert("/ws/b.rs")
+    let _ = b2.dirty_files.insert("/ws/a.rs")
+    debouncer_push(mut d, b2, 130000000)
+    // Quiet window resets on second event: 160ms is only 30ms after 130ms.
+    assert !debouncer_is_ready(d, 160000000)
+    // 180ms is 50ms after 130ms -> ready!
+    assert debouncer_is_ready(d, 180000000)
+
+    let flushed = debouncer_flush(mut d)
+    assert flushed.dirty_files.len() == 2
+    assert flushed.dirty_files.contains("/ws/a.rs")
+    assert flushed.dirty_files.contains("/ws/b.rs")
+    assert flushed.dirty_dirs.contains("/ws")
+    assert !flushed.overflow
+    assert !debouncer_is_ready(d, 500000000)
+
+    let b3 = empty_batch()
+    b3.overflow = true
+    debouncer_push(mut d, b3, 200000000)
+    assert debouncer_is_ready(d, 200000000)
+}
+
+test "live inotify detects create modify rename delete and empty non-blocking drain" {
+    provide { std.sys.Host, InotifyLibc } {
+        let tmp = std.r#test.TempDir.with_prefix("qwatch_in_")?
+        let root = tmp.path()
+        let ok = try {
+            let w = inotify_new()?
+            defer watcher_close(mut w)
+            assert watcher_is_open(w)
+
+            let wd = watch_dir(mut w, root)?
+            assert wd >= 0
+            assert watcher_count(w) == 1
+            // Idempotent re-watch does not allocate another descriptor.
+            let wd2 = watch_dir(mut w, root)?
+            assert wd2 == wd
+            assert watcher_count(w) == 1
+
+            // Non-blocking drain on idle dir returns empty immediately.
+            let idle = drain_events(mut w)?
+            assert idle.events.is_empty()
+            assert idle.dirty_files.len() == 0
+            assert !idle.overflow
+
+            // Create + modify.
+            let f1 = join_path(root, "alpha.rs")
+            std.sys.write_text(f1, "fn one() {}")?
+            std.sys.write_text(f1, "fn two() {}")?
+            let b_create = drain_events(mut w)?
+            assert b_create.dirty_files.contains(f1)
+            assert b_create.dirty_dirs.contains(root)
+
+            // Rename.
+            let f2 = join_path(root, "beta.rs")
+            std.sys.Fs.rename(f1, f2)?
+            let b_rename = drain_events(mut w)?
+            assert b_rename.dirty_files.contains(f1)
+            assert b_rename.dirty_files.contains(f2)
+
+            // Delete.
+            std.sys.Fs.remove(f2)?
+            let b_del = drain_events(mut w)?
+            assert b_del.dirty_files.contains(f2)
+
+            // Close cleans up state.
+            watcher_close(mut w)
+            assert !watcher_is_open(w)
+            assert watcher_count(w) == 0
+            true
+        } catch {
+            InotifyError.InitFailed => false
+            InotifyError.WatchFailed => false
+            InotifyError.ReadFailed => false
+            InotifyError.Closed => false
+            InotifyError.InvalidPath => false
+            std.sys.IoError { .. } => false
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
+test "resolve_existing_ancestor and 6000 missing probe dirs deduplicate to handful of watches" {
+    provide { std.sys.Host, InotifyLibc } {
+        let tmp = std.r#test.TempDir.with_prefix("qwatch_probe_")?
+        let root = tmp.path()
+        let ok = try {
+            let sub_a = join_path(root, "group_a")
+            let sub_b = join_path(root, "group_b")
+            std.sys.Fs.make_dir_all(sub_a)?
+            std.sys.Fs.make_dir_all(sub_b)?
+
+            // Direct missing descendant resolves to existing parent.
+            let deep = join_path(sub_a, "x/y/z/missing")
+            let anc = resolve_existing_ancestor(deep)
+            assert anc == .Some(sub_a.clone())
+            // Stops before '/'.
+            assert resolve_existing_ancestor("/") == .None
+
+            // 6,000 missing probe directories across 2 existing ancestors -> only 2 kernel watches!
+            let probes: Vec<str> = Vec.with_capacity(6000)
+            for i in 0..3000 {
+                probes.push("$sub_a/missing_$i/nested")
+                probes.push("$sub_b/missing_$i/nested")
+            }
+            let w = inotify_new()?
+            defer watcher_close(mut w)
+            let added = watch_probe_dirs(mut w, probes)?
+            assert added == 2
+            assert watcher_count(w) == 2
+
+            // Second pass adds zero new watches.
+            let added2 = watch_probe_dirs(mut w, probes)?
+            assert added2 == 0
+            assert watcher_count(w) == 2
+            true
+        } catch {
+            InotifyError.InitFailed => false
+            InotifyError.WatchFailed => false
+            InotifyError.ReadFailed => false
+            InotifyError.Closed => false
+            InotifyError.InvalidPath => false
+            std.sys.IoError { .. } => false
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}

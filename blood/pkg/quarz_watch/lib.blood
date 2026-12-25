@@ -1,0 +1,502 @@
+namespace quarz_watch
+
+/// Error returned by the incremental snapshotter or diff detector.
+@derive(Copy, Eq, Show)
+pub enum WatchError {
+    TooManyEntries
+    MaxDepthExceeded
+    InvalidSnapshot
+}
+
+/// Snapshot metadata for a single regular file.
+@derive(Eq, Show, std.Json)
+pub struct FileEntry {
+    pub path: str
+    pub size: u64
+    pub mtime_ns: u64
+    pub digest: Option<u64>
+}
+
+/// Canonical sorted snapshot of a directory tree.
+@derive(Eq, Show, std.Json)
+pub struct Snapshot {
+    pub root: str
+    pub entries: Vec<FileEntry>
+}
+
+/// File change classification emitted by `diff_snapshots` and `coalesce_events`.
+@derive(Copy, Eq, Show)
+pub enum EventKind {
+    Created
+    Modified
+    Deleted
+}
+
+/// One file-change event produced by snapshot diffing or batch coalescing.
+@derive(Eq, Show)
+pub struct WatchEvent {
+    pub kind: EventKind
+    pub path: str
+    pub old_size: u64
+    pub new_size: u64
+}
+
+/// Options controlling directory snapshotting and content hashing.
+@derive(Eq, Show)
+pub struct WatchOptions {
+    pub hash_content: bool
+    pub max_entries: u64
+    pub max_depth: u64
+    pub max_hash_bytes: u64
+    pub ignore_dirs: Vec<str>
+}
+
+/// Default watcher options ignoring VCS/build/cache dirs.
+pub fn default_options() -> WatchOptions {
+    WatchOptions {
+        hash_content: false,
+        max_entries: 100000,
+        max_depth: 64,
+        max_hash_bytes: 16777216,
+        ignore_dirs: [".git", "target", ".quarz", ".blaze", "node_modules", ".blood"],
+    }
+}
+
+/// Fast 64-bit FNV-1a content digest for detecting same-mtime edits.
+@overflow(wrap)
+pub fn fnv1a_64(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..data.len() {
+        let b: u64 = data[i].to_u64()
+        h = (h ^ b) * 1099511628211
+    }
+    h
+}
+
+priv fn is_ignored_dir(ignore_dirs: [str], name: str) -> bool {
+    for i in 0..ignore_dirs.len() {
+        if ignore_dirs[i] == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn join_path(base: str, name: str) -> str {
+    if base.is_empty() {
+        return name.clone()
+    }
+    let out = base.clone()
+    if !out.ends_with("/") {
+        out.push("/")
+    }
+    out.push(name)
+    out
+}
+
+priv fn hash_file_if_allowed(full_path: str, size: u64, opts: WatchOptions) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !opts.hash_content || size > opts.max_hash_bytes {
+        return .None
+    }
+    let bytes = std.sys.Fs.read(full_path)?
+    .Some(fnv1a_64(bytes.view_of()))
+}
+
+priv fn sort_entries(mut entries: Vec<FileEntry>) {
+    entries.sort_by({ a, b => cmp_str(a.path, b.path) })
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_mtime(ns: i64) -> u64 {
+    if ns < 0 { 0 } else { ns.to_u64() }
+}
+
+/// Captures a bounded, deterministically sorted snapshot of `root`.
+pub fn take_snapshot(root: str, options: WatchOptions) -> Snapshot needs { std.sys.Fs } fails { WatchError, std.sys.IoError } {
+    let entries: Vec<FileEntry> = []
+    let stack_abs: Vec<str> = [root.clone()]
+    let stack_rel: Vec<str> = [""]
+    let stack_depth: Vec<u64> = [0]
+
+    while !stack_abs.is_empty() {
+        let abs_dir = stack_abs.pop() catch { NotFound => break }
+        let rel_dir = stack_rel.pop() catch { NotFound => break }
+        let depth = stack_depth.pop() catch { NotFound => break }
+        if depth > options.max_depth {
+            fail .MaxDepthExceeded
+        }
+        let listed = std.sys.Fs.list(abs_dir)?
+        for i in 0..listed.len() {
+            let item = listed[i]
+            let name = item.name
+            if name == "." || name == ".." {
+                continue
+            }
+            let full = join_path(abs_dir, name)
+            let rel = join_path(rel_dir, name)
+            match item.kind {
+                .Dir => {
+                    if is_ignored_dir(options.ignore_dirs.view_of(), name) {
+                        continue
+                    }
+                    stack_abs.push(full)
+                    stack_rel.push(rel)
+                    stack_depth.push(depth + 1)
+                }
+                .File => {
+                    if entries.len() >= options.max_entries {
+                        fail .TooManyEntries
+                    }
+                    let st = std.sys.Fs.stat(full)?
+                    let dig = hash_file_if_allowed(full, st.len, options)?
+                    entries.push(FileEntry {
+                        path: rel,
+                        size: st.len,
+                        mtime_ns: cmp_mtime(st.modified.ns),
+                        digest: dig,
+                    })
+                }
+                _ => {
+                    // Symlinks and special files are intentionally skipped.
+                }
+            }
+        }
+    }
+    sort_entries(mut entries)
+    Snapshot { root: root.clone(), entries: entries }
+}
+
+priv fn entry_changed(old_e: FileEntry, new_e: FileEntry) -> bool {
+    if old_e.size != new_e.size {
+        return true
+    }
+    if old_e.digest is .Some(od) {
+        if new_e.digest is .Some(nd) {
+            return od != nd
+        }
+    }
+    old_e.mtime_ns != new_e.mtime_ns
+}
+
+/// Diffs two snapshots (by path) emitting sorted `Created`, `Modified`, and `Deleted` events.
+pub fn diff_snapshots(prev: Snapshot, next: Snapshot) -> Vec<WatchEvent> {
+    let old_map: Map<str, FileEntry> = Map.new()
+    for i in 0..prev.entries.len() {
+        let e = prev.entries[i]
+        old_map.insert(e.path.clone(), e.clone())
+    }
+    let next_paths: Set<str> = Set.new()
+    let events: Vec<WatchEvent> = []
+    for i in 0..next.entries.len() {
+        let ne = next.entries[i]
+        let _ = next_paths.insert(ne.path.clone())
+        if old_map.lookup(ne.path) is .Some(oe) {
+            if entry_changed(oe, ne) {
+                events.push(WatchEvent { kind: .Modified, path: ne.path.clone(), old_size: oe.size, new_size: ne.size })
+            }
+        } else {
+            events.push(WatchEvent { kind: .Created, path: ne.path.clone(), old_size: 0, new_size: ne.size })
+        }
+    }
+    for i in 0..prev.entries.len() {
+        let oe = prev.entries[i]
+        if !next_paths.contains(oe.path) {
+            events.push(WatchEvent { kind: .Deleted, path: oe.path.clone(), old_size: oe.size, new_size: 0 })
+        }
+    }
+    events.sort_by({ a, b => cmp_str(a.path, b.path) })
+    events
+}
+
+priv fn coalesce_pair(prev: WatchEvent, next: WatchEvent) -> Option<WatchEvent> {
+    match prev.kind {
+        .Created => match next.kind {
+            .Created => .Some(next.clone())
+            .Modified => .Some(WatchEvent { kind: .Created, path: next.path.clone(), old_size: 0, new_size: next.new_size })
+            .Deleted => .None
+        }
+        .Modified => match next.kind {
+            .Created => .Some(WatchEvent { kind: .Modified, path: next.path.clone(), old_size: prev.old_size, new_size: next.new_size })
+            .Modified => .Some(WatchEvent { kind: .Modified, path: next.path.clone(), old_size: prev.old_size, new_size: next.new_size })
+            .Deleted => .Some(WatchEvent { kind: .Deleted, path: next.path.clone(), old_size: prev.old_size, new_size: 0 })
+        }
+        .Deleted => match next.kind {
+            .Created => .Some(WatchEvent { kind: .Modified, path: next.path.clone(), old_size: prev.old_size, new_size: next.new_size })
+            .Modified => .Some(WatchEvent { kind: .Modified, path: next.path.clone(), old_size: prev.old_size, new_size: next.new_size })
+            .Deleted => .Some(next.clone())
+        }
+    }
+}
+
+/// Coalesces a sequence of event batches into a minimal debounced event list sorted by path.
+pub fn coalesce_events(events_in: [WatchEvent]) -> Vec<WatchEvent> {
+    let state: Map<str, WatchEvent> = Map.new()
+    for i in 0..events_in.len() {
+        let ev = events_in[i]
+        if state.lookup(ev.path) is .Some(prev) {
+            if coalesce_pair(prev, ev) is .Some(merged) {
+                state.insert(ev.path.clone(), merged)
+            } else {
+                let _ = state.remove(ev.path)
+            }
+        } else {
+            state.insert(ev.path.clone(), ev.clone())
+        }
+    }
+    let out: Vec<WatchEvent> = []
+    let keys = state.keys_view()
+    for i in 0..keys.len() {
+        if state.lookup(keys[i]) is .Some(ev) {
+            out.push(ev)
+        }
+    }
+    out.sort_by({ a, b => cmp_str(a.path, b.path) })
+    out
+}
+
+/// Encodes a `Snapshot` as JSON.
+pub fn encode_snapshot(snap: Snapshot) -> str {
+    std.json.encode(snap)
+}
+
+/// Decodes a `Snapshot` from JSON.
+pub fn decode_snapshot(raw: str) -> Snapshot fails { WatchError } {
+    std.json.decode(raw) catch {
+        std.json.Bad { .. } => fail .InvalidSnapshot
+    }
+}
+
+@overflow(wrap)
+priv fn bench_digest(i: u64, mod_bump: u64) -> u64 {
+    i * 11400714819323198485 + mod_bump
+}
+
+priv fn make_bench_snapshot(n: u64, tweak_every: u64) -> Snapshot {
+    let entries: Vec<FileEntry> = []
+    for i in 0..n {
+        let mod_bump: u64 = if tweak_every > 0 && (i % tweak_every == 0) { 1 } else { 0 }
+        entries.push(FileEntry {
+            path: "crates/pkg_${i / 20}/src/file_$i.rs",
+            size: 1024 + i + mod_bump,
+            mtime_ns: 1700000000000 + i,
+            digest: .Some(bench_digest(i, mod_bump)),
+        })
+    }
+    Snapshot { root: ".", entries: entries }
+}
+
+priv fn run_bench(n: u64, iters: u64) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let s0 = make_bench_snapshot(n, 0)
+    let s1 = make_bench_snapshot(n, 17)
+    let t0 = std.sys.Clock.now()
+    let total_events: u64 = 0
+    for _ in 0..iters {
+        let evs = diff_snapshots(s0, s1)
+        let coalesced = coalesce_events(evs.view_of())
+        total_events += coalesced.len()
+    }
+    let t1 = std.sys.Clock.now()
+    let ns = if t1 > t0 { t1 - t0 } else { 1 }
+    let diffs_per_s = (iters * 1000000000) / ns
+    std.sys.Stdio.write_out("entries=$n iters=$iters events=$total_events rate=$diffs_per_s diffs/s\n")?
+}
+
+priv fn format_event_kind(k: EventKind) -> str {
+    match k {
+        .Created => "created"
+        .Modified => "modified"
+        .Deleted => "deleted"
+    }
+}
+
+priv fn write_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("usage:\n  quarz_watch snapshot <DIR> [--out FILE] [--hash] [--max-entries N]\n  quarz_watch diff <OLD_JSON> <NEW_JSON_OR_DIR> [--hash]\n  quarz_watch watch <DIR> [--debounce-ms N] [--once]\n  quarz_watch bench [ENTRIES] [ITERS]\n")?
+}
+
+priv fn take_snap_cli(dir: str, opts: WatchOptions) -> Option<Snapshot> needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        .Some(take_snapshot(dir, opts)?)
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed to scan '$dir'")
+            .None
+        }
+        WatchError.TooManyEntries => {
+            std.sys.Stdio.eprintln("error: TooManyEntries")
+            .None
+        }
+        WatchError.MaxDepthExceeded => {
+            std.sys.Stdio.eprintln("error: MaxDepthExceeded")
+            .None
+        }
+        WatchError.InvalidSnapshot => {
+            std.sys.Stdio.eprintln("error: InvalidSnapshot")
+            .None
+        }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 || args[0] == "--help" || args[0] == "-h" {
+            write_usage()?
+            return 0
+        }
+        let cmd = args[0]
+        if cmd == "bench" {
+            let n: u64 = if args.len() >= 2 { std.num.parse_u64(args[1])? } else { 1000 }
+            let iters: u64 = if args.len() >= 3 { std.num.parse_u64(args[2])? } else { 100 }
+            run_bench(n, iters)?
+            return 0
+        }
+        if cmd == "watch" {
+            if args.len() < 2 {
+                std.sys.Stdio.eprintln("error: watch requires <DIR>")
+                return 2
+            }
+            let dir = args[1]
+            let debounce_ms: u64 = 50
+            let once = false
+            let i: u64 = 2
+            while i < args.len() {
+                let a = args[i]
+                if a == "--debounce-ms" && i + 1 < args.len() {
+                    debounce_ms = std.num.parse_u64(args[i + 1])?
+                    i += 2
+                    continue
+                }
+                if a == "--once" {
+                    once = true
+                    i += 1
+                    continue
+                }
+                std.sys.Stdio.eprintln("error: unknown flag '$a'")
+                return 2
+            }
+            return provide { InotifyLibc } {
+                run_watch_cli(dir, debounce_ms, once)?
+            }
+        }
+        if cmd == "snapshot" {
+            if args.len() < 2 {
+                std.sys.Stdio.eprintln("error: snapshot requires <DIR>")
+                return 2
+            }
+            let dir = args[1]
+            let out_path: Option<str> = .None
+            let opts = default_options()
+            let i: u64 = 2
+            while i < args.len() {
+                let a = args[i]
+                if a == "--out" && i + 1 < args.len() {
+                    out_path = .Some(args[i + 1].clone())
+                    i += 2
+                    continue
+                }
+                if a == "--hash" {
+                    opts.hash_content = true
+                    i += 1
+                    continue
+                }
+                if a == "--max-entries" && i + 1 < args.len() {
+                    opts.max_entries = std.num.parse_u64(args[i + 1])?
+                    i += 2
+                    continue
+                }
+                std.sys.Stdio.eprintln("error: unknown flag '$a'")
+                return 2
+            }
+            let .Some(snap) = take_snap_cli(dir, opts) else {
+                return 2
+            }
+            let json = encode_snapshot(snap)
+            if out_path is .Some(p) {
+                std.sys.write_text(p, json)?
+            } else {
+                std.sys.Stdio.write_out(json)?
+                std.sys.Stdio.write_out("\n")?
+            }
+            return 0
+        }
+        if cmd == "diff" {
+            if args.len() < 3 {
+                std.sys.Stdio.eprintln("error: diff requires <OLD_JSON> <NEW_JSON_OR_DIR>")
+                return 2
+            }
+            let opts = default_options()
+            if args.len() >= 4 && args[3] == "--hash" {
+                opts.hash_content = true
+            }
+            let old_raw = std.sys.Fs.read_text(args[1])?
+            let old_snap = decode_snapshot(old_raw) catch {
+                WatchError.InvalidSnapshot => {
+                    std.sys.Stdio.eprintln("error: invalid old snapshot JSON")
+                    return 2
+                }
+                WatchError.TooManyEntries => {
+                    std.sys.Stdio.eprintln("error: old snapshot too large")
+                    return 2
+                }
+                WatchError.MaxDepthExceeded => {
+                    std.sys.Stdio.eprintln("error: old snapshot too deep")
+                    return 2
+                }
+            }
+            let new_arg = args[2]
+            let new_snap = if new_arg.ends_with(".json") {
+                let new_raw = std.sys.Fs.read_text(new_arg)?
+                decode_snapshot(new_raw) catch {
+                    WatchError.InvalidSnapshot => {
+                        std.sys.Stdio.eprintln("error: invalid new snapshot JSON")
+                        return 2
+                    }
+                    WatchError.TooManyEntries => {
+                        std.sys.Stdio.eprintln("error: new snapshot too large")
+                        return 2
+                    }
+                    WatchError.MaxDepthExceeded => {
+                        std.sys.Stdio.eprintln("error: new snapshot too deep")
+                        return 2
+                    }
+                }
+            } else {
+                let .Some(s) = take_snap_cli(new_arg, opts) else {
+                    return 2
+                }
+                s
+            }
+            let evs = diff_snapshots(old_snap, new_snap)
+            let out = ""
+            for i in 0..evs.len() {
+                let ev = evs[i]
+                out.push(format_event_kind(ev.kind))
+                out.push(" ")
+                out.push(ev.path)
+                out.push("\n")
+            }
+            std.sys.Stdio.write_out(out)?
+            if evs.is_empty() { return 0 }
+            return 1
+        }
+        std.sys.Stdio.eprintln("error: unknown subcommand '$cmd'")
+        write_usage()?
+        2
+    }
+}

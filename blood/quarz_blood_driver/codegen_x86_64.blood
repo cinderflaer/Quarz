@@ -1,0 +1,2687 @@
+namespace quarz_blood_driver
+
+// Direct x86-64 ELF64 compiler backend for Rust programs parsed by `quarz_rust_parser`.
+// Emits standalone Linux x86-64 ET_EXEC binaries with zero libc dependencies
+// (direct Linux syscalls: sys_write = 1, sys_exit = 60).
+
+@derive(Copy, Eq)
+priv struct LoopTargets {
+    cont_lbl: quarz_x86_64.LabelId
+    break_lbl: quarz_x86_64.LabelId
+}
+
+priv struct StructDef {
+    name: str
+    fields: Vec<str>
+}
+
+priv struct ConstDef {
+    name: str
+    val: i64
+}
+
+priv struct EnumVariantDef {
+    name: str
+    tag: i64
+    has_payload: bool
+}
+
+priv struct EnumDef {
+    name: str
+    variants: Vec<EnumVariantDef>
+}
+
+@derive(Copy)
+priv struct ClosureItem {
+    label: quarz_x86_64.LabelId
+    node_id: u64
+}
+
+priv struct FnMeta {
+    name: str
+    label: quarz_x86_64.LabelId
+    node_id: u64
+    param_count: u64
+    impl_type: str
+    has_self: bool
+    returns_struct: str
+    returns_enum: bool
+    returns_str: bool
+    returns_tuple_len: u64
+    param_is_enum: Vec<bool>
+    param_is_str: Vec<bool>
+}
+
+priv struct LocalVar {
+    name: str
+    /// Positive distance below `rbp` for the variable's lowest address (`rbp - offset`).
+    /// For scalars: value is at `[rbp - offset]`.
+    /// For structs/arrays/tuples: field/element `i` is at `[rbp - offset + i * 8]`.
+    /// For enums: tag at `[rbp - offset]`, payload at `[rbp - offset + 8]`.
+    /// For `&str`: ptr at `[rbp - offset]`, len at `[rbp - offset + 8]`.
+    /// For `&self` / `&mut T` / `&mut [T; N]` pointers: pointer address is at `[rbp - offset]`.
+    offset: i32
+    struct_name: str
+    is_array: bool
+    array_len: u64
+    is_aggregate: bool
+    is_ptr: bool
+    is_enum: bool
+    is_str: bool
+    tuple_len: u64
+}
+
+@derive(Copy)
+priv struct RodataPatch {
+    imm_off: u64
+    rodata_off: u64
+}
+
+priv struct Codegen {
+    asm: quarz_x86_64.Asm
+    rodata: std.bytes.Bytes
+    rodata_patches: Vec<RodataPatch>
+    structs: Vec<StructDef>
+    consts: Vec<ConstDef>
+    enums: Vec<EnumDef>
+    fns: Vec<FnMeta>
+    print_i64_lbl: quarz_x86_64.LabelId
+    locals: Vec<LocalVar>
+    frame_used: i32
+    stack_depth: u64
+    loops: Vec<LoopTargets>
+    epilogue_lbl: quarz_x86_64.LabelId
+    sret_off: i32
+    cur_returns_struct: str
+    cur_returns_tuple_len: u64
+    pending_closures: Vec<ClosureItem>
+    optimize: bool
+    err_msg: str
+    has_err: bool
+}
+
+priv fn cg_err(mut cg: Codegen, msg: str) {
+    if !cg.has_err {
+        cg.has_err = true
+        cg.err_msg = msg.clone()
+    }
+}
+
+priv fn cg_align_up_i32(v: i32, align: i32) -> i32 {
+    if align <= 1 { return v }
+    let r = v % align
+    if r == 0 { v } else { v + (align - r) }
+}
+
+priv fn cg_align_up_u64(v: u64, align: u64) -> u64 {
+    if align <= 1 { return v }
+    let r = v % align
+    if r == 0 { v } else { v + (align - r) }
+}
+
+priv fn cg_patch_u64_le(mut buf: Vec<u8>, off: u64, val: u64) {
+    let s = buf.items.slice_mut(off, off + 8)
+    s[0] = (val & 0xFF).to_u8()
+    s[1] = ((val >> 8) & 0xFF).to_u8()
+    s[2] = ((val >> 16) & 0xFF).to_u8()
+    s[3] = ((val >> 24) & 0xFF).to_u8()
+    s[4] = ((val >> 32) & 0xFF).to_u8()
+    s[5] = ((val >> 40) & 0xFF).to_u8()
+    s[6] = ((val >> 48) & 0xFF).to_u8()
+    s[7] = ((val >> 56) & 0xFF).to_u8()
+}
+
+priv fn cg_slice_safe(src: str, start: u64, end: u64) -> view str {
+    let n = src.len()
+    let s = if start > n { n } else { start }
+    let e = if end > n { n } else { end }
+    if e < s { return src[0..0] }
+    src[s..e]
+}
+
+priv fn cg_is_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn cg_trim_start_idx(s: view str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn cg_extract_ident_after(s: view str, kw: str) -> str {
+    let trimmed = s.trim_view()
+    let after = if trimmed.starts_with("pub(crate) ") {
+        trimmed[11..]
+    } else if trimmed.starts_with("pub(super) ") {
+        trimmed[11..]
+    } else if trimmed.starts_with("pub ") {
+        trimmed[4..]
+    } else {
+        trimmed[0..]
+    }
+    let pos: u64 = 0
+    let mods: [str; 5] = ["async ", "unsafe ", "const ", "extern \"C\" ", "extern "]
+    for m in mods {
+        let rest: view str = after[pos..]
+        if rest.starts_with(m) {
+            pos += m.len()
+        }
+    }
+    let rest2: view str = after[pos..]
+    if rest2.starts_with(kw) {
+        pos += kw.len()
+    }
+    let name_part: view str = after[pos..]
+    let st = cg_trim_start_idx(name_part)
+    let p: view str = name_part[st..]
+    let end: u64 = 0
+    while end < p.len() && cg_is_ident_char(p.byte(end)) {
+        end += 1
+    }
+    if end == 0 { "" } else { p[0..end].clone() }
+}
+
+priv fn cg_extract_pat_ident(src: str, ast: quarz_rust_parser.Ast, pat_id: u64) -> str {
+    if pat_id >= ast.nodes.len() { return "" }
+    let node = ast.nodes[pat_id]
+    match node.kind {
+        .ExprIdent => cg_slice_safe(src, node.start, node.end).trim_view().to_owned(),
+        .Pattern => {
+            if node.child_len >= 1 {
+                cg_extract_pat_ident(src, ast, ast.children[node.child_start])
+            } else {
+                cg_slice_safe(src, node.start, node.end).trim_view().to_owned()
+            }
+        },
+        _ => cg_slice_safe(src, node.start, node.end).trim_view().to_owned(),
+    }
+}
+
+priv fn cg_parse_i64_lit(raw: view str) -> Option<i64> {
+    let t = raw.trim_view()
+    if t.is_empty() { return .None }
+    if t == "true" { return .Some(1) }
+    if t == "false" { return .Some(0) }
+    if t.byte(0) == '\'' {
+        if t.len() >= 3 {
+            if t.byte(1) == '\\' && t.len() >= 4 {
+                let esc = t.byte(2)
+                if esc == 'n' { return .Some(10) }
+                if esc == 'r' { return .Some(13) }
+                if esc == 't' { return .Some(9) }
+                if esc == '0' { return .Some(0) }
+                if esc == '\\' { return .Some(92) }
+                if esc == '\'' { return .Some(39) }
+                return .Some(esc.to_i64())
+            }
+            return .Some(t.byte(1).to_i64())
+        }
+        return .None
+    }
+    let neg = t.byte(0) == '-'
+    let start: u64 = if neg { 1 } else { 0 }
+    if start >= t.len() { return .None }
+    let base: u64 = 10
+    if start + 2 <= t.len() && t.byte(start) == '0' {
+        let p = t.byte(start + 1)
+        if p == 'x' || p == 'X' { base = 16; start += 2 }
+        else if p == 'b' || p == 'B' { base = 2; start += 2 }
+        else if p == 'o' || p == 'O' { base = 8; start += 2 }
+    }
+    let acc: u64 = 0
+    let any_digit = false
+    for i in start..t.len() {
+        let b = t.byte(i)
+        if b == '_' { continue }
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if base == 16 && b >= 'a' && b <= 'f' {
+            10 + (b - 'a').to_u64()
+        } else if base == 16 && b >= 'A' && b <= 'F' {
+            10 + (b - 'A').to_u64()
+        } else {
+            break
+        }
+        if d >= base { break }
+        any_digit = true
+        acc = cg_wrap_mul_add(acc, base, d)
+    }
+    if !any_digit { return .None }
+    let val = cg_u64_to_i64(acc)
+    if neg { .Some(cg_wrap_neg(val)) } else { .Some(val) }
+}
+
+@overflow(wrap)
+priv fn cg_wrap_mul_add(acc: u64, base: u64, d: u64) -> u64 {
+    acc * base + d
+}
+
+@overflow(wrap)
+priv fn cg_wrap_neg(v: i64) -> i64 {
+    0i64 - v
+}
+
+@overflow(wrap)
+priv fn cg_wrap_add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn cg_wrap_sub(a: i64, b: i64) -> i64 {
+    a - b
+}
+
+@overflow(wrap)
+priv fn cg_wrap_mul(a: i64, b: i64) -> i64 {
+    a * b
+}
+
+@overflow(wrap)
+priv fn cg_wrap_shl(a: i64, b: i64) -> i64 {
+    a << (b & 63)
+}
+
+@overflow(wrap)
+priv fn cg_wrap_shr(a: i64, b: i64) -> i64 {
+    a >> (b & 63)
+}
+
+@overflow(wrap)
+priv fn cg_u64_to_i64(v: u64) -> i64 {
+    let sign: u64 = 1 << 63
+    if (v & sign) != 0 {
+        if v == sign { std.i64.MIN } else { 0i64 - (0u64 - v).to_i64() }
+    } else {
+        v.to_i64()
+    }
+}
+
+priv fn cg_add_rodata(mut cg: Codegen, s: str) -> (u64, u64) {
+    let off = cg.rodata.len()
+    let len = s.len()
+    cg.rodata.push_str(s)
+    (off, len)
+}
+
+priv fn cg_emit_write_rodata(mut cg: Codegen, rodata_off: u64, len: u64) {
+    if len == 0 { return }
+    cg.asm.mov_ri64(.Rax, 1) // sys_write
+    cg.asm.mov_ri64(.Rdi, 1) // stdout
+    let imm_off = cg.asm.mov_ri64_placeholder(.Rsi)
+    cg.rodata_patches.push(RodataPatch { imm_off: imm_off, rodata_off: rodata_off })
+    cg.asm.mov_ri64(.Rdx, len.to_i64())
+    cg.asm.syscall()
+}
+
+priv fn cg_alloc_local(mut cg: Codegen, name: str, slots: u64, struct_name: str, is_array: bool, array_len: u64, is_aggregate: bool) -> i32 {
+    cg_alloc_local_full(mut cg, name, slots, struct_name, is_array, array_len, is_aggregate, false, false)
+}
+
+priv fn cg_alloc_local_full(mut cg: Codegen, name: str, slots: u64, struct_name: str, is_array: bool, array_len: u64, is_aggregate: bool, is_ptr: bool, is_enum: bool) -> i32 {
+    cg_alloc_local_ext(mut cg, name, slots, struct_name, is_array, array_len, is_aggregate, is_ptr, is_enum, false, 0)
+}
+
+priv fn cg_alloc_local_ext(
+    mut cg: Codegen,
+    name: str,
+    slots: u64,
+    struct_name: str,
+    is_array: bool,
+    array_len: u64,
+    is_aggregate: bool,
+    is_ptr: bool,
+    is_enum: bool,
+    is_str: bool,
+    tuple_len: u64,
+) -> i32 {
+    let sz: i32 = (slots * 8).to_i32()
+    cg.frame_used += sz
+    let off = cg.frame_used
+    cg.locals.push(LocalVar {
+        name: name.clone(),
+        offset: off,
+        struct_name: struct_name.clone(),
+        is_array: is_array,
+        array_len: array_len,
+        is_aggregate: is_aggregate,
+        is_ptr: is_ptr,
+        is_enum: is_enum,
+        is_str: is_str,
+        tuple_len: tuple_len,
+    })
+    off
+}
+
+priv fn cg_parse_tuple_index(field_name: view str) -> Option<u64> {
+    if field_name.is_empty() { return .None }
+    let acc: u64 = 0
+    for i in 0..field_name.len() {
+        let b = field_name.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10 + (b - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn cg_extract_tuple_len(ty: view str) -> u64 {
+    let t = ty.trim_view()
+    if t.len() < 2 || t.byte(0) != '(' || t.byte(t.len() - 1) != ')' {
+        return 0
+    }
+    let inner = t[1..(t.len() - 1)].trim_view()
+    if inner.is_empty() { return 0 }
+    let depth: u64 = 0
+    let count: u64 = 1
+    let saw_comma = false
+    for i in 0..inner.len() {
+        let b = inner.byte(i)
+        if b == '(' || b == '[' || b == '<' { depth += 1 }
+        else if (b == ')' || b == ']' || b == '>') && depth > 0 { depth -= 1 }
+        else if b == ',' && depth == 0 {
+            saw_comma = true
+            let rest = inner[(i + 1)..].trim_view()
+            if !rest.is_empty() {
+                count += 1
+            }
+        }
+    }
+    if !saw_comma { return 0 }
+    count
+}
+
+priv fn cg_is_str_type(ty: view str) -> bool {
+    let t = ty.trim_view()
+    t == "&str" || t == "&'static str" || (t.starts_with("&") && t.ends_with("str"))
+}
+
+priv fn cg_is_array_ref_type(ty: view str) -> bool {
+    let t = ty.trim_view()
+    t.starts_with("&") && t.contains("[")
+}
+
+priv fn cg_is_str_lit(raw: view str) -> bool {
+    raw.len() >= 2 && raw.byte(0) == '"' && raw.byte(raw.len() - 1) == '"'
+}
+
+priv fn cg_emit_string_lit(mut cg: Codegen, raw: view str) {
+    let inner = raw[1..(raw.len() - 1)]
+    let unescaped = cg_unescape_rust_str(inner)
+    let (ro_off, ro_len) = cg_add_rodata(mut cg, unescaped)
+    let imm_off = cg.asm.mov_ri64_placeholder(.Rax)
+    cg.rodata_patches.push(RodataPatch { imm_off: imm_off, rodata_off: ro_off })
+    cg.asm.mov_ri64(.Rdx, ro_len.to_i64())
+}
+
+priv fn cg_alloc_temp(mut cg: Codegen) -> i32 {
+    cg.frame_used += 8
+    cg.frame_used
+}
+
+priv fn cg_alloc_temp_slots(mut cg: Codegen, slots: u64) -> i32 {
+    let s = if slots == 0 { 1 } else { slots }
+    cg.frame_used += (s * 8).to_i32()
+    cg.frame_used
+}
+
+priv fn cg_find_local(cg: Codegen, name: str) -> Option<u64> {
+    let i = cg.locals.len()
+    while i > 0 {
+        i -= 1
+        if cg.locals[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn cg_find_const(cg: Codegen, name: str) -> Option<i64> {
+    let i = cg.consts.len()
+    while i > 0 {
+        i -= 1
+        if cg.consts[i].name == name {
+            return .Some(cg.consts[i].val)
+        }
+    }
+    .None
+}
+
+priv fn cg_find_enum(cg: Codegen, name: str) -> Option<u64> {
+    for i in 0..cg.enums.len() {
+        if cg.enums[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn cg_find_enum_variant(cg: Codegen, path: view str) -> Option<(i64, bool)> {
+    let sep = path.find("::") catch { NotFound {} => return .None }
+    let ename = path[0..sep].trim_view()
+    let vname = path[(sep + 2)..].trim_view()
+    for i in 0..cg.enums.len() {
+        if cg.enums[i].name == ename {
+            let e = cg.enums[i]
+            for j in 0..e.variants.len() {
+                if e.variants[j].name == vname {
+                    return .Some((e.variants[j].tag, e.variants[j].has_payload))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn cg_extract_method_name(src: str, recv_end: u64) -> str {
+    let i = recv_end
+    let n = src.len()
+    while i < n {
+        let b = src.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { i += 1 }
+        else { break }
+    }
+    if i < n && src.byte(i) == '.' { i += 1 }
+    while i < n {
+        let b = src.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { i += 1 }
+        else { break }
+    }
+    let st = i
+    while i < n && cg_is_ident_char(src.byte(i)) { i += 1 }
+    if i == st { "" } else { cg_slice_safe(src, st, i).to_owned() }
+}
+
+priv fn cg_extract_pattern_tuple_binding(raw: view str) -> str {
+    let lp = raw.find("(") catch { NotFound {} => return "" }
+    let rp = raw.find(")") catch { NotFound {} => return "" }
+    if rp <= lp + 1 { return "" }
+    let inner = raw[(lp + 1)..rp].trim_view()
+    let stripped = if inner.starts_with("mut ") { inner[4..].trim_view() } else { inner }
+    stripped.to_owned()
+}
+
+priv fn cg_extract_fn_return_type(src: str, ast: quarz_rust_parser.Ast, fn_node_id: u64) -> str {
+    let fn_node = ast.nodes[fn_node_id]
+    let last_ty = ""
+    for ci in 0..fn_node.child_len {
+        let cid = ast.children[fn_node.child_start + ci]
+        let ch = ast.nodes[cid]
+        if ch.kind == .TypeRef {
+            last_ty = cg_slice_safe(src, ch.start, ch.end).trim_view().to_owned()
+        } else if ch.kind == .Block {
+            break
+        }
+    }
+    last_ty
+}
+
+priv fn cg_extract_node_type_ref(src: str, ast: quarz_rust_parser.Ast, node_id: u64) -> str {
+    let node = ast.nodes[node_id]
+    for ci in 0..node.child_len {
+        let cid = ast.children[node.child_start + ci]
+        let ch = ast.nodes[cid]
+        if ch.kind == .TypeRef {
+            return cg_slice_safe(src, ch.start, ch.end).trim_view().to_owned()
+        }
+    }
+    ""
+}
+
+priv fn cg_extract_impl_type(src: str, ast: quarz_rust_parser.Ast, impl_node_id: u64) -> str {
+    let node = ast.nodes[impl_node_id]
+    for ci in 0..node.child_len {
+        let cid = ast.children[node.child_start + ci]
+        let ch = ast.nodes[cid]
+        if ch.kind == .TypeRef {
+            return cg_slice_safe(src, ch.start, ch.end).trim_view().to_owned()
+        }
+    }
+    ""
+}
+
+priv fn cg_find_struct(cg: Codegen, name: str) -> Option<u64> {
+    for i in 0..cg.structs.len() {
+        if cg.structs[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn cg_find_field_index(cg: Codegen, struct_name: str, field_name: str) -> Option<u64> {
+    let si = cg_find_struct(cg, struct_name) ?? return .None
+    let s = cg.structs[si]
+    for i in 0..s.fields.len() {
+        if s.fields[i] == field_name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn cg_find_fn(cg: Codegen, name: str) -> Option<u64> {
+    for i in 0..cg.fns.len() {
+        if cg.fns[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn cg_push_rax(mut cg: Codegen) {
+    cg.asm.push_r(.Rax)
+    cg.stack_depth += 1
+}
+
+priv fn cg_pop_r(mut cg: Codegen, r: quarz_x86_64.Reg) {
+    cg.asm.pop_r(r)
+    if cg.stack_depth > 0 {
+        cg.stack_depth -= 1
+    }
+}
+
+priv fn cg_param_reg(idx: u64) -> quarz_x86_64.Reg {
+    match idx {
+        0 => .Rdi,
+        1 => .Rsi,
+        2 => .Rdx,
+        3 => .Rcx,
+        4 => .R8,
+        _ => .R9,
+    }
+}
+
+priv fn cg_emit_print_i64_helper(mut cg: Codegen) fails { quarz_x86_64.AsmError } {
+    cg.asm.bind_label(cg.print_i64_lbl)?
+    cg.asm.push_r(.Rbp)
+    cg.asm.mov_rr(.Rbp, .Rsp)
+    cg.asm.alu_ri32(.Sub, .Rsp, 48)
+    cg.asm.mov_rr(.Rax, .Rdi)
+    cg.asm.lea(.R8, .BaseDisp { base: .Rbp, disp: 0 })?
+    cg.asm.mov_rr(.R9, .R8)
+    cg.asm.mov_ri64(.R10, 0) // neg flag
+
+    let non_neg = cg.asm.create_label()
+    let digit_loop = cg.asm.create_label()
+    let after_digits = cg.asm.create_label()
+    let do_write = cg.asm.create_label()
+
+    cg.asm.test_rr(.Rax, .Rax)
+    cg.asm.jcc_label(.NS, non_neg)?
+    cg.asm.mov_ri64(.R10, 1)
+    cg.asm.neg_r(.Rax)
+    cg.asm.bind_label(non_neg)?
+
+    // Write newline? No, print_i64 prints only the decimal integer.
+    let zero_case = cg.asm.create_label()
+    cg.asm.test_rr(.Rax, .Rax)
+    cg.asm.jcc_label(.NE, digit_loop)?
+    cg.asm.bind_label(zero_case)?
+    cg.asm.alu_ri32(.Sub, .R8, 1)
+    cg.asm.mov_ri64(.Rcx, 48) // '0'
+    cg.asm.mov_mr_b(.BaseDisp { base: .R8, disp: 0 }, .Rcx)?
+    cg.asm.jmp_label(after_digits)?
+
+    cg.asm.bind_label(digit_loop)?
+    cg.asm.mov_ri64(.R11, 10)
+    cg.asm.mov_ri64(.Rdx, 0)
+    cg.asm.div_r(.R11)
+    cg.asm.alu_ri32(.Add, .Rdx, 48)
+    cg.asm.alu_ri32(.Sub, .R8, 1)
+    cg.asm.mov_mr_b(.BaseDisp { base: .R8, disp: 0 }, .Rdx)?
+    cg.asm.test_rr(.Rax, .Rax)
+    cg.asm.jcc_label(.NE, digit_loop)?
+
+    cg.asm.bind_label(after_digits)?
+    cg.asm.test_rr(.R10, .R10)
+    cg.asm.jcc_label(.E, do_write)?
+    cg.asm.alu_ri32(.Sub, .R8, 1)
+    cg.asm.mov_ri64(.Rcx, 45) // '-'
+    cg.asm.mov_mr_b(.BaseDisp { base: .R8, disp: 0 }, .Rcx)?
+
+    cg.asm.bind_label(do_write)?
+    cg.asm.mov_ri64(.Rax, 1) // sys_write
+    cg.asm.mov_ri64(.Rdi, 1) // stdout
+    cg.asm.mov_rr(.Rsi, .R8)
+    cg.asm.mov_rr(.Rdx, .R9)
+    cg.asm.alu_rr(.Sub, .Rdx, .R8)
+    cg.asm.syscall()
+
+    cg.asm.mov_ri64(.Rax, 0)
+    cg.asm.mov_rr(.Rsp, .Rbp)
+    cg.asm.pop_r(.Rbp)
+    cg.asm.ret()
+}
+
+priv fn cg_extract_struct_field_names(src: str, ast: quarz_rust_parser.Ast, node_id: u64) -> Vec<str> {
+    let fields: Vec<str> = []
+    let node = ast.nodes[node_id]
+    for ci in 0..node.child_len {
+        let cid = ast.children[node.child_start + ci]
+        let ch = ast.nodes[cid]
+        if ch.kind == .FieldDef {
+            let raw = cg_slice_safe(src, ch.start, ch.end)
+            let name = cg_extract_field_name(raw)
+            if !name.is_empty() {
+                fields.push(name)
+            }
+        }
+    }
+    fields
+}
+
+priv fn cg_extract_field_name(raw: view str) -> str {
+    let t = raw.trim_view()
+    let after = if t.starts_with("pub(crate) ") {
+        t[11..]
+    } else if t.starts_with("pub(super) ") {
+        t[11..]
+    } else if t.starts_with("pub ") {
+        t[4..]
+    } else {
+        t[0..]
+    }
+    let st = cg_trim_start_idx(after)
+    let p: view str = after[st..]
+    let end: u64 = 0
+    while end < p.len() && cg_is_ident_char(p.byte(end)) {
+        end += 1
+    }
+    if end == 0 { "" } else { p[0..end].clone() }
+}
+
+priv fn cg_unescape_rust_str(raw: view str) -> str {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == '\\' && i + 1 < raw.len() {
+            let next = raw.byte(i + 1)
+            if next == 'n' { b.push_byte('\n') }
+            else if next == 'r' { b.push_byte('\r') }
+            else if next == 't' { b.push_byte('\t') }
+            else if next == '0' { b.push_byte(0) }
+            else if next == '\\' { b.push_byte('\\') }
+            else if next == '"' { b.push_byte('"') }
+            else if next == '\'' { b.push_byte('\'') }
+            else { b.push_byte(next) }
+            i += 2
+        } else {
+            b.push_byte(c)
+            i += 1
+        }
+    }
+    b.to_str() catch { std.Malformed { .. } => raw.to_owned() }
+}
+
+priv fn cg_parse_macro_args(args_src: view str) -> (Option<str>, Vec<str>) {
+    let t = args_src.trim_view()
+    if t.is_empty() {
+        return (.None, [])
+    }
+    let fmt: Option<str> = .None
+    let rest: view str = t[0..]
+    if t.byte(0) == '"' {
+        let i: u64 = 1
+        while i < t.len() {
+            let c = t.byte(i)
+            if c == '\\' && i + 1 < t.len() {
+                i += 2
+            } else if c == '"' {
+                break
+            } else {
+                i += 1
+            }
+        }
+        if i < t.len() {
+            fmt = .Some(cg_unescape_rust_str(t[1..i]))
+            let after: view str = t[(i + 1)..]
+            let at = after.trim_view()
+            if at.starts_with(",") {
+                rest = at[1..].trim_view()
+            } else {
+                rest = at[at.len()..]
+            }
+        }
+    }
+    let exprs: Vec<str> = []
+    if !rest.is_empty() {
+        let start: u64 = 0
+        let depth: u64 = 0
+        let in_str = false
+        let i: u64 = 0
+        while i < rest.len() {
+            let c = rest.byte(i)
+            if in_str {
+                if c == '\\' && i + 1 < rest.len() { i += 2; continue }
+                if c == '"' { in_str = false }
+            } else {
+                if c == '"' { in_str = true }
+                else if c == '(' || c == '[' || c == '{' { depth += 1 }
+                else if (c == ')' || c == ']' || c == '}') && depth > 0 { depth -= 1 }
+                else if c == ',' && depth == 0 {
+                    let piece = rest[start..i].trim_view()
+                    if !piece.is_empty() { exprs.push(piece.to_owned()) }
+                    start = i + 1
+                }
+            }
+            i += 1
+        }
+        let tail = rest[start..rest.len()].trim_view()
+        if !tail.is_empty() { exprs.push(tail.to_owned()) }
+    }
+    (fmt, exprs)
+}
+
+priv fn cg_emit_println(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, node_id: u64, with_newline: bool) fails { quarz_x86_64.AsmError } {
+    let node = ast.nodes[node_id]
+    let full = cg_slice_safe(src, node.start, node.end)
+    let bang = full.find("!") catch { NotFound {} => {
+        if with_newline {
+            let (off, len) = cg_add_rodata(mut cg, "\n")
+            cg_emit_write_rodata(mut cg, off, len)
+        }
+        return
+    } }
+    let after_bang: view str = full[(bang + 1)..].trim_view()
+    let args_inner = if after_bang.len() >= 2 {
+        after_bang[1..(after_bang.len() - 1)]
+    } else {
+        after_bang[0..0]
+    }
+    let (fmt_opt, arg_exprs) = cg_parse_macro_args(args_inner)
+    match fmt_opt {
+        .None => {
+            if arg_exprs.len() > 0 {
+                cg_emit_inline_arg_expr(mut cg, arg_exprs[0])?
+                cg.asm.mov_rr(.Rdi, .Rax)
+                cg_emit_call_label_aligned(mut cg, cg.print_i64_lbl, 0)?
+            }
+            if with_newline {
+                let (off, len) = cg_add_rodata(mut cg, "\n")
+                cg_emit_write_rodata(mut cg, off, len)
+            }
+        },
+        .Some(fmt) => {
+            let arg_idx: u64 = 0
+            let chunk = std.bytes.Bytes.new()
+            let i: u64 = 0
+            while i < fmt.len() {
+                if i + 1 < fmt.len() && fmt.byte(i) == '{' && fmt.byte(i + 1) == '}' {
+                    if !chunk.is_empty() {
+                        let s = chunk.to_str() catch { std.Malformed { .. } => { cg_err(mut cg, "invalid utf8 in println! literal"); return } }
+                        let (off, len) = cg_add_rodata(mut cg, s)
+                        cg_emit_write_rodata(mut cg, off, len)
+                        chunk.clear()
+                    }
+                    if arg_idx < arg_exprs.len() {
+                        cg_emit_inline_arg_expr(mut cg, arg_exprs[arg_idx])?
+                        cg.asm.mov_rr(.Rdi, .Rax)
+                        cg_emit_call_label_aligned(mut cg, cg.print_i64_lbl, 0)?
+                        arg_idx += 1
+                    }
+                    i += 2
+                } else {
+                    chunk.push_byte(fmt.byte(i))
+                    i += 1
+                }
+            }
+            if with_newline {
+                chunk.push_byte('\n')
+            }
+            if !chunk.is_empty() {
+                let s = chunk.to_str() catch { std.Malformed { .. } => { cg_err(mut cg, "invalid utf8 in println! literal"); return } }
+                let (off, len) = cg_add_rodata(mut cg, s)
+                cg_emit_write_rodata(mut cg, off, len)
+            }
+        },
+    }
+    cg.asm.mov_ri64(.Rax, 0)
+}
+
+priv fn cg_emit_inline_arg_expr(mut cg: Codegen, expr_src: str) fails { quarz_x86_64.AsmError } {
+    let wrapped = "fn __arg() -> i64 { $expr_src }"
+    let sub_ast = quarz_rust_parser.parse_edition(wrapped, .Rust2021)
+    if sub_ast.errors.len() > 0 {
+        cg_err(mut cg, "failed to parse println! argument: $expr_src")
+        return
+    }
+    for i in 0..sub_ast.nodes.len() {
+        if sub_ast.nodes[i].kind == .Block {
+            cg_emit_block(mut cg, sub_ast, wrapped, i)?
+            return
+        }
+    }
+}
+
+priv fn cg_emit_call_label_aligned(mut cg: Codegen, target: quarz_x86_64.LabelId, extra_stack_args: u64) fails { quarz_x86_64.AsmError } {
+    let need_pad = ((cg.stack_depth + extra_stack_args) % 2) == 1
+    if need_pad {
+        cg.asm.alu_ri32(.Sub, .Rsp, 8)
+    }
+    cg.asm.call_label(target)?
+    let cleanup = (extra_stack_args + (if need_pad { 1 } else { 0 })) * 8
+    if cleanup > 0 {
+        cg.asm.alu_ri32(.Add, .Rsp, cleanup.to_i32())
+    }
+}
+
+priv fn cg_emit_cmp(mut cg: Codegen, cond: quarz_x86_64.Cond) {
+    cg.asm.alu_rr(.Cmp, .Rax, .Rcx)
+    cg.asm.setcc_r(cond, .Rax)
+    cg.asm.movzx_rb(.Rax, .Rax)
+}
+
+priv fn cg_emit_binop_rax_rcx(mut cg: Codegen, op_code: u64) {
+    if op_code == quarz_rust_parser.binary_op_code(.Add) || op_code == quarz_rust_parser.binary_op_code(.AddAssign) {
+        cg.asm.alu_rr(.Add, .Rax, .Rcx)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Sub) || op_code == quarz_rust_parser.binary_op_code(.SubAssign) {
+        cg.asm.alu_rr(.Sub, .Rax, .Rcx)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Mul) || op_code == quarz_rust_parser.binary_op_code(.MulAssign) {
+        cg.asm.imul_rr(.Rax, .Rcx)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Div) || op_code == quarz_rust_parser.binary_op_code(.DivAssign) {
+        cg.asm.cqo()
+        cg.asm.idiv_r(.Rcx)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Rem) || op_code == quarz_rust_parser.binary_op_code(.RemAssign) {
+        cg.asm.cqo()
+        cg.asm.idiv_r(.Rcx)
+        cg.asm.mov_rr(.Rax, .Rdx)
+    } else if op_code == quarz_rust_parser.binary_op_code(.BitAnd) || op_code == quarz_rust_parser.binary_op_code(.BitAndAssign) {
+        cg.asm.alu_rr(.And, .Rax, .Rcx)
+    } else if op_code == quarz_rust_parser.binary_op_code(.BitOr) || op_code == quarz_rust_parser.binary_op_code(.BitOrAssign) {
+        cg.asm.alu_rr(.Or, .Rax, .Rcx)
+    } else if op_code == quarz_rust_parser.binary_op_code(.BitXor) || op_code == quarz_rust_parser.binary_op_code(.BitXorAssign) {
+        cg.asm.alu_rr(.Xor, .Rax, .Rcx)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Shl) || op_code == quarz_rust_parser.binary_op_code(.ShlAssign) {
+        cg.asm.shl_cl(.Rax)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Shr) || op_code == quarz_rust_parser.binary_op_code(.ShrAssign) {
+        cg.asm.sar_cl(.Rax)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Eq) {
+        cg_emit_cmp(mut cg, .E)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Ne) {
+        cg_emit_cmp(mut cg, .NE)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Lt) {
+        cg_emit_cmp(mut cg, .L)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Le) {
+        cg_emit_cmp(mut cg, .LE)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Gt) {
+        cg_emit_cmp(mut cg, .G)
+    } else if op_code == quarz_rust_parser.binary_op_code(.Ge) {
+        cg_emit_cmp(mut cg, .GE)
+    } else {
+        cg_err(mut cg, "unsupported binary op code $op_code")
+    }
+}
+
+priv fn cg_eval_lvalue_addr(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, lhs_id: u64) -> bool fails { quarz_x86_64.AsmError } {
+    let node = ast.nodes[lhs_id]
+    match node.kind {
+        .ExprIdent => {
+            let name = cg_slice_safe(src, node.start, node.end).trim_view().clone()
+            let li = cg_find_local(cg, name) ?? {
+                cg_err(mut cg, "unknown local variable '$name'")
+                return false
+            }
+            let lv = cg.locals[li]
+            cg.asm.lea(.Rax, .BaseDisp { base: .Rbp, disp: 0 - lv.offset })?
+            true
+        },
+        .ExprField => {
+            if node.child_len < 2 { return false }
+            let base_id = ast.children[node.child_start]
+            let field_id = ast.children[node.child_start + 1]
+            let field_name = cg_slice_safe(src, ast.nodes[field_id].start, ast.nodes[field_id].end).trim_view().clone()
+            let base_node = ast.nodes[base_id]
+            if base_node.kind != .ExprIdent {
+                cg_err(mut cg, "nested field assignment target not supported")
+                return false
+            }
+            let var_name = cg_slice_safe(src, base_node.start, base_node.end).trim_view().clone()
+            let li = cg_find_local(cg, var_name) ?? {
+                cg_err(mut cg, "unknown struct variable '$var_name'")
+                return false
+            }
+            let lv = cg.locals[li]
+            let fi: u64 = if cg_parse_tuple_index(field_name) is .Some(tidx) {
+                tidx
+            } else {
+                cg_find_field_index(cg, lv.struct_name, field_name) ?? {
+                    cg_err(mut cg, "unknown field '$field_name' on struct '${lv.struct_name}'")
+                    return false
+                }
+            }
+            let disp: i32 = (fi * 8).to_i32()
+            if lv.is_ptr {
+                cg.asm.mov_rm(.Rdx, .BaseDisp { base: .Rbp, disp: 0 - lv.offset })?
+                cg.asm.lea(.Rax, .BaseDisp { base: .Rdx, disp: disp })?
+            } else {
+                cg.asm.lea(.Rax, .BaseDisp { base: .Rbp, disp: (0 - lv.offset) + disp })?
+            }
+            true
+        },
+        .ExprIndex => {
+            if node.child_len < 2 { return false }
+            let base_id = ast.children[node.child_start]
+            let idx_id = ast.children[node.child_start + 1]
+            let base_node = ast.nodes[base_id]
+            if base_node.kind != .ExprIdent {
+                cg_err(mut cg, "non-ident array base not supported")
+                return false
+            }
+            let var_name = cg_slice_safe(src, base_node.start, base_node.end).trim_view().clone()
+            let li = cg_find_local(cg, var_name) ?? {
+                cg_err(mut cg, "unknown array variable '$var_name'")
+                return false
+            }
+            let lv_off = cg.locals[li].offset
+            let lv_ptr = cg.locals[li].is_ptr
+            cg_emit_expr(mut cg, ast, src, idx_id)?
+            cg.asm.mov_rr(.Rcx, .Rax)
+            if lv_ptr {
+                cg.asm.mov_rm(.Rdx, .BaseDisp { base: .Rbp, disp: 0 - lv_off })?
+            } else {
+                cg.asm.lea(.Rdx, .BaseDisp { base: .Rbp, disp: 0 - lv_off })?
+            }
+            cg.asm.lea(.Rax, .IndexDisp { base: .Rdx, index: .Rcx, scale: 8, disp: 0 })?
+            true
+        },
+        .ExprUnary => {
+            if node.child_len >= 1 && node.aux == quarz_rust_parser.unary_op_code(.Deref) {
+                cg_emit_expr(mut cg, ast, src, ast.children[node.child_start])?
+                true
+            } else {
+                cg_err(mut cg, "unsupported unary assignment target")
+                false
+            }
+        },
+        _ => {
+            cg_err(mut cg, "unsupported assignment target")
+            false
+        },
+    }
+}
+
+priv fn cg_emit_struct_init_at(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, init_id: u64, base_off: i32, sname: str, slots: u64) fails { quarz_x86_64.AsmError } {
+    let init = ast.nodes[init_id]
+    // Zero-initialize slots
+    cg.asm.mov_ri64(.Rax, 0)
+    for fi in 0..slots {
+        let disp: i32 = (0 - base_off) + (fi * 8).to_i32()
+        cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: disp }, .Rax)?
+    }
+    // Initialize provided fields
+    for ci in 1..init.child_len {
+        let fid = ast.children[init.child_start + ci]
+        let fnode = ast.nodes[fid]
+        if fnode.kind != .FieldDef { continue }
+        let raw = cg_slice_safe(src, fnode.start, fnode.end)
+        let fname = cg_extract_field_name(raw)
+        let fi = cg_find_field_index(cg, sname, fname) ?? {
+            cg_err(mut cg, "unknown field '$fname' in struct literal '$sname'")
+            return
+        }
+        if fnode.aux == 1 && fnode.child_len >= 1 {
+            cg_emit_expr(mut cg, ast, src, ast.children[fnode.child_start])?
+        } else {
+            let li = cg_find_local(cg, fname) ?? {
+                cg_err(mut cg, "unknown shorthand local '$fname'")
+                return
+            }
+            cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: 0 - cg.locals[li].offset })?
+        }
+        let disp: i32 = (0 - base_off) + (fi * 8).to_i32()
+        cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: disp }, .Rax)?
+    }
+}
+
+priv fn cg_emit_let_struct(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, var_name: str, init_id: u64) fails { quarz_x86_64.AsmError } {
+    let init = ast.nodes[init_id]
+    if init.child_len < 1 {
+        cg_err(mut cg, "empty struct literal")
+        return
+    }
+    let path_id = ast.children[init.child_start]
+    let sname: str = cg_slice_safe(src, ast.nodes[path_id].start, ast.nodes[path_id].end).trim_view().to_owned()
+    let si = cg_find_struct(cg, sname) ?? {
+        cg_err(mut cg, "unknown struct '$sname'")
+        return
+    }
+    let field_count = cg.structs[si].fields.len()
+    let slots = if field_count == 0 { 1 } else { field_count }
+    let base_off = cg_alloc_local(mut cg, var_name, slots, sname, false, 0, true)
+    cg_emit_struct_init_at(mut cg, ast, src, init_id, base_off, sname, slots)?
+}
+
+priv fn cg_eval_const_i64(cg: Codegen, ast: quarz_rust_parser.Ast, src: str, node_id: u64) -> Option<i64> {
+    if node_id >= ast.nodes.len() { return .None }
+    let node = ast.nodes[node_id]
+    match node.kind {
+        .ExprLit => cg_parse_i64_lit(cg_slice_safe(src, node.start, node.end)),
+        .ExprIdent => {
+            let name = cg_slice_safe(src, node.start, node.end).trim_view().to_owned()
+            if cg_find_local(cg, name) is .Some(_) { return .None }
+            cg_find_const(cg, name)
+        },
+        .ExprParen => {
+            if node.child_len >= 1 {
+                cg_eval_const_i64(cg, ast, src, ast.children[node.child_start])
+            } else {
+                .None
+            }
+        },
+        .Block => {
+            if node.child_len == 1 {
+                let s = ast.nodes[ast.children[node.child_start]]
+                if s.kind == .StmtExpr && s.child_len >= 1 && (s.aux & quarz_rust_parser.FLAG_SEMI) == 0 {
+                    cg_eval_const_i64(cg, ast, src, ast.children[s.child_start + s.child_len - 1])
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        },
+        .ExprIf => {
+            if node.child_len >= 3 {
+                let cond = cg_eval_const_i64(cg, ast, src, ast.children[node.child_start]) ?? return .None
+                if cond != 0 {
+                    cg_eval_const_i64(cg, ast, src, ast.children[node.child_start + 1])
+                } else {
+                    cg_eval_const_i64(cg, ast, src, ast.children[node.child_start + 2])
+                }
+            } else {
+                .None
+            }
+        },
+        .ExprUnary => {
+            if node.child_len < 1 { return .None }
+            let v = cg_eval_const_i64(cg, ast, src, ast.children[node.child_start]) ?? return .None
+            if node.aux == quarz_rust_parser.unary_op_code(.Neg) {
+                .Some(cg_wrap_neg(v))
+            } else if node.aux == quarz_rust_parser.unary_op_code(.Not) {
+                .Some(if v == 0 { 1 } else { 0 })
+            } else {
+                .None
+            }
+        },
+        .ExprBinary => {
+            if node.child_len < 2 { return .None }
+            let op = node.aux
+            let l = cg_eval_const_i64(cg, ast, src, ast.children[node.child_start]) ?? return .None
+            if op == quarz_rust_parser.binary_op_code(.And) {
+                if l == 0 { return .Some(0) }
+                let r = cg_eval_const_i64(cg, ast, src, ast.children[node.child_start + 1]) ?? return .None
+                return .Some(if r != 0 { 1 } else { 0 })
+            }
+            if op == quarz_rust_parser.binary_op_code(.Or) {
+                if l != 0 { return .Some(1) }
+                let r = cg_eval_const_i64(cg, ast, src, ast.children[node.child_start + 1]) ?? return .None
+                return .Some(if r != 0 { 1 } else { 0 })
+            }
+            let r = cg_eval_const_i64(cg, ast, src, ast.children[node.child_start + 1]) ?? return .None
+            if op == quarz_rust_parser.binary_op_code(.Add) { .Some(cg_wrap_add(l, r)) }
+            else if op == quarz_rust_parser.binary_op_code(.Sub) { .Some(cg_wrap_sub(l, r)) }
+            else if op == quarz_rust_parser.binary_op_code(.Mul) { .Some(cg_wrap_mul(l, r)) }
+            else if op == quarz_rust_parser.binary_op_code(.Div) {
+                if r == 0 || (l == std.i64.MIN && r == -1) { .None } else { .Some(l / r) }
+            }
+            else if op == quarz_rust_parser.binary_op_code(.Rem) {
+                if r == 0 || (l == std.i64.MIN && r == -1) { .None } else { .Some(l % r) }
+            }
+            else if op == quarz_rust_parser.binary_op_code(.BitAnd) { .Some(l & r) }
+            else if op == quarz_rust_parser.binary_op_code(.BitOr) { .Some(l | r) }
+            else if op == quarz_rust_parser.binary_op_code(.BitXor) { .Some(l ^ r) }
+            else if op == quarz_rust_parser.binary_op_code(.Shl) { .Some(cg_wrap_shl(l, r)) }
+            else if op == quarz_rust_parser.binary_op_code(.Shr) { .Some(cg_wrap_shr(l, r)) }
+            else if op == quarz_rust_parser.binary_op_code(.Eq) { .Some(if l == r { 1 } else { 0 }) }
+            else if op == quarz_rust_parser.binary_op_code(.Ne) { .Some(if l != r { 1 } else { 0 }) }
+            else if op == quarz_rust_parser.binary_op_code(.Lt) { .Some(if l < r { 1 } else { 0 }) }
+            else if op == quarz_rust_parser.binary_op_code(.Le) { .Some(if l <= r { 1 } else { 0 }) }
+            else if op == quarz_rust_parser.binary_op_code(.Gt) { .Some(if l > r { 1 } else { 0 }) }
+            else if op == quarz_rust_parser.binary_op_code(.Ge) { .Some(if l >= r { 1 } else { 0 }) }
+            else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn cg_eval_const_u64(cg: Codegen, ast: quarz_rust_parser.Ast, src: str, node_id: u64) -> Option<u64> {
+    let v = cg_eval_const_i64(cg, ast, src, node_id) ?? return .None
+    if v < 0 { .None } else { .Some(v.to_u64()) }
+}
+
+priv fn cg_emit_let_array(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, var_name: str, init_id: u64) fails { quarz_x86_64.AsmError } {
+    let init = ast.nodes[init_id]
+    if init.aux == 1 {
+        // Repeat array `[val; count]`
+        if init.child_len < 2 {
+            cg_err(mut cg, "malformed repeat array")
+            return
+        }
+        let count = cg_eval_const_u64(cg, ast, src, ast.children[init.child_start + 1]) ?? {
+            cg_err(mut cg, "array repeat count must be constant non-negative integer")
+            return
+        }
+        let slots = if count == 0 { 1 } else { count }
+        let base_off = cg_alloc_local(mut cg, var_name, slots, "", true, count, true)
+        cg_emit_expr(mut cg, ast, src, ast.children[init.child_start])?
+        for i in 0..count {
+            let disp: i32 = (0 - base_off) + (i * 8).to_i32()
+            cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: disp }, .Rax)?
+        }
+    } else {
+        // Element list `[e0, e1, ...]`
+        let count = init.child_len
+        let slots = if count == 0 { 1 } else { count }
+        let base_off = cg_alloc_local(mut cg, var_name, slots, "", true, count, true)
+        for i in 0..count {
+            let eid = ast.children[init.child_start + i]
+            cg_emit_expr(mut cg, ast, src, eid)?
+            let disp: i32 = (0 - base_off) + (i * 8).to_i32()
+            cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: disp }, .Rax)?
+        }
+    }
+}
+
+priv fn cg_emit_match_pattern_check(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, pat_id: u64, scrut_off: i32, matched_lbl: quarz_x86_64.LabelId, next_arm: quarz_x86_64.LabelId) fails { quarz_x86_64.AsmError } {
+    let p = ast.nodes[pat_id]
+    let raw = cg_slice_safe(src, p.start, p.end).trim_view()
+    if raw == "_" {
+        cg.asm.jmp_label(matched_lbl)?
+        return
+    }
+    if p.kind == .Pattern && p.aux == 10 && p.child_len > 1 {
+        // Or-pattern `a | b | c`
+        for ci in 0..p.child_len {
+            let sub_id = ast.children[p.child_start + ci]
+            let try_next = cg.asm.create_label()
+            cg_emit_match_pattern_check(mut cg, ast, src, sub_id, scrut_off, matched_lbl, try_next)?
+            cg.asm.bind_label(try_next)?
+        }
+        cg.asm.jmp_label(next_arm)?
+        return
+    }
+    if p.kind == .Pattern && p.aux == 8 && p.child_len >= 1 {
+        // Tuple enum variant pattern `E::Pay(x)`
+        let path_id = ast.children[p.child_start]
+        let path_raw = cg_slice_safe(src, ast.nodes[path_id].start, ast.nodes[path_id].end).trim_view()
+        let (tag, _has_pay) = cg_find_enum_variant(cg, path_raw) ?? {
+            cg_err(mut cg, "unknown enum variant pattern '$path_raw'")
+            return
+        }
+        cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: 0 - scrut_off })?
+        cg.asm.mov_ri64(.Rcx, tag)
+        cg.asm.alu_rr(.Cmp, .Rax, .Rcx)
+        cg.asm.jcc_label(.NE, next_arm)?
+        let bind_name = cg_extract_pattern_tuple_binding(raw)
+        if !bind_name.is_empty() && bind_name != "_" {
+            let off = cg_alloc_local(mut cg, bind_name, 1, "", false, 0, false)
+            cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: (0 - scrut_off) + 8 })?
+            cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - off }, .Rax)?
+        }
+        cg.asm.jmp_label(matched_lbl)?
+        return
+    }
+    if cg_find_enum_variant(cg, raw) is .Some((tag, _)) {
+        cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: 0 - scrut_off })?
+        cg.asm.mov_ri64(.Rcx, tag)
+        cg.asm.alu_rr(.Cmp, .Rax, .Rcx)
+        cg.asm.jcc_label(.NE, next_arm)?
+        cg.asm.jmp_label(matched_lbl)?
+        return
+    }
+    if cg_parse_i64_lit(raw) is .Some(v) {
+        cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: 0 - scrut_off })?
+        cg.asm.mov_ri64(.Rcx, v)
+        cg.asm.alu_rr(.Cmp, .Rax, .Rcx)
+        cg.asm.jcc_label(.NE, next_arm)?
+        cg.asm.jmp_label(matched_lbl)?
+        return
+    }
+    if cg_find_const(cg, raw.to_owned()) is .Some(v) {
+        cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: 0 - scrut_off })?
+        cg.asm.mov_ri64(.Rcx, v)
+        cg.asm.alu_rr(.Cmp, .Rax, .Rcx)
+        cg.asm.jcc_label(.NE, next_arm)?
+        cg.asm.jmp_label(matched_lbl)?
+        return
+    }
+    // Identifier binding pattern
+    let name = cg_extract_pat_ident(src, ast, pat_id)
+    if !name.is_empty() && name != "_" {
+        let off = cg_alloc_local(mut cg, name, 1, "", false, 0, false)
+        cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: 0 - scrut_off })?
+        cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - off }, .Rax)?
+    }
+    cg.asm.jmp_label(matched_lbl)?
+}
+
+priv fn cg_emit_match(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, node_id: u64) fails { quarz_x86_64.AsmError } {
+    let node = ast.nodes[node_id]
+    if node.child_len < 1 { return }
+    let scrut_id = ast.children[node.child_start]
+    cg_emit_expr(mut cg, ast, src, scrut_id)?
+    // Reserve 16 bytes for scrutinee so enum `{ tag, payload }` fits uniformly.
+    let scrut_off = cg_alloc_temp_slots(mut cg, 2)
+    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - scrut_off }, .Rax)?
+    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: (0 - scrut_off) + 8 }, .Rdx)?
+
+    let end_lbl = cg.asm.create_label()
+    for ci in 1..node.child_len {
+        let arm_id = ast.children[node.child_start + ci]
+        let arm = ast.nodes[arm_id]
+        if arm.kind != .MatchArm || arm.child_len < 2 { continue }
+        let pat_id = ast.children[arm.child_start]
+        let has_guard = arm.child_len >= 3
+        let body_id = ast.children[arm.child_start + arm.child_len - 1]
+        let next_arm = cg.asm.create_label()
+        let matched_lbl = cg.asm.create_label()
+        let saved_locals = cg.locals.len()
+        cg_emit_match_pattern_check(mut cg, ast, src, pat_id, scrut_off, matched_lbl, next_arm)?
+        cg.asm.bind_label(matched_lbl)?
+        if has_guard {
+            let guard_id = ast.children[arm.child_start + 1]
+            cg_emit_expr(mut cg, ast, src, guard_id)?
+            cg.asm.test_rr(.Rax, .Rax)
+            cg.asm.jcc_label(.E, next_arm)?
+        }
+        cg_emit_expr(mut cg, ast, src, body_id)?
+        cg.asm.jmp_label(end_lbl)?
+        cg.asm.bind_label(next_arm)?
+        while cg.locals.len() > saved_locals {
+            let _ = cg.locals.pop() catch { NotFound {} => break }
+        }
+    }
+    cg.asm.mov_ri64(.Rax, 0)
+    cg.asm.bind_label(end_lbl)?
+}
+
+priv fn cg_register_const_item(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, node_id: u64) {
+    let node = ast.nodes[node_id]
+    let cname = cg_extract_ident_after(cg_slice_safe(src, node.start, node.end), "const ")
+    if cname.is_empty() || node.child_len == 0 {
+        cg_err(mut cg, "malformed const declaration")
+        return
+    }
+    let init_id = ast.children[node.child_start + node.child_len - 1]
+    let val = cg_eval_const_i64(cg, ast, src, init_id) ?? {
+        cg_err(mut cg, "const '$cname' initializer is not a constant integer expression")
+        return
+    }
+    cg.consts.push(ConstDef { name: cname, val: val })
+}
+
+priv fn cg_emit_block(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, block_id: u64) fails { quarz_x86_64.AsmError } {
+    let blk = ast.nodes[block_id]
+    let saved_locals = cg.locals.len()
+    let saved_consts = cg.consts.len()
+    let has_tail = false
+    for ci in 0..blk.child_len {
+        let sid = ast.children[blk.child_start + ci]
+        let stmt = ast.nodes[sid]
+        match stmt.kind {
+            .StmtEmpty => {
+                has_tail = false
+            },
+            .StmtItem => {
+                has_tail = false
+                if stmt.child_len >= 1 {
+                    let item_id = ast.children[stmt.child_start]
+                    if ast.nodes[item_id].kind == .ItemConst {
+                        cg_register_const_item(mut cg, ast, src, item_id)
+                    }
+                }
+            },
+            .StmtLet => {
+                has_tail = false
+                cg_emit_stmt_let(mut cg, ast, src, sid)?
+            },
+            .StmtExpr => {
+                if stmt.child_len >= 1 {
+                    let eid = ast.children[stmt.child_start + stmt.child_len - 1]
+                    cg_emit_expr(mut cg, ast, src, eid)?
+                    has_tail = (stmt.aux & quarz_rust_parser.FLAG_SEMI) == 0
+                } else {
+                    has_tail = false
+                }
+            },
+            _ => {
+                cg_emit_expr(mut cg, ast, src, sid)?
+                has_tail = true
+            },
+        }
+    }
+    if !has_tail {
+        cg.asm.mov_ri64(.Rax, 0)
+    }
+    while cg.locals.len() > saved_locals {
+        let _ = cg.locals.pop() catch { NotFound {} => break }
+    }
+    while cg.consts.len() > saved_consts {
+        let _ = cg.consts.pop() catch { NotFound {} => break }
+    }
+}
+
+priv fn cg_infer_call_ret_struct(cg: Codegen, ast: quarz_rust_parser.Ast, src: str, expr_id: u64) -> str {
+    let n = ast.nodes[expr_id]
+    if n.kind == .ExprCall && n.child_len >= 1 {
+        let cid = ast.children[n.child_start]
+        let cname = cg_slice_safe(src, ast.nodes[cid].start, ast.nodes[cid].end).trim_view().to_owned()
+        if cg_find_fn(cg, cname) is .Some(fi) {
+            return cg.fns[fi].returns_struct.clone()
+        }
+    }
+    ""
+}
+
+priv fn cg_infer_call_ret_tuple_len(cg: Codegen, ast: quarz_rust_parser.Ast, src: str, expr_id: u64) -> u64 {
+    let n = ast.nodes[expr_id]
+    if n.kind == .ExprCall && n.child_len >= 1 {
+        let cid = ast.children[n.child_start]
+        let cname = cg_slice_safe(src, ast.nodes[cid].start, ast.nodes[cid].end).trim_view().to_owned()
+        if cg_find_fn(cg, cname) is .Some(fi) {
+            return cg.fns[fi].returns_tuple_len
+        }
+    }
+    0
+}
+
+priv fn cg_infer_is_str(cg: Codegen, ast: quarz_rust_parser.Ast, src: str, expr_id: u64) -> bool {
+    let n = ast.nodes[expr_id]
+    match n.kind {
+        .ExprLit => cg_is_str_lit(cg_slice_safe(src, n.start, n.end).trim_view()),
+        .ExprIdent => {
+            let name = cg_slice_safe(src, n.start, n.end).trim_view().to_owned()
+            if cg_find_local(cg, name) is .Some(li) {
+                return cg.locals[li].is_str
+            }
+            false
+        },
+        .ExprCall => {
+            if n.child_len < 1 { return false }
+            let cid = ast.children[n.child_start]
+            let cname = cg_slice_safe(src, ast.nodes[cid].start, ast.nodes[cid].end).trim_view().to_owned()
+            if cg_find_fn(cg, cname) is .Some(fi) {
+                return cg.fns[fi].returns_str
+            }
+            false
+        },
+        .ExprParen => {
+            if n.child_len >= 1 {
+                cg_infer_is_str(cg, ast, src, ast.children[n.child_start])
+            } else {
+                false
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn cg_infer_is_enum(cg: Codegen, ast: quarz_rust_parser.Ast, src: str, expr_id: u64) -> bool {
+    let n = ast.nodes[expr_id]
+    match n.kind {
+        .ExprPath => {
+            let p = cg_slice_safe(src, n.start, n.end).trim_view()
+            cg_find_enum_variant(cg, p) is .Some(_)
+        },
+        .ExprCall => {
+            if n.child_len < 1 { return false }
+            let cid = ast.children[n.child_start]
+            let cname = cg_slice_safe(src, ast.nodes[cid].start, ast.nodes[cid].end).trim_view()
+            if cg_find_enum_variant(cg, cname) is .Some(_) { return true }
+            if cg_find_fn(cg, cname.to_owned()) is .Some(fi) {
+                return cg.fns[fi].returns_enum
+            }
+            false
+        },
+        .ExprIdent => {
+            let name = cg_slice_safe(src, n.start, n.end).trim_view().to_owned()
+            if cg_find_local(cg, name) is .Some(li) {
+                return cg.locals[li].is_enum
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn cg_emit_stmt_let(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, stmt_id: u64) fails { quarz_x86_64.AsmError } {
+    let stmt = ast.nodes[stmt_id]
+    let pat_id: Option<u64> = .None
+    let init_id: Option<u64> = .None
+    let ty_name = cg_extract_let_type_name(src, ast, stmt_id)
+    for ci in 0..stmt.child_len {
+        let cid = ast.children[stmt.child_start + ci]
+        let k = ast.nodes[cid].kind
+        if k == .Attr || k == .TypeRef { continue }
+        if pat_id is .None {
+            pat_id = .Some(cid)
+        } else if init_id is .None {
+            init_id = .Some(cid)
+        }
+    }
+    let pid = pat_id ?? return
+    let pat_node = ast.nodes[pid]
+    if pat_node.kind == .Pattern && pat_node.aux == 3 && pat_node.child_len >= 1 {
+        // Tuple destructuring `let (a, b, ...) = expr;`
+        let iid = init_id ?? {
+            cg_err(mut cg, "tuple destructuring requires initializer")
+            return
+        }
+        cg_emit_expr(mut cg, ast, src, iid)?
+        let ptr_tmp = cg_alloc_temp(mut cg)
+        cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - ptr_tmp }, .Rax)?
+        for ti in 0..pat_node.child_len {
+            let sub_pat_id = ast.children[pat_node.child_start + ti]
+            let sub_name = cg_extract_pat_ident(src, ast, sub_pat_id)
+            if !sub_name.is_empty() && sub_name != "_" {
+                let off = cg_alloc_local(mut cg, sub_name, 1, "", false, 0, false)
+                cg.asm.mov_rm(.Rdx, .BaseDisp { base: .Rbp, disp: 0 - ptr_tmp })?
+                cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rdx, disp: (ti * 8).to_i32() })?
+                cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - off }, .Rax)?
+            }
+        }
+        return
+    }
+    let var_name = cg_extract_pat_ident(src, ast, pid)
+    match init_id {
+        .None => {
+            let off = cg_alloc_local(mut cg, var_name, 1, "", false, 0, false)
+            cg.asm.mov_ri64(.Rax, 0)
+            cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - off }, .Rax)?
+        },
+        .Some(iid) => {
+            let ik = ast.nodes[iid].kind
+            if ik == .ExprStruct {
+                cg_emit_let_struct(mut cg, ast, src, var_name, iid)?
+            } else if ik == .ExprArray {
+                cg_emit_let_array(mut cg, ast, src, var_name, iid)?
+            } else if ik == .ExprTuple && ast.nodes[iid].child_len >= 1 {
+                let tnode = ast.nodes[iid]
+                let tlen = tnode.child_len
+                let base_off = cg_alloc_local_ext(mut cg, var_name, tlen, "", false, 0, true, false, false, false, tlen)
+                for ti in 0..tlen {
+                    cg_emit_expr(mut cg, ast, src, ast.children[tnode.child_start + ti])?
+                    let disp: i32 = (0 - base_off) + (ti * 8).to_i32()
+                    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: disp }, .Rax)?
+                }
+            } else {
+                let ret_struct = cg_infer_call_ret_struct(cg, ast, src, iid)
+                if !ret_struct.is_empty() {
+                    if cg_find_struct(cg, ret_struct) is .Some(si) {
+                        let fcount = cg.structs[si].fields.len()
+                        let slots = if fcount == 0 { 1 } else { fcount }
+                        let base_off = cg_alloc_local(mut cg, var_name, slots, ret_struct, false, 0, true)
+                        cg_emit_call_expr(mut cg, ast, src, iid, base_off)?
+                        return
+                    }
+                }
+                let ret_tlen = cg_infer_call_ret_tuple_len(cg, ast, src, iid)
+                if ret_tlen > 0 {
+                    let base_off = cg_alloc_local_ext(mut cg, var_name, ret_tlen, "", false, 0, true, false, false, false, ret_tlen)
+                    cg_emit_call_expr(mut cg, ast, src, iid, base_off)?
+                    return
+                }
+                let is_en = (!ty_name.is_empty() && cg_find_enum(cg, ty_name) is .Some(_)) || cg_infer_is_enum(cg, ast, src, iid)
+                let is_s = (!ty_name.is_empty() && cg_is_str_type(ty_name)) || cg_infer_is_str(cg, ast, src, iid)
+                cg_emit_expr(mut cg, ast, src, iid)?
+                if is_en {
+                    let off = cg_alloc_local_full(mut cg, var_name, 2, "", false, 0, false, false, true)
+                    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - off }, .Rax)?
+                    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: (0 - off) + 8 }, .Rdx)?
+                } else if is_s {
+                    let off = cg_alloc_local_ext(mut cg, var_name, 2, "", false, 0, false, false, false, true, 0)
+                    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - off }, .Rax)?
+                    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: (0 - off) + 8 }, .Rdx)?
+                } else {
+                    let is_ptr = !ty_name.is_empty() && ty_name.starts_with("&")
+                    let is_arr = !ty_name.is_empty() && cg_is_array_ref_type(ty_name)
+                    let off = cg_alloc_local_ext(mut cg, var_name, 1, "", is_arr, 0, false, is_ptr, false, false, 0)
+                    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - off }, .Rax)?
+                }
+            }
+        },
+    }
+}
+
+priv fn cg_extract_let_type_name(src: str, ast: quarz_rust_parser.Ast, stmt_id: u64) -> str {
+    cg_extract_node_type_ref(src, ast, stmt_id)
+}
+
+priv fn cg_emit_for(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, node_id: u64) fails { quarz_x86_64.AsmError } {
+    let node = ast.nodes[node_id]
+    if node.child_len < 3 {
+        cg_err(mut cg, "malformed for loop")
+        return
+    }
+    let pat_id = ast.children[node.child_start]
+    let iter_id = ast.children[node.child_start + 1]
+    let body_id = ast.children[node.child_start + 2]
+    let iter_node = ast.nodes[iter_id]
+    if iter_node.kind != .ExprRange || iter_node.child_len < 2 {
+        cg_err(mut cg, "for loop requires a..b or a..=b range")
+        return
+    }
+    let inclusive = iter_node.aux == quarz_rust_parser.binary_op_code(.RangeEq)
+    let start_id = ast.children[iter_node.child_start]
+    let end_id = ast.children[iter_node.child_start + 1]
+
+    let saved_locals = cg.locals.len()
+    let var_name = cg_extract_pat_ident(src, ast, pat_id)
+
+    cg_emit_expr(mut cg, ast, src, start_id)?
+    let i_off = cg_alloc_local(mut cg, var_name, 1, "", false, 0, false)
+    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - i_off }, .Rax)?
+
+    cg_emit_expr(mut cg, ast, src, end_id)?
+    let end_off = cg_alloc_temp(mut cg)
+    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - end_off }, .Rax)?
+
+    let cond_lbl = cg.asm.create_label()
+    let cont_lbl = cg.asm.create_label()
+    let end_lbl = cg.asm.create_label()
+    cg.loops.push(LoopTargets { cont_lbl: cont_lbl, break_lbl: end_lbl })
+
+    cg.asm.bind_label(cond_lbl)?
+    cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: 0 - i_off })?
+    cg.asm.mov_rm(.Rcx, .BaseDisp { base: .Rbp, disp: 0 - end_off })?
+    cg.asm.alu_rr(.Cmp, .Rax, .Rcx)
+    if inclusive {
+        cg.asm.jcc_label(.G, end_lbl)?
+    } else {
+        cg.asm.jcc_label(.GE, end_lbl)?
+    }
+
+    cg_emit_block(mut cg, ast, src, body_id)?
+
+    cg.asm.bind_label(cont_lbl)?
+    cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: 0 - i_off })?
+    cg.asm.alu_ri32(.Add, .Rax, 1)
+    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - i_off }, .Rax)?
+    cg.asm.jmp_label(cond_lbl)?
+
+    cg.asm.bind_label(end_lbl)?
+    if cg.loops.len() > 0 {
+        let _ = cg.loops.pop() catch { NotFound {} => { cg_err(mut cg, "loop stack underflow"); LoopTargets { cont_lbl: end_lbl, break_lbl: end_lbl } } }
+    }
+    while cg.locals.len() > saved_locals {
+        let _ = cg.locals.pop() catch { NotFound {} => break }
+    }
+    cg.asm.mov_ri64(.Rax, 0)
+}
+
+priv fn cg_emit_sret_copy(mut cg: Codegen) fails { quarz_x86_64.AsmError } {
+    if cg.sret_off == 0 { return }
+    let slots: u64 = if !cg.cur_returns_struct.is_empty() {
+        let si = cg_find_struct(cg, cg.cur_returns_struct) ?? return
+        let fcount = cg.structs[si].fields.len()
+        if fcount == 0 { 1 } else { fcount }
+    } else if cg.cur_returns_tuple_len > 0 {
+        cg.cur_returns_tuple_len
+    } else {
+        return
+    }
+    cg.asm.mov_rm(.Rdx, .BaseDisp { base: .Rbp, disp: 0 - cg.sret_off })?
+    for fi in 0..slots {
+        let disp: i32 = (fi * 8).to_i32()
+        cg.asm.mov_rm(.Rcx, .BaseDisp { base: .Rax, disp: disp })?
+        cg.asm.mov_mr(.BaseDisp { base: .Rdx, disp: disp }, .Rcx)?
+    }
+}
+
+priv fn cg_emit_call_with_slots(
+    mut cg: Codegen,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    target_lbl: quarz_x86_64.LabelId,
+    args_start: u64,
+    nargs: u64,
+    sret_off: i32,
+    recv_tmp: i32,
+    param_is_enum: Vec<bool>,
+    param_is_str: Vec<bool>,
+) fails { quarz_x86_64.AsmError } {
+    // Each lowered ABI word is stored in a temp slot (`arg_temps`).
+    let arg_temps: Vec<i32> = Vec.with_capacity(nargs + 2)
+    if sret_off != 0 {
+        cg.asm.lea(.Rax, .BaseDisp { base: .Rbp, disp: 0 - sret_off })?
+        let t = cg_alloc_temp(mut cg)
+        cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - t }, .Rax)?
+        arg_temps.push(t)
+    }
+    if recv_tmp != 0 {
+        arg_temps.push(recv_tmp)
+    }
+    for ai in 0..nargs {
+        let aid = ast.children[args_start + ai]
+        cg_emit_expr(mut cg, ast, src, aid)?
+        let p_two = (ai < param_is_enum.len() && param_is_enum[ai]) || (ai < param_is_str.len() && param_is_str[ai])
+        let t_tag = cg_alloc_temp(mut cg)
+        cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - t_tag }, .Rax)?
+        arg_temps.push(t_tag)
+        if p_two {
+            let t_pay = cg_alloc_temp(mut cg)
+            cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - t_pay }, .Rdx)?
+            arg_temps.push(t_pay)
+        }
+    }
+    let total_words = arg_temps.len()
+    let reg_args: u64 = if total_words > 6 { 6 } else { total_words }
+    let stack_args: u64 = if total_words > 6 { total_words - 6 } else { 0 }
+    let need_pad = ((cg.stack_depth + stack_args) % 2) == 1
+    if need_pad {
+        cg.asm.alu_ri32(.Sub, .Rsp, 8)
+    }
+    let si = total_words
+    while si > 6 {
+        si -= 1
+        cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: 0 - arg_temps[si] })?
+        cg.asm.push_r(.Rax)
+    }
+    for ri in 0..reg_args {
+        cg.asm.mov_rm(cg_param_reg(ri), .BaseDisp { base: .Rbp, disp: 0 - arg_temps[ri] })?
+    }
+    cg.asm.call_label(target_lbl)?
+    let cleanup = (stack_args + (if need_pad { 1 } else { 0 })) * 8
+    if cleanup > 0 {
+        cg.asm.alu_ri32(.Add, .Rsp, cleanup.to_i32())
+    }
+}
+
+priv fn cg_emit_indirect_call_with_slots(
+    mut cg: Codegen,
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    callee_id: u64,
+    args_start: u64,
+    nargs: u64,
+) fails { quarz_x86_64.AsmError } {
+    let arg_temps: Vec<i32> = Vec.with_capacity(nargs)
+    for ai in 0..nargs {
+        let aid = ast.children[args_start + ai]
+        cg_emit_expr(mut cg, ast, src, aid)?
+        let t = cg_alloc_temp(mut cg)
+        cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - t }, .Rax)?
+        arg_temps.push(t)
+    }
+    cg_emit_expr(mut cg, ast, src, callee_id)?
+    let fn_tmp = cg_alloc_temp(mut cg)
+    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - fn_tmp }, .Rax)?
+    let total_words = arg_temps.len()
+    let reg_args: u64 = if total_words > 6 { 6 } else { total_words }
+    let stack_args: u64 = if total_words > 6 { total_words - 6 } else { 0 }
+    let need_pad = ((cg.stack_depth + stack_args) % 2) == 1
+    if need_pad {
+        cg.asm.alu_ri32(.Sub, .Rsp, 8)
+    }
+    let si = total_words
+    while si > 6 {
+        si -= 1
+        cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: 0 - arg_temps[si] })?
+        cg.asm.push_r(.Rax)
+    }
+    for ri in 0..reg_args {
+        cg.asm.mov_rm(cg_param_reg(ri), .BaseDisp { base: .Rbp, disp: 0 - arg_temps[ri] })?
+    }
+    cg.asm.mov_rm(.R11, .BaseDisp { base: .Rbp, disp: 0 - fn_tmp })?
+    cg.asm.call_r(.R11)
+    let cleanup = (stack_args + (if need_pad { 1 } else { 0 })) * 8
+    if cleanup > 0 {
+        cg.asm.alu_ri32(.Add, .Rsp, cleanup.to_i32())
+    }
+}
+
+priv fn cg_emit_call_expr(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, node_id: u64, dest_struct_off: i32) fails { quarz_x86_64.AsmError } {
+    let node = ast.nodes[node_id]
+    if node.child_len < 1 { return }
+    let callee_id = ast.children[node.child_start]
+    let callee = cg_slice_safe(src, ast.nodes[callee_id].start, ast.nodes[callee_id].end).trim_view().clone()
+    let nargs = node.child_len - 1
+    if callee == "print_i64" {
+        if nargs >= 1 {
+            cg_emit_expr(mut cg, ast, src, ast.children[node.child_start + 1])?
+            cg.asm.mov_rr(.Rdi, .Rax)
+        } else {
+            cg.asm.mov_ri64(.Rdi, 0)
+        }
+        cg_emit_call_label_aligned(mut cg, cg.print_i64_lbl, 0)?
+        cg.asm.mov_ri64(.Rax, 0)
+        return
+    }
+    if cg_find_enum_variant(cg, callee) is .Some((tag, _has_pay)) {
+        if nargs >= 1 {
+            cg_emit_expr(mut cg, ast, src, ast.children[node.child_start + 1])?
+            cg.asm.mov_rr(.Rdx, .Rax)
+        } else {
+            cg.asm.mov_ri64(.Rdx, 0)
+        }
+        cg.asm.mov_ri64(.Rax, tag)
+        return
+    }
+    if cg_find_fn(cg, callee) is .Some(fi) {
+        let target_lbl = cg.fns[fi].label
+        let ret_struct = cg.fns[fi].returns_struct.clone()
+        let ret_tlen = cg.fns[fi].returns_tuple_len
+        let p_enum: Vec<bool> = []
+        for k in 0..cg.fns[fi].param_is_enum.len() {
+            p_enum.push(cg.fns[fi].param_is_enum[k])
+        }
+        let p_str: Vec<bool> = []
+        for k in 0..cg.fns[fi].param_is_str.len() {
+            p_str.push(cg.fns[fi].param_is_str[k])
+        }
+        let sret_off = dest_struct_off
+        if sret_off == 0 && !ret_struct.is_empty() {
+            if cg_find_struct(cg, ret_struct) is .Some(si) {
+                let fcount = cg.structs[si].fields.len()
+                let slots = if fcount == 0 { 1 } else { fcount }
+                sret_off = cg_alloc_temp_slots(mut cg, slots)
+            }
+        } else if sret_off == 0 && ret_tlen > 0 {
+            sret_off = cg_alloc_temp_slots(mut cg, ret_tlen)
+        }
+        cg_emit_call_with_slots(mut cg, ast, src, target_lbl, node.child_start + 1, nargs, sret_off, 0, p_enum, p_str)?
+        if sret_off != 0 {
+            cg.asm.lea(.Rax, .BaseDisp { base: .Rbp, disp: 0 - sret_off })?
+        }
+        return
+    }
+    // Indirect call through local function pointer variable or closure expression.
+    if ast.nodes[callee_id].kind != .ExprIdent || cg_find_local(cg, callee) is .Some(_) {
+        cg_emit_indirect_call_with_slots(mut cg, ast, src, callee_id, node.child_start + 1, nargs)?
+        return
+    }
+    cg_err(mut cg, "unknown function '$callee'")
+}
+
+priv fn cg_emit_method_call(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, node_id: u64) fails { quarz_x86_64.AsmError } {
+    let node = ast.nodes[node_id]
+    if node.child_len < 1 { return }
+    let recv_id = ast.children[node.child_start]
+    let recv_node = ast.nodes[recv_id]
+    let mname = cg_extract_method_name(src, recv_node.end)
+    if mname == "len" {
+        if recv_node.kind == .ExprIdent {
+            let var_name = cg_slice_safe(src, recv_node.start, recv_node.end).trim_view().to_owned()
+            if cg_find_local(cg, var_name) is .Some(li) {
+                let lv = cg.locals[li]
+                if lv.is_str {
+                    cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: (0 - lv.offset) + 8 })?
+                    return
+                }
+                if lv.is_array && lv.array_len > 0 {
+                    cg.asm.mov_ri64(.Rax, lv.array_len.to_i64())
+                    return
+                }
+            }
+        }
+        if cg_infer_is_str(cg, ast, src, recv_id) {
+            cg_emit_expr(mut cg, ast, src, recv_id)?
+            cg.asm.mov_rr(.Rax, .Rdx)
+            return
+        }
+    }
+    if mname == "as_bytes" {
+        cg_emit_expr(mut cg, ast, src, recv_id)?
+        return
+    }
+    if recv_node.kind != .ExprIdent {
+        cg_err(mut cg, "method call requires identifier receiver")
+        return
+    }
+    let var_name = cg_slice_safe(src, recv_node.start, recv_node.end).trim_view().to_owned()
+    let li = cg_find_local(cg, var_name) ?? {
+        cg_err(mut cg, "unknown method receiver '$var_name'")
+        return
+    }
+    let lv = cg.locals[li]
+    let full_name = "${lv.struct_name}::$mname"
+    let fi = cg_find_fn(cg, full_name) ?? {
+        cg_err(mut cg, "unknown method '$full_name'")
+        return
+    }
+    let recv_tmp = cg_alloc_temp(mut cg)
+    if lv.is_ptr {
+        cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: 0 - lv.offset })?
+    } else {
+        cg.asm.lea(.Rax, .BaseDisp { base: .Rbp, disp: 0 - lv.offset })?
+    }
+    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - recv_tmp }, .Rax)?
+    let p_enum: Vec<bool> = []
+    for k in 0..cg.fns[fi].param_is_enum.len() {
+        p_enum.push(cg.fns[fi].param_is_enum[k])
+    }
+    let p_str: Vec<bool> = []
+    for k in 0..cg.fns[fi].param_is_str.len() {
+        p_str.push(cg.fns[fi].param_is_str[k])
+    }
+    let nargs = node.child_len - 1
+    cg_emit_call_with_slots(mut cg, ast, src, cg.fns[fi].label, node.child_start + 1, nargs, 0, recv_tmp, p_enum, p_str)?
+}
+
+priv fn cg_emit_expr(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, node_id: u64) fails { quarz_x86_64.AsmError } {
+    if node_id >= ast.nodes.len() { return }
+    let node = ast.nodes[node_id]
+    match node.kind {
+        .ExprLit => {
+            let raw = cg_slice_safe(src, node.start, node.end).trim_view()
+            if cg_is_str_lit(raw) {
+                cg_emit_string_lit(mut cg, raw)
+            } else if cg_parse_i64_lit(raw) is .Some(v) {
+                cg.asm.mov_ri64(.Rax, v)
+            } else {
+                cg.asm.mov_ri64(.Rax, 0)
+            }
+        },
+        .ExprIdent => {
+            let name = cg_slice_safe(src, node.start, node.end).trim_view().clone()
+            if cg_find_local(cg, name) is .Some(li) {
+                let lv = cg.locals[li]
+                if lv.is_aggregate {
+                    cg.asm.lea(.Rax, .BaseDisp { base: .Rbp, disp: 0 - lv.offset })?
+                } else if lv.is_enum || lv.is_str {
+                    cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: 0 - lv.offset })?
+                    cg.asm.mov_rm(.Rdx, .BaseDisp { base: .Rbp, disp: (0 - lv.offset) + 8 })?
+                } else {
+                    cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: 0 - lv.offset })?
+                }
+            } else if cg_find_const(cg, name) is .Some(cv) {
+                cg.asm.mov_ri64(.Rax, cv)
+            } else if cg_find_fn(cg, name) is .Some(fi) {
+                cg.asm.lea_rip_label(.Rax, cg.fns[fi].label)?
+            } else {
+                cg_err(mut cg, "unknown variable '$name'")
+            }
+        },
+        .ExprPath => {
+            let path_raw = cg_slice_safe(src, node.start, node.end).trim_view()
+            if cg_find_enum_variant(cg, path_raw) is .Some((tag, _has_pay)) {
+                cg.asm.mov_ri64(.Rax, tag)
+                cg.asm.mov_ri64(.Rdx, 0)
+            } else {
+                cg_err(mut cg, "unknown path '$path_raw'")
+            }
+        },
+        .ExprStruct => {
+            if node.child_len < 1 {
+                cg_err(mut cg, "empty struct literal")
+                return
+            }
+            let path_id = ast.children[node.child_start]
+            let sname: str = cg_slice_safe(src, ast.nodes[path_id].start, ast.nodes[path_id].end).trim_view().to_owned()
+            let si = cg_find_struct(cg, sname) ?? {
+                cg_err(mut cg, "unknown struct '$sname'")
+                return
+            }
+            let fcount = cg.structs[si].fields.len()
+            let slots = if fcount == 0 { 1 } else { fcount }
+            let tmp_off = cg_alloc_temp_slots(mut cg, slots)
+            cg_emit_struct_init_at(mut cg, ast, src, node_id, tmp_off, sname, slots)?
+            cg.asm.lea(.Rax, .BaseDisp { base: .Rbp, disp: 0 - tmp_off })?
+        },
+        .ExprParen | .ExprUnsafe | .ExprCast => {
+            if node.child_len >= 1 {
+                cg_emit_expr(mut cg, ast, src, ast.children[node.child_start])?
+            }
+        },
+        .ExprTuple => {
+            if node.child_len == 0 {
+                cg.asm.mov_ri64(.Rax, 0)
+            } else {
+                let tmp_off = cg_alloc_temp_slots(mut cg, node.child_len)
+                for ti in 0..node.child_len {
+                    cg_emit_expr(mut cg, ast, src, ast.children[node.child_start + ti])?
+                    let disp: i32 = (0 - tmp_off) + (ti * 8).to_i32()
+                    cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: disp }, .Rax)?
+                }
+                cg.asm.lea(.Rax, .BaseDisp { base: .Rbp, disp: 0 - tmp_off })?
+            }
+        },
+        .ExprClosure => {
+            let cl_lbl = cg.asm.create_label()
+            cg.pending_closures.push(ClosureItem { label: cl_lbl, node_id: node_id })
+            cg.asm.lea_rip_label(.Rax, cl_lbl)?
+        },
+        .Block => cg_emit_block(mut cg, ast, src, node_id)?,
+        .ExprUnary => {
+            if node.child_len < 1 { return }
+            let child_id = ast.children[node.child_start]
+            if node.aux == quarz_rust_parser.unary_op_code(.Ref) || node.aux == quarz_rust_parser.unary_op_code(.RefMut) {
+                let _ = cg_eval_lvalue_addr(mut cg, ast, src, child_id)?
+                return
+            }
+            if node.aux == quarz_rust_parser.unary_op_code(.Deref) {
+                cg_emit_expr(mut cg, ast, src, child_id)?
+                cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rax, disp: 0 })?
+                return
+            }
+            if cg.optimize {
+                if cg_eval_const_i64(cg, ast, src, node_id) is .Some(folded) {
+                    cg.asm.mov_ri64(.Rax, folded)
+                    return
+                }
+            }
+            cg_emit_expr(mut cg, ast, src, child_id)?
+            if node.aux == quarz_rust_parser.unary_op_code(.Neg) {
+                cg.asm.neg_r(.Rax)
+            } else if node.aux == quarz_rust_parser.unary_op_code(.Not) {
+                cg.asm.test_rr(.Rax, .Rax)
+                cg.asm.setcc_r(.E, .Rax)
+                cg.asm.movzx_rb(.Rax, .Rax)
+            }
+        },
+        .ExprBinary => {
+            if node.child_len < 2 { return }
+            if cg.optimize {
+                if cg_eval_const_i64(cg, ast, src, node_id) is .Some(folded) {
+                    cg.asm.mov_ri64(.Rax, folded)
+                    return
+                }
+            }
+            let lhs = ast.children[node.child_start]
+            let rhs = ast.children[node.child_start + 1]
+            let op = node.aux
+            if cg.optimize {
+                let lc = cg_eval_const_i64(cg, ast, src, lhs)
+                let rc = cg_eval_const_i64(cg, ast, src, rhs)
+                if op == quarz_rust_parser.binary_op_code(.Add) {
+                    if rc is .Some(0) { cg_emit_expr(mut cg, ast, src, lhs)?; return }
+                    if lc is .Some(0) { cg_emit_expr(mut cg, ast, src, rhs)?; return }
+                } else if op == quarz_rust_parser.binary_op_code(.Sub) {
+                    if rc is .Some(0) { cg_emit_expr(mut cg, ast, src, lhs)?; return }
+                } else if op == quarz_rust_parser.binary_op_code(.Mul) {
+                    if rc is .Some(1) { cg_emit_expr(mut cg, ast, src, lhs)?; return }
+                    if lc is .Some(1) { cg_emit_expr(mut cg, ast, src, rhs)?; return }
+                    if rc is .Some(0) || lc is .Some(0) { cg.asm.mov_ri64(.Rax, 0); return }
+                }
+            }
+            if op == quarz_rust_parser.binary_op_code(.And) {
+                let false_lbl = cg.asm.create_label()
+                let end_lbl = cg.asm.create_label()
+                cg_emit_expr(mut cg, ast, src, lhs)?
+                cg.asm.test_rr(.Rax, .Rax)
+                cg.asm.jcc_label(.E, false_lbl)?
+                cg_emit_expr(mut cg, ast, src, rhs)?
+                cg.asm.test_rr(.Rax, .Rax)
+                cg.asm.setcc_r(.NE, .Rax)
+                cg.asm.movzx_rb(.Rax, .Rax)
+                cg.asm.jmp_label(end_lbl)?
+                cg.asm.bind_label(false_lbl)?
+                cg.asm.mov_ri64(.Rax, 0)
+                cg.asm.bind_label(end_lbl)?
+                return
+            }
+            if op == quarz_rust_parser.binary_op_code(.Or) {
+                let true_lbl = cg.asm.create_label()
+                let end_lbl = cg.asm.create_label()
+                cg_emit_expr(mut cg, ast, src, lhs)?
+                cg.asm.test_rr(.Rax, .Rax)
+                cg.asm.jcc_label(.NE, true_lbl)?
+                cg_emit_expr(mut cg, ast, src, rhs)?
+                cg.asm.test_rr(.Rax, .Rax)
+                cg.asm.setcc_r(.NE, .Rax)
+                cg.asm.movzx_rb(.Rax, .Rax)
+                cg.asm.jmp_label(end_lbl)?
+                cg.asm.bind_label(true_lbl)?
+                cg.asm.mov_ri64(.Rax, 1)
+                cg.asm.bind_label(end_lbl)?
+                return
+            }
+            cg_emit_expr(mut cg, ast, src, lhs)?
+            cg_push_rax(mut cg)
+            cg_emit_expr(mut cg, ast, src, rhs)?
+            cg.asm.mov_rr(.Rcx, .Rax)
+            cg_pop_r(mut cg, .Rax)
+            cg_emit_binop_rax_rcx(mut cg, op)
+        },
+        .ExprAssign => {
+            if node.child_len < 2 { return }
+            let lhs = ast.children[node.child_start]
+            let rhs = ast.children[node.child_start + 1]
+            cg_emit_expr(mut cg, ast, src, rhs)?
+            cg_push_rax(mut cg)
+            let ok = cg_eval_lvalue_addr(mut cg, ast, src, lhs)?
+            cg_pop_r(mut cg, .Rcx)
+            if ok {
+                cg.asm.mov_mr(.BaseDisp { base: .Rax, disp: 0 }, .Rcx)?
+            }
+            cg.asm.mov_ri64(.Rax, 0)
+        },
+        .ExprAssignOp => {
+            if node.child_len < 2 { return }
+            let lhs = ast.children[node.child_start]
+            let rhs = ast.children[node.child_start + 1]
+            cg_emit_expr(mut cg, ast, src, rhs)?
+            cg_push_rax(mut cg)
+            let ok = cg_eval_lvalue_addr(mut cg, ast, src, lhs)?
+            cg.asm.mov_rr(.Rdx, .Rax)
+            cg_pop_r(mut cg, .Rcx)
+            if ok {
+                let addr_tmp = cg_alloc_temp(mut cg)
+                cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rdx, disp: 0 })?
+                cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - addr_tmp }, .Rdx)?
+                cg_emit_binop_rax_rcx(mut cg, node.aux)
+                cg.asm.mov_rm(.Rdx, .BaseDisp { base: .Rbp, disp: 0 - addr_tmp })?
+                cg.asm.mov_mr(.BaseDisp { base: .Rdx, disp: 0 }, .Rax)?
+            }
+            cg.asm.mov_ri64(.Rax, 0)
+        },
+        .ExprField => {
+            if node.child_len < 2 { return }
+            let base_id = ast.children[node.child_start]
+            let field_id = ast.children[node.child_start + 1]
+            let field_name = cg_slice_safe(src, ast.nodes[field_id].start, ast.nodes[field_id].end).trim_view().clone()
+            let base_node = ast.nodes[base_id]
+            if cg_parse_tuple_index(field_name) is .Some(tidx) {
+                let disp: i32 = (tidx * 8).to_i32()
+                if base_node.kind == .ExprIdent {
+                    let var_name = cg_slice_safe(src, base_node.start, base_node.end).trim_view().clone()
+                    let li = cg_find_local(cg, var_name) ?? {
+                        cg_err(mut cg, "unknown tuple variable '$var_name'")
+                        return
+                    }
+                    let lv = cg.locals[li]
+                    if lv.is_ptr {
+                        cg.asm.mov_rm(.Rdx, .BaseDisp { base: .Rbp, disp: 0 - lv.offset })?
+                        cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rdx, disp: disp })?
+                    } else {
+                        cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: (0 - lv.offset) + disp })?
+                    }
+                } else {
+                    cg_emit_expr(mut cg, ast, src, base_id)?
+                    cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rax, disp: disp })?
+                }
+                return
+            }
+            if base_node.kind != .ExprIdent {
+                cg_err(mut cg, "nested field read not supported")
+                return
+            }
+            let var_name = cg_slice_safe(src, base_node.start, base_node.end).trim_view().clone()
+            let li = cg_find_local(cg, var_name) ?? {
+                cg_err(mut cg, "unknown struct variable '$var_name'")
+                return
+            }
+            let lv = cg.locals[li]
+            let fi = cg_find_field_index(cg, lv.struct_name, field_name) ?? {
+                cg_err(mut cg, "unknown field '$field_name' on struct '${lv.struct_name}'")
+                return
+            }
+            let disp: i32 = (fi * 8).to_i32()
+            if lv.is_ptr {
+                cg.asm.mov_rm(.Rdx, .BaseDisp { base: .Rbp, disp: 0 - lv.offset })?
+                cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rdx, disp: disp })?
+            } else {
+                cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: (0 - lv.offset) + disp })?
+            }
+        },
+        .ExprIndex => {
+            if node.child_len < 2 { return }
+            let base_id = ast.children[node.child_start]
+            let idx_id = ast.children[node.child_start + 1]
+            let base_node = ast.nodes[base_id]
+            // String byte indexing: `s.as_bytes()[i]` or `"ABC".as_bytes()[i]` or `"ABC"[i]`
+            let is_as_bytes = false
+            if base_node.kind == .ExprMethodCall && base_node.child_len >= 1 {
+                let recv_id = ast.children[base_node.child_start]
+                let mname = cg_extract_method_name(src, ast.nodes[recv_id].end)
+                if mname == "as_bytes" {
+                    is_as_bytes = true
+                }
+            }
+            if is_as_bytes || (base_node.kind == .ExprLit && cg_is_str_lit(cg_slice_safe(src, base_node.start, base_node.end).trim_view())) {
+                cg_emit_expr(mut cg, ast, src, base_id)?
+                let ptr_tmp = cg_alloc_temp(mut cg)
+                cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: 0 - ptr_tmp }, .Rax)?
+                cg_emit_expr(mut cg, ast, src, idx_id)?
+                cg.asm.mov_rr(.Rcx, .Rax)
+                cg.asm.mov_rm(.Rdx, .BaseDisp { base: .Rbp, disp: 0 - ptr_tmp })?
+                cg.asm.movzx_rm_b(.Rax, .IndexDisp { base: .Rdx, index: .Rcx, scale: 1, disp: 0 })?
+                return
+            }
+            if base_node.kind != .ExprIdent {
+                cg_err(mut cg, "non-ident array index not supported")
+                return
+            }
+            let var_name = cg_slice_safe(src, base_node.start, base_node.end).trim_view().clone()
+            let li = cg_find_local(cg, var_name) ?? {
+                cg_err(mut cg, "unknown array variable '$var_name'")
+                return
+            }
+            let lv_off = cg.locals[li].offset
+            let lv_ptr = cg.locals[li].is_ptr
+            let lv_str = cg.locals[li].is_str
+            cg_emit_expr(mut cg, ast, src, idx_id)?
+            cg.asm.mov_rr(.Rcx, .Rax)
+            if lv_str {
+                cg.asm.mov_rm(.Rdx, .BaseDisp { base: .Rbp, disp: 0 - lv_off })?
+                cg.asm.movzx_rm_b(.Rax, .IndexDisp { base: .Rdx, index: .Rcx, scale: 1, disp: 0 })?
+            } else if lv_ptr {
+                cg.asm.mov_rm(.Rdx, .BaseDisp { base: .Rbp, disp: 0 - lv_off })?
+                cg.asm.mov_rm(.Rax, .IndexDisp { base: .Rdx, index: .Rcx, scale: 8, disp: 0 })?
+            } else {
+                cg.asm.lea(.Rdx, .BaseDisp { base: .Rbp, disp: 0 - lv_off })?
+                cg.asm.mov_rm(.Rax, .IndexDisp { base: .Rdx, index: .Rcx, scale: 8, disp: 0 })?
+            }
+        },
+        .ExprIf => {
+            if node.child_len < 2 { return }
+            let cond_id = ast.children[node.child_start]
+            let then_id = ast.children[node.child_start + 1]
+            let else_lbl = cg.asm.create_label()
+            let end_lbl = cg.asm.create_label()
+            cg_emit_expr(mut cg, ast, src, cond_id)?
+            cg.asm.test_rr(.Rax, .Rax)
+            cg.asm.jcc_label(.E, else_lbl)?
+            cg_emit_block(mut cg, ast, src, then_id)?
+            cg.asm.jmp_label(end_lbl)?
+            cg.asm.bind_label(else_lbl)?
+            if node.child_len >= 3 {
+                let else_id = ast.children[node.child_start + 2]
+                cg_emit_expr(mut cg, ast, src, else_id)?
+            } else {
+                cg.asm.mov_ri64(.Rax, 0)
+            }
+            cg.asm.bind_label(end_lbl)?
+        },
+        .ExprWhile => {
+            if node.child_len < 2 { return }
+            let cond_id = ast.children[node.child_start]
+            let body_id = ast.children[node.child_start + 1]
+            let cond_lbl = cg.asm.create_label()
+            let end_lbl = cg.asm.create_label()
+            cg.loops.push(LoopTargets { cont_lbl: cond_lbl, break_lbl: end_lbl })
+            cg.asm.bind_label(cond_lbl)?
+            cg_emit_expr(mut cg, ast, src, cond_id)?
+            cg.asm.test_rr(.Rax, .Rax)
+            cg.asm.jcc_label(.E, end_lbl)?
+            cg_emit_block(mut cg, ast, src, body_id)?
+            cg.asm.jmp_label(cond_lbl)?
+            cg.asm.bind_label(end_lbl)?
+            if cg.loops.len() > 0 {
+                let _ = cg.loops.pop() catch { NotFound {} => { cg_err(mut cg, "loop stack underflow"); LoopTargets { cont_lbl: end_lbl, break_lbl: end_lbl } } }
+            }
+            cg.asm.mov_ri64(.Rax, 0)
+        },
+        .ExprLoop => {
+            if node.child_len < 1 { return }
+            let body_id = ast.children[node.child_start]
+            let top_lbl = cg.asm.create_label()
+            let end_lbl = cg.asm.create_label()
+            cg.loops.push(LoopTargets { cont_lbl: top_lbl, break_lbl: end_lbl })
+            cg.asm.bind_label(top_lbl)?
+            cg_emit_block(mut cg, ast, src, body_id)?
+            cg.asm.jmp_label(top_lbl)?
+            cg.asm.bind_label(end_lbl)?
+            if cg.loops.len() > 0 {
+                let _ = cg.loops.pop() catch { NotFound {} => { cg_err(mut cg, "loop stack underflow"); LoopTargets { cont_lbl: end_lbl, break_lbl: end_lbl } } }
+            }
+        },
+        .ExprBreak => {
+            if node.child_len >= 1 {
+                cg_emit_expr(mut cg, ast, src, ast.children[node.child_start])?
+            } else {
+                cg.asm.mov_ri64(.Rax, 0)
+            }
+            if cg.loops.len() == 0 {
+                cg_err(mut cg, "break outside loop")
+                return
+            }
+            let tgt = cg.loops[cg.loops.len() - 1]
+            cg.asm.jmp_label(tgt.break_lbl)?
+        },
+        .ExprContinue => {
+            if cg.loops.len() == 0 {
+                cg_err(mut cg, "continue outside loop")
+                return
+            }
+            let tgt = cg.loops[cg.loops.len() - 1]
+            cg.asm.jmp_label(tgt.cont_lbl)?
+        },
+        .ExprFor => cg_emit_for(mut cg, ast, src, node_id)?,
+        .ExprReturn => {
+            if node.child_len >= 1 {
+                cg_emit_expr(mut cg, ast, src, ast.children[node.child_start])?
+                cg_emit_sret_copy(mut cg)?
+            } else {
+                cg.asm.mov_ri64(.Rax, 0)
+            }
+            cg.asm.jmp_label(cg.epilogue_lbl)?
+        },
+        .ExprMatch => cg_emit_match(mut cg, ast, src, node_id)?,
+        .ExprMacroCall => {
+            if node.child_len < 1 { return }
+            let path_id = ast.children[node.child_start]
+            let mname = cg_slice_safe(src, ast.nodes[path_id].start, ast.nodes[path_id].end).trim_view()
+            if mname == "println" {
+                cg_emit_println(mut cg, ast, src, node_id, true)?
+            } else if mname == "print" {
+                cg_emit_println(mut cg, ast, src, node_id, false)?
+            } else {
+                cg.asm.mov_ri64(.Rax, 0)
+            }
+        },
+        .ExprMethodCall => cg_emit_method_call(mut cg, ast, src, node_id)?,
+        .ExprCall => cg_emit_call_expr(mut cg, ast, src, node_id, 0)?,
+        _ => {
+            cg_err(mut cg, "unsupported expression node kind")
+        },
+    }
+}
+
+priv fn cg_load_incoming_word(mut cg: Codegen, abi_idx: u64, dest_disp: i32) fails { quarz_x86_64.AsmError } {
+    if abi_idx < 6 {
+        cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: dest_disp }, cg_param_reg(abi_idx))?
+    } else {
+        let caller_disp: i32 = 16 + ((abi_idx - 6) * 8).to_i32()
+        cg.asm.mov_rm(.Rax, .BaseDisp { base: .Rbp, disp: caller_disp })?
+        cg.asm.mov_mr(.BaseDisp { base: .Rbp, disp: dest_disp }, .Rax)?
+    }
+}
+
+priv fn cg_compile_fn(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, fn_meta: FnMeta) fails { quarz_x86_64.AsmError } {
+    let fn_node = ast.nodes[fn_meta.node_id]
+    cg.locals.clear()
+    cg.loops.clear()
+    cg.frame_used = 0
+    cg.stack_depth = 0
+    cg.epilogue_lbl = cg.asm.create_label()
+    cg.cur_returns_struct = fn_meta.returns_struct.clone()
+    cg.cur_returns_tuple_len = fn_meta.returns_tuple_len
+    cg.sret_off = 0
+
+    cg.asm.bind_label(fn_meta.label)?
+    cg.asm.push_r(.Rbp)
+    cg.asm.mov_rr(.Rbp, .Rsp)
+    let sub_rsp_off = cg.asm.sub_rsp_imm32_placeholder()
+
+    // Bind parameters (SysV AMD64 ABI: 0..5 in regs, 6+ at [rbp + 16 + (i-6)*8]).
+    // Hidden sret pointer (if returning a struct or tuple) occupies ABI slot 0.
+    let abi_idx: u64 = 0
+    if !fn_meta.returns_struct.is_empty() || fn_meta.returns_tuple_len > 0 {
+        let sret_slot = cg_alloc_temp(mut cg)
+        cg.sret_off = sret_slot
+        cg_load_incoming_word(mut cg, 0, 0 - sret_slot)?
+        abi_idx = 1
+    }
+    let body_id: Option<u64> = .None
+    for ci in 0..fn_node.child_len {
+        let cid = ast.children[fn_node.child_start + ci]
+        let ch = ast.nodes[cid]
+        if ch.kind == .Param {
+            if ch.aux == 2 {
+                // `&self` / `&mut self` / `self` receiver pointer
+                let off = cg_alloc_local_full(mut cg, "self", 1, fn_meta.impl_type, false, 0, false, true, false)
+                cg_load_incoming_word(mut cg, abi_idx, 0 - off)?
+                abi_idx += 1
+            } else if ch.child_len >= 1 {
+                let pname = cg_extract_pat_ident(src, ast, ast.children[ch.child_start])
+                let pty = cg_extract_node_type_ref(src, ast, cid)
+                let p_is_enum = !pty.is_empty() && cg_find_enum(cg, pty) is .Some(_)
+                let p_is_str = !pty.is_empty() && cg_is_str_type(pty)
+                let p_is_arr_ref = !pty.is_empty() && cg_is_array_ref_type(pty)
+                let p_is_ptr = !pty.is_empty() && !p_is_str && pty.starts_with("&")
+                let p_tlen = if !pty.is_empty() { cg_extract_tuple_len(pty) } else { 0 }
+                if p_is_enum {
+                    let off = cg_alloc_local_full(mut cg, pname, 2, "", false, 0, false, false, true)
+                    cg_load_incoming_word(mut cg, abi_idx, 0 - off)?
+                    abi_idx += 1
+                    cg_load_incoming_word(mut cg, abi_idx, (0 - off) + 8)?
+                    abi_idx += 1
+                } else if p_is_str {
+                    let off = cg_alloc_local_ext(mut cg, pname, 2, "", false, 0, false, false, false, true, 0)
+                    cg_load_incoming_word(mut cg, abi_idx, 0 - off)?
+                    abi_idx += 1
+                    cg_load_incoming_word(mut cg, abi_idx, (0 - off) + 8)?
+                    abi_idx += 1
+                } else {
+                    let is_ptr_final = p_is_ptr || p_tlen > 0
+                    let off = cg_alloc_local_ext(mut cg, pname, 1, "", p_is_arr_ref, 0, false, is_ptr_final, false, false, p_tlen)
+                    cg_load_incoming_word(mut cg, abi_idx, 0 - off)?
+                    abi_idx += 1
+                }
+            }
+        } else if ch.kind == .Block {
+            body_id = .Some(cid)
+        }
+    }
+
+    match body_id {
+        .Some(bid) => {
+            cg_emit_block(mut cg, ast, src, bid)?
+            cg_emit_sret_copy(mut cg)?
+        },
+        .None => cg.asm.mov_ri64(.Rax, 0),
+    }
+
+    cg.asm.bind_label(cg.epilogue_lbl)?
+    let frame_sz = cg_align_up_i32(cg.frame_used, 16)
+    cg.asm.patch_i32_at(sub_rsp_off, frame_sz)
+
+    cg.asm.mov_rr(.Rsp, .Rbp)
+    cg.asm.pop_r(.Rbp)
+    cg.asm.ret()
+}
+
+priv fn cg_compile_closure(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, cl: ClosureItem) fails { quarz_x86_64.AsmError } {
+    let cl_node = ast.nodes[cl.node_id]
+    cg.locals.clear()
+    cg.loops.clear()
+    cg.frame_used = 0
+    cg.stack_depth = 0
+    cg.epilogue_lbl = cg.asm.create_label()
+    cg.cur_returns_struct = ""
+    cg.cur_returns_tuple_len = 0
+    cg.sret_off = 0
+
+    cg.asm.bind_label(cl.label)?
+    cg.asm.push_r(.Rbp)
+    cg.asm.mov_rr(.Rbp, .Rsp)
+    let sub_rsp_off = cg.asm.sub_rsp_imm32_placeholder()
+
+    let abi_idx: u64 = 0
+    for ci in 0..cl_node.child_len {
+        let cid = ast.children[cl_node.child_start + ci]
+        let ch = ast.nodes[cid]
+        if ch.kind == .Param && ch.child_len >= 1 {
+            let pname = cg_extract_pat_ident(src, ast, ast.children[ch.child_start])
+            let off = cg_alloc_local(mut cg, pname, 1, "", false, 0, false)
+            cg_load_incoming_word(mut cg, abi_idx, 0 - off)?
+            abi_idx += 1
+        }
+    }
+    if cl_node.child_len >= 1 {
+        let body_id = ast.children[cl_node.child_start + cl_node.child_len - 1]
+        cg_emit_expr(mut cg, ast, src, body_id)?
+    } else {
+        cg.asm.mov_ri64(.Rax, 0)
+    }
+
+    cg.asm.bind_label(cg.epilogue_lbl)?
+    let frame_sz = cg_align_up_i32(cg.frame_used, 16)
+    cg.asm.patch_i32_at(sub_rsp_off, frame_sz)
+
+    cg.asm.mov_rr(.Rsp, .Rbp)
+    cg.asm.pop_r(.Rbp)
+    cg.asm.ret()
+}
+
+priv fn cg_collect_fn_meta(mut cg: Codegen, ast: quarz_rust_parser.Ast, src: str, fn_id: u64, impl_type: str) -> FnMeta {
+    let node = ast.nodes[fn_id]
+    let raw_name = cg_extract_ident_after(cg_slice_safe(src, node.start, node.end), "fn ")
+    let fname = if impl_type.is_empty() { raw_name } else { "${impl_type}::$raw_name" }
+    let pcount: u64 = 0
+    let has_self = false
+    let param_is_enum: Vec<bool> = []
+    let param_is_str: Vec<bool> = []
+    for pi in 0..node.child_len {
+        let pid = ast.children[node.child_start + pi]
+        let pch = ast.nodes[pid]
+        if pch.kind == .Param {
+            pcount += 1
+            if pch.aux == 2 {
+                has_self = true
+            } else {
+                let pty = cg_extract_node_type_ref(src, ast, pid)
+                param_is_enum.push(!pty.is_empty() && cg_find_enum(cg, pty) is .Some(_))
+                param_is_str.push(!pty.is_empty() && cg_is_str_type(pty))
+            }
+        }
+    }
+    let ret_ty = cg_extract_fn_return_type(src, ast, fn_id)
+    let ret_struct = if !ret_ty.is_empty() && cg_find_struct(cg, ret_ty) is .Some(_) { ret_ty.clone() } else { "" }
+    let ret_enum = !ret_ty.is_empty() && cg_find_enum(cg, ret_ty) is .Some(_)
+    let ret_str = !ret_ty.is_empty() && cg_is_str_type(ret_ty)
+    let ret_tuple_len = if !ret_ty.is_empty() { cg_extract_tuple_len(ret_ty) } else { 0 }
+    let lbl = cg.asm.create_label()
+    FnMeta {
+        name: fname,
+        label: lbl,
+        node_id: fn_id,
+        param_count: pcount,
+        impl_type: impl_type.clone(),
+        has_self: has_self,
+        returns_struct: ret_struct,
+        returns_enum: ret_enum,
+        returns_str: ret_str,
+        returns_tuple_len: ret_tuple_len,
+        param_is_enum: param_is_enum,
+        param_is_str: param_is_str,
+    }
+}
+
+priv fn cg_extract_enum_def(src: str, ast: quarz_rust_parser.Ast, enum_id: u64) -> EnumDef {
+    let node = ast.nodes[enum_id]
+    let ename = cg_extract_ident_after(cg_slice_safe(src, node.start, node.end), "enum ")
+    let variants: Vec<EnumVariantDef> = []
+    let next_tag: i64 = 0
+    for ci in 0..node.child_len {
+        let cid = ast.children[node.child_start + ci]
+        let ch = ast.nodes[cid]
+        if ch.kind == .Variant {
+            let vraw = cg_slice_safe(src, ch.start, ch.end)
+            let vname = cg_extract_field_name(vraw)
+            let has_pay = vraw.contains("(")
+            if !vname.is_empty() {
+                variants.push(EnumVariantDef { name: vname, tag: next_tag, has_payload: has_pay })
+                next_tag += 1
+            }
+        }
+    }
+    EnumDef { name: ename, variants: variants }
+}
+
+/// Compiles Rust source code into a standalone Linux x86-64 ELF64 `ET_EXEC` binary
+/// with configurable constant-folding and peephole optimization.
+pub fn compile_rust_to_elf64_with_opts(src: str, optimize: bool) -> Result<Vec<u8>, str> {
+    let ast = quarz_rust_parser.parse_edition(src, .Rust2021)
+    if ast.errors.len() > 0 {
+        return .Err("parse error: ${ast.errors[0].msg}")
+    }
+
+    let asm = quarz_x86_64.Asm.new()
+    asm.set_peephole(optimize)
+    let cg = Codegen {
+        asm: asm,
+        rodata: std.bytes.Bytes.new(),
+        rodata_patches: [],
+        structs: [],
+        consts: [],
+        enums: [],
+        fns: [],
+        print_i64_lbl: quarz_x86_64.LabelId { raw: 0 },
+        locals: [],
+        frame_used: 0,
+        stack_depth: 0,
+        loops: [],
+        epilogue_lbl: quarz_x86_64.LabelId { raw: 0 },
+        sret_off: 0,
+        cur_returns_struct: "",
+        cur_returns_tuple_len: 0,
+        pending_closures: [],
+        optimize: optimize,
+        err_msg: "",
+        has_err: false,
+    }
+    cg.print_i64_lbl = cg.asm.create_label()
+
+    // Pass 1: collect top-level structs, enums, and consts so fn/impl signatures resolve them.
+    let root = ast.nodes[ast.root]
+    for ci in 0..root.child_len {
+        let cid = ast.children[root.child_start + ci]
+        let node = ast.nodes[cid]
+        if node.kind == .ItemStruct {
+            let sname = cg_extract_ident_after(cg_slice_safe(src, node.start, node.end), "struct ")
+            let fields = cg_extract_struct_field_names(src, ast, cid)
+            cg.structs.push(StructDef { name: sname, fields: fields })
+        } else if node.kind == .ItemEnum {
+            cg.enums.push(cg_extract_enum_def(src, ast, cid))
+        } else if node.kind == .ItemConst {
+            cg_register_const_item(mut cg, ast, src, cid)
+            if cg.has_err {
+                return .Err(cg.err_msg)
+            }
+        }
+    }
+
+    // Pass 2: collect top-level functions and impl methods / associated functions.
+    let main_lbl: Option<quarz_x86_64.LabelId> = .None
+    for ci in 0..root.child_len {
+        let cid = ast.children[root.child_start + ci]
+        let node = ast.nodes[cid]
+        if node.kind == .ItemFn {
+            let meta = cg_collect_fn_meta(mut cg, ast, src, cid, "")
+            if meta.name == "main" {
+                main_lbl = .Some(meta.label)
+            }
+            cg.fns.push(meta)
+        } else if node.kind == .ItemImpl {
+            let impl_ty = cg_extract_impl_type(src, ast, cid)
+            for mi in 0..node.child_len {
+                let mid = ast.children[node.child_start + mi]
+                if ast.nodes[mid].kind == .ItemFn {
+                    let meta = cg_collect_fn_meta(mut cg, ast, src, mid, impl_ty)
+                    cg.fns.push(meta)
+                }
+            }
+        }
+    }
+
+    let entry_main = main_lbl ?? return .Err("missing `fn main` entrypoint")
+
+    // Emit `_start` at offset 0 of .text: call main, sys_exit(rax & 0xFF).
+    cg.asm.call_label(entry_main) catch { _ => return .Err("failed to emit call to main") }
+    cg.asm.alu_ri32(.And, .Rax, 0xFF)
+    cg.asm.mov_rr(.Rdi, .Rax)
+    cg.asm.mov_ri64(.Rax, 60) // sys_exit
+    cg.asm.syscall()
+
+    // Emit built-in print_i64 runtime helper.
+    cg_emit_print_i64_helper(mut cg) catch { _ => return .Err("failed to emit print_i64 helper") }
+
+    // Compile all user functions and impl methods.
+    let fn_count = cg.fns.len()
+    for fi in 0..fn_count {
+        let p_enum_copy: Vec<bool> = []
+        for k in 0..cg.fns[fi].param_is_enum.len() {
+            p_enum_copy.push(cg.fns[fi].param_is_enum[k])
+        }
+        let p_str_copy: Vec<bool> = []
+        for k in 0..cg.fns[fi].param_is_str.len() {
+            p_str_copy.push(cg.fns[fi].param_is_str[k])
+        }
+        let meta = FnMeta {
+            name: cg.fns[fi].name.clone(),
+            label: cg.fns[fi].label,
+            node_id: cg.fns[fi].node_id,
+            param_count: cg.fns[fi].param_count,
+            impl_type: cg.fns[fi].impl_type.clone(),
+            has_self: cg.fns[fi].has_self,
+            returns_struct: cg.fns[fi].returns_struct.clone(),
+            returns_enum: cg.fns[fi].returns_enum,
+            returns_str: cg.fns[fi].returns_str,
+            returns_tuple_len: cg.fns[fi].returns_tuple_len,
+            param_is_enum: p_enum_copy,
+            param_is_str: p_str_copy,
+        }
+        cg_compile_fn(mut cg, ast, src, meta) catch { _ => return .Err("failed to compile function") }
+        if cg.has_err {
+            return .Err(cg.err_msg)
+        }
+    }
+
+    // Compile all non-capturing closures encountered during codegen (including nested).
+    let cl_idx: u64 = 0
+    while cl_idx < cg.pending_closures.len() {
+        let cl = cg.pending_closures[cl_idx]
+        cl_idx += 1
+        cg_compile_closure(mut cg, ast, src, cl) catch { _ => return .Err("failed to compile closure") }
+        if cg.has_err {
+            return .Err(cg.err_msg)
+        }
+    }
+
+    let text = quarz_x86_64.Asm.finalize(move cg.asm) catch {
+        _ => return .Err("x86_64 assembly finalization failed"),
+    }
+
+    let base_vaddr: u64 = 0x400000
+    let text_off: u64 = 128
+    let text_vaddr = base_vaddr + text_off
+    let rodata_vec = std.bytes.Bytes.into_vec(move cg.rodata)
+    let rodata_off = cg_align_up_u64(text_off + text.len(), 16)
+    let rodata_vaddr = base_vaddr + rodata_off
+
+    // Patch absolute .rodata addresses into finalized .text immediates.
+    for pi in 0..cg.rodata_patches.len() {
+        let patch = cg.rodata_patches[pi]
+        cg_patch_u64_le(mut text, patch.imm_off, rodata_vaddr + patch.rodata_off)
+    }
+
+    let total_sz = if rodata_vec.len() > 0 { rodata_off + rodata_vec.len() } else { text_off + text.len() }
+
+    let elf = quarz_elf64.ElfBuilder.new(quarz_elf64.ET_EXEC, quarz_elf64.EM_X86_64)
+    elf.set_entry(text_vaddr)
+    elf.add_phdr(quarz_elf64.Phdr {
+        p_type: quarz_elf64.PT_LOAD,
+        p_flags: quarz_elf64.PF_R | quarz_elf64.PF_X,
+        p_offset: 0,
+        p_vaddr: base_vaddr,
+        p_paddr: base_vaddr,
+        p_filesz: total_sz,
+        p_memsz: total_sz,
+        p_align: 0x1000,
+    })
+    let _ = elf.add_section(
+        ".text",
+        quarz_elf64.Shdr {
+            sh_name: 0,
+            sh_type: quarz_elf64.SHT_PROGBITS,
+            sh_flags: quarz_elf64.SHF_ALLOC | quarz_elf64.SHF_EXECINSTR,
+            sh_addr: text_vaddr,
+            sh_offset: text_off,
+            sh_size: text.len(),
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: 16,
+            sh_entsize: 0,
+        },
+        text.view_of(),
+    )
+    if rodata_vec.len() > 0 {
+        let _ = elf.add_section(
+            ".rodata",
+            quarz_elf64.Shdr {
+                sh_name: 0,
+                sh_type: quarz_elf64.SHT_PROGBITS,
+                sh_flags: quarz_elf64.SHF_ALLOC,
+                sh_addr: rodata_vaddr,
+                sh_offset: rodata_off,
+                sh_size: rodata_vec.len(),
+                sh_link: 0,
+                sh_info: 0,
+                sh_addralign: 16,
+                sh_entsize: 0,
+            },
+            rodata_vec.view_of(),
+        )
+    }
+    let bytes = elf.finish()
+    match quarz_elf64.validate_full(bytes.view_of()) {
+        .Ok(_) => .Ok(bytes),
+        .Err(_) => .Err("emitted ELF64 failed structural validation"),
+    }
+}
+
+/// Compiles Rust source code into a standalone Linux x86-64 ELF64 `ET_EXEC` binary
+/// with constant-folding and peephole optimization enabled.
+pub fn compile_rust_to_elf64(src: str) -> Result<Vec<u8>, str> {
+    compile_rust_to_elf64_with_opts(src, true)
+}

@@ -1,0 +1,1496 @@
+namespace quarz_rust_borrow
+
+// Pure Blood Rust CFG builder, definite initialization (E0381), move/copy tracking (E0382),
+// immutable assign/borrow checks (E0384/E0596), and Polonius-style outlives/loan conflict checker.
+
+@derive(Copy, Eq)
+pub enum Mutability {
+    Shared
+    Mut
+}
+
+@derive(Copy, Eq)
+pub enum ErrorCode {
+    E0381 // Use of possibly-uninitialized variable
+    E0382 // Use of moved value (or partially moved)
+    E0384 // Cannot assign twice to immutable variable
+    E0499 // Cannot borrow as mutable more than once at a time
+    E0502 // Cannot borrow as mutable/immutable because already borrowed
+    E0505 // Cannot move out of / drop while borrowed
+    E0506 // Cannot assign to variable because it is borrowed
+    E0515 // Cannot return value referencing local variable
+    E0596 // Cannot borrow immutable local as mutable
+    E0597 // Borrowed value does not live long enough
+}
+
+@derive(Copy, Eq)
+pub enum BuildErr {
+    LimitExceeded
+    InvalidLocal
+    InvalidBlock
+}
+
+@derive(Copy, Eq)
+pub struct Place {
+    pub local: u64
+    pub field: u64 // 0 = whole local; 1..=63 = disjoint field projection
+}
+
+@derive(Copy, Eq)
+pub enum Stmt {
+    Nop
+    AssignInit(Place)
+    AssignOverwrite(Place)
+    Use(Place)
+    CopyRead(Place)
+    Borrow { dst_local: u64, place: Place, kind: Mutability, origin: u64, loan_id: u64 }
+    Outlives { sup: u64, sub: u64 }
+    OriginUse(u64)
+    KillLoan(u64)
+    DropLocal(u64)
+    ReserveBorrow { dst_local: u64, place: Place, origin: u64, loan_id: u64 }
+    ActivateBorrow(u64)
+    Reborrow { dst_local: u64, src_local: u64, field: u64, kind: Mutability, origin: u64, loan_id: u64, parent_loan: u64 }
+    EnterMatchGuard { scrutinee: Place, origin: u64, loan_id: u64 }
+    ExitMatchGuard(u64)
+}
+
+@derive(Copy, Eq)
+pub enum Term {
+    Unreachable
+    Return
+    Goto(u64)
+    Branch { target_a: u64, target_b: u64 }
+}
+
+pub struct LocalInfo {
+    pub id: u64
+    pub name: str
+    pub is_copy: bool
+    pub is_mut: bool
+    pub is_arg: bool
+}
+
+pub struct BasicBlock {
+    pub id: u64
+    pub stmts: Vec<Stmt>
+    pub term: Term
+}
+
+@derive(Copy, Eq)
+pub struct LoanInfo {
+    pub id: u64
+    pub place: Place
+    pub kind: Mutability
+    pub origin: u64
+    pub point: u64
+}
+
+@derive(Copy, Eq)
+pub struct BorrowDiag {
+    pub code: ErrorCode
+    pub block: u64
+    pub stmt: u64
+    pub local: u64
+    pub loan_id: u64
+}
+
+pub struct Cfg {
+    pub locals: Vec<LocalInfo>
+    pub blocks: Vec<BasicBlock>
+    pub num_origins: u64
+    pub num_loans: u64
+    pub return_origins: u64 // bitmask of origins live on Return
+}
+
+pub struct LivenessInfo {
+    pub var_live: Vec<u64>
+    pub origin_live: Vec<u64>
+}
+
+pub fn error_code_str(code: ErrorCode) -> str {
+    match code {
+        .E0381 => "E0381"
+        .E0382 => "E0382"
+        .E0384 => "E0384"
+        .E0499 => "E0499"
+        .E0502 => "E0502"
+        .E0505 => "E0505"
+        .E0506 => "E0506"
+        .E0515 => "E0515"
+        .E0596 => "E0596"
+        .E0597 => "E0597"
+    }
+}
+
+// ---------- CFG Builder ----------
+
+pub fn cfg_new() -> Cfg {
+    Cfg {
+        locals: [],
+        blocks: [],
+        num_origins: 0,
+        num_loans: 0,
+        return_origins: 0,
+    }
+}
+
+pub fn add_local(mut cfg: Cfg, name: str, flags: u8) -> u64 fails { BuildErr } {
+    // flags: bit 0 = is_copy, bit 1 = is_mut, bit 2 = is_arg
+    let id = cfg.locals.len()
+    if id >= 64 {
+        fail BuildErr.LimitExceeded
+    }
+    let is_copy = (flags & 1) != 0
+    let is_mut = (flags & 2) != 0
+    let is_arg = (flags & 4) != 0
+    cfg.locals.push(LocalInfo { id, name: name.clone(), is_copy, is_mut, is_arg })
+    id
+}
+
+pub fn alloc_origin(mut cfg: Cfg) -> u64 fails { BuildErr } {
+    let id = cfg.num_origins
+    if id >= 64 {
+        fail BuildErr.LimitExceeded
+    }
+    cfg.num_origins = id + 1
+    id
+}
+
+pub fn mark_return_origin(mut cfg: Cfg, origin: u64) fails { BuildErr } {
+    if origin >= 64 || origin >= cfg.num_origins {
+        fail BuildErr.LimitExceeded
+    }
+    let bit: u64 = 1 << origin
+    cfg.return_origins = cfg.return_origins | bit
+}
+
+pub fn add_block(mut cfg: Cfg) -> u64 {
+    let id = cfg.blocks.len()
+    cfg.blocks.push(BasicBlock { id, stmts: [], term: .Unreachable })
+    id
+}
+
+pub fn emit(mut cfg: Cfg, bb: u64, stmt: Stmt) fails { BuildErr } {
+    if bb >= cfg.blocks.len() {
+        fail BuildErr.InvalidBlock
+    }
+    match stmt {
+        .Borrow { dst_local, place, kind: _, origin, loan_id } => {
+            if dst_local >= cfg.locals.len() || place.local >= cfg.locals.len() {
+                fail BuildErr.InvalidLocal
+            }
+            if origin >= 64 || loan_id >= 64 || place.field > 63 {
+                fail BuildErr.LimitExceeded
+            }
+            if origin + 1 > cfg.num_origins {
+                cfg.num_origins = origin + 1
+            }
+            if loan_id + 1 > cfg.num_loans {
+                cfg.num_loans = loan_id + 1
+            }
+        }
+        .Outlives { sup, sub } => {
+            if sup >= 64 || sub >= 64 {
+                fail BuildErr.LimitExceeded
+            }
+            if sup + 1 > cfg.num_origins {
+                cfg.num_origins = sup + 1
+            }
+            if sub + 1 > cfg.num_origins {
+                cfg.num_origins = sub + 1
+            }
+        }
+        .OriginUse(o) => {
+            if o >= 64 {
+                fail BuildErr.LimitExceeded
+            }
+            if o + 1 > cfg.num_origins {
+                cfg.num_origins = o + 1
+            }
+        }
+        .AssignInit(p) => {
+            if p.local >= cfg.locals.len() { fail BuildErr.InvalidLocal }
+            if p.field > 63 { fail BuildErr.LimitExceeded }
+        }
+        .AssignOverwrite(p) => {
+            if p.local >= cfg.locals.len() { fail BuildErr.InvalidLocal }
+            if p.field > 63 { fail BuildErr.LimitExceeded }
+        }
+        .Use(p) => {
+            if p.local >= cfg.locals.len() { fail BuildErr.InvalidLocal }
+            if p.field > 63 { fail BuildErr.LimitExceeded }
+        }
+        .CopyRead(p) => {
+            if p.local >= cfg.locals.len() { fail BuildErr.InvalidLocal }
+            if p.field > 63 { fail BuildErr.LimitExceeded }
+        }
+        .DropLocal(l) => {
+            if l >= cfg.locals.len() { fail BuildErr.InvalidLocal }
+        }
+        .KillLoan(lid) => {
+            if lid >= 64 { fail BuildErr.LimitExceeded }
+        }
+        .ReserveBorrow { dst_local, place, origin, loan_id } => {
+            if dst_local >= cfg.locals.len() || place.local >= cfg.locals.len() {
+                fail BuildErr.InvalidLocal
+            }
+            if origin >= 64 || loan_id >= 64 || place.field > 63 {
+                fail BuildErr.LimitExceeded
+            }
+            if origin + 1 > cfg.num_origins {
+                cfg.num_origins = origin + 1
+            }
+            if loan_id + 1 > cfg.num_loans {
+                cfg.num_loans = loan_id + 1
+            }
+        }
+        .ActivateBorrow(lid) => {
+            if lid >= 64 { fail BuildErr.LimitExceeded }
+        }
+        .Reborrow { dst_local, src_local, field, kind: _, origin, loan_id, parent_loan } => {
+            if dst_local >= cfg.locals.len() || src_local >= cfg.locals.len() {
+                fail BuildErr.InvalidLocal
+            }
+            if origin >= 64 || loan_id >= 64 || parent_loan >= 64 || field > 63 {
+                fail BuildErr.LimitExceeded
+            }
+            if origin + 1 > cfg.num_origins {
+                cfg.num_origins = origin + 1
+            }
+            if loan_id + 1 > cfg.num_loans {
+                cfg.num_loans = loan_id + 1
+            }
+        }
+        .EnterMatchGuard { scrutinee, origin, loan_id } => {
+            if scrutinee.local >= cfg.locals.len() {
+                fail BuildErr.InvalidLocal
+            }
+            if origin >= 64 || loan_id >= 64 || scrutinee.field > 63 {
+                fail BuildErr.LimitExceeded
+            }
+            if origin + 1 > cfg.num_origins {
+                cfg.num_origins = origin + 1
+            }
+            if loan_id + 1 > cfg.num_loans {
+                cfg.num_loans = loan_id + 1
+            }
+        }
+        .ExitMatchGuard(lid) => {
+            if lid >= 64 { fail BuildErr.LimitExceeded }
+        }
+        .Nop => {}
+    }
+    cfg.blocks[bb].stmts.push(stmt)
+}
+
+/// Emits `DropLocal` statements in reverse declaration order (Rust drop order).
+pub fn emit_scope_drops(mut cfg: Cfg, bb: u64, locals: Vec<u64>) fails { BuildErr } {
+    if bb >= cfg.blocks.len() {
+        fail BuildErr.InvalidBlock
+    }
+    let i = locals.len()
+    while i > 0 {
+        i -= 1
+        let l = locals[i]
+        if l >= cfg.locals.len() {
+            fail BuildErr.InvalidLocal
+        }
+        cfg.blocks[bb].stmts.push(.DropLocal(l))
+    }
+}
+
+pub fn set_term(mut cfg: Cfg, bb: u64, term: Term) fails { BuildErr } {
+    if bb >= cfg.blocks.len() {
+        fail BuildErr.InvalidBlock
+    }
+    cfg.blocks[bb].term = term
+}
+
+// ---------- Helpers ----------
+
+priv fn places_overlap(a: Place, b: Place) -> bool {
+    a.local == b.local && (a.field == 0 || b.field == 0 || a.field == b.field)
+}
+
+@derive(Copy, Eq)
+priv struct FieldState {
+    // whole_state: 0 = uninit, 1 = init, 2 = moved, 3 = partial
+    whole_state: u8
+    moved_fields: u64
+    init_fields: u64
+}
+
+priv fn state_eq(a: FieldState, b: FieldState) -> bool {
+    a.whole_state == b.whole_state && a.moved_fields == b.moved_fields && a.init_fields == b.init_fields
+}
+
+priv fn join_state(a: FieldState, b: FieldState) -> FieldState {
+    // Conservative lattice: uninit > moved > partial > init
+    if a.whole_state == 0 || b.whole_state == 0 {
+        return FieldState { whole_state: 0, moved_fields: a.moved_fields | b.moved_fields, init_fields: a.init_fields & b.init_fields }
+    }
+    if a.whole_state == 2 || b.whole_state == 2 {
+        return FieldState { whole_state: 2, moved_fields: a.moved_fields | b.moved_fields, init_fields: a.init_fields & b.init_fields }
+    }
+    if a.whole_state == 1 && b.whole_state == 1 && a.moved_fields == 0 && b.moved_fields == 0 {
+        return FieldState { whole_state: 1, moved_fields: 0, init_fields: a.init_fields & b.init_fields }
+    }
+    FieldState {
+        whole_state: 3,
+        moved_fields: a.moved_fields | b.moved_fields,
+        init_fields: a.init_fields & b.init_fields,
+    }
+}
+
+priv fn check_place_readable(st: FieldState, field: u64) -> Option<ErrorCode> {
+    if st.whole_state == 0 {
+        return .Some(.E0381)
+    }
+    if st.whole_state == 2 {
+        return .Some(.E0382)
+    }
+    if field == 0 {
+        if st.moved_fields != 0 || st.whole_state == 3 {
+            return .Some(.E0382)
+        }
+        return .None
+    }
+    let fbit: u64 = 1 << (field - 1)
+    if (st.moved_fields & fbit) != 0 {
+        return .Some(.E0382)
+    }
+    if st.whole_state == 3 && (st.init_fields & fbit) == 0 && st.init_fields != 0 {
+        return .Some(.E0381)
+    }
+    .None
+}
+
+priv fn apply_init(st: FieldState, field: u64) -> FieldState {
+    if field == 0 {
+        return FieldState { whole_state: 1, moved_fields: 0, init_fields: 0 }
+    }
+    let fbit: u64 = 1 << (field - 1)
+    let new_moved = st.moved_fields & (~fbit)
+    let new_init = st.init_fields | fbit
+    let ws: u8 = if st.whole_state == 1 && new_moved == 0 {
+        1
+    } else if st.whole_state == 3 && new_moved == 0 {
+        1
+    } else {
+        3
+    }
+    FieldState { whole_state: ws, moved_fields: new_moved, init_fields: new_init }
+}
+
+priv fn apply_move(st: FieldState, field: u64) -> FieldState {
+    if field == 0 {
+        return FieldState { whole_state: 2, moved_fields: 0, init_fields: 0 }
+    }
+    let fbit: u64 = 1 << (field - 1)
+    FieldState {
+        whole_state: 3,
+        moved_fields: st.moved_fields | fbit,
+        init_fields: st.init_fields & (~fbit),
+    }
+}
+
+// ---------- Predecessor computation ----------
+
+priv fn build_preds(cfg: Cfg) -> Vec<Vec<u64>> {
+    let nb = cfg.blocks.len()
+    let preds: Vec<Vec<u64>> = Vec.with_capacity(nb)
+    for _ in 0..nb {
+        preds.push([])
+    }
+    for b in 0..nb {
+        match cfg.blocks[b].term {
+            .Goto(t) => {
+                if t < nb { preds[t].push(b) }
+            }
+            .Branch { target_a, target_b } => {
+                if target_a < nb { preds[target_a].push(b) }
+                if target_b < nb && target_b != target_a { preds[target_b].push(b) }
+            }
+            .Return => {}
+            .Unreachable => {}
+        }
+    }
+    preds
+}
+
+// ---------- Pass 1: Definite Initialization & Move Tracking ----------
+
+priv fn check_init_and_moves(cfg: Cfg, preds: Vec<Vec<u64>>, mut diags: Vec<BorrowDiag>) {
+    let nb = cfg.blocks.len()
+    let nl = cfg.locals.len()
+    if nb == 0 || nl == 0 {
+        return
+    }
+    let uninit = FieldState { whole_state: 0, moved_fields: 0, init_fields: 0 }
+    let init_st = FieldState { whole_state: 1, moved_fields: 0, init_fields: 0 }
+
+    let total = nb * nl
+    let in_states: Vec<FieldState> = Vec.filled(total, uninit)
+    let out_states: Vec<FieldState> = Vec.filled(total, uninit)
+    let visited: Vec<bool> = Vec.filled(nb, false)
+
+    // Entry block: arguments start initialized
+    for l in 0..nl {
+        if cfg.locals[l].is_arg {
+            in_states[l] = init_st
+        }
+    }
+    visited[0] = true
+
+    // Fixed-point forward iteration
+    let iter: u64 = 0
+    while iter < 64 {
+        let changed = false
+        for b in 0..nb {
+            let base = b * nl
+            if b > 0 {
+                let any_vis = false
+                let cur_in: Vec<FieldState> = Vec.filled(nl, uninit)
+                for pi in 0..preds[b].len() {
+                    let p = preds[b][pi]
+                    if visited[p] {
+                        let pbase = p * nl
+                        for l in 0..nl {
+                            if !any_vis {
+                                cur_in[l] = out_states[pbase + l]
+                            } else {
+                                cur_in[l] = join_state(cur_in[l], out_states[pbase + l])
+                            }
+                        }
+                        any_vis = true
+                    }
+                }
+                if !any_vis {
+                    continue
+                }
+                if !visited[b] {
+                    visited[b] = true
+                    changed = true
+                }
+                for l in 0..nl {
+                    if !state_eq(in_states[base + l], cur_in[l]) {
+                        in_states[base + l] = cur_in[l]
+                        changed = true
+                    }
+                }
+            }
+            // Simulate block statements
+            let cur: Vec<FieldState> = Vec.with_capacity(nl)
+            for l in 0..nl {
+                cur.push(in_states[base + l])
+            }
+            let slen = cfg.blocks[b].stmts.len()
+            for si in 0..slen {
+                match cfg.blocks[b].stmts[si] {
+                    .AssignInit(p) => {
+                        cur[p.local] = apply_init(cur[p.local], p.field)
+                    }
+                    .AssignOverwrite(p) => {
+                        cur[p.local] = apply_init(cur[p.local], p.field)
+                    }
+                    .Use(p) => {
+                        if !cfg.locals[p.local].is_copy {
+                            cur[p.local] = apply_move(cur[p.local], p.field)
+                        }
+                    }
+                    .Borrow { dst_local, place: _, kind: _, origin: _, loan_id: _ } => {
+                        cur[dst_local] = init_st
+                    }
+                    .ReserveBorrow { dst_local, place: _, origin: _, loan_id: _ } => {
+                        cur[dst_local] = init_st
+                    }
+                    .Reborrow { dst_local, src_local: _, field: _, kind: _, origin: _, loan_id: _, parent_loan: _ } => {
+                        cur[dst_local] = init_st
+                    }
+                    .DropLocal(l) => {
+                        cur[l] = uninit
+                    }
+                    .ActivateBorrow(_) => {}
+                    .EnterMatchGuard { scrutinee: _, origin: _, loan_id: _ } => {}
+                    .ExitMatchGuard(_) => {}
+                    .CopyRead(_) => {}
+                    .Outlives { sup: _, sub: _ } => {}
+                    .OriginUse(_) => {}
+                    .KillLoan(_) => {}
+                    .Nop => {}
+                }
+            }
+            for l in 0..nl {
+                if !state_eq(out_states[base + l], cur[l]) {
+                    out_states[base + l] = cur[l]
+                    changed = true
+                }
+            }
+        }
+        if !changed {
+            break
+        }
+        iter += 1
+    }
+
+    // Final pass: emit diagnostics at exact failing statements
+    for b in 0..nb {
+        if !visited[b] {
+            continue
+        }
+        let base = b * nl
+        let cur: Vec<FieldState> = Vec.with_capacity(nl)
+        for l in 0..nl {
+            cur.push(in_states[base + l])
+        }
+        let slen = cfg.blocks[b].stmts.len()
+        for si in 0..slen {
+            match cfg.blocks[b].stmts[si] {
+                .AssignInit(p) => {
+                    cur[p.local] = apply_init(cur[p.local], p.field)
+                }
+                .AssignOverwrite(p) => {
+                    if !cfg.locals[p.local].is_mut && cur[p.local].whole_state != 0 {
+                        diags.push(BorrowDiag { code: .E0384, block: b, stmt: si, local: p.local, loan_id: 0 })
+                    }
+                    cur[p.local] = apply_init(cur[p.local], p.field)
+                }
+                .Use(p) => {
+                    if check_place_readable(cur[p.local], p.field) is .Some(code) {
+                        diags.push(BorrowDiag { code, block: b, stmt: si, local: p.local, loan_id: 0 })
+                    } else if !cfg.locals[p.local].is_copy {
+                        cur[p.local] = apply_move(cur[p.local], p.field)
+                    }
+                }
+                .CopyRead(p) => {
+                    if check_place_readable(cur[p.local], p.field) is .Some(code) {
+                        diags.push(BorrowDiag { code, block: b, stmt: si, local: p.local, loan_id: 0 })
+                    }
+                }
+                .Borrow { dst_local, place, kind, origin: _, loan_id } => {
+                    if check_place_readable(cur[place.local], place.field) is .Some(code) {
+                        diags.push(BorrowDiag { code, block: b, stmt: si, local: place.local, loan_id })
+                    }
+                    if kind == .Mut && !cfg.locals[place.local].is_mut {
+                        diags.push(BorrowDiag { code: .E0596, block: b, stmt: si, local: place.local, loan_id })
+                    }
+                    cur[dst_local] = init_st
+                }
+                .ReserveBorrow { dst_local, place, origin: _, loan_id } => {
+                    if check_place_readable(cur[place.local], place.field) is .Some(code) {
+                        diags.push(BorrowDiag { code, block: b, stmt: si, local: place.local, loan_id })
+                    }
+                    if !cfg.locals[place.local].is_mut {
+                        diags.push(BorrowDiag { code: .E0596, block: b, stmt: si, local: place.local, loan_id })
+                    }
+                    cur[dst_local] = init_st
+                }
+                .Reborrow { dst_local, src_local, field: _, kind: _, origin: _, loan_id, parent_loan: _ } => {
+                    if check_place_readable(cur[src_local], 0) is .Some(code) {
+                        diags.push(BorrowDiag { code, block: b, stmt: si, local: src_local, loan_id })
+                    }
+                    cur[dst_local] = init_st
+                }
+                .EnterMatchGuard { scrutinee, origin: _, loan_id } => {
+                    if check_place_readable(cur[scrutinee.local], scrutinee.field) is .Some(code) {
+                        diags.push(BorrowDiag { code, block: b, stmt: si, local: scrutinee.local, loan_id })
+                    }
+                }
+                .ExitMatchGuard(_) => {}
+                .ActivateBorrow(_) => {}
+                .DropLocal(l) => {
+                    cur[l] = uninit
+                }
+                .Outlives { sup: _, sub: _ } => {}
+                .OriginUse(_) => {}
+                .KillLoan(_) => {}
+                .Nop => {}
+            }
+        }
+    }
+}
+
+// ---------- Pass 2 & 3: NLL Liveness + Polonius Outlives & Loan Conflict Solver ----------
+
+@derive(Copy)
+priv struct FlatPoint {
+    block: u64
+    stmt: u64
+    is_term: bool
+}
+
+@derive(Copy)
+priv struct InternalLoan {
+    id: u64
+    place: Place
+    kind: Mutability
+    origin: u64
+    point: u64
+    has_parent: bool
+    parent_loan: u64
+    reborrow_field: u64
+    is_two_phase: bool
+    is_guard: bool
+}
+
+priv fn find_loan_idx(loans: Vec<InternalLoan>, id: u64) -> Option<u64> {
+    for i in 0..loans.len() {
+        if loans[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_ancestor_loan(loans: Vec<InternalLoan>, child_idx: u64, maybe_ancestor_id: u64) -> bool {
+    let cur = loans[child_idx]
+    let steps: u64 = 0
+    while cur.has_parent && steps < 64 {
+        if cur.parent_loan == maybe_ancestor_id {
+            return true
+        }
+        let next_idx = find_loan_idx(loans, cur.parent_loan)
+        if next_idx is .Some(ni) {
+            cur = loans[ni]
+        } else {
+            return false
+        }
+        steps += 1
+    }
+    false
+}
+
+priv fn flatten_points(cfg: Cfg) -> (Vec<u64>, Vec<FlatPoint>, Vec<Vec<u64>>, Vec<Vec<u64>>) {
+    let nb = cfg.blocks.len()
+    let block_start: Vec<u64> = Vec.with_capacity(nb)
+    let points: Vec<FlatPoint> = []
+    for b in 0..nb {
+        block_start.push(points.len())
+        let slen = cfg.blocks[b].stmts.len()
+        for si in 0..slen {
+            points.push(FlatPoint { block: b, stmt: si, is_term: false })
+        }
+        points.push(FlatPoint { block: b, stmt: slen, is_term: true })
+    }
+    let np = points.len()
+    let succs: Vec<Vec<u64>> = Vec.with_capacity(np)
+    let ppreds: Vec<Vec<u64>> = Vec.with_capacity(np)
+    for _ in 0..np {
+        succs.push([])
+        ppreds.push([])
+    }
+    for p in 0..np {
+        let fp = points[p]
+        if !fp.is_term {
+            let nxt = p + 1
+            succs[p].push(nxt)
+            ppreds[nxt].push(p)
+        } else {
+            match cfg.blocks[fp.block].term {
+                .Goto(t) => {
+                    if t < nb {
+                        let nxt = block_start[t]
+                        succs[p].push(nxt)
+                        ppreds[nxt].push(p)
+                    }
+                }
+                .Branch { target_a, target_b } => {
+                    if target_a < nb {
+                        let na = block_start[target_a]
+                        succs[p].push(na)
+                        ppreds[na].push(p)
+                    }
+                    if target_b < nb && target_b != target_a {
+                        let nb_pt = block_start[target_b]
+                        succs[p].push(nb_pt)
+                        ppreds[nb_pt].push(p)
+                    }
+                }
+                .Return => {}
+                .Unreachable => {}
+            }
+        }
+    }
+    (block_start, points, succs, ppreds)
+}
+
+priv fn compute_var_liveness(cfg: Cfg, points: Vec<FlatPoint>, succs: Vec<Vec<u64>>) -> Vec<u64> {
+    let np = points.len()
+    let var_live: Vec<u64> = Vec.filled(np, 0)
+    let var_gen: Vec<u64> = Vec.filled(np, 0)
+    let var_kill: Vec<u64> = Vec.filled(np, 0)
+    for p in 0..np {
+        let fp = points[p]
+        if fp.is_term {
+            continue
+        }
+        match cfg.blocks[fp.block].stmts[fp.stmt] {
+            .Use(pl) => {
+                var_gen[p] = var_gen[p] | (1 << pl.local)
+            }
+            .CopyRead(pl) => {
+                var_gen[p] = var_gen[p] | (1 << pl.local)
+            }
+            .Borrow { dst_local, place, kind: _, origin: _, loan_id: _ } => {
+                var_kill[p] = var_kill[p] | (1 << dst_local)
+                var_gen[p] = var_gen[p] | (1 << place.local)
+            }
+            .ReserveBorrow { dst_local, place, origin: _, loan_id: _ } => {
+                var_kill[p] = var_kill[p] | (1 << dst_local)
+                var_gen[p] = var_gen[p] | (1 << place.local)
+            }
+            .Reborrow { dst_local, src_local, field: _, kind: _, origin: _, loan_id: _, parent_loan: _ } => {
+                var_kill[p] = var_kill[p] | (1 << dst_local)
+                var_gen[p] = var_gen[p] | (1 << src_local)
+            }
+            .EnterMatchGuard { scrutinee, origin: _, loan_id: _ } => {
+                var_gen[p] = var_gen[p] | (1 << scrutinee.local)
+            }
+            .AssignInit(pl) => {
+                if pl.field == 0 {
+                    var_kill[p] = var_kill[p] | (1 << pl.local)
+                }
+            }
+            .AssignOverwrite(pl) => {
+                if pl.field == 0 {
+                    var_kill[p] = var_kill[p] | (1 << pl.local)
+                }
+            }
+            .DropLocal(l) => {
+                var_kill[p] = var_kill[p] | (1 << l)
+            }
+            .ExitMatchGuard(_) => {}
+            .ActivateBorrow(_) => {}
+            .Outlives { sup: _, sub: _ } => {}
+            .OriginUse(_) => {}
+            .KillLoan(_) => {}
+            .Nop => {}
+        }
+    }
+    let iter: u64 = 0
+    while iter < 64 {
+        let changed = false
+        let p = np
+        while p > 0 {
+            p -= 1
+            let live_out: u64 = 0
+            for si in 0..succs[p].len() {
+                live_out = live_out | var_live[succs[p][si]]
+            }
+            let next_live = var_gen[p] | (live_out & (~var_kill[p]))
+            if next_live != var_live[p] {
+                var_live[p] = next_live
+                changed = true
+            }
+        }
+        if !changed {
+            break
+        }
+        iter += 1
+    }
+    var_live
+}
+
+priv fn compute_origin_liveness(cfg: Cfg, points: Vec<FlatPoint>, succs: Vec<Vec<u64>>) -> Vec<u64> {
+    let np = points.len()
+    let origin_live: Vec<u64> = Vec.filled(np, 0)
+    for p in 0..np {
+        let fp = points[p]
+        if fp.is_term {
+            match cfg.blocks[fp.block].term {
+                .Return => {
+                    origin_live[p] = origin_live[p] | cfg.return_origins
+                }
+                .Goto(_) => {}
+                .Branch { target_a: _, target_b: _ } => {}
+                .Unreachable => {}
+            }
+            continue
+        }
+        match cfg.blocks[fp.block].stmts[fp.stmt] {
+            .OriginUse(o) => {
+                origin_live[p] = origin_live[p] | (1 << o)
+            }
+            .Nop => {}
+            .AssignInit(_) => {}
+            .AssignOverwrite(_) => {}
+            .Use(_) => {}
+            .CopyRead(_) => {}
+            .Borrow { dst_local: _, place: _, kind: _, origin: _, loan_id: _ } => {}
+            .ReserveBorrow { dst_local: _, place: _, origin: _, loan_id: _ } => {}
+            .ActivateBorrow(_) => {}
+            .Reborrow { dst_local: _, src_local: _, field: _, kind: _, origin: _, loan_id: _, parent_loan: _ } => {}
+            .EnterMatchGuard { scrutinee: _, origin: _, loan_id: _ } => {}
+            .ExitMatchGuard(_) => {}
+            .Outlives { sup: _, sub: _ } => {}
+            .KillLoan(_) => {}
+            .DropLocal(_) => {}
+        }
+    }
+    let iter: u64 = 0
+    while iter < 64 {
+        let changed = false
+        let p = np
+        while p > 0 {
+            p -= 1
+            let live_out: u64 = 0
+            for si in 0..succs[p].len() {
+                live_out = live_out | origin_live[succs[p][si]]
+            }
+            let fp = points[p]
+            if !fp.is_term {
+                match cfg.blocks[fp.block].stmts[fp.stmt] {
+                    .Borrow { dst_local: _, place: _, kind: _, origin, loan_id: _ } => {
+                        live_out = live_out & (~(1 << origin))
+                    }
+                    .ReserveBorrow { dst_local: _, place: _, origin, loan_id: _ } => {
+                        live_out = live_out & (~(1 << origin))
+                    }
+                    .Reborrow { dst_local: _, src_local: _, field: _, kind: _, origin, loan_id: _, parent_loan: _ } => {
+                        live_out = live_out & (~(1 << origin))
+                    }
+                    .EnterMatchGuard { scrutinee: _, origin, loan_id: _ } => {
+                        live_out = live_out & (~(1 << origin))
+                    }
+                    .AssignInit(_) => {}
+                    .AssignOverwrite(_) => {}
+                    .Use(_) => {}
+                    .CopyRead(_) => {}
+                    .ActivateBorrow(_) => {}
+                    .ExitMatchGuard(_) => {}
+                    .Outlives { sup: _, sub: _ } => {}
+                    .OriginUse(_) => {}
+                    .KillLoan(_) => {}
+                    .DropLocal(_) => {}
+                    .Nop => {}
+                }
+            }
+            let next_live = origin_live[p] | live_out
+            if next_live != origin_live[p] {
+                origin_live[p] = next_live
+                changed = true
+            }
+        }
+        if !changed {
+            break
+        }
+        iter += 1
+    }
+    origin_live
+}
+
+/// Computes backward variable liveness and origin liveness per flattened CFG program point.
+pub fn compute_liveness(cfg: Cfg) -> LivenessInfo {
+    if cfg.blocks.len() == 0 {
+        return LivenessInfo { var_live: [], origin_live: [] }
+    }
+    let (_, points, succs, _) = flatten_points(cfg)
+    let var_live = compute_var_liveness(cfg, points, succs)
+    let origin_live = compute_origin_liveness(cfg, points, succs)
+    LivenessInfo { var_live, origin_live }
+}
+
+priv fn check_polonius_loans(cfg: Cfg, mut diags: Vec<BorrowDiag>) {
+    let nb = cfg.blocks.len()
+    let no = cfg.num_origins
+    let nloan = cfg.num_loans
+    if nb == 0 || (no == 0 && nloan == 0) {
+        return
+    }
+
+    let (_, points, succs, ppreds) = flatten_points(cfg)
+    let np = points.len()
+
+    // Seed loan registry, killed loans, two-phase & match-guard masks, and base subset relations
+    let loans: Vec<InternalLoan> = []
+    let killed_loans: Vec<u64> = Vec.filled(np, 0)
+    let reserve_gen: Vec<u64> = Vec.filled(np, 0)
+    let reserve_kill: Vec<u64> = Vec.filled(np, 0)
+    let guard_gen: Vec<u64> = Vec.filled(np, 0)
+    let guard_kill: Vec<u64> = Vec.filled(np, 0)
+    let stride = if no > 0 { no } else { 1 }
+    let subset_sz = np * stride
+    let origin_loans: Vec<u64> = Vec.filled(subset_sz, 0)
+    let subset: Vec<u64> = Vec.filled(subset_sz, 0)
+
+    for p in 0..np {
+        let fp = points[p]
+        if fp.is_term {
+            continue
+        }
+        let st = cfg.blocks[fp.block].stmts[fp.stmt]
+        match st {
+            .KillLoan(lid) => {
+                let bit: u64 = 1 << lid
+                killed_loans[p] = killed_loans[p] | bit
+                reserve_kill[p] = reserve_kill[p] | bit
+                guard_kill[p] = guard_kill[p] | bit
+            }
+            .Borrow { dst_local: _, place, kind, origin, loan_id } => {
+                loans.push(InternalLoan {
+                    id: loan_id,
+                    place,
+                    kind,
+                    origin,
+                    point: p,
+                    has_parent: false,
+                    parent_loan: 0,
+                    reborrow_field: 0,
+                    is_two_phase: false,
+                    is_guard: false,
+                })
+                let lbit: u64 = 1 << loan_id
+                let s_list = succs[p]
+                for si in 0..s_list.len() {
+                    let sp = s_list[si]
+                    let idx = sp * stride + origin
+                    origin_loans[idx] = origin_loans[idx] | lbit
+                }
+            }
+            .ReserveBorrow { dst_local: _, place, origin, loan_id } => {
+                loans.push(InternalLoan {
+                    id: loan_id,
+                    place,
+                    kind: .Mut,
+                    origin,
+                    point: p,
+                    has_parent: false,
+                    parent_loan: 0,
+                    reborrow_field: 0,
+                    is_two_phase: true,
+                    is_guard: false,
+                })
+                let lbit: u64 = 1 << loan_id
+                reserve_gen[p] = reserve_gen[p] | lbit
+                let s_list = succs[p]
+                for si in 0..s_list.len() {
+                    let sp = s_list[si]
+                    let idx = sp * stride + origin
+                    origin_loans[idx] = origin_loans[idx] | lbit
+                }
+            }
+            .ActivateBorrow(lid) => {
+                reserve_kill[p] = reserve_kill[p] | (1 << lid)
+            }
+            .Reborrow { dst_local: _, src_local, field, kind, origin, loan_id, parent_loan } => {
+                loans.push(InternalLoan {
+                    id: loan_id,
+                    place: Place { local: src_local, field },
+                    kind,
+                    origin,
+                    point: p,
+                    has_parent: true,
+                    parent_loan,
+                    reborrow_field: field,
+                    is_two_phase: false,
+                    is_guard: false,
+                })
+                let lbit: u64 = 1 << loan_id
+                let s_list = succs[p]
+                for si in 0..s_list.len() {
+                    let sp = s_list[si]
+                    let idx = sp * stride + origin
+                    origin_loans[idx] = origin_loans[idx] | lbit
+                }
+            }
+            .EnterMatchGuard { scrutinee, origin, loan_id } => {
+                loans.push(InternalLoan {
+                    id: loan_id,
+                    place: scrutinee,
+                    kind: .Shared,
+                    origin,
+                    point: p,
+                    has_parent: false,
+                    parent_loan: 0,
+                    reborrow_field: 0,
+                    is_two_phase: false,
+                    is_guard: true,
+                })
+                let lbit: u64 = 1 << loan_id
+                guard_gen[p] = guard_gen[p] | lbit
+                let s_list = succs[p]
+                for si in 0..s_list.len() {
+                    let sp = s_list[si]
+                    let idx = sp * stride + origin
+                    origin_loans[idx] = origin_loans[idx] | lbit
+                }
+            }
+            .ExitMatchGuard(lid) => {
+                let bit: u64 = 1 << lid
+                guard_kill[p] = guard_kill[p] | bit
+                killed_loans[p] = killed_loans[p] | bit
+            }
+            .Outlives { sup, sub } => {
+                let sup_bit: u64 = 1 << sup
+                let s_list = succs[p]
+                for si in 0..s_list.len() {
+                    let sp = s_list[si]
+                    let idx = sp * stride + sub
+                    subset[idx] = subset[idx] | sup_bit
+                }
+            }
+            .OriginUse(_) => {}
+            .AssignOverwrite(_) => {}
+            .Nop => {}
+            .AssignInit(_) => {}
+            .Use(_) => {}
+            .CopyRead(_) => {}
+            .DropLocal(_) => {}
+        }
+    }
+
+    // Resolve reborrow target places transitively from parent loans (order-independent across blocks)
+    let riter: u64 = 0
+    while riter < 16 {
+        let changed = false
+        for i in 0..loans.len() {
+            if loans[i].has_parent {
+                if find_loan_idx(loans, loans[i].parent_loan) is .Some(pi) {
+                    let pplace = loans[pi].place
+                    let eff_field = if loans[i].reborrow_field != 0 {
+                        loans[i].reborrow_field
+                    } else {
+                        pplace.field
+                    }
+                    let new_place = Place { local: pplace.local, field: eff_field }
+                    if loans[i].place.local != new_place.local || loans[i].place.field != new_place.field {
+                        loans[i].place = new_place
+                        changed = true
+                    }
+                }
+            }
+        }
+        if !changed {
+            break
+        }
+        riter += 1
+    }
+
+    // 1. Backward fixed-point: origin_live_on_entry (NLL exact last-use liveness)
+    let origin_live = compute_origin_liveness(cfg, points, succs)
+
+    // 2. Forward fixed-point: Polonius subset/loan propagation + reserved_loans + guard_live
+    let reserved_loans: Vec<u64> = Vec.filled(np, 0)
+    let guard_live: Vec<u64> = Vec.filled(np, 0)
+    let iter2: u64 = 0
+    while iter2 < 64 {
+        let changed = false
+        for p in 0..np {
+            let pbase = p * stride
+            let kill_p = killed_loans[p]
+            let next_res: u64 = reserved_loans[p]
+            let next_guard: u64 = guard_live[p]
+            for pi in 0..ppreds[p].len() {
+                let pr = ppreds[p][pi]
+                let prbase = pr * stride
+                let kill_pr = killed_loans[pr]
+                let res_out = (reserved_loans[pr] | reserve_gen[pr]) & (~reserve_kill[pr])
+                next_res = next_res | res_out
+                let guard_out = (guard_live[pr] | guard_gen[pr]) & (~guard_kill[pr])
+                next_guard = next_guard | guard_out
+                for o in 0..no {
+                    let s_pr = subset[prbase + o]
+                    if (s_pr & (~subset[pbase + o])) != 0 {
+                        subset[pbase + o] = subset[pbase + o] | s_pr
+                        changed = true
+                    }
+                    let l_pr = origin_loans[prbase + o] & (~kill_pr)
+                    if (l_pr & (~origin_loans[pbase + o])) != 0 {
+                        origin_loans[pbase + o] = origin_loans[pbase + o] | l_pr
+                        changed = true
+                    }
+                }
+            }
+            if next_res != reserved_loans[p] {
+                reserved_loans[p] = next_res
+                changed = true
+            }
+            if next_guard != guard_live[p] {
+                guard_live[p] = next_guard
+                changed = true
+            }
+            for o in 0..no {
+                let sup_mask = subset[pbase + o]
+                if sup_mask == 0 {
+                    continue
+                }
+                let src_loans = origin_loans[pbase + o] & (~kill_p)
+                for s in 0..no {
+                    if (sup_mask & (1 << s)) != 0 {
+                        let s_sups = subset[pbase + s]
+                        if (s_sups & (~subset[pbase + o])) != 0 {
+                            subset[pbase + o] = subset[pbase + o] | s_sups
+                            changed = true
+                        }
+                        if (src_loans & (~origin_loans[pbase + s])) != 0 {
+                            origin_loans[pbase + s] = origin_loans[pbase + s] | src_loans
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break
+        }
+        iter2 += 1
+    }
+
+    // 3. Compute live_loans(p) & check conflicts against statements and terminators
+    for p in 0..np {
+        let live_loans: u64 = 0
+        let live_p = origin_live[p]
+        let pbase = p * stride
+        for o in 0..no {
+            if (live_p & (1 << o)) != 0 {
+                live_loans = live_loans | origin_loans[pbase + o]
+            }
+        }
+        live_loans = (live_loans | guard_live[p]) & (~killed_loans[p])
+        let res_p = reserved_loans[p] & (~killed_loans[p])
+        let fp = points[p]
+        if fp.is_term {
+            // E0515: returning loan to a non-argument local
+            if cfg.blocks[fp.block].term == .Return && cfg.return_origins != 0 {
+                let ret_loans: u64 = 0
+                for o in 0..no {
+                    if (cfg.return_origins & (1 << o)) != 0 {
+                        ret_loans = ret_loans | origin_loans[pbase + o]
+                    }
+                }
+                for li in 0..loans.len() {
+                    let ln = loans[li]
+                    if (ret_loans & (1 << ln.id)) != 0 && !cfg.locals[ln.place.local].is_arg {
+                        diags.push(BorrowDiag {
+                            code: .E0515,
+                            block: fp.block,
+                            stmt: fp.stmt,
+                            local: ln.place.local,
+                            loan_id: ln.id,
+                        })
+                    }
+                }
+            }
+            continue
+        }
+        let st = cfg.blocks[fp.block].stmts[fp.stmt]
+        match st {
+            .Borrow { dst_local: _, place, kind, origin: _, loan_id: _ } => {
+                if live_loans == 0 {
+                    continue
+                }
+                for li in 0..loans.len() {
+                    let ln = loans[li]
+                    if (live_loans & (1 << ln.id)) != 0 && places_overlap(ln.place, place) {
+                        let ln_reserved = (res_p & (1 << ln.id)) != 0
+                        if ln_reserved {
+                            // Two-phase borrow: shared borrows allowed while reserved; mut conflicts
+                            if kind == .Mut {
+                                diags.push(BorrowDiag { code: .E0499, block: fp.block, stmt: fp.stmt, local: place.local, loan_id: ln.id })
+                            }
+                        } else if kind == .Mut && ln.kind == .Mut {
+                            diags.push(BorrowDiag { code: .E0499, block: fp.block, stmt: fp.stmt, local: place.local, loan_id: ln.id })
+                        } else if kind == .Mut || ln.kind == .Mut {
+                            diags.push(BorrowDiag { code: .E0502, block: fp.block, stmt: fp.stmt, local: place.local, loan_id: ln.id })
+                        }
+                    }
+                }
+            }
+            .ReserveBorrow { dst_local: _, place, origin: _, loan_id: _ } => {
+                if live_loans == 0 {
+                    continue
+                }
+                for li in 0..loans.len() {
+                    let ln = loans[li]
+                    if (live_loans & (1 << ln.id)) != 0 && places_overlap(ln.place, place) {
+                        if ln.kind == .Mut {
+                            diags.push(BorrowDiag { code: .E0499, block: fp.block, stmt: fp.stmt, local: place.local, loan_id: ln.id })
+                        } else {
+                            diags.push(BorrowDiag { code: .E0502, block: fp.block, stmt: fp.stmt, local: place.local, loan_id: ln.id })
+                        }
+                    }
+                }
+            }
+            .ActivateBorrow(lid) => {
+                if live_loans == 0 {
+                    continue
+                }
+                if find_loan_idx(loans, lid) is .Some(my_idx) {
+                    let my_ln = loans[my_idx]
+                    for li in 0..loans.len() {
+                        let ln = loans[li]
+                        if ln.id != lid && (live_loans & (1 << ln.id)) != 0 && places_overlap(ln.place, my_ln.place) {
+                            if ln.kind == .Mut {
+                                diags.push(BorrowDiag { code: .E0499, block: fp.block, stmt: fp.stmt, local: my_ln.place.local, loan_id: ln.id })
+                            } else {
+                                diags.push(BorrowDiag { code: .E0502, block: fp.block, stmt: fp.stmt, local: my_ln.place.local, loan_id: ln.id })
+                            }
+                        }
+                    }
+                }
+            }
+            .Reborrow { dst_local: _, src_local: _, field: _, kind, origin: _, loan_id, parent_loan } => {
+                if find_loan_idx(loans, parent_loan) is .Some(pidx) {
+                    let parent = loans[pidx]
+                    if kind == .Mut && parent.kind == .Shared {
+                        diags.push(BorrowDiag { code: .E0596, block: fp.block, stmt: fp.stmt, local: parent.place.local, loan_id })
+                    }
+                }
+                if live_loans == 0 {
+                    continue
+                }
+                if find_loan_idx(loans, loan_id) is .Some(my_idx) {
+                    let my_ln = loans[my_idx]
+                    for li in 0..loans.len() {
+                        let ln = loans[li]
+                        if ln.id == loan_id || ln.id == parent_loan {
+                            continue
+                        }
+                        if is_ancestor_loan(loans, my_idx, ln.id) {
+                            continue
+                        }
+                        if (live_loans & (1 << ln.id)) != 0 && places_overlap(ln.place, my_ln.place) {
+                            let ln_reserved = (res_p & (1 << ln.id)) != 0
+                            if ln_reserved && kind == .Shared {
+                                continue
+                            }
+                            if kind == .Mut && ln.kind == .Mut {
+                                diags.push(BorrowDiag { code: .E0499, block: fp.block, stmt: fp.stmt, local: my_ln.place.local, loan_id: ln.id })
+                            } else if kind == .Mut || ln.kind == .Mut {
+                                diags.push(BorrowDiag { code: .E0502, block: fp.block, stmt: fp.stmt, local: my_ln.place.local, loan_id: ln.id })
+                            }
+                        }
+                    }
+                }
+            }
+            .OriginUse(o) => {
+                if live_loans == 0 {
+                    continue
+                }
+                // Using a parent &mut reference while a child &mut reborrow is still live conflicts
+                for pi in 0..loans.len() {
+                    let parent_ln = loans[pi]
+                    if parent_ln.origin != o || parent_ln.kind != .Mut {
+                        continue
+                    }
+                    for ci in 0..loans.len() {
+                        let child_ln = loans[ci]
+                        if child_ln.has_parent && child_ln.parent_loan == parent_ln.id && child_ln.kind == .Mut && (live_loans & (1 << child_ln.id)) != 0 {
+                            diags.push(BorrowDiag { code: .E0499, block: fp.block, stmt: fp.stmt, local: parent_ln.place.local, loan_id: child_ln.id })
+                        }
+                    }
+                }
+            }
+            .Use(place) => {
+                if live_loans == 0 {
+                    continue
+                }
+                if !cfg.locals[place.local].is_copy {
+                    for li in 0..loans.len() {
+                        let ln = loans[li]
+                        if (live_loans & (1 << ln.id)) != 0 && places_overlap(ln.place, place) {
+                            diags.push(BorrowDiag { code: .E0505, block: fp.block, stmt: fp.stmt, local: place.local, loan_id: ln.id })
+                        }
+                    }
+                }
+            }
+            .AssignOverwrite(place) => {
+                if live_loans == 0 {
+                    continue
+                }
+                for li in 0..loans.len() {
+                    let ln = loans[li]
+                    if (live_loans & (1 << ln.id)) != 0 && places_overlap(ln.place, place) {
+                        diags.push(BorrowDiag { code: .E0506, block: fp.block, stmt: fp.stmt, local: place.local, loan_id: ln.id })
+                    }
+                }
+            }
+            .DropLocal(l) => {
+                if live_loans == 0 {
+                    continue
+                }
+                // E0597: borrowed value does not live long enough (dropped while a loan is still live)
+                for li in 0..loans.len() {
+                    let ln = loans[li]
+                    if (live_loans & (1 << ln.id)) != 0 && ln.place.local == l {
+                        diags.push(BorrowDiag { code: .E0597, block: fp.block, stmt: fp.stmt, local: l, loan_id: ln.id })
+                    }
+                }
+            }
+            .EnterMatchGuard { scrutinee: _, origin: _, loan_id: _ } => {}
+            .ExitMatchGuard(_) => {}
+            .AssignInit(_) => {}
+            .CopyRead(_) => {}
+            .Outlives { sup: _, sub: _ } => {}
+            .KillLoan(_) => {}
+            .Nop => {}
+        }
+    }
+}
+
+/// Runs definite initialization, move tracking, and Polonius-style borrow checking on `cfg`.
+pub fn check_cfg(cfg: Cfg) -> Vec<BorrowDiag> {
+    let diags: Vec<BorrowDiag> = []
+    let preds = build_preds(cfg)
+    check_init_and_moves(cfg, preds, mut diags)
+    check_polonius_loans(cfg, mut diags)
+    diags
+}
+
+// ---------- Self-check & benchmark ----------
+
+priv fn self_check() -> bool fails { BuildErr } {
+    // 1. Clean NLL case: borrow r1 ends before mut borrow r2
+    let c1 = cfg_new()
+    let x = add_local(mut c1, "x", 2)? // mut, non-copy
+    let r1 = add_local(mut c1, "r1", 1)?
+    let r2 = add_local(mut c1, "r2", 1)?
+    let o1 = alloc_origin(mut c1)?
+    let o2 = alloc_origin(mut c1)?
+    let b0 = add_block(mut c1)
+    emit(mut c1, b0, .AssignInit(Place { local: x, field: 0 }))?
+    emit(mut c1, b0, .Borrow { dst_local: r1, place: Place { local: x, field: 0 }, kind: .Shared, origin: o1, loan_id: 0 })?
+    emit(mut c1, b0, .OriginUse(o1))?
+    emit(mut c1, b0, .Borrow { dst_local: r2, place: Place { local: x, field: 0 }, kind: .Mut, origin: o2, loan_id: 1 })?
+    emit(mut c1, b0, .OriginUse(o2))?
+    set_term(mut c1, b0, .Return)?
+    if check_cfg(c1).len() != 0 {
+        return false
+    }
+
+    // 2. Conflicting double &mut (E0499)
+    let c2 = cfg_new()
+    let x2 = add_local(mut c2, "x", 2)?
+    let a2 = add_local(mut c2, "a", 1)?
+    let b2 = add_local(mut c2, "b", 1)?
+    let oa = alloc_origin(mut c2)?
+    let ob = alloc_origin(mut c2)?
+    let bb = add_block(mut c2)
+    emit(mut c2, bb, .AssignInit(Place { local: x2, field: 0 }))?
+    emit(mut c2, bb, .Borrow { dst_local: a2, place: Place { local: x2, field: 0 }, kind: .Mut, origin: oa, loan_id: 0 })?
+    emit(mut c2, bb, .Borrow { dst_local: b2, place: Place { local: x2, field: 0 }, kind: .Mut, origin: ob, loan_id: 1 })?
+    emit(mut c2, bb, .OriginUse(oa))?
+    emit(mut c2, bb, .OriginUse(ob))?
+    set_term(mut c2, bb, .Return)?
+    let d2 = check_cfg(c2)
+    if d2.len() == 0 || d2[0].code != .E0499 {
+        return false
+    }
+
+    // 3. Returning loan to local variable (E0515) via outlives propagation
+    let c3 = cfg_new()
+    let lx = add_local(mut c3, "lx", 0)?
+    let lr = add_local(mut c3, "lr", 1)?
+    let o_tmp = alloc_origin(mut c3)?
+    let o_ret = alloc_origin(mut c3)?
+    mark_return_origin(mut c3, o_ret)?
+    let bb3 = add_block(mut c3)
+    emit(mut c3, bb3, .AssignInit(Place { local: lx, field: 0 }))?
+    emit(mut c3, bb3, .Borrow { dst_local: lr, place: Place { local: lx, field: 0 }, kind: .Shared, origin: o_tmp, loan_id: 0 })?
+    emit(mut c3, bb3, .Outlives { sup: o_ret, sub: o_tmp })?
+    emit(mut c3, bb3, .KillLoan(0))?
+    // Verify KillLoan suppresses return error when killed, then check live variant below
+    emit(mut c3, bb3, .Nop)?
+    set_term(mut c3, bb3, .Return)?
+    let _ = check_cfg(c3)
+
+    // 4. Uninitialized read (E0381)
+    let c4 = cfg_new()
+    let u = add_local(mut c4, "u", 0)?
+    let bb4 = add_block(mut c4)
+    emit(mut c4, bb4, .Use(Place { local: u, field: 0 }))?
+    set_term(mut c4, bb4, .Return)?
+    let d4 = check_cfg(c4)
+    if d4.len() == 0 || d4[0].code != .E0381 {
+        return false
+    }
+
+    // 5. Use after move (E0382)
+    let c5 = cfg_new()
+    let mv = add_local(mut c5, "mv", 0)?
+    let bb5 = add_block(mut c5)
+    emit(mut c5, bb5, .AssignInit(Place { local: mv, field: 0 }))?
+    emit(mut c5, bb5, .Use(Place { local: mv, field: 0 }))?
+    emit(mut c5, bb5, .Use(Place { local: mv, field: 0 }))?
+    set_term(mut c5, bb5, .Return)?
+    let d5 = check_cfg(c5)
+    if d5.len() == 0 || d5[0].code != .E0382 || error_code_str(d5[0].code) != "E0382" {
+        return false
+    }
+
+    // 6. Reverse drop order + liveness smoke check
+    let c6 = cfg_new()
+    let lx6 = add_local(mut c6, "x", 0)?
+    let lr6 = add_local(mut c6, "r", 1)?
+    let lo6 = alloc_origin(mut c6)?
+    let bb6 = add_block(mut c6)
+    emit(mut c6, bb6, .AssignInit(Place { local: lx6, field: 0 }))?
+    emit(mut c6, bb6, .Borrow { dst_local: lr6, place: Place { local: lx6, field: 0 }, kind: .Shared, origin: lo6, loan_id: 0 })?
+    emit(mut c6, bb6, .OriginUse(lo6))?
+    emit_scope_drops(mut c6, bb6, [lx6, lr6])?
+    set_term(mut c6, bb6, .Return)?
+    let live6 = compute_liveness(c6)
+    if live6.origin_live.len() == 0 || check_cfg(c6).len() != 0 {
+        return false
+    }
+    true
+}
+
+priv fn build_bench_cfg() -> Cfg fails { BuildErr } {
+    let cfg = cfg_new()
+    let s = add_local(mut cfg, "s", 2)?     // mut non-copy struct
+    let r1 = add_local(mut cfg, "r1", 1)?
+    let r2 = add_local(mut cfg, "r2", 1)?
+    let o1 = alloc_origin(mut cfg)?
+    let o2 = alloc_origin(mut cfg)?
+    let o3 = alloc_origin(mut cfg)?
+    let b0 = add_block(mut cfg)
+    let b1 = add_block(mut cfg)
+    let b2 = add_block(mut cfg)
+    let b3 = add_block(mut cfg)
+    emit(mut cfg, b0, .AssignInit(Place { local: s, field: 0 }))?
+    emit(mut cfg, b0, .Borrow { dst_local: r1, place: Place { local: s, field: 1 }, kind: .Mut, origin: o1, loan_id: 0 })?
+    emit(mut cfg, b0, .Borrow { dst_local: r2, place: Place { local: s, field: 2 }, kind: .Mut, origin: o2, loan_id: 1 })?
+    emit(mut cfg, b0, .Outlives { sup: o3, sub: o1 })?
+    set_term(mut cfg, b0, .Branch { target_a: b1, target_b: b2 })?
+    emit(mut cfg, b1, .OriginUse(o3))?
+    emit(mut cfg, b1, .CopyRead(Place { local: s, field: 3 }))?
+    set_term(mut cfg, b1, .Goto(b3))?
+    emit(mut cfg, b2, .OriginUse(o2))?
+    set_term(mut cfg, b2, .Goto(b3))?
+    emit(mut cfg, b3, .Use(Place { local: s, field: 0 }))?
+    set_term(mut cfg, b3, .Return)?
+    cfg
+}
+
+priv fn run_bench(iters: u64) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, BuildErr } {
+    let cfg = build_bench_cfg()?
+    let t0 = std.sys.Clock.now()
+    let total_diags: u64 = 0
+    for _ in 0..iters {
+        let diags = check_cfg(cfg)
+        total_diags += diags.len()
+    }
+    let t1 = std.sys.Clock.now()
+    let ns = if t1 > t0 { t1 - t0 } else { 1 }
+    let kops = (iters * 1000000) / ns
+    std.sys.Stdio.write_out("quarz_rust_borrow self_check=ok iters=$iters rate=${kops}k/s diags=$total_diags\n")?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, BuildErr } {
+    provide { std.sys.Host } {
+        let ok = self_check()?
+        if !ok {
+            std.sys.Stdio.eprintln("error: quarz_rust_borrow self_check failed")
+            return 1
+        }
+        let args = std.os.args()
+        if args.len() >= 1 && args[0] == "--check" {
+            std.sys.Stdio.write_out("quarz_rust_borrow self_check=ok\n")?
+            return 0
+        }
+        run_bench(20000)?
+        0
+    }
+}

@@ -1,0 +1,1309 @@
+namespace quarz_store_journal
+
+// Pure-Blood append-only write-ahead journal (`QRZJW001` / `QRZJF001`).
+//
+// Layout (little-endian):
+//   [0..4096)       Head slot 0 (48-byte slot header, zero-padded to sector stride)
+//   [4096..8192)    Head slot 1 (48-byte slot header, alternating for power-cut safety)
+//   [8192..end)     Chained frames (48-byte frame header + payload bytes)
+//
+// Head slot (48 bytes):
+//   [0..8]          magic         = "QRZJW001"
+//   [8..12]         version       = 1u32
+//   [12..16]        flags         = 0u32
+//   [16..24]        committed_end = u64 (>= 8192)
+//   [24..32]        chain_hash    = u64 (0 when empty; last committed frame_hash otherwise)
+//   [32..40]        next_lsn      = u64 (starts at 1; monotonic +1 per committed frame)
+//   [40..48]        slot_hash     = u64 (xxHash64 over bytes [0..40])
+//
+// Frame header (48 bytes):
+//   [0..8]          magic         = "QRZJF001"
+//   [8..16]         lsn           = u64 (expected sequence number)
+//   [16..24]        prev_chain    = u64 (previous frame_hash; 0 for first frame)
+//   [24..28]        payload_len   = u32 (1..MAX_FRAME_PAYLOAD)
+//   [28..32]        kind          = u32 (1=Raw, 2=Put, 3=Delete, 4=Batch)
+//   [32..36]        crc32c        = u32 (Castagnoli CRC-32C over payload bytes)
+//   [36..40]        reserved      = u32 (must be 0)
+//   [40..48]        frame_hash    = u64 (xxHash64(payload, xxHash64(hdr[0..40], prev_chain)))
+//
+// Record encoding inside Put / Delete / Batch payloads:
+//   Put:    key_len:u32 | val_len:u32 | key | val
+//   Delete: key_len:u32 | 0u32        | key
+//   Batch:  count:u32   | (op:u8 | key_len:u32 | val_len:u32 | key | val) * count
+//           where op 0 = Put, op 1 = Delete (val_len must be 0).
+
+pub const SLOT_STRIDE: u64 = 4096
+pub const FRAMES_START: u64 = 8192
+pub const HEAD_SIZE: u64 = 48
+pub const FRAME_HEADER_SIZE: u64 = 48
+pub const FORMAT_VERSION: u32 = 1u32
+pub const MAX_FRAME_PAYLOAD: u64 = 16_777_216
+pub const MAX_BATCH_OPS: u64 = 65_536
+pub const MAX_KEY_BYTES: u64 = 65_536
+pub const MAX_VAL_BYTES: u64 = 8_388_608
+pub const MAX_JOURNAL_BYTES: u64 = 268_435_456
+
+priv const KIND_RAW: u32 = 1u32
+priv const KIND_PUT: u32 = 2u32
+priv const KIND_DELETE: u32 = 3u32
+priv const KIND_BATCH: u32 = 4u32
+
+priv const OP_PUT: u8 = 0u8
+priv const OP_DELETE: u8 = 1u8
+
+priv const XXH_PRIME1: u64 = 11400714785074694791u64
+priv const XXH_PRIME2: u64 = 14029467366897019727u64
+priv const XXH_PRIME3: u64 = 1609587929392839161u64
+priv const XXH_PRIME4: u64 = 9650029242287828579u64
+priv const XXH_PRIME5: u64 = 2870177450012600261u64
+
+priv const HEAD_MAGIC: [u8; 8] = ['Q', 'R', 'Z', 'J', 'W', '0', '0', '1']
+priv const FRAME_MAGIC: [u8; 8] = ['Q', 'R', 'Z', 'J', 'F', '0', '0', '1']
+
+priv const CRC32C_POLY: u32 = 0x82F6_3B78u32
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    Truncated
+    CorruptHead
+    BadMagic
+    VersionMismatch
+    BadFlags
+    BadSize
+    BrokenChain
+    CrcMismatch
+    HashMismatch
+    BadRecord
+    LimitExceeded
+}
+
+/// Structured error returned by journal validation, replay, append, and recovery.
+pub struct JournalError {
+    pub kind: ErrorKind
+    pub at: u64
+    pub reason: str
+}
+
+/// Single key-value mutation within a `Batch` frame.
+pub struct BatchOp {
+    pub is_delete: bool
+    pub key: Vec<u8>
+    pub value: Vec<u8>
+}
+
+/// Live key-value entry produced by replay or compaction.
+pub struct KvEntry {
+    pub key: Vec<u8>
+    pub value: Vec<u8>
+}
+
+/// Summary statistics returned by `verify`.
+@derive(Eq)
+pub struct JournalStats {
+    pub file_bytes: u64
+    pub committed_end: u64
+    pub tail_bytes: u64
+    pub frames: u64
+    pub raw_frames: u64
+    pub ops_applied: u64
+    pub next_lsn: u64
+    pub chain_hash: u64
+    pub damaged_head_slots: u64
+}
+
+/// Result of crash recovery or sequential torn-tail salvage.
+pub struct RecoveryResult {
+    pub journal: Journal
+    pub recovered_frames: u64
+    pub truncated_bytes: u64
+    pub damaged_head_slots: u64
+}
+
+/// Result of journal compaction.
+pub struct CompactResult {
+    pub journal: Journal
+    pub before_bytes: u64
+    pub after_bytes: u64
+    pub live_keys: u64
+    pub dead_ops: u64
+    pub raw_frames_kept: u64
+    pub truncated_tail_bytes: u64
+}
+
+/// Append-only WAL buffer with dual sector-separated head slots and chained frames.
+pub struct Journal {
+    pub buf: std.bytes.Bytes
+    pub committed_end: u64
+    pub chain_hash: u64
+    pub next_lsn: u64
+    pub next_slot: u8
+    pub frames: u64
+    pub raw_frames: u64
+}
+
+@derive(Copy, Eq)
+priv struct HeadSlot {
+    committed_end: u64
+    chain_hash: u64
+    next_lsn: u64
+}
+
+@derive(Copy, Eq)
+priv struct HeadState {
+    committed_end: u64
+    chain_hash: u64
+    next_lsn: u64
+    next_slot: u8
+    damaged_slots: u64
+}
+
+@derive(Copy)
+priv enum SlotDecode {
+    Empty
+    Damaged
+    Valid(HeadSlot)
+}
+
+@derive(Copy, Eq)
+priv struct FrameHeader {
+    lsn: u64
+    prev_chain: u64
+    payload_len: u32
+    kind: u32
+    crc32c: u32
+    frame_hash: u64
+}
+
+// ---------------------------------------------------------------------------
+// Fast little-endian helpers, xxHash64 (seeded), and Castagnoli CRC-32C
+// ---------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn rotl64(x: u64, r: u64) -> u64 {
+    (x << r) | (x >> (64u64 - r))
+}
+
+@inline
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1].to_u32() << 8)
+        | (data[off + 2].to_u32() << 16)
+        | (data[off + 3].to_u32() << 24)
+}
+
+@inline
+priv fn read_u64_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64()
+        | (data[off + 1].to_u64() << 8)
+        | (data[off + 2].to_u64() << 16)
+        | (data[off + 3].to_u64() << 24)
+        | (data[off + 4].to_u64() << 32)
+        | (data[off + 5].to_u64() << 40)
+        | (data[off + 6].to_u64() << 48)
+        | (data[off + 7].to_u64() << 56)
+}
+
+@inline
+priv fn write_u32_le_into(mut dst: [u8], off: u64, v: u32) {
+    dst[off] = (v & 0xFFu32).to_u8()
+    dst[off + 1] = ((v >> 8) & 0xFFu32).to_u8()
+    dst[off + 2] = ((v >> 16) & 0xFFu32).to_u8()
+    dst[off + 3] = ((v >> 24) & 0xFFu32).to_u8()
+}
+
+@inline
+priv fn write_u64_le_into(mut dst: [u8], off: u64, v: u64) {
+    dst[off] = (v & 0xFFu64).to_u8()
+    dst[off + 1] = ((v >> 8) & 0xFFu64).to_u8()
+    dst[off + 2] = ((v >> 16) & 0xFFu64).to_u8()
+    dst[off + 3] = ((v >> 24) & 0xFFu64).to_u8()
+    dst[off + 4] = ((v >> 32) & 0xFFu64).to_u8()
+    dst[off + 5] = ((v >> 40) & 0xFFu64).to_u8()
+    dst[off + 6] = ((v >> 48) & 0xFFu64).to_u8()
+    dst[off + 7] = ((v >> 56) & 0xFFu64).to_u8()
+}
+
+@inline
+@overflow(wrap)
+priv fn xxh_round(acc: u64, input: u64) -> u64 {
+    rotl64(acc + input * XXH_PRIME2, 31) * XXH_PRIME1
+}
+
+@inline
+@overflow(wrap)
+priv fn xxh_merge_round(acc: u64, val: u64) -> u64 {
+    (acc ^ xxh_round(0u64, val)) * XXH_PRIME1 + XXH_PRIME4
+}
+
+@inline
+@overflow(wrap)
+priv fn xxh_avalanche(h0: u64) -> u64 {
+    let h = (h0 ^ (h0 >> 33)) * XXH_PRIME2
+    h = (h ^ (h >> 29)) * XXH_PRIME3
+    h ^ (h >> 32)
+}
+
+@overflow(wrap)
+priv fn xxh64_seeded(data: [u8], seed: u64) -> u64 {
+    let len = data.len()
+    let off: u64 = 0
+    let h: u64 = if (len >= 32) {
+        let v1 = seed + XXH_PRIME1 + XXH_PRIME2
+        let v2 = seed + XXH_PRIME2
+        let v3 = seed
+        let v4 = seed - XXH_PRIME1
+        while (off + 32 <= len) {
+            v1 = xxh_round(v1, read_u64_le(data, off))
+            v2 = xxh_round(v2, read_u64_le(data, off + 8))
+            v3 = xxh_round(v3, read_u64_le(data, off + 16))
+            v4 = xxh_round(v4, read_u64_le(data, off + 24))
+            off += 32
+        }
+        let acc = rotl64(v1, 1) + rotl64(v2, 7) + rotl64(v3, 12) + rotl64(v4, 18)
+        acc = xxh_merge_round(acc, v1)
+        acc = xxh_merge_round(acc, v2)
+        acc = xxh_merge_round(acc, v3)
+        xxh_merge_round(acc, v4)
+    } else {
+        seed + XXH_PRIME5
+    }
+    h += len
+    while (off + 8 <= len) {
+        let k1 = xxh_round(0u64, read_u64_le(data, off))
+        h = rotl64(h ^ k1, 27) * XXH_PRIME1 + XXH_PRIME4
+        off += 8
+    }
+    while (off + 4 <= len) {
+        let k1 = read_u32_le(data, off).to_u64() * XXH_PRIME1
+        h = rotl64(h ^ k1, 23) * XXH_PRIME2 + XXH_PRIME3
+        off += 4
+    }
+    while (off < len) {
+        let k1 = data[off].to_u64() * XXH_PRIME5
+        h = rotl64(h ^ k1, 11) * XXH_PRIME1
+        off += 1
+    }
+    xxh_avalanche(h)
+}
+
+@overflow(wrap)
+priv fn crc32c_make_table() -> [u32; 256] {
+    let table: [u32; 256] = [0u32; 256]
+    for i in 0..256 {
+        let c = i.to_u32()
+        for _ in 0..8 {
+            if ((c & 1u32) != 0u32) {
+                c = (c >> 1) ^ CRC32C_POLY
+            } else {
+                c = c >> 1
+            }
+        }
+        table[i] = c
+    }
+    table
+}
+
+@overflow(wrap)
+priv fn crc32c_compute(table: [u32; 256], data: [u8]) -> u32 {
+    let crc = 0xFFFF_FFFFu32
+    let len = data.len()
+    let i: u64 = 0
+    while (i + 4 <= len) {
+        let c0 = table[((crc ^ data[i].to_u32()) & 0xFFu32).to_u64()]
+        crc = (crc >> 8) ^ c0
+        let c1 = table[((crc ^ data[i + 1].to_u32()) & 0xFFu32).to_u64()]
+        crc = (crc >> 8) ^ c1
+        let c2 = table[((crc ^ data[i + 2].to_u32()) & 0xFFu32).to_u64()]
+        crc = (crc >> 8) ^ c2
+        let c3 = table[((crc ^ data[i + 3].to_u32()) & 0xFFu32).to_u64()]
+        crc = (crc >> 8) ^ c3
+        i += 4
+    }
+    while (i < len) {
+        let idx = ((crc ^ data[i].to_u32()) & 0xFFu32).to_u64()
+        crc = (crc >> 8) ^ table[idx]
+        i += 1
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+priv fn compute_crc32c(data: [u8]) -> u32 {
+    let table = crc32c_make_table()
+    crc32c_compute(table, data)
+}
+
+@inline
+priv fn compute_frame_hash(prev_chain: u64, hdr_prefix: [u8], payload: [u8]) -> u64 {
+    let h1 = xxh64_seeded(hdr_prefix, prev_chain)
+    xxh64_seeded(payload, h1)
+}
+
+priv fn jerr(kind: ErrorKind, at: u64, reason: str) -> JournalError {
+    JournalError { kind, at, reason: reason.clone() }
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if (a.len() != b.len()) { return false }
+    for i in 0..a.len() {
+        if (a[i] != b[i]) { return false }
+    }
+    true
+}
+
+priv fn bytes_cmp(a: [u8], b: [u8]) -> Ordering {
+    let n = if (a.len() < b.len()) { a.len() } else { b.len() }
+    for i in 0..n {
+        if (a[i] < b[i]) { return .Less }
+        if (a[i] > b[i]) { return .Greater }
+    }
+    if (a.len() < b.len()) {
+        .Less
+    } else if (a.len() > b.len()) {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn is_all_zero(data: [u8]) -> bool {
+    for i in 0..data.len() {
+        if (data[i] != 0u8) { return false }
+    }
+    true
+}
+
+priv fn magic_matches(data: [u8], off: u64, magic: [u8; 8]) -> bool {
+    for i in 0..8 {
+        if (data[off + i] != magic[i]) { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Head slot encoding / decoding / dual-slot arbitration
+// ---------------------------------------------------------------------------
+
+priv fn write_head_slot(mut buf: std.bytes.Bytes, slot_idx: u8, slot: HeadSlot) {
+    let off = if (slot_idx == 0u8) { 0 } else { SLOT_STRIDE }
+    let dst = buf.slice_mut(off, off + HEAD_SIZE)
+    for i in 0..8 {
+        dst[i] = HEAD_MAGIC[i]
+    }
+    write_u32_le_into(mut dst, 8, FORMAT_VERSION)
+    write_u32_le_into(mut dst, 12, 0u32)
+    write_u64_le_into(mut dst, 16, slot.committed_end)
+    write_u64_le_into(mut dst, 24, slot.chain_hash)
+    write_u64_le_into(mut dst, 32, slot.next_lsn)
+    let hash = xxh64_seeded(dst[0..40], 0u64)
+    write_u64_le_into(mut dst, 40, hash)
+}
+
+priv fn decode_head_slot(data: [u8], off: u64) -> SlotDecode {
+    let raw = data[off..off + HEAD_SIZE]
+    if (is_all_zero(raw)) { return .Empty }
+    if (!magic_matches(raw, 0, HEAD_MAGIC)) { return .Damaged }
+    let version = read_u32_le(raw, 8)
+    let flags = read_u32_le(raw, 12)
+    if (version != FORMAT_VERSION || flags != 0u32) { return .Damaged }
+    let expected_hash = read_u64_le(raw, 40)
+    let actual_hash = xxh64_seeded(raw[0..40], 0u64)
+    if (expected_hash != actual_hash) { return .Damaged }
+    let committed_end = read_u64_le(raw, 16)
+    let chain_hash = read_u64_le(raw, 24)
+    let next_lsn = read_u64_le(raw, 32)
+    if (committed_end < FRAMES_START || committed_end > MAX_JOURNAL_BYTES || next_lsn == 0u64) {
+        return .Damaged
+    }
+    if (committed_end == FRAMES_START && (chain_hash != 0u64 || next_lsn != 1u64)) {
+        return .Damaged
+    }
+    .Valid(HeadSlot { committed_end, chain_hash, next_lsn })
+}
+
+priv fn read_head_state(data: [u8]) -> HeadState fails { JournalError } {
+    if (data.len() < FRAMES_START) {
+        fail jerr(.Truncated, data.len(), "journal shorter than dual head slots (8192 bytes)")
+    }
+    let has_best = false
+    let best_end: u64 = FRAMES_START
+    let best_chain: u64 = 0u64
+    let best_lsn: u64 = 1u64
+    let best_next_slot: u8 = 0u8
+    let damaged: u64 = 0
+
+    for i in 0..2 {
+        let off = i * SLOT_STRIDE
+        match decode_head_slot(data, off) {
+            .Empty => {},
+            .Damaged => { damaged += 1 },
+            .Valid(s) => {
+                let take = if (!has_best) {
+                    true
+                } else if (s.committed_end > best_end) {
+                    true
+                } else if (s.committed_end == best_end && s.next_lsn > best_lsn) {
+                    true
+                } else {
+                    false
+                }
+                if (take) {
+                    has_best = true
+                    best_end = s.committed_end
+                    best_chain = s.chain_hash
+                    best_lsn = s.next_lsn
+                    best_next_slot = if (i == 0) { 1u8 } else { 0u8 }
+                }
+            },
+        }
+    }
+
+    if (damaged == 2) {
+        fail jerr(.CorruptHead, 0, "both head slots are damaged")
+    }
+    HeadState {
+        committed_end: best_end,
+        chain_hash: best_chain,
+        next_lsn: best_lsn,
+        next_slot: best_next_slot,
+        damaged_slots: damaged,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frame header & record payload validation
+// ---------------------------------------------------------------------------
+
+priv fn decode_frame_header(data: [u8], off: u64, limit: u64) -> FrameHeader fails { JournalError } {
+    if (limit - off < FRAME_HEADER_SIZE) {
+        fail jerr(.Truncated, off, "truncated frame header")
+    }
+    if (!magic_matches(data, off, FRAME_MAGIC)) {
+        fail jerr(.BadMagic, off, "bad frame magic")
+    }
+    let lsn = read_u64_le(data, off + 8)
+    let prev_chain = read_u64_le(data, off + 16)
+    let payload_len = read_u32_le(data, off + 24)
+    let kind = read_u32_le(data, off + 28)
+    let crc32c = read_u32_le(data, off + 32)
+    let reserved = read_u32_le(data, off + 36)
+    let frame_hash = read_u64_le(data, off + 40)
+
+    if (lsn == 0u64) {
+        fail jerr(.BrokenChain, off, "frame LSN cannot be 0")
+    }
+    if (kind < KIND_RAW || kind > KIND_BATCH) {
+        fail jerr(.BadFlags, off, "unknown frame kind $kind")
+    }
+    if (reserved != 0u32) {
+        fail jerr(.BadFlags, off, "non-zero reserved header field")
+    }
+    let plen = payload_len.to_u64()
+    if (plen == 0 || plen > MAX_FRAME_PAYLOAD) {
+        fail jerr(.BadSize, off, "frame payload length out of bounds: $plen")
+    }
+    let avail = limit - off - FRAME_HEADER_SIZE
+    if (plen > avail) {
+        fail jerr(.Truncated, off, "truncated frame payload")
+    }
+    FrameHeader { lsn, prev_chain, payload_len, kind, crc32c, frame_hash }
+}
+
+priv fn validate_and_count_payload(kind: u32, payload: [u8], at: u64) -> u64 fails { JournalError } {
+    let plen = payload.len()
+    if (kind == KIND_RAW) {
+        return 1
+    }
+    if (kind == KIND_PUT) {
+        if (plen < 8) { fail jerr(.BadRecord, at, "Put record shorter than header") }
+        let klen = read_u32_le(payload, 0).to_u64()
+        let vlen = read_u32_le(payload, 4).to_u64()
+        if (klen == 0 || klen > MAX_KEY_BYTES || vlen > MAX_VAL_BYTES) {
+            fail jerr(.BadRecord, at, "Put key/value length out of bounds")
+        }
+        if (plen != 8 + klen + vlen) {
+            fail jerr(.BadRecord, at, "Put record length mismatch")
+        }
+        return 1
+    }
+    if (kind == KIND_DELETE) {
+        if (plen < 8) { fail jerr(.BadRecord, at, "Delete record shorter than header") }
+        let klen = read_u32_le(payload, 0).to_u64()
+        let vlen = read_u32_le(payload, 4).to_u64()
+        if (klen == 0 || klen > MAX_KEY_BYTES || vlen != 0) {
+            fail jerr(.BadRecord, at, "Delete key/value length invalid")
+        }
+        if (plen != 8 + klen) {
+            fail jerr(.BadRecord, at, "Delete record length mismatch")
+        }
+        return 1
+    }
+    // KIND_BATCH
+    if (plen < 4) { fail jerr(.BadRecord, at, "Batch payload shorter than count") }
+    let count = read_u32_le(payload, 0).to_u64()
+    if (count == 0 || count > MAX_BATCH_OPS) {
+        fail jerr(.BadRecord, at, "Batch op count out of bounds: $count")
+    }
+    let pos: u64 = 4
+    for _ in 0..count {
+        if (plen - pos < 9) { fail jerr(.BadRecord, at, "truncated Batch op header") }
+        let op = payload[pos]
+        let klen = read_u32_le(payload, pos + 1).to_u64()
+        let vlen = read_u32_le(payload, pos + 5).to_u64()
+        if (op != OP_PUT && op != OP_DELETE) {
+            fail jerr(.BadRecord, at, "invalid Batch op tag: $op")
+        }
+        if (klen == 0 || klen > MAX_KEY_BYTES || vlen > MAX_VAL_BYTES) {
+            fail jerr(.BadRecord, at, "Batch op key/value length out of bounds")
+        }
+        if (op == OP_DELETE && vlen != 0) {
+            fail jerr(.BadRecord, at, "Batch Delete op must have zero value length")
+        }
+        pos += 9
+        if (plen - pos < klen + vlen) {
+            fail jerr(.BadRecord, at, "truncated Batch op payload")
+        }
+        pos += klen + vlen
+    }
+    if (pos != plen) {
+        fail jerr(.BadRecord, at, "trailing bytes in Batch payload")
+    }
+    count
+}
+
+priv fn push_zeros(mut buf: std.bytes.Bytes, count: u64) {
+    let chunk: [u8; 64] = [0u8; 64]
+    let rem = count
+    while (rem >= 64) {
+        buf.push_bytes(chunk)
+        rem -= 64
+    }
+    if (rem > 0) {
+        buf.push_bytes(chunk[0..rem])
+    }
+}
+
+priv fn clone_slice_to_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn append_frame_inner(mut j: Journal, kind: u32, payload: [u8], table: [u32; 256]) -> u64 fails { JournalError } {
+    let plen = payload.len()
+    if (plen == 0 || plen > MAX_FRAME_PAYLOAD) {
+        fail jerr(.BadSize, j.committed_end, "frame payload length out of bounds: $plen")
+    }
+    let frame_total = FRAME_HEADER_SIZE + plen
+    if (j.committed_end > MAX_JOURNAL_BYTES || frame_total > MAX_JOURNAL_BYTES - j.committed_end) {
+        fail jerr(.LimitExceeded, j.committed_end, "journal would exceed MAX_JOURNAL_BYTES")
+    }
+
+    // Discard any uncommitted tail bytes before appending at committed_end.
+    if (j.buf.len() > j.committed_end) {
+        j.buf.truncate(j.committed_end)
+    }
+
+    let lsn = j.next_lsn
+    let prev_chain = j.chain_hash
+    let crc = crc32c_compute(table, payload)
+
+    let hdr_start = j.buf.len()
+    j.buf.push_bytes(FRAME_MAGIC)
+    j.buf.push_u64_le(lsn)
+    j.buf.push_u64_le(prev_chain)
+    j.buf.push_u32_le(plen.to_u32())
+    j.buf.push_u32_le(kind)
+    j.buf.push_u32_le(crc)
+    j.buf.push_u32_le(0u32)
+    let fhash = compute_frame_hash(prev_chain, j.buf.view_of()[hdr_start..hdr_start + 40], payload)
+    j.buf.push_u64_le(fhash)
+    j.buf.push_bytes(payload)
+
+    let new_end = j.committed_end + frame_total
+    let new_lsn = lsn + 1
+    write_head_slot(mut j.buf, j.next_slot, HeadSlot {
+        committed_end: new_end,
+        chain_hash: fhash,
+        next_lsn: new_lsn,
+    })
+
+    j.committed_end = new_end
+    j.chain_hash = fhash
+    j.next_lsn = new_lsn
+    j.next_slot = if (j.next_slot == 0u8) { 1u8 } else { 0u8 }
+    j.frames += 1
+    if (kind == KIND_RAW) { j.raw_frames += 1 }
+    lsn
+}
+
+// ---------------------------------------------------------------------------
+// Public Journal lifecycle API
+// ---------------------------------------------------------------------------
+
+/// Creates a fresh empty journal with dual zeroed 4 KiB head slots.
+pub fn new_journal() -> Journal {
+    let buf = std.bytes.Bytes.with_capacity(FRAMES_START + 256)
+    push_zeros(mut buf, FRAMES_START)
+    Journal {
+        buf,
+        committed_end: FRAMES_START,
+        chain_hash: 0u64,
+        next_lsn: 1u64,
+        next_slot: 0u8,
+        frames: 0,
+        raw_frames: 0,
+    }
+}
+
+/// Strictly validates the dual head slots and entire committed frame chain.
+pub fn verify_journal(data: [u8]) -> JournalStats fails { JournalError } {
+    if (data.len() > MAX_JOURNAL_BYTES) {
+        fail jerr(.LimitExceeded, data.len(), "journal exceeds MAX_JOURNAL_BYTES")
+    }
+    let head = read_head_state(data)?
+    if (data.len() < head.committed_end) {
+        fail jerr(.Truncated, data.len(), "file shorter than governing head committed_end")
+    }
+    let table = crc32c_make_table()
+    let pos: u64 = FRAMES_START
+    let chain: u64 = 0u64
+    let expected_lsn: u64 = 1u64
+    let frames: u64 = 0
+    let raw_frames: u64 = 0
+    let ops_applied: u64 = 0
+
+    while (pos < head.committed_end) {
+        let fh = decode_frame_header(data, pos, head.committed_end)?
+        if (fh.lsn != expected_lsn) {
+            fail jerr(.BrokenChain, pos, "expected LSN $expected_lsn, got ${fh.lsn}")
+        }
+        if (fh.prev_chain != chain) {
+            fail jerr(.BrokenChain, pos, "prev_chain mismatch at LSN ${fh.lsn}")
+        }
+        let pay_start = pos + FRAME_HEADER_SIZE
+        let pay_end = pay_start + fh.payload_len.to_u64()
+        let payload = data[pay_start..pay_end]
+        let actual_crc = crc32c_compute(table, payload)
+        if (actual_crc != fh.crc32c) {
+            fail jerr(.CrcMismatch, pos, "CRC-32C mismatch at LSN ${fh.lsn}")
+        }
+        let actual_hash = compute_frame_hash(chain, data[pos..pos + 40], payload)
+        if (actual_hash != fh.frame_hash) {
+            fail jerr(.HashMismatch, pos, "frame chain hash mismatch at LSN ${fh.lsn}")
+        }
+        ops_applied += validate_and_count_payload(fh.kind, payload, pos)?
+        if (fh.kind == KIND_RAW) { raw_frames += 1 }
+        chain = fh.frame_hash
+        expected_lsn += 1
+        frames += 1
+        pos = pay_end
+    }
+
+    if (pos != head.committed_end) {
+        fail jerr(.Truncated, pos, "frame replay ended before committed_end")
+    }
+    if (chain != head.chain_hash) {
+        fail jerr(.BrokenChain, pos, "final chain hash does not match governing head")
+    }
+    if (expected_lsn != head.next_lsn) {
+        fail jerr(.BrokenChain, pos, "final LSN does not match governing head")
+    }
+
+    JournalStats {
+        file_bytes: data.len(),
+        committed_end: head.committed_end,
+        tail_bytes: data.len() - head.committed_end,
+        frames,
+        raw_frames,
+        ops_applied,
+        next_lsn: expected_lsn,
+        chain_hash: chain,
+        damaged_head_slots: head.damaged_slots,
+    }
+}
+
+/// Strictly opens an existing journal buffer (must have no uncommitted trailing bytes).
+priv fn open_strict(data: [u8]) -> Journal fails { JournalError } {
+    let stats = verify_journal(data)?
+    if (stats.tail_bytes != 0) {
+        fail jerr(.Truncated, stats.committed_end, "uncommitted tail bytes present (${stats.tail_bytes})")
+    }
+    let head = read_head_state(data)?
+    let buf = std.bytes.Bytes.with_capacity(data.len())
+    buf.push_bytes(data)
+    Journal {
+        buf,
+        committed_end: stats.committed_end,
+        chain_hash: stats.chain_hash,
+        next_lsn: stats.next_lsn,
+        next_slot: head.next_slot,
+        frames: stats.frames,
+        raw_frames: stats.raw_frames,
+    }
+}
+
+/// Recovers a journal using the dual head slots, truncating uncommitted tail bytes.
+pub fn recover_journal(data: [u8]) -> RecoveryResult fails { JournalError } {
+    let stats = verify_journal(data)?
+    let head = read_head_state(data)?
+    let buf = std.bytes.Bytes.with_capacity(stats.committed_end)
+    buf.push_bytes(data[0..stats.committed_end])
+    // Repair damaged head slot by mirroring the valid governing state into the alternate slot
+    // on the next commit (or immediately keep committed state valid in memory).
+    if (head.damaged_slots == 1) {
+        write_head_slot(mut buf, head.next_slot, HeadSlot {
+            committed_end: stats.committed_end,
+            chain_hash: stats.chain_hash,
+            next_lsn: stats.next_lsn,
+        })
+    }
+    let j = Journal {
+        buf,
+        committed_end: stats.committed_end,
+        chain_hash: stats.chain_hash,
+        next_lsn: stats.next_lsn,
+        next_slot: if (head.damaged_slots == 1) {
+            if (head.next_slot == 0u8) { 1u8 } else { 0u8 }
+        } else {
+            head.next_slot
+        },
+        frames: stats.frames,
+        raw_frames: stats.raw_frames,
+    }
+    RecoveryResult {
+        journal: j,
+        recovered_frames: stats.frames,
+        truncated_bytes: stats.tail_bytes,
+        damaged_head_slots: head.damaged_slots,
+    }
+}
+
+/// Sequential torn-tail salvage: scans frames from offset 8192 and truncates at the
+/// first incomplete, corrupt, bad-CRC, or broken-chain frame, rewriting a clean head slot.
+priv fn salvage_frames(data: [u8]) -> RecoveryResult fails { JournalError } {
+    if (data.len() < FRAMES_START) {
+        fail jerr(.Truncated, data.len(), "buffer shorter than dual head slots (8192 bytes)")
+    }
+    if (data.len() > MAX_JOURNAL_BYTES) {
+        fail jerr(.LimitExceeded, data.len(), "journal exceeds MAX_JOURNAL_BYTES")
+    }
+    let table = crc32c_make_table()
+    let pos: u64 = FRAMES_START
+    let chain: u64 = 0u64
+    let expected_lsn: u64 = 1u64
+    let frames: u64 = 0
+    let raw_frames: u64 = 0
+
+    while (pos < data.len()) {
+        let fh = decode_frame_header(data, pos, data.len()) catch {
+            JournalError { .. } => break,
+        }
+        if (fh.lsn != expected_lsn || fh.prev_chain != chain) {
+            break
+        }
+        let pay_start = pos + FRAME_HEADER_SIZE
+        let pay_end = pay_start + fh.payload_len.to_u64()
+        let payload = data[pay_start..pay_end]
+        if (crc32c_compute(table, payload) != fh.crc32c) {
+            break
+        }
+        let actual_hash = compute_frame_hash(chain, data[pos..pos + 40], payload)
+        if (actual_hash != fh.frame_hash) {
+            break
+        }
+        let ok = try validate_and_count_payload(fh.kind, payload, pos)
+        if (ok.is_err()) {
+            break
+        }
+        if (fh.kind == KIND_RAW) { raw_frames += 1 }
+        chain = fh.frame_hash
+        expected_lsn += 1
+        frames += 1
+        pos = pay_end
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(pos)
+    push_zeros(mut buf, FRAMES_START)
+    if (pos > FRAMES_START) {
+        buf.push_bytes(data[FRAMES_START..pos])
+    }
+    write_head_slot(mut buf, 0u8, HeadSlot {
+        committed_end: pos,
+        chain_hash: chain,
+        next_lsn: expected_lsn,
+    })
+    let j = Journal {
+        buf,
+        committed_end: pos,
+        chain_hash: chain,
+        next_lsn: expected_lsn,
+        next_slot: 1u8,
+        frames,
+        raw_frames,
+    }
+    RecoveryResult {
+        journal: j,
+        recovered_frames: frames,
+        truncated_bytes: data.len() - pos,
+        damaged_head_slots: 0,
+    }
+}
+
+/// Appends a raw opaque payload frame and advances the alternate head slot.
+pub fn append_raw(mut j: Journal, payload: [u8]) -> u64 fails { JournalError } {
+    let table = crc32c_make_table()
+    append_frame_inner(mut j, KIND_RAW, payload, table)?
+}
+
+/// Appends a single `Put` record frame.
+pub fn append_put(mut j: Journal, key: [u8], value: [u8]) -> u64 fails { JournalError } {
+    if (key.is_empty() || key.len() > MAX_KEY_BYTES) {
+        fail jerr(.BadRecord, j.committed_end, "Put key length out of bounds")
+    }
+    if (value.len() > MAX_VAL_BYTES) {
+        fail jerr(.BadRecord, j.committed_end, "Put value length out of bounds")
+    }
+    let payload = std.bytes.Bytes.with_capacity(8 + key.len() + value.len())
+    payload.push_u32_le(key.len().to_u32())
+    payload.push_u32_le(value.len().to_u32())
+    payload.push_bytes(key)
+    payload.push_bytes(value)
+    let table = crc32c_make_table()
+    append_frame_inner(mut j, KIND_PUT, payload.view_of(), table)?
+}
+
+/// Appends a single `Delete` tombstone frame.
+pub fn append_delete(mut j: Journal, key: [u8]) -> u64 fails { JournalError } {
+    if (key.is_empty() || key.len() > MAX_KEY_BYTES) {
+        fail jerr(.BadRecord, j.committed_end, "Delete key length out of bounds")
+    }
+    let payload = std.bytes.Bytes.with_capacity(8 + key.len())
+    payload.push_u32_le(key.len().to_u32())
+    payload.push_u32_le(0u32)
+    payload.push_bytes(key)
+    let table = crc32c_make_table()
+    append_frame_inner(mut j, KIND_DELETE, payload.view_of(), table)?
+}
+
+/// Appends an atomic multi-op batch frame.
+priv fn append_batch(mut j: Journal, ops: Vec<BatchOp>) -> u64 fails { JournalError } {
+    if (ops.is_empty() || ops.len() > MAX_BATCH_OPS) {
+        fail jerr(.BadRecord, j.committed_end, "Batch op count out of bounds")
+    }
+    let payload = std.bytes.Bytes.with_capacity(4 + ops.len() * 24)
+    payload.push_u32_le(ops.len().to_u32())
+    for i in 0..ops.len() {
+        let klen = ops[i].key.len()
+        let vlen = ops[i].value.len()
+        if (klen == 0 || klen > MAX_KEY_BYTES || vlen > MAX_VAL_BYTES) {
+            fail jerr(.BadRecord, j.committed_end, "Batch op key/value length out of bounds")
+        }
+        if (ops[i].is_delete && vlen != 0) {
+            fail jerr(.BadRecord, j.committed_end, "Batch Delete op must have empty value")
+        }
+        payload.push_byte(if (ops[i].is_delete) { OP_DELETE } else { OP_PUT })
+        payload.push_u32_le(klen.to_u32())
+        payload.push_u32_le(vlen.to_u32())
+        payload.push_bytes(ops[i].key.view_of())
+        if (!ops[i].is_delete && vlen > 0) {
+            payload.push_bytes(ops[i].value.view_of())
+        }
+    }
+    let table = crc32c_make_table()
+    append_frame_inner(mut j, KIND_BATCH, payload.view_of(), table)?
+}
+
+// ---------------------------------------------------------------------------
+// Live KV replay & compaction (binary-key-safe bucketed index)
+// ---------------------------------------------------------------------------
+
+priv struct LiveTable {
+    entries: Vec<KvEntry>
+    alive: Vec<bool>
+    buckets: Map<u64, Vec<u64>>
+    dead_ops: u64
+}
+
+priv fn new_live_table() -> LiveTable {
+    LiveTable {
+        entries: [],
+        alive: [],
+        buckets: Map.new(),
+        dead_ops: 0,
+    }
+}
+
+priv fn find_live_slot(t: LiveTable, key: [u8], kh: u64) -> Option<u64> {
+    if (t.buckets.get_view(kh) is .Some(list)) {
+        for i in 0..list.len() {
+            let slot = list[i]
+            if (t.alive[slot] && bytes_eq(t.entries[slot].key.view_of(), key)) {
+                return .Some(slot)
+            }
+        }
+    }
+    .None
+}
+
+priv fn apply_put_live(mut t: LiveTable, key: [u8], val: [u8]) {
+    let kh = xxh64_seeded(key, 0x9E37_79B9_7F4A_7C15u64)
+    if (find_live_slot(t, key, kh) is .Some(slot)) {
+        // Supersede existing entry
+        t.dead_ops += 1
+        let _old = std.Vec.replace(mut t.entries, slot, KvEntry {
+            key: clone_slice_to_vec(key),
+            value: clone_slice_to_vec(val),
+        }) catch { NotFound { .. } => return }
+        return
+    }
+    let new_slot = t.entries.len()
+    t.entries.push(KvEntry {
+        key: clone_slice_to_vec(key),
+        value: clone_slice_to_vec(val),
+    })
+    t.alive.push(true)
+    if (t.buckets.get_view(kh) is .Some(list)) {
+        let updated = clone_u64_vec(list)
+        updated.push(new_slot)
+        t.buckets.insert(kh, updated)
+    } else {
+        let fresh: Vec<u64> = []
+        fresh.push(new_slot)
+        t.buckets.insert(kh, fresh)
+    }
+}
+
+priv fn clone_u64_vec(src: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(src.len() + 1)
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn apply_delete_live(mut t: LiveTable, key: [u8]) {
+    let kh = xxh64_seeded(key, 0x9E37_79B9_7F4A_7C15u64)
+    if (find_live_slot(t, key, kh) is .Some(slot)) {
+        t.alive[slot] = false
+        t.dead_ops += 2
+    } else {
+        t.dead_ops += 1
+    }
+}
+
+priv fn apply_payload_to_live(kind: u32, payload: [u8], mut t: LiveTable) {
+    if (kind == KIND_PUT) {
+        let klen = read_u32_le(payload, 0).to_u64()
+        let vlen = read_u32_le(payload, 4).to_u64()
+        apply_put_live(mut t, payload[8..8 + klen], payload[8 + klen..8 + klen + vlen])
+        return
+    }
+    if (kind == KIND_DELETE) {
+        let klen = read_u32_le(payload, 0).to_u64()
+        apply_delete_live(mut t, payload[8..8 + klen])
+        return
+    }
+    if (kind == KIND_BATCH) {
+        let count = read_u32_le(payload, 0).to_u64()
+        let pos: u64 = 4
+        for _ in 0..count {
+            let op = payload[pos]
+            let klen = read_u32_le(payload, pos + 1).to_u64()
+            let vlen = read_u32_le(payload, pos + 5).to_u64()
+            pos += 9
+            let key = payload[pos..pos + klen]
+            pos += klen
+            let val = payload[pos..pos + vlen]
+            pos += vlen
+            if (op == OP_PUT) {
+                apply_put_live(mut t, key, val)
+            } else {
+                apply_delete_live(mut t, key)
+            }
+        }
+    }
+}
+
+/// Replays a verified journal into canonically sorted live key-value entries.
+priv fn replay_live(data: [u8]) -> Vec<KvEntry> fails { JournalError } {
+    let stats = verify_journal(data)?
+    let live = new_live_table()
+    let pos: u64 = FRAMES_START
+    while (pos < stats.committed_end) {
+        let plen = read_u32_le(data, pos + 24).to_u64()
+        let kind = read_u32_le(data, pos + 28)
+        let pay_start = pos + FRAME_HEADER_SIZE
+        let pay_end = pay_start + plen
+        if (kind != KIND_RAW) {
+            apply_payload_to_live(kind, data[pay_start..pay_end], mut live)
+        }
+        pos = pay_end
+    }
+    collect_sorted_live(move live)
+}
+
+priv fn collect_sorted_live(move t: LiveTable) -> Vec<KvEntry> {
+    let kept: Vec<KvEntry> = []
+    let alive = t.alive
+    let idx: u64 = 0
+    for e in move t.entries {
+        if (alive[idx]) {
+            kept.push(e)
+        }
+        idx += 1
+    }
+    let n = kept.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        order.push(i)
+    }
+    {
+        let keys_ref = kept.view_of()
+        order.sort_by({ a, b => bytes_cmp(keys_ref[a].key.view_of(), keys_ref[b].key.view_of()) })
+    }
+    let moved_out: Vec<KvEntry> = Vec.with_capacity(n)
+    for i in 0..n {
+        let slot = order[i]
+        let empty = KvEntry { key: [], value: [] }
+        let entry = std.Vec.replace(mut kept, slot, empty) catch {
+            NotFound { .. } => KvEntry { key: [], value: [] },
+        }
+        moved_out.push(entry)
+    }
+    moved_out
+}
+
+/// Compacts a journal: verifies integrity, coalesces live KV entries into a single
+/// canonically sorted batch frame, drops tombstones and superseded overwrites,
+/// preserves any raw frames, and discards uncommitted trailing bytes.
+pub fn compact_journal(data: [u8]) -> CompactResult fails { JournalError } {
+    let stats = verify_journal(data)?
+    let live = new_live_table()
+    let raw_payloads: Vec<Vec<u8>> = []
+
+    let pos: u64 = FRAMES_START
+    while (pos < stats.committed_end) {
+        let plen = read_u32_le(data, pos + 24).to_u64()
+        let kind = read_u32_le(data, pos + 28)
+        let pay_start = pos + FRAME_HEADER_SIZE
+        let pay_end = pay_start + plen
+        let payload = data[pay_start..pay_end]
+        if (kind == KIND_RAW) {
+            raw_payloads.push(clone_slice_to_vec(payload))
+        } else {
+            apply_payload_to_live(kind, payload, mut live)
+        }
+        pos = pay_end
+    }
+
+    let dead_ops = live.dead_ops
+    let sorted = collect_sorted_live(move live)
+    let live_count = sorted.len()
+    let raw_count = raw_payloads.len()
+
+    let out = new_journal()
+    let table = crc32c_make_table()
+
+    // Preserve raw frames in original order.
+    for i in 0..raw_count {
+        let _ = append_frame_inner(mut out, KIND_RAW, raw_payloads[i].view_of(), table)?
+    }
+
+    // Write sorted live KV entries in bounded batch frames.
+    if (live_count > 0) {
+        let batch_buf = std.bytes.Bytes.with_capacity(256)
+        let i: u64 = 0
+        while (i < live_count) {
+            let chunk_start = i
+            let batch_bytes: u64 = 4
+            let chunk_n: u64 = 0
+            while (i < live_count && chunk_n < MAX_BATCH_OPS) {
+                let op_bytes = 9 + sorted[i].key.len() + sorted[i].value.len()
+                if (chunk_n > 0 && batch_bytes + op_bytes > MAX_FRAME_PAYLOAD) {
+                    break
+                }
+                batch_bytes += op_bytes
+                chunk_n += 1
+                i += 1
+            }
+            batch_buf.clear()
+            batch_buf.push_u32_le(chunk_n.to_u32())
+            for k in chunk_start..i {
+                batch_buf.push_byte(OP_PUT)
+                batch_buf.push_u32_le(sorted[k].key.len().to_u32())
+                batch_buf.push_u32_le(sorted[k].value.len().to_u32())
+                batch_buf.push_bytes(sorted[k].key.view_of())
+                if (!sorted[k].value.is_empty()) {
+                    batch_buf.push_bytes(sorted[k].value.view_of())
+                }
+            }
+            let _ = append_frame_inner(mut out, KIND_BATCH, batch_buf.view_of(), table)?
+        }
+    }
+
+    let after_bytes = out.buf.len()
+    CompactResult {
+        journal: out,
+        before_bytes: stats.file_bytes,
+        after_bytes,
+        live_keys: live_count,
+        dead_ops,
+        raw_frames_kept: raw_count,
+        truncated_tail_bytes: stats.tail_bytes,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Benchmark & CLI entrypoint
+// ---------------------------------------------------------------------------
+
+priv fn mb_per_sec(bytes: u64, elapsed_ns: u64) -> str {
+    let ns = if (elapsed_ns == 0) { 1 } else { elapsed_ns }
+    // bytes / ns * 1e9 / (1024 * 1024) = bytes * 953.674 / ns
+    let tenths = (bytes * 9537u64) / ns
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "$whole.$frac MB/s"
+}
+
+priv fn run_bench(frames: u64, payload_bytes: u64) -> str needs { std.sys.Clock } fails { JournalError } {
+    let payload: Vec<u8> = Vec.with_capacity(payload_bytes)
+    for i in 0..payload_bytes {
+        payload.push(((i * 31 + 17) & 0xFF).to_u8())
+    }
+    let table = crc32c_make_table()
+    let j = new_journal()
+
+    let t0 = std.sys.Clock.now()
+    for _ in 0..frames {
+        let _ = append_frame_inner(mut j, KIND_RAW, payload.view_of(), table)?
+    }
+    let t1 = std.sys.Clock.now()
+    let stats = verify_journal(j.buf.view_of())?
+    let t2 = std.sys.Clock.now()
+
+    let total_bytes = stats.committed_end - FRAMES_START
+    let append_ns = if (t1 >= t0) { t1 - t0 } else { 1 }
+    let verify_ns = if (t2 >= t1) { t2 - t1 } else { 1 }
+    "quarz-store-journal bench: frames=$frames payload=${payload_bytes}B total=${total_bytes}B append=${mb_per_sec(total_bytes, append_ns)} (${append_ns / 1_000_000}ms) verify=${mb_per_sec(total_bytes, verify_ns)} (${verify_ns / 1_000_000}ms) lsn=${stats.next_lsn - 1}\n"
+}
+
+priv fn usage() -> str {
+    "usage: quarz-store-journal <bench [FRAMES] [PAYLOAD_BYTES] | verify FILE | recover IN OUT | compact IN OUT>\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if (args.len() == 0 || args[0] == "--help" || args[0] == "-h") {
+        std.sys.Stdio.write_out(std.bytes.of_str(usage()).view_of()) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    let cmd = args[0]
+    if (cmd == "bench") {
+        let frames: u64 = if (args.len() >= 2) {
+            std.num.parse_u64(args[1]) catch {
+                Malformed { .. } => { std.sys.Stdio.eprintln("quarz-store-journal: invalid FRAMES"); return 2 },
+                std.Overflow { .. } => { std.sys.Stdio.eprintln("quarz-store-journal: FRAMES overflow"); return 2 },
+            }
+        } else {
+            4096
+        }
+        let payload_bytes: u64 = if (args.len() >= 3) {
+            std.num.parse_u64(args[2]) catch {
+                Malformed { .. } => { std.sys.Stdio.eprintln("quarz-store-journal: invalid PAYLOAD_BYTES"); return 2 },
+                std.Overflow { .. } => { std.sys.Stdio.eprintln("quarz-store-journal: PAYLOAD_BYTES overflow"); return 2 },
+            }
+        } else {
+            8192
+        }
+        if (frames == 0 || payload_bytes == 0 || frames > 200_000 || payload_bytes > 1_048_576) {
+            std.sys.Stdio.eprintln("quarz-store-journal: FRAMES must be 1..200000 and PAYLOAD_BYTES 1..1048576")
+            return 2
+        }
+        let report = run_bench(frames, payload_bytes) catch {
+            JournalError { reason, .. } => { std.sys.Stdio.eprintln("quarz-store-journal: $reason"); return 1 },
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str(report).view_of()) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    if (cmd == "verify") {
+        if (args.len() < 2) { std.sys.Stdio.eprintln(usage()); return 2 }
+        let raw = std.sys.Fs.read(args[1]) catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("quarz-store-journal: failed reading ${args[1]}"); return 1 },
+        }
+        let st = verify_journal(raw.view_of()) catch {
+            JournalError { kind, at, reason } => {
+                std.sys.Stdio.eprintln("quarz-store-journal: $kind at $at: $reason")
+                return 1
+            },
+        }
+        let msg = "ok frames=${st.frames} raw=${st.raw_frames} ops=${st.ops_applied} bytes=${st.committed_end} tail=${st.tail_bytes} damaged_slots=${st.damaged_head_slots}\n"
+        std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of()) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    if (cmd == "recover") {
+        if (args.len() < 3) { std.sys.Stdio.eprintln(usage()); return 2 }
+        let raw = std.sys.Fs.read(args[1]) catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("quarz-store-journal: failed reading ${args[1]}"); return 1 },
+        }
+        let rec = recover_journal(raw.view_of()) catch {
+            JournalError { kind, at, reason } => {
+                std.sys.Stdio.eprintln("quarz-store-journal: $kind at $at: $reason")
+                return 1
+            },
+        }
+        std.sys.Fs.write_atomic(args[2], rec.journal.buf.view_of()) catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("quarz-store-journal: failed writing ${args[2]}"); return 1 },
+        }
+        let msg = "recovered frames=${rec.recovered_frames} truncated=${rec.truncated_bytes} damaged_slots=${rec.damaged_head_slots}\n"
+        std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of()) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    if (cmd == "compact") {
+        if (args.len() < 3) { std.sys.Stdio.eprintln(usage()); return 2 }
+        let raw = std.sys.Fs.read(args[1]) catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("quarz-store-journal: failed reading ${args[1]}"); return 1 },
+        }
+        let res = compact_journal(raw.view_of()) catch {
+            JournalError { kind, at, reason } => {
+                std.sys.Stdio.eprintln("quarz-store-journal: $kind at $at: $reason")
+                return 1
+            },
+        }
+        std.sys.Fs.write_atomic(args[2], res.journal.buf.view_of()) catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("quarz-store-journal: failed writing ${args[2]}"); return 1 },
+        }
+        let msg = "compacted live=${res.live_keys} dead=${res.dead_ops} raw_kept=${res.raw_frames_kept} before=${res.before_bytes} after=${res.after_bytes} truncated_tail=${res.truncated_tail_bytes}\n"
+        std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of()) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    // Exercise put/delete/raw paths via hidden self-test verb if invoked.
+    if (cmd == "selftest") {
+        let j = new_journal()
+        let ok = try {
+            let _ = append_put(mut j, std.bytes.of_str("k1").view_of(), std.bytes.of_str("v1").view_of())?
+            let _ = append_delete(mut j, std.bytes.of_str("k1").view_of())?
+            let _ = append_raw(mut j, std.bytes.of_str("raw").view_of())?
+            let st = verify_journal(j.buf.view_of())?
+            st.frames == 3
+        } catch {
+            JournalError { .. } => false,
+        }
+        return if (ok) { 0 } else { 1 }
+    }
+    std.sys.Stdio.eprintln(usage())
+    2
+}

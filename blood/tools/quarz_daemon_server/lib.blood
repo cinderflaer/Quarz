@@ -1,0 +1,732 @@
+namespace quarz_daemon_server
+
+// Pure-Blood resident Unix-domain-socket daemon server.
+//
+// Features:
+// - `flock`-protected socket lifecycle (`daemon-<hex16>.lock` + `daemon-<hex16>.sock`)
+// - Stale socket cleanup on lock acquisition, atomic unlink on shutdown
+// - Fast stat-based compiler digest (`(dev, inode, inode_hi, len, modified.ns)` via BLAKE3)
+// - Concurrent client handling via `std.tasks.PoolTasks` (`scope`/`fork` on OS threads)
+//   with mutex-protected `ServerState`
+// - Pluggable `RunResult` dispatch hook for `UpperSession` integration
+// - CLI: `start`, `stop`, `status`, `__serve` (`--socket PATH`, `--idle-secs N`, `--json`)
+
+pub struct RunResult {
+    pub stdout: str = ""
+    pub stderr: str = ""
+    pub exit_code: u8 = 0
+    pub cached_hit: bool = false
+}
+
+pub struct ServerState {
+    pub pid: u32 = 0
+    pub started_at_ns: u64 = 0
+    pub last_activity_ns: u64 = 0
+    pub workspaces: u32 = 0
+    pub requests: u64 = 0
+    pub cache_hits: u64 = 0
+    pub stop_flag: bool = false
+    pub compiler_digest: [u8; 32] = [0; 32]
+    pub env_digest: [u8; 32] = [0; 32]
+    pub seen_dirs: Set<str> = Set.new()
+}
+
+pub struct ServerConfig {
+    pub socket_path: str
+    pub lock_path: str = ""
+    pub idle_secs: u64 = 0
+    pub idle_timeout_ns: u64 = 0
+    pub compiler_digest: [u8; 32] = [0; 32]
+    pub env_digest: [u8; 32] = [0; 32]
+    pub backlog: i32 = 64
+    pub socket_mode: u32 = 0o600
+}
+
+pub struct CliConfig {
+    pub command: str = ""
+    pub socket_override: str = ""
+    pub idle_secs: u64 = 300
+    pub bench_iters: u64 = 20
+    pub json: bool = false
+}
+
+pub fn default_dispatch_run(req: RunRequest) -> RunResult {
+    let kind_name = match req.cmd {
+        .Check => "check",
+        .TestCmd => "test",
+    }
+    let dir_label = if req.dir.is_empty() { "." } else { req.dir }
+    RunResult {
+        stdout: "quarz-daemon-server: ok cmd=$kind_name dir=$dir_label args=${req.args.len()}\n",
+        stderr: "",
+        exit_code: 0,
+        cached_hit: false,
+    }
+}
+
+/// Fast compiler fingerprint from filesystem stat metadata hashed with BLAKE3-256.
+pub fn compiler_stat_digest(path: str) -> [u8; 32] needs { std.sys.Fs } {
+    if path.is_empty() { return [0; 32] }
+    let st = (try std.sys.Fs.stat(path)).ok() ?? return [0; 32]
+    let h = std.hash.Blake3.derive_key("quarz-compiler-stat-v1")
+    let buf = std.bytes.Bytes.with_capacity(40)
+    buf.push_u64_le(st.dev)
+    buf.push_u64_le(st.inode)
+    buf.push_u64_le(st.inode_hi)
+    buf.push_u64_le(st.len)
+    buf.push_u64_le(st.modified.ns.to_u64())
+    h.update(buf.view_of())
+    h.finish()
+}
+
+/// Reads resident set size (RSS) in bytes from `/proc/self/statm` on Linux.
+pub fn read_self_rss_bytes() -> u64 needs { std.sys.Fs } {
+    if !std.os.linux() { return 0 }
+    let text = (try std.sys.Fs.read_text("/proc/self/statm")).ok() ?? return 0
+    let parts = text.trim().split(" ")
+    if parts.len() < 2 { return 0 }
+    let pages = (try std.num.parse_u64(parts[1])).ok() ?? return 0
+    pages * 4096
+}
+
+/// Acquires a non-blocking exclusive advisory lock on `lock_path`.
+/// Returns `.Some(fd)` if acquired, `.None` if another live daemon holds it.
+pub fn acquire_daemon_lock(lock_path: str) -> Option<std.os.Fd> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow)?
+    try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        .Some(fd)
+    } catch {
+        std.sys.IoError { kind, path } => {
+            match try std.sys.Fs.close(move fd) { .Ok(()) => {}, .Err(_) => {} }
+            if kind == .WouldBlock {
+                .None
+            } else {
+                fail std.sys.IoError { kind, path }
+            }
+        },
+    }
+}
+
+priv fn remove_if_exists(path: str) needs { std.sys.Fs } {
+    match try std.sys.Fs.remove(path) { .Ok(()) => {}, .Err(_) => {} }
+}
+
+priv fn make_status_reply(state: std.sync.Shared<std.sync.Mutex<ServerState>>, now_ns: u64) -> StatusReply needs { std.sys.Fs } {
+    let rss = read_self_rss_bytes()
+    std.sync.Shared.with_mutex(state) { mut s =>
+        let uptime_s = if now_ns >= s.started_at_ns {
+            (now_ns - s.started_at_ns) / 1_000_000_000
+        } else {
+            0
+        }
+        StatusReply {
+            pid: s.pid,
+            uptime_s,
+            workspaces: s.workspaces,
+            requests: s.requests,
+            cache_hits: s.cache_hits,
+            rss_bytes: rss,
+            compiler_digest: s.compiler_digest,
+        }
+    }
+}
+
+priv fn touch_activity(state: std.sync.Shared<std.sync.Mutex<ServerState>>, now_ns: u64) {
+    std.sync.Shared.with_mutex(state) { mut s =>
+        s.last_activity_ns = now_ns
+    }
+}
+
+priv fn record_run(state: std.sync.Shared<std.sync.Mutex<ServerState>>, dir: str, cached_hit: bool, now_ns: u64) {
+    std.sync.Shared.with_mutex(state) { mut s =>
+        s.last_activity_ns = now_ns
+        s.requests += 1
+        if cached_hit { s.cache_hits += 1 }
+        if !dir.is_empty() && !s.seen_dirs.contains(dir) {
+            s.seen_dirs.insert(dir.clone())
+            s.workspaces = s.seen_dirs.len().to_u32()
+        }
+    }
+}
+
+priv fn request_stop(state: std.sync.Shared<std.sync.Mutex<ServerState>>, now_ns: u64) {
+    std.sync.Shared.with_mutex(state) { mut s =>
+        s.last_activity_ns = now_ns
+        s.stop_flag = true
+    }
+}
+
+priv fn is_stopped(state: std.sync.Shared<std.sync.Mutex<ServerState>>) -> bool {
+    std.sync.Shared.with_mutex(state) { mut s => s.stop_flag }
+}
+
+priv fn check_idle_expired(state: std.sync.Shared<std.sync.Mutex<ServerState>>, idle_ns: u64, now_ns: u64) -> bool {
+    if idle_ns == 0 { return false }
+    std.sync.Shared.with_mutex(state) { mut s =>
+        now_ns >= s.last_activity_ns && (now_ns - s.last_activity_ns) >= idle_ns
+    }
+}
+
+priv fn handle_client_frame(
+    fd: std.os.Fd,
+    frame: Frame,
+    state: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    dispatch: fn(RunRequest) -> RunResult,
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    let seq = frame.header.seq
+    let now_ns = std.sys.Clock.now()
+    match frame.header.kind {
+        .Ping => {
+            touch_activity(state, now_ns)
+            let empty: [u8; 0] = []
+            let hdr = FrameHeader { version: PROTOCOL_VERSION, kind: .Pong, flags: 0, len: 0, seq }
+            write_all_framed(fd, hdr, empty)?
+            true
+        },
+        .Hello => {
+            touch_activity(state, now_ns)
+            match decode_hello(frame.payload.view_of()) {
+                .Ok(h) => {
+                    if h.protocol_version != PROTOCOL_VERSION {
+                        send_err_frame(fd, seq, .VersionMismatch, "unsupported protocol version: ${h.protocol_version}")?
+                        return true
+                    }
+                    let (pid, cd, ed) = std.sync.Shared.with_mutex(state) { mut s =>
+                        (s.pid, s.compiler_digest, s.env_digest)
+                    }
+                    let welcome = encode_hello(Hello {
+                        compiler_digest: cd,
+                        env_digest: ed,
+                        protocol_version: PROTOCOL_VERSION,
+                        pid,
+                        abi_tag: abi_tag(),
+                    })
+                    let hdr = FrameHeader { version: PROTOCOL_VERSION, kind: .Welcome, flags: 0, len: welcome.len().to_u32(), seq }
+                    write_all_framed(fd, hdr, welcome.view_of())?
+                },
+                .Err(msg) => {
+                    send_err_frame(fd, seq, .BadRequest, msg)?
+                },
+            }
+            true
+        },
+        .Status => {
+            touch_activity(state, now_ns)
+            let st = make_status_reply(state, now_ns)
+            let payload = encode_status_reply(st)
+            let hdr = FrameHeader { version: PROTOCOL_VERSION, kind: .StatusReply, flags: 0, len: payload.len().to_u32(), seq }
+            write_all_framed(fd, hdr, payload.view_of())?
+            true
+        },
+        .Stop => {
+            request_stop(state, now_ns)
+            let done = encode_done(DoneReply { exit_code: 0, cached_hit: false, elapsed_us: 0 })
+            let hdr = FrameHeader { version: PROTOCOL_VERSION, kind: .Done, flags: 0, len: done.len().to_u32(), seq }
+            write_all_framed(fd, hdr, done.view_of())?
+            false
+        },
+        .Run => {
+            match decode_run_request(frame.payload.view_of()) {
+                .Ok(req) => {
+                    let t0 = std.sys.Clock.now()
+                    let res = dispatch(req)
+                    let t1 = std.sys.Clock.now()
+                    let elapsed_us = if t1 >= t0 { (t1 - t0) / 1_000 } else { 0 }
+                    record_run(state, req.dir, res.cached_hit, t1)
+                    if !res.stdout.is_empty() {
+                        send_chunks(fd, seq, .StdoutChunk, res.stdout)?
+                    }
+                    if !res.stderr.is_empty() {
+                        send_chunks(fd, seq, .StderrChunk, res.stderr)?
+                    }
+                    let done = encode_done(DoneReply {
+                        exit_code: res.exit_code,
+                        cached_hit: res.cached_hit,
+                        elapsed_us,
+                    })
+                    let hdr = FrameHeader { version: PROTOCOL_VERSION, kind: .Done, flags: 0, len: done.len().to_u32(), seq }
+                    write_all_framed(fd, hdr, done.view_of())?
+                },
+                .Err(msg) => {
+                    send_err_frame(fd, seq, .BadRequest, msg)?
+                },
+            }
+            true
+        },
+        .Cancel => {
+            touch_activity(state, now_ns)
+            let done = encode_done(DoneReply { exit_code: 130, cached_hit: false, elapsed_us: 0 })
+            let hdr = FrameHeader { version: PROTOCOL_VERSION, kind: .Done, flags: 0, len: done.len().to_u32(), seq }
+            write_all_framed(fd, hdr, done.view_of())?
+            true
+        },
+        _ => {
+            send_err_frame(fd, seq, .BadRequest, "unexpected frame kind: ${frame.header.kind}")?
+            true
+        },
+    }
+}
+
+priv fn serve_client_fd(
+    move fd: std.os.Fd,
+    move state: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    dispatch: fn(RunRequest) -> RunResult,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    defer {
+        std.sync.Shared.release_mutex(move state)
+        let _ = try std.sys.Net.close(move fd)
+    }
+    match try std.sys.Net.set_nonblocking(fd, false) { .Ok(()) => {}, .Err(_) => {} }
+    loop {
+        let frame = try recv_frame(fd)
+        match frame {
+            .Ok(f) => {
+                let keep_going = (try handle_client_frame(fd, f, state, dispatch)).ok() ?? false
+                if !keep_going { break }
+            },
+            .Err(err) => {
+                if err.kind == .Invalid {
+                    match try send_err_frame(fd, 0, .BadFrame, err.path) { .Ok(()) => {}, .Err(_) => {} }
+                    continue
+                }
+                break
+            },
+        }
+    }
+}
+
+priv fn serve_client_worker(
+    ch: std.sync.Channel<std.os.Fd>,
+    move state: std.sync.Shared<std.sync.Mutex<ServerState>>,
+    dispatch: fn(RunRequest) -> RunResult,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    defer { std.sync.Shared.release_mutex(move state) }
+    loop {
+        let fd = match try ch.recv() {
+            .Ok(f) => f,
+            .Err(_) => break,
+        }
+        serve_client_fd(move fd, state.share(), dispatch)
+    }
+}
+
+/// Serves accepted connections on an already-bound listener socket until `Stop` or idle timeout.
+/// Uses only `shareable` services so callers/tests can run it inside a `fork` task.
+priv fn serve_listener(
+    move listener: std.os.Fd,
+    cfg: ServerConfig,
+    dispatch: fn(RunRequest) -> RunResult,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    defer {
+        std.sys.Net.close_quiet(move listener)
+        remove_if_exists(cfg.socket_path)
+    }
+    match try std.sys.Net.set_nonblocking(listener, true) { .Ok(()) => {}, .Err(_) => {} }
+
+    let now_ns = std.sys.Clock.now()
+    let init_state = ServerState {
+        pid: std.os.current_pid(),
+        started_at_ns: now_ns,
+        last_activity_ns: now_ns,
+        compiler_digest: cfg.compiler_digest,
+        env_digest: cfg.env_digest,
+    }
+    let state = std.sync.Shared.new_mutex(move init_state)
+    let idle_ns = if cfg.idle_timeout_ns > 0 {
+        cfg.idle_timeout_ns
+    } else {
+        cfg.idle_secs * 1_000_000_000
+    }
+
+    let client_ch = std.sync.Channel.new<std.os.Fd>(64)
+    scope {
+        let w1 = fork { serve_client_worker(client_ch, state.share(), dispatch) }
+        let w2 = fork { serve_client_worker(client_ch, state.share(), dispatch) }
+        let w3 = fork { serve_client_worker(client_ch, state.share(), dispatch) }
+        let w4 = fork { serve_client_worker(client_ch, state.share(), dispatch) }
+
+        loop {
+            if is_stopped(state) { break }
+            if check_idle_expired(state, idle_ns, std.sys.Clock.now()) { break }
+
+            let accepted = try std.sys.Net.accept_nonblocking(listener)
+            match accepted {
+                .Ok(client_fd) => {
+                    match client_ch.try_send(move client_fd) {
+                        .Ok(()) => {},
+                        .Err(.Full { item }) => {
+                            std.sys.Net.close_quiet(move item)
+                        },
+                        .Err(.Closed { item }) => {
+                            std.sys.Net.close_quiet(move item)
+                            break
+                        },
+                    }
+                },
+                .Err(err) => {
+                    if err.kind == .WouldBlock {
+                        match try std.tasks.sleep(std.time.millis(2)) { .Ok(()) => {}, .Err(_) => break }
+                        continue
+                    }
+                    if is_stopped(state) { break }
+                    match try std.tasks.sleep(std.time.millis(2)) { .Ok(()) => {}, .Err(_) => break }
+                },
+            }
+        }
+        std.sync.Channel.close(client_ch)
+        std.tasks.Task.join_ok(move w1)
+        std.tasks.Task.join_ok(move w2)
+        std.tasks.Task.join_ok(move w3)
+        std.tasks.Task.join_ok(move w4)
+    }
+
+    std.sync.Channel.close_drain(move client_ch) { move fd =>
+        std.sys.Net.close_quiet(move fd)
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Runs the resident daemon server on `cfg.socket_path` until `Stop` or idle timeout.
+/// Acquires an exclusive non-blocking flock, removes stale socket files, serves clients
+/// concurrently on OS worker threads via `std.tasks.PoolTasks`, and unlinks on shutdown.
+priv fn run_server(
+    cfg: ServerConfig,
+    dispatch: fn(RunRequest) -> RunResult,
+) -> Result<(), str> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.tasks.Tasks } {
+    let lock_path = if cfg.lock_path.is_empty() {
+        lock_path_for_socket(cfg.socket_path)
+    } else {
+        cfg.lock_path.clone()
+    }
+    let lock_fd = match try acquire_daemon_lock(lock_path) {
+        .Ok(.Some(fd)) => fd,
+        .Ok(.None) => return .Err("daemon already running (lock held: $lock_path)"),
+        .Err(e) => return .Err("failed to acquire lock $lock_path: ${e.kind}"),
+    }
+    defer { let _ = try std.sys.Fs.close(move lock_fd) }
+
+    // Safe to remove any stale socket file now that we hold the exclusive flock.
+    remove_if_exists(cfg.socket_path)
+
+    let listener = match try std.sys.Unix.listen_with_mode(cfg.socket_path, cfg.backlog, cfg.socket_mode) {
+        .Ok(fd) => fd,
+        .Err(e) => return .Err("failed to bind unix socket ${cfg.socket_path}: ${e.kind}"),
+    }
+    serve_listener(move listener, cfg, dispatch)
+    .Ok(())
+}
+
+/// Runs the full resident daemon server wired to `InotifyWatcher`, `UpperSession`,
+/// and compact v2 `quarz_cas` (4 GiB quota). Runs on the caller thread so non-shareable
+/// `InotifyLibc` and `std.sys.Unix` capabilities remain directly available.
+pub fn run_workspace_server(
+    cfg: ServerConfig,
+    mut mgr: WorkspaceManager,
+) -> Result<(), str> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.tasks.Tasks, quarz_watch.InotifyLibc } {
+    defer { workspace_manager_close(mut mgr) }
+
+    let lock_path = if cfg.lock_path.is_empty() {
+        lock_path_for_socket(cfg.socket_path)
+    } else {
+        cfg.lock_path.clone()
+    }
+    let lock_fd = match try acquire_daemon_lock(lock_path) {
+        .Ok(.Some(fd)) => fd,
+        .Ok(.None) => return .Err("daemon already running (lock held: $lock_path)"),
+        .Err(e) => return .Err("failed to acquire lock $lock_path: ${e.kind}"),
+    }
+    defer { let _ = try std.sys.Fs.close(move lock_fd) }
+
+    remove_if_exists(cfg.socket_path)
+    let listener = match try std.sys.Unix.listen_with_mode(cfg.socket_path, cfg.backlog, cfg.socket_mode) {
+        .Ok(fd) => fd,
+        .Err(e) => return .Err("failed to bind unix socket ${cfg.socket_path}: ${e.kind}"),
+    }
+    defer {
+        std.sys.Net.close_quiet(move listener)
+        remove_if_exists(cfg.socket_path)
+    }
+    match try std.sys.Net.set_nonblocking(listener, true) { .Ok(()) => {}, .Err(_) => {} }
+
+    let now_ns = std.sys.Clock.now()
+    let init_state = ServerState {
+        pid: std.os.current_pid(),
+        started_at_ns: now_ns,
+        last_activity_ns: now_ns,
+        compiler_digest: cfg.compiler_digest,
+        env_digest: cfg.env_digest,
+    }
+    let state = std.sync.Shared.new_mutex(move init_state)
+    let idle_ns = if cfg.idle_timeout_ns > 0 {
+        cfg.idle_timeout_ns
+    } else {
+        cfg.idle_secs * 1_000_000_000
+    }
+
+    loop {
+        if is_stopped(state) { break }
+        if check_idle_expired(state, idle_ns, std.sys.Clock.now()) { break }
+
+        let accepted = try std.sys.Net.accept_nonblocking(listener)
+        match accepted {
+            .Ok(client_fd) => {
+                match try std.sys.Net.set_nonblocking(client_fd, false) { .Ok(()) => {}, .Err(_) => {} }
+                let keep_conn = true
+                loop {
+                    if !keep_conn { break }
+                    let frame = try recv_frame(client_fd)
+                    match frame {
+                        .Ok(f) => {
+                            if f.header.kind == .Run {
+                                let seq = f.header.seq
+                                match decode_run_request(f.payload.view_of()) {
+                                    .Ok(req) => {
+                                        let t0 = std.sys.Clock.now()
+                                        let res = check_workspace_dir(mut mgr, req.dir)
+                                        let t1 = std.sys.Clock.now()
+                                        let elapsed_us = if t1 >= t0 { (t1 - t0) / 1_000 } else { 0 }
+                                        record_run(state, req.dir, res.cached_hit, t1)
+                                        let ws_count = workspace_manager_count(mgr)
+                                        std.sync.Shared.with_mutex(state) { mut s =>
+                                            s.workspaces = ws_count
+                                        }
+                                        if !res.stdout.is_empty() {
+                                            match try send_chunks(client_fd, seq, .StdoutChunk, res.stdout) {
+                                                .Ok(()) => {},
+                                                .Err(_) => { keep_conn = false },
+                                            }
+                                        }
+                                        if keep_conn && !res.stderr.is_empty() {
+                                            match try send_chunks(client_fd, seq, .StderrChunk, res.stderr) {
+                                                .Ok(()) => {},
+                                                .Err(_) => { keep_conn = false },
+                                            }
+                                        }
+                                        if keep_conn {
+                                            let done = encode_done(DoneReply {
+                                                exit_code: res.exit_code,
+                                                cached_hit: res.cached_hit,
+                                                elapsed_us,
+                                            })
+                                            let hdr = FrameHeader { version: PROTOCOL_VERSION, kind: .Done, flags: 0, len: done.len().to_u32(), seq }
+                                            match try write_all_framed(client_fd, hdr, done.view_of()) {
+                                                .Ok(()) => {},
+                                                .Err(_) => { keep_conn = false },
+                                            }
+                                        }
+                                    },
+                                    .Err(msg) => {
+                                        match try send_err_frame(client_fd, seq, .BadRequest, msg) {
+                                            .Ok(()) => {},
+                                            .Err(_) => { keep_conn = false },
+                                        }
+                                    },
+                                }
+                            } else {
+                                let k = (try handle_client_frame(client_fd, f, state, default_dispatch_run)).ok() ?? false
+                                if !k { keep_conn = false }
+                            }
+                        },
+                        .Err(err) => {
+                            if err.kind == .Invalid {
+                                match try send_err_frame(client_fd, 0, .BadFrame, err.path) {
+                                    .Ok(()) => {},
+                                    .Err(_) => { keep_conn = false },
+                                }
+                                continue
+                            }
+                            break
+                        },
+                    }
+                }
+                std.sys.Net.close_quiet(move client_fd)
+            },
+            .Err(err) => {
+                if err.kind == .WouldBlock {
+                    match try std.tasks.sleep(std.time.millis(2)) { .Ok(()) => {}, .Err(_) => break }
+                    continue
+                }
+                if is_stopped(state) { break }
+                match try std.tasks.sleep(std.time.millis(2)) { .Ok(()) => {}, .Err(_) => break }
+            },
+        }
+    }
+
+    std.sync.Shared.release_mutex(move state)
+    .Ok(())
+}
+
+/// Resolves default socket path from environment (`XDG_RUNTIME_DIR` or `HOME`).
+pub fn resolve_socket_from_env(cfg_override: str) -> Result<str, str> needs { std.sys.Env } {
+    if !cfg_override.is_empty() { return .Ok(cfg_override.clone()) }
+    let home = std.sys.Env.var("HOME")
+    let dir = match derive_socket_dir(std.sys.Env.var("XDG_RUNTIME_DIR"), home) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
+    let digest = compute_daemon_id(DaemonEnvKey {
+        home: home ?? "",
+        quarz_std: std.sys.Env.var("QUARZ_STD") ?? "",
+        store_dir: std.sys.Env.var("QUARZ_STORE_DIR") ?? "",
+        jobs: std.sys.Env.var("QUARZ_JOBS") ?? "",
+    })
+    derive_socket_path(dir, digest)
+}
+
+priv fn run_control_rpc(sock_path: str, kind: FrameKind) -> Frame needs { std.sys.Clock, std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect(sock_path)?
+    defer { let _ = try std.sys.Net.close(move fd) }
+    let empty: [u8; 0] = []
+    let hdr = FrameHeader { version: PROTOCOL_VERSION, kind, flags: 0, len: 0, seq: 1 }
+    write_all_framed(fd, hdr, empty)?
+    recv_frame(fd)?
+}
+
+pub fn parse_cli_args(args: Vec<str>) -> Result<CliConfig, str> {
+    let cfg = CliConfig {}
+    let n = args.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            if cfg.command.is_empty() {
+                break .Err("usage: quarz-daemon-server [--socket PATH] [--idle-secs N] [--json] <start|stop|status|__serve|bench>")
+            }
+            break .Ok(cfg)
+        }
+        let a = args[i]
+        if a == "--socket" {
+            if i + 1 >= n { break .Err("--socket requires a path") }
+            cfg.socket_override = args[i + 1].clone()
+            continue(i + 2)
+        } else if a == "--idle-secs" {
+            if i + 1 >= n { break .Err("--idle-secs requires an integer") }
+            let secs = (try std.num.parse_u64(args[i + 1])).ok() ?? break .Err("invalid --idle-secs: ${args[i + 1]}")
+            cfg.idle_secs = secs
+            continue(i + 2)
+        } else if a == "--json" {
+            cfg.json = true
+            continue(i + 1)
+        } else if a == "-h" || a == "--help" {
+            break .Err("usage: quarz-daemon-server [--socket PATH] [--idle-secs N] [--json] <start|stop|status|__serve|bench>")
+        } else if a.starts_with("-") {
+            break .Err("unknown flag: $a")
+        } else if cfg.command.is_empty() {
+            cfg.command = a.clone()
+            continue(i + 1)
+        } else if cfg.command == "bench" {
+            let parsed = (try std.num.parse_u64(a)).ok() ?? break .Err("invalid bench iterations: $a")
+            cfg.bench_iters = parsed
+            continue(i + 1)
+        } else {
+            break .Err("unexpected argument: $a")
+        }
+    }
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks, quarz_watch.InotifyLibc } {
+    let cfg = match parse_cli_args(args) {
+        .Ok(c) => c,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return if msg.starts_with("usage:") { 0 } else { 2 }
+        },
+    }
+    try {
+        if cfg.command == "bench" {
+            let line = run_workspace_bench(cfg.bench_iters, cfg.socket_override)?
+            std.sys.Stdio.write_out(line)?
+            return 0
+        }
+        let sock_path = match resolve_socket_from_env(cfg.socket_override) {
+            .Ok(p) => p,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("quarz-daemon-server: $msg")
+                return 2
+            },
+        }
+        if cfg.command == "__serve" || cfg.command == "start" {
+            let parent = (try std.path.parent(sock_path)).ok() ?? ""
+            if !parent.is_empty() {
+                std.sys.Fs.make_dir_all(parent)?
+            }
+            let env_digest = compute_daemon_id(DaemonEnvKey {
+                home: std.sys.Env.var("HOME") ?? "",
+                quarz_std: std.sys.Env.var("QUARZ_STD") ?? "",
+                store_dir: std.sys.Env.var("QUARZ_STORE_DIR") ?? "",
+                jobs: std.sys.Env.var("QUARZ_JOBS") ?? "",
+            })
+            let cas_root = match std.sys.Env.var("QUARZ_STORE_DIR") {
+                .Some(s) => std.path.join(s, "cas"),
+                .None => {
+                    let h = std.sys.Env.var("HOME") ?? ""
+                    if h.is_empty() { "" } else { std.path.join(h, ".quarz/cas") }
+                },
+            }
+            let quota = match try quarz_cas.quota_from_env() {
+                .Ok(q) => q.max_bytes,
+                .Err(_) => quarz_cas.DEFAULT_CACHE_MAX_BYTES,
+            }
+            let mgr = workspace_manager_new(cas_root, quota)
+            let scfg = ServerConfig {
+                socket_path: sock_path.clone(),
+                lock_path: lock_path_for_socket(sock_path),
+                idle_secs: cfg.idle_secs,
+                compiler_digest: compiler_stat_digest(std.sys.Env.var("QUARZ_BIN") ?? ""),
+                env_digest,
+            }
+            match run_workspace_server(scfg, mut mgr) {
+                .Ok(()) => 0,
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("quarz-daemon-server: $msg")
+                    1
+                },
+            }
+        } else if cfg.command == "status" {
+            let reply = run_control_rpc(sock_path, .Status)?
+            if reply.header.kind == .StatusReply {
+                match decode_status_reply(reply.payload.view_of()) {
+                    .Ok(s) => {
+                        let line = if cfg.json {
+                            "{\"running\":true,\"pid\":${s.pid},\"uptime_s\":${s.uptime_s},\"workspaces\":${s.workspaces},\"requests\":${s.requests},\"cache_hits\":${s.cache_hits},\"rss_bytes\":${s.rss_bytes}}\n"
+                        } else {
+                            "running pid=${s.pid} uptime=${s.uptime_s}s workspaces=${s.workspaces} requests=${s.requests} hits=${s.cache_hits} rss=${s.rss_bytes}B\n"
+                        }
+                        std.sys.Stdio.write_out(line)?
+                        0
+                    },
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("bad status reply: $e")
+                        1
+                    },
+                }
+            } else {
+                std.sys.Stdio.eprintln("unexpected reply: ${reply.header.kind}")
+                1
+            }
+        } else if cfg.command == "stop" {
+            let reply = run_control_rpc(sock_path, .Stop)?
+            if reply.header.kind == .Done || reply.header.kind == .Pong {
+                let line = if cfg.json { "{\"stopped\":true}\n" } else { "stopped\n" }
+                std.sys.Stdio.write_out(line)?
+                0
+            } else {
+                std.sys.Stdio.eprintln("unexpected reply: ${reply.header.kind}")
+                1
+            }
+        } else {
+            std.sys.Stdio.eprintln("unknown command: ${cfg.command}")
+            2
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("quarz-daemon-server: $path: $kind")
+            1
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Unix } {
+    provide { std.tasks.PoolTasks, quarz_watch.InotifyLibc } {
+        run_cli(std.os.args())
+    }
+}

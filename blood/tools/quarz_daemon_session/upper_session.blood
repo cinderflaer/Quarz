@@ -1,0 +1,1572 @@
+namespace quarz_daemon_session
+
+// In-RAM `UpperSession` incremental check engine with body-only splicing.
+//
+// Maintains a warm crate dependency DAG and per-file parsed units (`FileUnit`)
+// in daemon RAM. On `check_incremental`:
+//   1. Empty `dirty_files` on a warm, clean, untainted session -> `WarmHit`
+//      (0 files parsed, 0 files checked, exact cached stdout/stderr/exit_code).
+//   2. Dirty file whose canonical exported `sig_hash` and `use` imports are
+//      unchanged -> `BodySplice` (only that file is re-parsed and its bodies
+//      are re-checked against the warm symbol table; 0 untouched files parsed,
+//      0 upstream/downstream crates re-checked).
+//   3. Dirty file whose `sig_hash` changed, or a file was added/deleted ->
+//      `SigInvalidate` (only the dirty crate + transitive reverse dependents
+//      are re-checked; upstream and unrelated crates stay warm in RAM).
+//   4. Overflow, taint, or cold session -> `FallbackCold` (full re-check).
+//
+// Every path renders diagnostics sorted deterministically by
+// `(path, line, code, message)` so incremental outcomes match `check_cold`
+// byte-for-byte on `(stdout, stderr, exit_code)`.
+
+@derive(Copy, Eq, Show)
+pub enum CheckPathKind {
+    Cold
+    WarmHit
+    BodySplice
+    SigInvalidate
+    FallbackCold
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExportedKind {
+    Fn
+    Struct
+    Enum
+    Trait
+    TypeAlias
+    Const
+    Use
+}
+
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Eq, Show)
+pub struct CrateSpec {
+    pub name: str
+    pub root_dir: str
+    pub files: Vec<str>
+    pub deps: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct ExportedSig {
+    pub kind: ExportedKind
+    pub name: str
+    pub raw: str
+    pub arity: u32
+}
+
+@derive(Eq, Show)
+pub struct FnBody {
+    pub name: str
+    pub span: Span
+    pub body_hash: [u8; 32]
+    pub text: str
+    pub start_line: u64
+    pub param_names: Vec<str>
+    pub return_type: str
+    pub is_pub: bool
+    pub arity: u32
+}
+
+@derive(Eq, Show)
+pub struct FileDiag {
+    pub path: str
+    pub line: u64
+    pub code: str
+    pub message: str
+}
+
+pub struct FileUnit {
+    pub path: str
+    pub crate_name: str
+    pub content_hash: [u8; 32]
+    pub sig_hash: [u8; 32]
+    pub exports: Vec<ExportedSig>
+    pub fn_bodies: Vec<FnBody>
+    pub imports: Vec<str>
+    pub file_diags: Vec<FileDiag>
+    pub check_diags: Vec<FileDiag>
+}
+
+@derive(Eq, Show)
+pub struct CheckOutcome {
+    pub stdout: str
+    pub stderr: str
+    pub exit_code: u8
+    pub files_parsed: u64
+    pub files_checked: u64
+    pub crates_checked: u64
+    pub path_kind: CheckPathKind
+}
+
+priv struct CrateNode {
+    spec: CrateSpec
+    fwd_deps: Vec<u64>
+    rev_deps: Vec<u64>
+}
+
+@derive(Copy)
+priv struct SymEntry {
+    arity: u32
+    is_fn: bool
+}
+
+priv struct CrateSyms {
+    local_fns: Map<str, SymEntry>
+    local_types: Set<str>
+    imported_fns: Map<str, SymEntry>
+    imported_types: Set<str>
+    dep_fns: Map<str, Map<str, SymEntry>>
+    dep_types: Map<str, Set<str>>
+    dep_names: Set<str>
+}
+
+pub struct UpperSession {
+    priv crates: Vec<CrateNode>
+    priv crate_index: Map<str, u64>
+    priv files: Map<str, FileUnit>
+    priv file_to_crate: Map<str, str>
+    priv warm: bool = false
+    priv tainted: bool = false
+    priv overflowed: bool = false
+    priv max_splices: u32 = DEFAULT_MAX_SPLICES
+    priv splices: u32 = 0
+    priv last_outcome: Option<CheckOutcome> = .None
+}
+
+// ---------- Byte & hash helpers ----------
+
+priv fn hash_str_blake3(s: str) -> [u8; 32] {
+    let bytes = std.bytes.of_str(s)
+    std.hash.blake3(bytes.view_of())
+}
+
+priv fn kind_tag(k: ExportedKind) -> u8 {
+    match k {
+        .Fn => 1,
+        .Struct => 2,
+        .Enum => 3,
+        .Trait => 4,
+        .TypeAlias => 5,
+        .Const => 6,
+        .Use => 7,
+    }
+}
+
+priv fn compute_sig_hash(exports: Vec<ExportedSig>, imports: Vec<str>) -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    let buf = std.bytes.Bytes.new()
+    buf.push_u64_le(exports.len())
+    for ex in exports {
+        buf.push_byte(kind_tag(ex.kind))
+        buf.push_u32_le(ex.arity)
+        buf.push_u64_le(ex.name.len())
+        buf.push_str(ex.name)
+        buf.push_u64_le(ex.raw.len())
+        buf.push_str(ex.raw)
+    }
+    buf.push_u64_le(imports.len())
+    for imp in imports {
+        buf.push_u64_le(imp.len())
+        buf.push_str(imp)
+    }
+    h.update(buf.view_of())
+    h.finish()
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn clone_outcome(o: CheckOutcome, kind: CheckPathKind, parsed: u64, checked: u64, crates_chk: u64) -> CheckOutcome {
+    CheckOutcome {
+        stdout: o.stdout.clone(),
+        stderr: o.stderr.clone(),
+        exit_code: o.exit_code,
+        files_parsed: parsed,
+        files_checked: checked,
+        crates_checked: crates_chk,
+        path_kind: kind,
+    }
+}
+
+priv fn clone_crate_spec(s: CrateSpec) -> CrateSpec {
+    let files: Vec<str> = Vec.with_capacity(s.files.len())
+    for f in s.files { files.push(f.clone()) }
+    let deps: Vec<str> = Vec.with_capacity(s.deps.len())
+    for d in s.deps { deps.push(d.clone()) }
+    CrateSpec {
+        name: s.name.clone(),
+        root_dir: s.root_dir.clone(),
+        files: files,
+        deps: deps,
+    }
+}
+
+priv fn clone_diag(d: FileDiag) -> FileDiag {
+    FileDiag {
+        path: d.path.clone(),
+        line: d.line,
+        code: d.code.clone(),
+        message: d.message.clone(),
+    }
+}
+
+// ---------- Lexer skip helpers ----------
+
+priv fn skip_ws(src: str, start: u64, mut line: u64) -> u64 {
+    let n = src.len()
+    loop (i: u64 = start) {
+        if i >= n { break i }
+        let b = src.byte(i)
+        if b == '\n' {
+            line += 1
+            continue(i + 1)
+        }
+        if is_ws(b) {
+            continue(i + 1)
+        }
+        break i
+    }
+}
+
+priv fn skip_line_comment(src: str, start: u64, mut line: u64) -> u64 {
+    let n = src.len()
+    loop (i: u64 = start) {
+        if i >= n { break i }
+        if src.byte(i) == '\n' {
+            line += 1
+            break i + 1
+        }
+        continue(i + 1)
+    }
+}
+
+// Returns `(end_pos, closed_ok)`. Advances `line` for each newline seen.
+priv fn skip_block_comment(src: str, start: u64, mut line: u64) -> (u64, bool) {
+    let n = src.len()
+    loop (i: u64 = start, depth: u64 = 1) {
+        if i >= n { break (i, false) }
+        let b = src.byte(i)
+        if b == '\n' {
+            line += 1
+            continue(i + 1, depth)
+        }
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '*' {
+            continue(i + 2, depth + 1)
+        }
+        if b == '*' && i + 1 < n && src.byte(i + 1) == '/' {
+            if depth == 1 {
+                break (i + 2, true)
+            }
+            continue(i + 2, depth - 1)
+        }
+        continue(i + 1, depth)
+    }
+}
+
+// `start` points just after the opening `"`. Returns `(end_pos, closed_ok)`.
+priv fn skip_string_lit(src: str, start: u64, mut line: u64) -> (u64, bool) {
+    let n = src.len()
+    loop (i: u64 = start) {
+        if i >= n { break (i, false) }
+        let b = src.byte(i)
+        if b == '\n' {
+            line += 1
+            continue(i + 1)
+        }
+        if b == '\\' && i + 1 < n {
+            if src.byte(i + 1) == '\n' { line += 1 }
+            continue(i + 2)
+        }
+        if b == '"' {
+            break (i + 1, true)
+        }
+        continue(i + 1)
+    }
+}
+
+// `start` points just after the opening `'`. Skips char literals like `'a'` or `'\n'`,
+// leaving Rust lifetimes like `'a` intact.
+priv fn try_skip_char_lit(src: str, start: u64) -> Option<u64> {
+    let n = src.len()
+    if start >= n { return .None }
+    if src.byte(start) == '\\' {
+        if start + 2 < n && src.byte(start + 2) == '\'' {
+            return .Some(start + 3)
+        }
+        if start + 1 < n && src.byte(start + 1) == 'x' && start + 4 < n && src.byte(start + 4) == '\'' {
+            return .Some(start + 5)
+        }
+        return .None
+    }
+    if start + 1 < n && src.byte(start + 1) == '\'' {
+        return .Some(start + 2)
+    }
+    .None
+}
+
+priv fn read_ident(src: str, start: u64) -> (str, u64) {
+    let n = src.len()
+    if start >= n || !is_ident_start(src.byte(start)) {
+        return ("", start)
+    }
+    let end = loop (i: u64 = start + 1) {
+        if i < n && is_ident_cont(src.byte(i)) {
+            continue(i + 1)
+        }
+        break i
+    }
+    let v: view str = src[start..end]
+    (v.to_owned(), end)
+}
+
+priv fn find_matching_delim(src: str, open_pos: u64, open_ch: u8, close_ch: u8) -> Option<u64> {
+    let n = src.len()
+    let line: u64 = 1
+    loop (i: u64 = open_pos + 1, depth: u64 = 1) {
+        if i >= n { break .None }
+        let b = src.byte(i)
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            continue(skip_line_comment(src, i + 2, mut line), depth)
+        }
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '*' {
+            let (next_i, ok) = skip_block_comment(src, i + 2, mut line)
+            if !ok { break .None }
+            continue(next_i, depth)
+        }
+        if b == '"' {
+            let (next_i, ok) = skip_string_lit(src, i + 1, mut line)
+            if !ok { break .None }
+            continue(next_i, depth)
+        }
+        if b == '\'' {
+            if try_skip_char_lit(src, i + 1) is .Some(next_i) {
+                continue(next_i, depth)
+            }
+            continue(i + 1, depth)
+        }
+        if b == open_ch {
+            continue(i + 1, depth + 1)
+        }
+        if b == close_ch {
+            if depth == 1 { break .Some(i) }
+            continue(i + 1, depth - 1)
+        }
+        continue(i + 1, depth)
+    }
+}
+
+priv fn normalize_spaces(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.new()
+    let in_space = true
+    for i in 0..n {
+        let b = s.byte(i)
+        if is_ws(b) {
+            if !in_space {
+                out.push_byte(' ')
+                in_space = true
+            }
+        } else {
+            out.push_byte(b)
+            in_space = false
+        }
+    }
+    let raw = (try out.to_str()).ok() ?? ""
+    raw.trim()
+}
+
+priv fn count_top_level_args(inner: str) -> u32 {
+    let trimmed = inner.trim()
+    if trimmed.is_empty() { return 0 }
+    let n = trimmed.len()
+    let line: u64 = 1
+    let count: u32 = 1
+    loop (i: u64 = 0, p_depth: u64 = 0, b_depth: u64 = 0, c_depth: u64 = 0, a_depth: u64 = 0) {
+        if i >= n { break }
+        let b = trimmed.byte(i)
+        if b == '"' {
+            let (next_i, ok) = skip_string_lit(trimmed, i + 1, mut line)
+            if !ok { break }
+            continue(next_i, p_depth, b_depth, c_depth, a_depth)
+        }
+        if b == '\'' {
+            if try_skip_char_lit(trimmed, i + 1) is .Some(next_i) {
+                continue(next_i, p_depth, b_depth, c_depth, a_depth)
+            }
+            continue(i + 1, p_depth, b_depth, c_depth, a_depth)
+        }
+        if b == '(' { continue(i + 1, p_depth + 1, b_depth, c_depth, a_depth) }
+        if b == ')' && p_depth > 0 { continue(i + 1, p_depth - 1, b_depth, c_depth, a_depth) }
+        if b == '[' { continue(i + 1, p_depth, b_depth + 1, c_depth, a_depth) }
+        if b == ']' && b_depth > 0 { continue(i + 1, p_depth, b_depth - 1, c_depth, a_depth) }
+        if b == '{' { continue(i + 1, p_depth, b_depth, c_depth + 1, a_depth) }
+        if b == '}' && c_depth > 0 { continue(i + 1, p_depth, b_depth, c_depth - 1, a_depth) }
+        if b == '<' { continue(i + 1, p_depth, b_depth, c_depth, a_depth + 1) }
+        if b == '>' && a_depth > 0 { continue(i + 1, p_depth, b_depth, c_depth, a_depth - 1) }
+        if b == ',' && p_depth == 0 && b_depth == 0 && c_depth == 0 && a_depth == 0 {
+            let rest_v: view str = trimmed[(i + 1)..n]
+            if !rest_v.trim().is_empty() {
+                count += 1
+            }
+        }
+        continue(i + 1, p_depth, b_depth, c_depth, a_depth)
+    }
+    count
+}
+
+priv fn parse_param_names(params: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let trimmed = params.trim()
+    if trimmed.is_empty() { return out }
+    let parts = trimmed.split(",")
+    for part in parts {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        let lhs = match (try p.find(":")).ok() {
+            .Some(idx) => {
+                let v: view str = p[0..idx]
+                v.trim()
+            },
+            .None => p.clone(),
+        }
+        let cleaned = lhs.replace("mut ", "").replace("&", "").trim()
+        if !cleaned.is_empty() && cleaned != "_" {
+            out.push(move cleaned)
+        }
+    }
+    out
+}
+
+priv fn push_diag(mut out: Vec<FileDiag>, path: str, line: u64, code: str, msg: str) {
+    out.push(FileDiag {
+        path: path.clone(),
+        line: line,
+        code: code.clone(),
+        message: msg.clone(),
+    })
+}
+
+priv fn matching_open(close_ch: u8) -> u8 {
+    if close_ch == ')' {
+        '('
+    } else if close_ch == ']' {
+        '['
+    } else {
+        '{'
+    }
+}
+
+// Checks delimiter balance and string/block-comment termination across the whole file.
+priv fn check_delims(path: str, src: str, mut diags: Vec<FileDiag>) {
+    let n = src.len()
+    let stack_ch: Vec<u8> = []
+    let stack_ln: Vec<u64> = []
+    let line: u64 = 1
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = src.byte(i)
+        if b == '\n' {
+            line += 1
+            continue(i + 1)
+        }
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            continue(skip_line_comment(src, i + 2, mut line))
+        }
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '*' {
+            let start_ln = line
+            let (next_i, ok) = skip_block_comment(src, i + 2, mut line)
+            if !ok {
+                push_diag(mut diags, path, start_ln, "E0001", "unterminated block comment")
+                break
+            }
+            continue(next_i)
+        }
+        if b == '"' {
+            let start_ln = line
+            let (next_i, ok) = skip_string_lit(src, i + 1, mut line)
+            if !ok {
+                push_diag(mut diags, path, start_ln, "E0001", "unterminated string literal")
+                break
+            }
+            continue(next_i)
+        }
+        if b == '\'' {
+            if try_skip_char_lit(src, i + 1) is .Some(next_i) {
+                continue(next_i)
+            }
+            continue(i + 1)
+        }
+        if b == '(' || b == '[' || b == '{' {
+            stack_ch.push(b)
+            stack_ln.push(line)
+            continue(i + 1)
+        }
+        if b == ')' || b == ']' || b == '}' {
+            let expected = matching_open(b)
+            if stack_ch.is_empty() {
+                push_diag(mut diags, path, line, "E0001", "unexpected closing delimiter")
+                continue(i + 1)
+            }
+            let top_ch = (try stack_ch.pop()).ok() ?? 0
+            let _ = (try stack_ln.pop()).ok()
+            if top_ch != expected {
+                push_diag(mut diags, path, line, "E0001", "mismatched closing delimiter")
+            }
+            continue(i + 1)
+        }
+        continue(i + 1)
+    }
+    while !stack_ch.is_empty() {
+        let _ = (try stack_ch.pop()).ok()
+        let open_ln = (try stack_ln.pop()).ok() ?? 1
+        push_diag(mut diags, path, open_ln, "E0001", "unclosed delimiter")
+    }
+}
+
+priv fn scan_until_semicolon(src: str, start: u64, mut line: u64) -> (u64, u64) {
+    let n = src.len()
+    loop (i: u64 = start) {
+        if i >= n { break (i, i) }
+        let b = src.byte(i)
+        if b == '\n' {
+            line += 1
+            continue(i + 1)
+        }
+        if b == ';' {
+            break (i, i + 1)
+        }
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            continue(skip_line_comment(src, i + 2, mut line))
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn scan_sig_end(src: str, start: u64, mut line: u64) -> (u64, u64, u8) {
+    let n = src.len()
+    loop (i: u64 = start, p_depth: u64 = 0, b_depth: u64 = 0) {
+        if i >= n { break (i, i, 0) }
+        let b = src.byte(i)
+        if b == '\n' {
+            line += 1
+            continue(i + 1, p_depth, b_depth)
+        }
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            continue(skip_line_comment(src, i + 2, mut line), p_depth, b_depth)
+        }
+        if b == '"' {
+            let (next_i, ok) = skip_string_lit(src, i + 1, mut line)
+            if !ok { break (i, n, 0) }
+            continue(next_i, p_depth, b_depth)
+        }
+        if b == '(' { continue(i + 1, p_depth + 1, b_depth) }
+        if b == ')' && p_depth > 0 { continue(i + 1, p_depth - 1, b_depth) }
+        if b == '[' { continue(i + 1, p_depth, b_depth + 1) }
+        if b == ']' && b_depth > 0 { continue(i + 1, p_depth, b_depth - 1) }
+        if p_depth == 0 && b_depth == 0 {
+            if b == '{' { break (i, i, '{') }
+            if b == ';' { break (i, i + 1, ';') }
+        }
+        continue(i + 1, p_depth, b_depth)
+    }
+}
+
+priv fn extract_return_type(header: str) -> str {
+    let n = header.len()
+    let p_depth: u64 = 0
+    let arrow_pos: Option<u64> = .None
+    for i in 0..n {
+        let b = header.byte(i)
+        if b == '(' { p_depth += 1 }
+        if b == ')' && p_depth > 0 { p_depth -= 1 }
+        if p_depth == 0 && b == '-' && i + 1 < n && header.byte(i + 1) == '>' {
+            arrow_pos = .Some(i + 2)
+        }
+    }
+    let .Some(pos) = arrow_pos else { return "" }
+    let v: view str = header[pos..n]
+    let after = v.trim()
+    match (try after.find("where")).ok() {
+        .Some(w) => {
+            let wv: view str = after[0..w]
+            wv.trim()
+        },
+        .None => after.clone(),
+    }
+}
+
+// Parses a single file into a `FileUnit` (content hash, sig hash, exports, bodies, imports, syntax diags).
+pub fn parse_file_unit(path: str, crate_name: str, src: str) -> FileUnit {
+    let content_hash = hash_str_blake3(src)
+    let exports: Vec<ExportedSig> = []
+    let fn_bodies: Vec<FnBody> = []
+    let imports: Vec<str> = []
+    let file_diags: Vec<FileDiag> = []
+
+    check_delims(path, src, mut file_diags)
+
+    let n = src.len()
+    let line: u64 = 1
+    let brace_depth: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = src.byte(i)
+        if b == '\n' {
+            line += 1
+            continue(i + 1)
+        }
+        if is_ws(b) {
+            continue(i + 1)
+        }
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            continue(skip_line_comment(src, i + 2, mut line))
+        }
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '*' {
+            let (next_i, ok) = skip_block_comment(src, i + 2, mut line)
+            if !ok { break }
+            continue(next_i)
+        }
+        if b == '"' {
+            let (next_i, ok) = skip_string_lit(src, i + 1, mut line)
+            if !ok { break }
+            continue(next_i)
+        }
+        if b == '\'' {
+            if try_skip_char_lit(src, i + 1) is .Some(next_i) {
+                continue(next_i)
+            }
+            continue(i + 1)
+        }
+        if b == '{' {
+            brace_depth += 1
+            continue(i + 1)
+        }
+        if b == '}' {
+            if brace_depth > 0 { brace_depth -= 1 }
+            continue(i + 1)
+        }
+        if brace_depth == 0 && is_ident_start(b) {
+            let item_start = i
+            let item_line = line
+            let (tok, after_tok) = read_ident(src, i)
+            let is_pub = false
+            let kw = tok.clone()
+            let cur = after_tok
+            if tok == "pub" {
+                is_pub = true
+                let p1 = skip_ws(src, cur, mut line)
+                if p1 < n && src.byte(p1) == '(' {
+                    if find_matching_delim(src, p1, '(', ')') is .Some(close_p) {
+                        cur = skip_ws(src, close_p + 1, mut line)
+                    } else {
+                        cur = p1 + 1
+                    }
+                } else {
+                    cur = p1
+                }
+                let (kw2, after_kw2) = read_ident(src, cur)
+                kw = kw2
+                cur = after_kw2
+            }
+            if kw == "use" {
+                let (semi_pos, next_i) = scan_until_semicolon(src, cur, mut line)
+                let use_v: view str = src[cur..semi_pos]
+                let use_norm = normalize_spaces(use_v.to_owned())
+                if !use_norm.is_empty() {
+                    imports.push(use_norm.clone())
+                    if is_pub {
+                        let raw_v: view str = src[item_start..semi_pos]
+                        exports.push(ExportedSig {
+                            kind: .Use,
+                            name: use_norm.clone(),
+                            raw: normalize_spaces(raw_v.to_owned()),
+                            arity: 0,
+                        })
+                    }
+                }
+                continue(next_i)
+            }
+            if kw == "fn" {
+                let name_pos = skip_ws(src, cur, mut line)
+                let (fn_name, after_name) = read_ident(src, name_pos)
+                let (sig_end, after_sig, term) = scan_sig_end(src, after_name, mut line)
+                let hdr_v: view str = src[item_start..sig_end]
+                let hdr_norm = normalize_spaces(hdr_v.to_owned())
+                let params_str = ""
+                let paren_pos = skip_ws(src, after_name, mut line)
+                if paren_pos < sig_end && src.byte(paren_pos) == '<' {
+                    if find_matching_delim(src, paren_pos, '<', '>') is .Some(close_ang) {
+                        paren_pos = skip_ws(src, close_ang + 1, mut line)
+                    }
+                }
+                if paren_pos < sig_end && src.byte(paren_pos) == '(' {
+                    if find_matching_delim(src, paren_pos, '(', ')') is .Some(close_p) {
+                        let pv: view str = src[(paren_pos + 1)..close_p]
+                        params_str = pv.to_owned()
+                    }
+                }
+                let arity = count_top_level_args(params_str)
+                let param_names = parse_param_names(params_str)
+                let ret_type = extract_return_type(hdr_norm)
+                if is_pub && !fn_name.is_empty() {
+                    exports.push(ExportedSig {
+                        kind: .Fn,
+                        name: fn_name.clone(),
+                        raw: hdr_norm.clone(),
+                        arity: arity,
+                    })
+                }
+                if term == '{' {
+                    let body_start = after_sig
+                    let close_opt = find_matching_delim(src, body_start, '{', '}')
+                    let body_end = close_opt ?? n
+                    let body_slice_start = if body_start + 1 <= body_end { body_start + 1 } else { body_end }
+                    let body_v: view str = src[body_slice_start..body_end]
+                    let body_text = body_v.to_owned()
+                    let body_hash = hash_str_blake3(body_text)
+                    fn_bodies.push(FnBody {
+                        name: fn_name,
+                        span: Span { start: body_start, end: body_end },
+                        body_hash: body_hash,
+                        text: body_text,
+                        start_line: item_line,
+                        param_names: param_names,
+                        return_type: ret_type,
+                        is_pub: is_pub,
+                        arity: arity,
+                    })
+                    if close_opt is .Some(ce) {
+                        let adv = src[body_start..ce]
+                        for k in 0..adv.len() {
+                            if adv.byte(k) == '\n' { line += 1 }
+                        }
+                        continue(ce + 1)
+                    }
+                    break
+                }
+                continue(after_sig)
+            }
+            if is_pub && (kw == "struct" || kw == "enum" || kw == "trait" || kw == "type" || kw == "const") {
+                let name_pos = skip_ws(src, cur, mut line)
+                let (item_name, after_name) = read_ident(src, name_pos)
+                let (sig_end, after_sig, term) = scan_sig_end(src, after_name, mut line)
+                let hdr_v: view str = src[item_start..sig_end]
+                let hdr_norm = normalize_spaces(hdr_v.to_owned())
+                let kind: ExportedKind = if kw == "struct" {
+                    .Struct
+                } else if kw == "enum" {
+                    .Enum
+                } else if kw == "trait" {
+                    .Trait
+                } else if kw == "type" {
+                    .TypeAlias
+                } else {
+                    .Const
+                }
+                if !item_name.is_empty() {
+                    exports.push(ExportedSig {
+                        kind: kind,
+                        name: item_name,
+                        raw: hdr_norm,
+                        arity: 0,
+                    })
+                }
+                if term == '{' {
+                    if find_matching_delim(src, after_sig, '{', '}') is .Some(ce) {
+                        let adv = src[after_sig..ce]
+                        for k in 0..adv.len() {
+                            if adv.byte(k) == '\n' { line += 1 }
+                        }
+                        continue(ce + 1)
+                    }
+                    break
+                }
+                continue(after_sig)
+            }
+            continue(after_tok)
+        }
+        continue(i + 1)
+    }
+
+    let sig_hash = compute_sig_hash(exports, imports)
+    FileUnit {
+        path: path.clone(),
+        crate_name: crate_name.clone(),
+        content_hash: content_hash,
+        sig_hash: sig_hash,
+        exports: exports,
+        fn_bodies: fn_bodies,
+        imports: imports,
+        file_diags: file_diags,
+        check_diags: [],
+    }
+}
+
+// ---------- Symbol table & body checker ----------
+
+priv fn is_keyword_or_builtin(name: str) -> bool {
+    name == "if" || name == "else" || name == "while" || name == "for" ||
+        name == "match" || name == "loop" || name == "return" || name == "let" ||
+        name == "fn" || name == "in" || name == "as" || name == "mut" ||
+        name == "ref" || name == "move" || name == "async" || name == "await" ||
+        name == "unsafe" || name == "pub" || name == "struct" || name == "enum" ||
+        name == "impl" || name == "trait" || name == "where" || name == "type" ||
+        name == "const" || name == "static" || name == "mod" || name == "use" ||
+        name == "true" || name == "false" || name == "Some" || name == "None" ||
+        name == "Ok" || name == "Err" || name == "drop" || name == "clone" ||
+        name == "String" || name == "Vec" || name == "Option" || name == "Result" ||
+        name == "Box" || name == "Arc" || name == "Rc" || name == "Default" ||
+        name == "size_of" || name == "align_of"
+}
+
+priv fn insert_sym(mut m: Map<str, SymEntry>, name: str, arity: u32, is_fn: bool) {
+    m.insert(name.clone(), SymEntry { arity: arity, is_fn: is_fn })
+}
+
+priv fn build_crate_syms(s: UpperSession, crate_idx: u64) -> CrateSyms {
+    let node = s.crates[crate_idx]
+    let local_fns: Map<str, SymEntry> = Map.new()
+    let local_types: Set<str> = Set.new()
+    let imported_fns: Map<str, SymEntry> = Map.new()
+    let imported_types: Set<str> = Set.new()
+    let dep_fns: Map<str, Map<str, SymEntry>> = Map.new()
+    let dep_types: Map<str, Set<str>> = Map.new()
+    let dep_names: Set<str> = Set.new()
+
+    for fpath in node.spec.files {
+        if s.files.get_view(fpath) is .Some(unit) {
+            for fb in unit.fn_bodies {
+                insert_sym(mut local_fns, fb.name, fb.arity, true)
+            }
+            for ex in unit.exports {
+                if ex.kind == .Fn {
+                    insert_sym(mut local_fns, ex.name, ex.arity, true)
+                } else {
+                    let _ = local_types.insert(ex.name.clone())
+                }
+            }
+        }
+    }
+
+    for dep_idx in node.fwd_deps {
+        let dep_node = s.crates[dep_idx]
+        let dep_name = dep_node.spec.name
+        let _ = dep_names.insert(dep_name.clone())
+        let dfns: Map<str, SymEntry> = Map.new()
+        let dtypes: Set<str> = Set.new()
+        for fpath in dep_node.spec.files {
+            if s.files.get_view(fpath) is .Some(unit) {
+                for ex in unit.exports {
+                    if ex.kind == .Fn {
+                        insert_sym(mut dfns, ex.name, ex.arity, true)
+                    } else if ex.kind != .Use {
+                        let _ = dtypes.insert(ex.name.clone())
+                    }
+                }
+            }
+        }
+        dep_fns.insert(dep_name.clone(), move dfns)
+        dep_types.insert(dep_name.clone(), move dtypes)
+    }
+
+    // Populate unqualified imports from `use dep::sym;` or `use dep::*;`.
+    for fpath in node.spec.files {
+        if s.files.get_view(fpath) is .Some(unit) {
+            for imp in unit.imports {
+                if (try imp.find("::")).ok() is .Some(sep) {
+                    let dep_v: view str = imp[0..sep]
+                    let dep_str = dep_v.trim()
+                    let rest_v: view str = imp[(sep + 2)..imp.len()]
+                    let sym_str = rest_v.trim()
+                    if dep_fns.get_view(dep_str) is .Some(dfns) {
+                        if sym_str == "*" {
+                            dfns.for_each { k, v =>
+                                imported_fns.insert(k.clone(), v)
+                            }
+                        } else if dfns.get_cloned(sym_str) is .Some(entry) {
+                            imported_fns.insert(sym_str.clone(), entry)
+                        }
+                    }
+                    if dep_types.get_view(dep_str) is .Some(dtypes) {
+                        if sym_str == "*" {
+                            for t in dtypes.items_view() {
+                                let _ = imported_types.insert(t.clone())
+                            }
+                        } else if dtypes.contains(sym_str) {
+                            let _ = imported_types.insert(sym_str.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    CrateSyms {
+        local_fns: local_fns,
+        local_types: local_types,
+        imported_fns: imported_fns,
+        imported_types: imported_types,
+        dep_fns: dep_fns,
+        dep_types: dep_types,
+        dep_names: dep_names,
+    }
+}
+
+priv fn check_imports_in_unit(s: UpperSession, syms: CrateSyms, unit: FileUnit, mut diags: Vec<FileDiag>) {
+    for imp in unit.imports {
+        let Some_sep = (try imp.find("::")).ok()
+        let .Some(sep) = Some_sep else { continue }
+        let dep_v: view str = imp[0..sep]
+        let dep_name = dep_v.trim()
+        let rest_v: view str = imp[(sep + 2)..imp.len()]
+        let sym_name = rest_v.trim()
+        // Only validate imports targeting workspace crates.
+        if !s.crate_index.contains(dep_name) { continue }
+        if !syms.dep_names.contains(dep_name) {
+            push_diag(mut diags, unit.path, 1, "E0432", "unresolved import `$imp`: crate `$dep_name` is not a dependency")
+            continue
+        }
+        if sym_name == "*" { continue }
+        let found_fn = match syms.dep_fns.get_view(dep_name) {
+            .Some(m) => m.contains(sym_name),
+            .None => false,
+        }
+        let found_ty = match syms.dep_types.get_view(dep_name) {
+            .Some(ts) => ts.contains(sym_name),
+            .None => false,
+        }
+        if !found_fn && !found_ty {
+            push_diag(mut diags, unit.path, 1, "E0432", "unresolved import `$imp`")
+        }
+    }
+}
+
+priv fn is_int_lit(expr: str) -> bool {
+    let t = expr.trim()
+    if t.is_empty() { return false }
+    let start: u64 = if t.byte(0) == '-' { 1 } else { 0 }
+    if start >= t.len() { return false }
+    loop (i: u64 = start) {
+        if i >= t.len() { break true }
+        if !is_digit(t.byte(i)) && t.byte(i) != '_' { break false }
+        continue(i + 1)
+    }
+}
+
+priv fn is_bool_lit(expr: str) -> bool {
+    let t = expr.trim()
+    t == "true" || t == "false"
+}
+
+priv fn is_str_lit(expr: str) -> bool {
+    let t = expr.trim()
+    t.len() >= 2 && t.byte(0) == '"' && t.byte(t.len() - 1) == '"'
+}
+
+priv fn is_int_type(ty: str) -> bool {
+    ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" || ty == "i128" || ty == "isize" ||
+        ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "u128" || ty == "usize"
+}
+
+priv fn is_str_type(ty: str) -> bool {
+    ty == "&str" || ty == "&'static str" || ty == "String"
+}
+
+priv fn check_return_type_mismatch(path: str, fb: FnBody, mut diags: Vec<FileDiag>) {
+    let rt = fb.return_type.trim()
+    if rt.is_empty() { return }
+    let body = fb.text
+    let n = body.len()
+    let line = fb.start_line
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = body.byte(i)
+        if b == '\n' {
+            line += 1
+            continue(i + 1)
+        }
+        if b == '/' && i + 1 < n && body.byte(i + 1) == '/' {
+            continue(skip_line_comment(body, i + 2, mut line))
+        }
+        if b == '"' {
+            let (next_i, ok) = skip_string_lit(body, i + 1, mut line)
+            if !ok { break }
+            continue(next_i)
+        }
+        if is_ident_start(b) {
+            let (tok, after) = read_ident(body, i)
+            if tok == "return" {
+                let expr_start = skip_ws(body, after, mut line)
+                let (semi_pos, next_i) = scan_until_semicolon(body, expr_start, mut line)
+                let ev: view str = body[expr_start..semi_pos]
+                let expr = ev.trim()
+                if rt == "()" && !expr.is_empty() {
+                    push_diag(mut diags, path, line, "E0308", "mismatched types: expected `()`, found value in `${fb.name}`")
+                } else if rt == "bool" && (is_int_lit(expr) || is_str_lit(expr)) {
+                    push_diag(mut diags, path, line, "E0308", "mismatched types: expected `bool` in `${fb.name}`")
+                } else if is_int_type(rt) && (is_bool_lit(expr) || is_str_lit(expr)) {
+                    push_diag(mut diags, path, line, "E0308", "mismatched types: expected `$rt` in `${fb.name}`")
+                } else if is_str_type(rt) && (is_int_lit(expr) || is_bool_lit(expr)) {
+                    push_diag(mut diags, path, line, "E0308", "mismatched types: expected `$rt` in `${fb.name}`")
+                }
+                continue(next_i)
+            }
+            continue(after)
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn prev_non_ws_byte(src: str, pos: u64) -> u8 {
+    loop (i: u64 = pos) {
+        if i == 0 { break 0 }
+        let b = src.byte(i - 1)
+        if is_ws(b) {
+            continue(i - 1)
+        }
+        break b
+    }
+}
+
+priv fn check_calls_in_body(path: str, syms: CrateSyms, fb: FnBody, mut diags: Vec<FileDiag>) {
+    let body = fb.text
+    let n = body.len()
+    let line = fb.start_line
+    let params: Set<str> = Set.new()
+    for p in fb.param_names {
+        let _ = params.insert(p.clone())
+    }
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = body.byte(i)
+        if b == '\n' {
+            line += 1
+            continue(i + 1)
+        }
+        if b == '/' && i + 1 < n && body.byte(i + 1) == '/' {
+            continue(skip_line_comment(body, i + 2, mut line))
+        }
+        if b == '/' && i + 1 < n && body.byte(i + 1) == '*' {
+            let (next_i, ok) = skip_block_comment(body, i + 2, mut line)
+            if !ok { break }
+            continue(next_i)
+        }
+        if b == '"' {
+            let (next_i, ok) = skip_string_lit(body, i + 1, mut line)
+            if !ok { break }
+            continue(next_i)
+        }
+        if b == '\'' {
+            if try_skip_char_lit(body, i + 1) is .Some(next_i) {
+                continue(next_i)
+            }
+            continue(i + 1)
+        }
+        if is_ident_start(b) {
+            let call_line = line
+            let prev = prev_non_ws_byte(body, i)
+            let (tok, after) = read_ident(body, i)
+            // Skip method calls (`.foo(...)`)
+            if prev == '.' {
+                continue(after)
+            }
+            let ws_end = skip_ws(body, after, mut line)
+            // Qualified call: `dep::fn_name(...)`
+            if ws_end + 1 < n && body.byte(ws_end) == ':' && body.byte(ws_end + 1) == ':' {
+                let after_sep = skip_ws(body, ws_end + 2, mut line)
+                let (fn_tok, after_fn) = read_ident(body, after_sep)
+                let paren_pos = skip_ws(body, after_fn, mut line)
+                if !fn_tok.is_empty() && paren_pos < n && body.byte(paren_pos) == '(' {
+                    if syms.dep_names.contains(tok) {
+                        let args_end = find_matching_delim(body, paren_pos, '(', ')')
+                        let argc: u32 = match args_end {
+                            .Some(ce) => {
+                                let av: view str = body[(paren_pos + 1)..ce]
+                                count_top_level_args(av.to_owned())
+                            },
+                            .None => 0,
+                        }
+                        let entry_opt: Option<SymEntry> = match syms.dep_fns.get_view(tok) {
+                            .Some(m) => m.get_cloned(fn_tok),
+                            .None => .None,
+                        }
+                        match entry_opt {
+                            .Some(entry) => {
+                                if argc != entry.arity {
+                                    push_diag(
+                                        mut diags,
+                                        path,
+                                        call_line,
+                                        "E0061",
+                                        "function `$tok::$fn_tok` takes ${entry.arity} argument(s) but $argc supplied",
+                                    )
+                                }
+                            },
+                            .None => {
+                                push_diag(
+                                    mut diags,
+                                    path,
+                                    call_line,
+                                    "E0425",
+                                    "cannot find function `$tok::$fn_tok`",
+                                )
+                            },
+                        }
+                    }
+                    continue(paren_pos + 1)
+                }
+                continue(after_fn)
+            }
+            // Skip macros (`foo!(...)`)
+            if ws_end < n && body.byte(ws_end) == '!' {
+                continue(ws_end + 1)
+            }
+            // Unqualified call: `fn_name(...)`
+            if ws_end < n && body.byte(ws_end) == '(' {
+                if !is_keyword_or_builtin(tok) && !params.contains(tok) && prev != ':' {
+                    let args_end = find_matching_delim(body, ws_end, '(', ')')
+                    let argc: u32 = match args_end {
+                        .Some(ce) => {
+                            let av: view str = body[(ws_end + 1)..ce]
+                            count_top_level_args(av.to_owned())
+                        },
+                        .None => 0,
+                    }
+                    let entry_opt: Option<SymEntry> = match syms.local_fns.get_cloned(tok) {
+                        .Some(e) => .Some(e),
+                        .None => syms.imported_fns.get_cloned(tok),
+                    }
+                    match entry_opt {
+                        .Some(entry) => {
+                            if argc != entry.arity {
+                                push_diag(
+                                    mut diags,
+                                    path,
+                                    call_line,
+                                    "E0061",
+                                    "function `$tok` takes ${entry.arity} argument(s) but $argc supplied",
+                                )
+                            }
+                        },
+                        .None => {
+                            push_diag(
+                                mut diags,
+                                path,
+                                call_line,
+                                "E0425",
+                                "cannot find function `$tok` in scope",
+                            )
+                        },
+                    }
+                }
+                continue(ws_end + 1)
+            }
+            continue(after)
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn check_unit_bodies(s: UpperSession, syms: CrateSyms, unit: FileUnit) -> Vec<FileDiag> {
+    let diags: Vec<FileDiag> = []
+    check_imports_in_unit(s, syms, unit, mut diags)
+    for fb in unit.fn_bodies {
+        check_calls_in_body(unit.path, syms, fb, mut diags)
+        check_return_type_mismatch(unit.path, fb, mut diags)
+    }
+    diags
+}
+
+// ---------- Deterministic rendering ----------
+
+priv fn diag_less(a: FileDiag, b: FileDiag) -> Ordering {
+    if a.path < b.path { return .Less }
+    if a.path > b.path { return .Greater }
+    if a.line < b.line { return .Less }
+    if a.line > b.line { return .Greater }
+    if a.code < b.code { return .Less }
+    if a.code > b.code { return .Greater }
+    if a.message < b.message { return .Less }
+    if a.message > b.message { return .Greater }
+    .Equal
+}
+
+priv fn render_workspace_outcome(
+    s: UpperSession,
+    files_parsed: u64,
+    files_checked: u64,
+    crates_checked: u64,
+    kind: CheckPathKind,
+) -> CheckOutcome {
+    let all_diags: Vec<FileDiag> = []
+    for node in s.crates {
+        for fpath in node.spec.files {
+            if s.files.get_view(fpath) is .Some(unit) {
+                for d in unit.file_diags {
+                    all_diags.push(clone_diag(d))
+                }
+                for d in unit.check_diags {
+                    all_diags.push(clone_diag(d))
+                }
+            }
+        }
+    }
+    all_diags.sort_by { a, b => diag_less(a, b) }
+
+    if all_diags.is_empty() {
+        let nc = s.crates.len()
+        return CheckOutcome {
+            stdout: "check ok: $nc crates\n",
+            stderr: "",
+            exit_code: 0,
+            files_parsed: files_parsed,
+            files_checked: files_checked,
+            crates_checked: crates_checked,
+            path_kind: kind,
+        }
+    }
+
+    let err_buf = std.bytes.Bytes.new()
+    for d in all_diags {
+        err_buf.push_str("${d.path}:${d.line}: error[${d.code}]: ${d.message}\n")
+    }
+    err_buf.push_str("error: aborting due to ${all_diags.len()} previous error(s)\n")
+    let stderr_str = (try err_buf.to_str()).ok() ?? "error\n"
+    CheckOutcome {
+        stdout: "",
+        stderr: stderr_str,
+        exit_code: 1,
+        files_parsed: files_parsed,
+        files_checked: files_checked,
+        crates_checked: crates_checked,
+        path_kind: kind,
+    }
+}
+
+// ---------- UpperSession DAG & API ----------
+
+pub fn UpperSession.new() -> UpperSession {
+    UpperSession {
+        crates: [],
+        crate_index: Map.new(),
+        files: Map.new(),
+        file_to_crate: Map.new(),
+    }
+}
+
+pub fn UpperSession.with_max_splices(max_splices: u32) -> UpperSession {
+    UpperSession {
+        crates: [],
+        crate_index: Map.new(),
+        files: Map.new(),
+        file_to_crate: Map.new(),
+        max_splices: max_splices,
+    }
+}
+
+pub fn UpperSession.is_warm(s: UpperSession) -> bool {
+    s.warm && !s.tainted && !s.overflowed
+}
+
+pub fn UpperSession.mark_tainted(mut s: UpperSession) {
+    s.tainted = true
+    s.last_outcome = .None
+}
+
+pub fn UpperSession.mark_overflow(mut s: UpperSession) {
+    s.overflowed = true
+    s.last_outcome = .None
+}
+
+pub fn UpperSession.crate_count(s: UpperSession) -> u64 {
+    s.crates.len()
+}
+
+pub fn UpperSession.file_count(s: UpperSession) -> u64 {
+    s.files.len()
+}
+
+pub fn UpperSession.get_file_unit(s: UpperSession, path: str) -> Option<view FileUnit> {
+    s.files.get_view(path)
+}
+
+pub fn UpperSession.reverse_deps_of(s: UpperSession, crate_name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(start_idx) = s.crate_index.get_cloned(crate_name) else { return out }
+    let visited: Set<u64> = Set.new()
+    let queue: Vec<u64> = [start_idx]
+    let _ = visited.insert(start_idx)
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1
+        for rev in s.crates[cur].rev_deps {
+            if !visited.contains(rev) {
+                let _ = visited.insert(rev)
+                queue.push(rev)
+                out.push(s.crates[rev].spec.name.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn collect_affected_crates(s: UpperSession, roots: Set<u64>) -> Set<u64> {
+    let affected: Set<u64> = Set.new()
+    let queue: Vec<u64> = []
+    for idx in roots.items_view() {
+        if !affected.contains(idx) {
+            let _ = affected.insert(idx)
+            queue.push(idx)
+        }
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1
+        for rev in s.crates[cur].rev_deps {
+            if !affected.contains(rev) {
+                let _ = affected.insert(rev)
+                queue.push(rev)
+            }
+        }
+    }
+    affected
+}
+
+priv fn rebuild_dag(mut s: UpperSession, specs: Vec<CrateSpec>) {
+    s.crates = []
+    s.crate_index = Map.new()
+    s.file_to_crate = Map.new()
+    for i in 0..specs.len() {
+        let spec = clone_crate_spec(specs[i])
+        s.crate_index.insert(spec.name.clone(), i)
+        for f in spec.files {
+            s.file_to_crate.insert(f.clone(), spec.name.clone())
+        }
+        s.crates.push(CrateNode {
+            spec: spec,
+            fwd_deps: [],
+            rev_deps: [],
+        })
+    }
+    let nc = s.crates.len()
+    for i in 0..nc {
+        let dep_names: Vec<str> = []
+        for d in s.crates[i].spec.deps {
+            dep_names.push(d.clone())
+        }
+        for dname in dep_names {
+            if s.crate_index.get_cloned(dname) is .Some(di) {
+                s.crates[i].fwd_deps.push(di)
+                s.crates[di].rev_deps.push(i)
+            }
+        }
+    }
+}
+
+priv fn check_cold_with_kind(
+    mut s: UpperSession,
+    workspace_crates: Vec<CrateSpec>,
+    file_reader: str -> Option<str>,
+    kind: CheckPathKind,
+) -> CheckOutcome {
+    rebuild_dag(mut s, workspace_crates)
+    s.files = Map.new()
+    let files_parsed: u64 = 0
+    for node in s.crates {
+        for fpath in node.spec.files {
+            if file_reader(fpath) is .Some(src) {
+                let unit = parse_file_unit(fpath, node.spec.name, src)
+                s.files.insert(fpath.clone(), move unit)
+                files_parsed += 1
+            }
+        }
+    }
+    let files_checked: u64 = 0
+    let nc = s.crates.len()
+    for ci in 0..nc {
+        let syms = build_crate_syms(s, ci)
+        let fpaths: Vec<str> = []
+        for fp in s.crates[ci].spec.files { fpaths.push(fp.clone()) }
+        for fp in fpaths {
+            if s.files.remove(fp) is .Some(unit) {
+                unit.check_diags = check_unit_bodies(s, syms, unit)
+                s.files.insert(fp.clone(), move unit)
+                files_checked += 1
+            }
+        }
+    }
+    s.warm = true
+    s.tainted = false
+    s.overflowed = false
+    s.splices = 0
+    let outcome = render_workspace_outcome(s, files_parsed, files_checked, nc, kind)
+    s.last_outcome = .Some(clone_outcome(outcome, kind, 0, 0, 0))
+    outcome
+}
+
+// Parses and checks every file in `workspace_crates`, populating warm RAM state.
+pub fn UpperSession.check_cold(
+    mut s: UpperSession,
+    workspace_crates: Vec<CrateSpec>,
+    file_reader: str -> Option<str>,
+) -> CheckOutcome {
+    check_cold_with_kind(mut s, workspace_crates, file_reader, .Cold)
+}
+
+// Incrementally re-checks the workspace given `dirty_files` and `file_reader`.
+// - Empty `dirty_files` while warm & clean -> `WarmHit` (0 parsed, 0 checked).
+// - All dirty files keep the same `sig_hash` and exist -> `BodySplice`.
+// - Any `sig_hash` change, addition, or deletion -> `SigInvalidate`.
+// - Cold, tainted, or overflowed session -> `FallbackCold`.
+pub fn UpperSession.check_incremental(
+    mut s: UpperSession,
+    dirty_files: Vec<str>,
+    file_reader: str -> Option<str>,
+) -> CheckOutcome {
+    if !s.warm || s.tainted || s.overflowed {
+        let specs: Vec<CrateSpec> = []
+        for node in s.crates {
+            specs.push(clone_crate_spec(node.spec))
+        }
+        return check_cold_with_kind(mut s, specs, file_reader, .FallbackCold)
+    }
+
+    if dirty_files.is_empty() {
+        if s.last_outcome is .Some(cached) {
+            return clone_outcome(cached, .WarmHit, 0, 0, 0)
+        }
+        let outcome = render_workspace_outcome(s, 0, 0, 0, .WarmHit)
+        s.last_outcome = .Some(clone_outcome(outcome, .WarmHit, 0, 0, 0))
+        return outcome
+    }
+
+    // Deduplicate dirty files.
+    let unique_dirty: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for p in dirty_files {
+        if !seen.contains(p) {
+            let _ = seen.insert(p.clone())
+            unique_dirty.push(p.clone())
+        }
+    }
+
+    let sig_changed_crates: Set<u64> = Set.new()
+    let body_only_files: Vec<str> = []
+    let files_parsed: u64 = 0
+    let any_sig_change = false
+
+    for fpath in unique_dirty {
+        let crate_name_opt = s.file_to_crate.get_cloned(fpath)
+        let .Some(crate_name) = crate_name_opt else {
+            // Unknown file path: force fallback cold rebuild if caller changed layout.
+            continue
+        }
+        let ci_opt = s.crate_index.get_cloned(crate_name)
+        let .Some(ci) = ci_opt else { continue }
+
+        let old_sig_opt: Option<[u8; 32]> = match s.files.get_view(fpath) {
+            .Some(u) => .Some(u.sig_hash),
+            .None => .None,
+        }
+
+        match file_reader(fpath) {
+            .None => {
+                // File deleted -> signature invalidation on owning crate & dependents.
+                let _ = s.files.remove(fpath)
+                let _ = sig_changed_crates.insert(ci)
+                any_sig_change = true
+            },
+            .Some(src) => {
+                let new_unit = parse_file_unit(fpath, crate_name, src)
+                files_parsed += 1
+                let sig_same = match old_sig_opt {
+                    .Some(old_sig) => old_sig == new_unit.sig_hash,
+                    .None => false,
+                }
+                s.files.insert(fpath.clone(), move new_unit)
+                if sig_same {
+                    body_only_files.push(fpath.clone())
+                } else {
+                    let _ = sig_changed_crates.insert(ci)
+                    any_sig_change = true
+                }
+            },
+        }
+    }
+
+    // Fast path: Body-Only Splice (zero upstream/downstream crates re-checked).
+    if !any_sig_change {
+        if s.splices >= s.max_splices {
+            s.tainted = true
+            let specs: Vec<CrateSpec> = []
+            for node in s.crates {
+                specs.push(clone_crate_spec(node.spec))
+            }
+            return check_cold_with_kind(mut s, specs, file_reader, .FallbackCold)
+        }
+        s.splices += 1
+        let files_checked: u64 = 0
+        let touched_crates: Set<u64> = Set.new()
+        for fpath in body_only_files {
+            if s.file_to_crate.get_view(fpath) is .Some(cname) {
+                if s.crate_index.get_cloned(cname) is .Some(ci) {
+                    let _ = touched_crates.insert(ci)
+                    let syms = build_crate_syms(s, ci)
+                    if s.files.remove(fpath) is .Some(unit) {
+                        unit.check_diags = check_unit_bodies(s, syms, unit)
+                        s.files.insert(fpath.clone(), move unit)
+                        files_checked += 1
+                    }
+                }
+            }
+        }
+        let outcome = render_workspace_outcome(s, files_parsed, files_checked, touched_crates.len(), .BodySplice)
+        s.last_outcome = .Some(clone_outcome(outcome, .BodySplice, 0, 0, 0))
+        return outcome
+    }
+
+    // Signature invalidation: re-check affected crate + transitive reverse dependents.
+    let affected = collect_affected_crates(s, sig_changed_crates)
+    let files_checked: u64 = 0
+    let crates_checked: u64 = 0
+    let nc = s.crates.len()
+    for ci in 0..nc {
+        if !affected.contains(ci) { continue }
+        crates_checked += 1
+        let syms = build_crate_syms(s, ci)
+        let fpaths: Vec<str> = []
+        for fp in s.crates[ci].spec.files { fpaths.push(fp.clone()) }
+        for fp in fpaths {
+            if s.files.remove(fp) is .Some(unit) {
+                unit.check_diags = check_unit_bodies(s, syms, unit)
+                s.files.insert(fp.clone(), move unit)
+                files_checked += 1
+            }
+        }
+    }
+    let outcome = render_workspace_outcome(s, files_parsed, files_checked, crates_checked, .SigInvalidate)
+    s.last_outcome = .Some(clone_outcome(outcome, .SigInvalidate, 0, 0, 0))
+    outcome
+}

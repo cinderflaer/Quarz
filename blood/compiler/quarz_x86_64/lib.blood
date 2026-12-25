@@ -1,0 +1,995 @@
+namespace quarz_x86_64
+
+// x86-64 machine-code assembler/encoder for Quarz compiler backends:
+// REX, ModR/M, SIB, ALU, MOV, LEA, shifts, JMP/Jcc, CALL, RET, label fixups,
+// and RIP-relative addressing with exact Intel SDM byte layouts.
+
+const UNBOUND: u32 = 0xffffffffu32
+
+/// General-purpose 64-bit x86-64 register (encoding 0..15).
+@derive(Copy, Eq, Hash)
+pub enum Reg {
+    Rax
+    Rcx
+    Rdx
+    Rbx
+    Rsp
+    Rbp
+    Rsi
+    Rdi
+    R8
+    R9
+    R10
+    R11
+    R12
+    R13
+    R14
+    R15
+}
+
+/// x86-64 condition codes (low 4 bits for `Jcc` / `SETcc`).
+@derive(Copy, Eq, Hash)
+pub enum Cond {
+    O
+    NO
+    B
+    AE
+    E
+    NE
+    BE
+    A
+    S
+    NS
+    P
+    NP
+    L
+    GE
+    LE
+    G
+}
+
+/// Standard x86-64 ALU opcode group (values match ModR/M `/r` extension 0..7).
+@derive(Copy, Eq, Hash)
+pub enum AluOp {
+    Add
+    Or
+    Adc
+    Sbb
+    And
+    Sub
+    Xor
+    Cmp
+}
+
+/// Memory addressing mode for `mov`, `lea`, and ALU memory instructions.
+@derive(Copy, Eq)
+pub enum Mem {
+    BaseDisp { base: Reg, disp: i32 }
+    IndexDisp { base: Reg, index: Reg, scale: u8, disp: i32 }
+    RipRel { disp: i32 }
+}
+
+/// Handle to a forward or backward branch/RIP-relative label.
+@derive(Copy, Eq, Hash, Show)
+pub struct LabelId {
+    pub raw: u32
+}
+
+/// Errors produced by instruction encoding and label finalization.
+@derive(Copy, Eq)
+pub enum AsmError {
+    InvalidScale { scale: u8 }
+    InvalidIndexReg
+    InvalidLabel { id: u32 }
+    DuplicateLabel { id: u32 }
+    UnboundLabel { id: u32 }
+    RelOutOfRange { disp: i64 }
+}
+
+@derive(Copy, Eq)
+priv struct Fixup {
+    patch_offset: u64
+    next_ip: u64
+    label: LabelId
+}
+
+@derive(Copy, Eq)
+priv enum LastIns {
+    None
+    Push { reg: Reg, start: u64 }
+    StoreBase { base: Reg, disp: i32, src: Reg }
+}
+
+/// Streaming x86-64 assembler with label fixup table.
+pub struct Asm {
+    code: Vec<u8>
+    labels: Vec<u32>
+    fixups: Vec<Fixup>
+    peephole_enabled: bool
+    peephole_saved: u64
+    last_ins: LastIns
+    relocs: Vec<Reloc>
+    symbols: Vec<ObjSymbol>
+}
+
+priv fn reg_code(r: Reg) -> u8 {
+    match r {
+        .Rax => 0
+        .Rcx => 1
+        .Rdx => 2
+        .Rbx => 3
+        .Rsp => 4
+        .Rbp => 5
+        .Rsi => 6
+        .Rdi => 7
+        .R8 => 8
+        .R9 => 9
+        .R10 => 10
+        .R11 => 11
+        .R12 => 12
+        .R13 => 13
+        .R14 => 14
+        .R15 => 15
+    }
+}
+
+priv fn reg_lo(r: Reg) -> u8 {
+    reg_code(r) & 7
+}
+
+priv fn reg_hi(r: Reg) -> u8 {
+    (reg_code(r) >> 3) & 1
+}
+
+priv fn cond_code(c: Cond) -> u8 {
+    match c {
+        .O => 0
+        .NO => 1
+        .B => 2
+        .AE => 3
+        .E => 4
+        .NE => 5
+        .BE => 6
+        .A => 7
+        .S => 8
+        .NS => 9
+        .P => 10
+        .NP => 11
+        .L => 12
+        .GE => 13
+        .LE => 14
+        .G => 15
+    }
+}
+
+priv fn alu_ext(op: AluOp) -> u8 {
+    match op {
+        .Add => 0
+        .Or => 1
+        .Adc => 2
+        .Sbb => 3
+        .And => 4
+        .Sub => 5
+        .Xor => 6
+        .Cmp => 7
+    }
+}
+
+priv fn scale_bits(scale: u8) -> u8 fails { AsmError } {
+    if scale == 1 {
+        0
+    } else if scale == 2 {
+        1
+    } else if scale == 4 {
+        2
+    } else if scale == 8 {
+        3
+    } else {
+        fail .InvalidScale { scale: scale }
+    }
+}
+
+priv fn modrm(md: u8, reg: u8, rm: u8) -> u8 {
+    ((md & 3) << 6) | ((reg & 7) << 3) | (rm & 7)
+}
+
+priv fn sib(scale_pow: u8, index: u8, base: u8) -> u8 {
+    ((scale_pow & 3) << 6) | ((index & 7) << 3) | (base & 7)
+}
+
+priv fn rex_byte(w: u8, r: u8, x: u8, b: u8) -> u8 {
+    0x40 | ((w & 1) << 3) | ((r & 1) << 2) | ((x & 1) << 1) | (b & 1)
+}
+
+priv fn emit_u8(mut a: Asm, b: u8) {
+    a.code.push(b)
+}
+
+priv fn emit_i8(mut a: Asm, v: i32) {
+    a.code.push((v & 0xff).to_u8())
+}
+
+priv fn emit_u32_le(mut a: Asm, v: u32) {
+    a.code.push((v & 0xff).to_u8())
+    a.code.push(((v >> 8) & 0xff).to_u8())
+    a.code.push(((v >> 16) & 0xff).to_u8())
+    a.code.push(((v >> 24) & 0xff).to_u8())
+}
+
+priv fn emit_i32_le(mut a: Asm, v: i32) {
+    emit_u32_le(mut a, v.to_u64().to_u32())
+}
+
+priv fn emit_u64_le(mut a: Asm, v: u64) {
+    emit_u32_le(mut a, (v & 0xffffffffu64).to_u32())
+    emit_u32_le(mut a, (v >> 32).to_u32())
+}
+
+priv fn patch_i32_le(mut buf: Vec<u8>, off: u64, v: i32) {
+    let u = v.to_u64().to_u32()
+    let s = buf.items.slice_mut(off, off + 4)
+    s[0] = (u & 0xff).to_u8()
+    s[1] = ((u >> 8) & 0xff).to_u8()
+    s[2] = ((u >> 16) & 0xff).to_u8()
+    s[3] = ((u >> 24) & 0xff).to_u8()
+}
+
+priv fn set_label_off(mut labels: Vec<u32>, idx: u64, off: u32) {
+    let s = labels.items.slice_mut(idx, idx + 1)
+    s[0] = off
+}
+
+priv fn emit_rex(mut a: Asm, w: u8, r: u8, x: u8, b: u8) {
+    if w != 0 || r != 0 || x != 0 || b != 0 {
+        emit_u8(mut a, rex_byte(w, r, x, b))
+    }
+}
+
+priv fn mem_rex_xb(mem: Mem) -> (u8, u8) fails { AsmError } {
+    match mem {
+        .BaseDisp { base, .. } => (0, reg_hi(base))
+        .IndexDisp { base, index, scale, .. } => {
+            if reg_code(index) == 4 { fail .InvalidIndexReg }
+            let _ = scale_bits(scale)?
+            (reg_hi(index), reg_hi(base))
+        }
+        .RipRel { .. } => (0, 0)
+    }
+}
+
+priv fn emit_mem_modrm(mut a: Asm, reg_field: u8, mem: Mem) fails { AsmError } {
+    match mem {
+        .RipRel { disp } => {
+            emit_u8(mut a, modrm(0, reg_field, 5))
+            emit_i32_le(mut a, disp)
+        }
+        .BaseDisp { base, disp } => {
+            let blo = reg_lo(base)
+            let need_disp8 = disp >= -128 && disp <= 127
+            let md: u8 = if disp == 0 && blo != 5 {
+                0
+            } else if need_disp8 {
+                1
+            } else {
+                2
+            }
+            if blo == 4 {
+                emit_u8(mut a, modrm(md, reg_field, 4))
+                emit_u8(mut a, sib(0, 4, 4))
+            } else {
+                emit_u8(mut a, modrm(md, reg_field, blo))
+            }
+            if md == 1 {
+                emit_i8(mut a, disp)
+            } else if md == 2 {
+                emit_i32_le(mut a, disp)
+            }
+        }
+        .IndexDisp { base, index, scale, disp } => {
+            if reg_code(index) == 4 { fail .InvalidIndexReg }
+            let sp = scale_bits(scale)?
+            let blo = reg_lo(base)
+            let ilo = reg_lo(index)
+            let need_disp8 = disp >= -128 && disp <= 127
+            let md: u8 = if disp == 0 && blo != 5 {
+                0
+            } else if need_disp8 {
+                1
+            } else {
+                2
+            }
+            emit_u8(mut a, modrm(md, reg_field, 4))
+            emit_u8(mut a, sib(sp, ilo, blo))
+            if md == 1 {
+                emit_i8(mut a, disp)
+            } else if md == 2 {
+                emit_i32_le(mut a, disp)
+            }
+        }
+    }
+}
+
+/// Create a new empty assembler with pre-allocated code capacity.
+pub fn Asm.with_capacity(cap: u64) -> Asm {
+    Asm {
+        code: Vec.with_capacity<u8>(cap)
+        labels: []
+        fixups: []
+        peephole_enabled: false
+        peephole_saved: 0
+        last_ins: .None
+        relocs: []
+        symbols: []
+    }
+}
+
+/// Enable or disable local peephole optimizations (safe across label binds).
+pub fn Asm.set_peephole(mut a: Asm, enabled: bool) {
+    a.peephole_enabled = enabled
+    a.last_ins = .None
+}
+
+/// Total machine-code bytes saved by peephole optimizations.
+pub fn Asm.peephole_saved_bytes(a: Asm) -> u64 {
+    a.peephole_saved
+}
+
+priv fn clear_peephole(mut a: Asm) {
+    a.last_ins = .None
+}
+
+priv fn rollback_code_to(mut a: Asm, target_len: u64) {
+    while a.code.len() > target_len {
+        let _ = a.code.pop() catch { NotFound {} => break }
+    }
+}
+
+/// Create a new empty assembler.
+pub fn Asm.new() -> Asm {
+    Asm.with_capacity(128)
+}
+
+/// Current emitted byte offset.
+pub fn Asm.offset(a: Asm) -> u64 {
+    a.code.len()
+}
+
+/// Allocate an unbound label.
+pub fn Asm.create_label(mut a: Asm) -> LabelId {
+    let id = a.labels.len().to_u32()
+    a.labels.push(UNBOUND)
+    LabelId { raw: id }
+}
+
+/// Bind `label` to the current emitted byte offset.
+pub fn Asm.bind_label(mut a: Asm, label: LabelId) fails { AsmError } {
+    let idx = label.raw.to_u64()
+    if idx >= a.labels.len() { fail .InvalidLabel { id: label.raw } }
+    if a.labels[idx] != UNBOUND { fail .DuplicateLabel { id: label.raw } }
+    set_label_off(mut a.labels, idx, a.code.len().to_u32())
+    clear_peephole(mut a)
+}
+
+pub fn Asm.nop(mut a: Asm) {
+    clear_peephole(mut a)
+    emit_u8(mut a, 0x90)
+}
+
+pub fn Asm.ret(mut a: Asm) {
+    clear_peephole(mut a)
+    emit_u8(mut a, 0xC3)
+}
+
+pub fn Asm.int3(mut a: Asm) {
+    clear_peephole(mut a)
+    emit_u8(mut a, 0xCC)
+}
+
+pub fn Asm.syscall(mut a: Asm) {
+    clear_peephole(mut a)
+    emit_u8(mut a, 0x0F)
+    emit_u8(mut a, 0x05)
+}
+
+pub fn Asm.push_r(mut a: Asm, r: Reg) {
+    let start = a.code.len()
+    emit_rex(mut a, 0, 0, 0, reg_hi(r))
+    emit_u8(mut a, 0x50 | reg_lo(r))
+    if a.peephole_enabled {
+        a.last_ins = .Push { reg: r, start: start }
+    } else {
+        a.last_ins = .None
+    }
+}
+
+pub fn Asm.pop_r(mut a: Asm, r: Reg) {
+    if a.peephole_enabled {
+        match a.last_ins {
+            .Push { reg, start } => {
+                if reg == r {
+                    let push_len = a.code.len() - start
+                    rollback_code_to(mut a, start)
+                    a.peephole_saved += push_len + (if reg_hi(r) != 0 { 2 } else { 1 })
+                    a.last_ins = .None
+                    return
+                }
+            },
+            _ => {},
+        }
+    }
+    clear_peephole(mut a)
+    emit_rex(mut a, 0, 0, 0, reg_hi(r))
+    emit_u8(mut a, 0x58 | reg_lo(r))
+}
+
+/// `mov dst, src` (64-bit register to register).
+pub fn Asm.mov_rr(mut a: Asm, dst: Reg, src: Reg) {
+    if a.peephole_enabled && dst == src {
+        a.peephole_saved += 3
+        return
+    }
+    clear_peephole(mut a)
+    emit_rex(mut a, 1, reg_hi(src), 0, reg_hi(dst))
+    emit_u8(mut a, 0x89)
+    emit_u8(mut a, modrm(3, reg_lo(src), reg_lo(dst)))
+}
+
+/// `mov dst, imm64` choosing the shortest exact encoding.
+pub fn Asm.mov_ri64(mut a: Asm, dst: Reg, imm: i64) {
+    clear_peephole(mut a)
+    let hi = reg_hi(dst)
+    let lo = reg_lo(dst)
+    if imm == 0 {
+        emit_rex(mut a, 0, hi, 0, hi)
+        emit_u8(mut a, 0x31)
+        emit_u8(mut a, modrm(3, lo, lo))
+    } else if imm > 0 && imm <= 0xffffffffi64 {
+        emit_rex(mut a, 0, 0, 0, hi)
+        emit_u8(mut a, 0xB8 | lo)
+        emit_u32_le(mut a, imm.to_u64().to_u32())
+    } else if imm >= -2147483648i64 && imm <= 2147483647i64 {
+        emit_rex(mut a, 1, 0, 0, hi)
+        emit_u8(mut a, 0xC7)
+        emit_u8(mut a, modrm(3, 0, lo))
+        emit_u32_le(mut a, imm.to_u64().to_u32())
+    } else {
+        emit_rex(mut a, 1, 0, 0, hi)
+        emit_u8(mut a, 0xB8 | lo)
+        emit_u64_le(mut a, imm.to_u64())
+    }
+}
+
+/// `mov dst, [mem]` (64-bit load).
+pub fn Asm.mov_rm(mut a: Asm, dst: Reg, mem: Mem) fails { AsmError } {
+    if a.peephole_enabled {
+        match (a.last_ins, mem) {
+            (.StoreBase { base: sb, disp: sd, src: ss }, .BaseDisp { base: mb, disp: md }) => {
+                if sb == mb && sd == md && ss == dst {
+                    a.peephole_saved += 4
+                    return
+                }
+            },
+            _ => {},
+        }
+    }
+    clear_peephole(mut a)
+    let (rx, rb) = mem_rex_xb(mem)?
+    emit_rex(mut a, 1, reg_hi(dst), rx, rb)
+    emit_u8(mut a, 0x8B)
+    emit_mem_modrm(mut a, reg_lo(dst), mem)?
+}
+
+/// `mov [mem], src` (64-bit store).
+pub fn Asm.mov_mr(mut a: Asm, mem: Mem, src: Reg) fails { AsmError } {
+    let (rx, rb) = mem_rex_xb(mem)?
+    emit_rex(mut a, 1, reg_hi(src), rx, rb)
+    emit_u8(mut a, 0x89)
+    emit_mem_modrm(mut a, reg_lo(src), mem)?
+    if a.peephole_enabled {
+        match mem {
+            .BaseDisp { base, disp } => {
+                a.last_ins = .StoreBase { base: base, disp: disp, src: src }
+            },
+            _ => {
+                a.last_ins = .None
+            },
+        }
+    } else {
+        a.last_ins = .None
+    }
+}
+
+/// `lea dst, [mem]` (64-bit effective address).
+pub fn Asm.lea(mut a: Asm, dst: Reg, mem: Mem) fails { AsmError } {
+    clear_peephole(mut a)
+    let (rx, rb) = mem_rex_xb(mem)?
+    emit_rex(mut a, 1, reg_hi(dst), rx, rb)
+    emit_u8(mut a, 0x8D)
+    emit_mem_modrm(mut a, reg_lo(dst), mem)?
+}
+
+/// `lea dst, [rip + label]` with automatic rel32 fixup.
+pub fn Asm.lea_rip_label(mut a: Asm, dst: Reg, label: LabelId) fails { AsmError } {
+    clear_peephole(mut a)
+    if label.raw.to_u64() >= a.labels.len() { fail .InvalidLabel { id: label.raw } }
+    emit_rex(mut a, 1, reg_hi(dst), 0, 0)
+    emit_u8(mut a, 0x8D)
+    emit_u8(mut a, modrm(0, reg_lo(dst), 5))
+    let patch_off = a.code.len()
+    emit_i32_le(mut a, 0)
+    a.fixups.push(Fixup { patch_offset: patch_off, next_ip: a.code.len(), label: label })
+}
+
+/// `op dst, src` (64-bit register-register ALU).
+pub fn Asm.alu_rr(mut a: Asm, op: AluOp, dst: Reg, src: Reg) {
+    clear_peephole(mut a)
+    let opcode = (alu_ext(op) << 3) | 0x01
+    emit_rex(mut a, 1, reg_hi(src), 0, reg_hi(dst))
+    emit_u8(mut a, opcode)
+    emit_u8(mut a, modrm(3, reg_lo(src), reg_lo(dst)))
+}
+
+/// `op dst, imm32` (64-bit register-immediate ALU, compact `imm8` when possible).
+pub fn Asm.alu_ri32(mut a: Asm, op: AluOp, dst: Reg, imm: i32) {
+    if a.peephole_enabled && imm == 0 {
+        match op {
+            .Add | .Sub | .Or | .Xor => {
+                a.peephole_saved += 4
+                return
+            },
+            _ => {},
+        }
+    }
+    clear_peephole(mut a)
+    emit_rex(mut a, 1, 0, 0, reg_hi(dst))
+    if imm >= -128 && imm <= 127 {
+        emit_u8(mut a, 0x83)
+        emit_u8(mut a, modrm(3, alu_ext(op), reg_lo(dst)))
+        emit_i8(mut a, imm)
+    } else {
+        emit_u8(mut a, 0x81)
+        emit_u8(mut a, modrm(3, alu_ext(op), reg_lo(dst)))
+        emit_i32_le(mut a, imm)
+    }
+}
+
+/// `op dst, [mem]` (64-bit load-ALU).
+pub fn Asm.alu_rm(mut a: Asm, op: AluOp, dst: Reg, mem: Mem) fails { AsmError } {
+    clear_peephole(mut a)
+    let (rx, rb) = mem_rex_xb(mem)?
+    let opcode = (alu_ext(op) << 3) | 0x03
+    emit_rex(mut a, 1, reg_hi(dst), rx, rb)
+    emit_u8(mut a, opcode)
+    emit_mem_modrm(mut a, reg_lo(dst), mem)?
+}
+
+/// `test a, b` (64-bit bitwise AND flags only).
+pub fn Asm.test_rr(mut a: Asm, lhs: Reg, rhs: Reg) {
+    clear_peephole(mut a)
+    emit_rex(mut a, 1, reg_hi(rhs), 0, reg_hi(lhs))
+    emit_u8(mut a, 0x85)
+    emit_u8(mut a, modrm(3, reg_lo(rhs), reg_lo(lhs)))
+}
+
+/// `imul dst, src` (64-bit signed multiply).
+pub fn Asm.imul_rr(mut a: Asm, dst: Reg, src: Reg) {
+    clear_peephole(mut a)
+    emit_rex(mut a, 1, reg_hi(dst), 0, reg_hi(src))
+    emit_u8(mut a, 0x0F)
+    emit_u8(mut a, 0xAF)
+    emit_u8(mut a, modrm(3, reg_lo(dst), reg_lo(src)))
+}
+
+pub fn Asm.neg_r(mut a: Asm, dst: Reg) {
+    clear_peephole(mut a)
+    emit_rex(mut a, 1, 0, 0, reg_hi(dst))
+    emit_u8(mut a, 0xF7)
+    emit_u8(mut a, modrm(3, 3, reg_lo(dst)))
+}
+
+pub fn Asm.not_r(mut a: Asm, dst: Reg) {
+    clear_peephole(mut a)
+    emit_rex(mut a, 1, 0, 0, reg_hi(dst))
+    emit_u8(mut a, 0xF7)
+    emit_u8(mut a, modrm(3, 2, reg_lo(dst)))
+}
+
+/// `cqo` (sign-extend `rax` into `rdx:rax`).
+pub fn Asm.cqo(mut a: Asm) {
+    clear_peephole(mut a)
+    emit_u8(mut a, 0x48)
+    emit_u8(mut a, 0x99)
+}
+
+/// `idiv divisor` (64-bit signed divide `rdx:rax / divisor`; quotient in `rax`, remainder in `rdx`).
+pub fn Asm.idiv_r(mut a: Asm, divisor: Reg) {
+    clear_peephole(mut a)
+    emit_rex(mut a, 1, 0, 0, reg_hi(divisor))
+    emit_u8(mut a, 0xF7)
+    emit_u8(mut a, modrm(3, 7, reg_lo(divisor)))
+}
+
+/// `div divisor` (64-bit unsigned divide `rdx:rax / divisor`; quotient in `rax`, remainder in `rdx`).
+pub fn Asm.div_r(mut a: Asm, divisor: Reg) {
+    clear_peephole(mut a)
+    emit_rex(mut a, 1, 0, 0, reg_hi(divisor))
+    emit_u8(mut a, 0xF7)
+    emit_u8(mut a, modrm(3, 6, reg_lo(divisor)))
+}
+
+/// `mov byte ptr [mem], src_lo8` (8-bit store).
+pub fn Asm.mov_mr_b(mut a: Asm, mem: Mem, src: Reg) fails { AsmError } {
+    clear_peephole(mut a)
+    let (rx, rb) = mem_rex_xb(mem)?
+    let rs = reg_hi(src)
+    if rs != 0 || rx != 0 || rb != 0 || reg_lo(src) >= 4 {
+        emit_u8(mut a, rex_byte(0, rs, rx, rb))
+    }
+    emit_u8(mut a, 0x88)
+    emit_mem_modrm(mut a, reg_lo(src), mem)?
+}
+
+/// `movzx dst, src_lo8` (zero-extend low 8 bits of `src` into 64-bit `dst`).
+pub fn Asm.movzx_rb(mut a: Asm, dst: Reg, src: Reg) {
+    clear_peephole(mut a)
+    emit_rex(mut a, 1, reg_hi(dst), 0, reg_hi(src))
+    emit_u8(mut a, 0x0F)
+    emit_u8(mut a, 0xB6)
+    emit_u8(mut a, modrm(3, reg_lo(dst), reg_lo(src)))
+}
+
+/// `movzx dst, byte ptr [mem]` (zero-extend 8-bit load into 64-bit `dst`).
+pub fn Asm.movzx_rm_b(mut a: Asm, dst: Reg, mem: Mem) fails { AsmError } {
+    clear_peephole(mut a)
+    let (rx, rb) = mem_rex_xb(mem)?
+    emit_rex(mut a, 1, reg_hi(dst), rx, rb)
+    emit_u8(mut a, 0x0F)
+    emit_u8(mut a, 0xB6)
+    emit_mem_modrm(mut a, reg_lo(dst), mem)?
+}
+
+/// `shl dst, cl` (64-bit shift left by `cl`).
+pub fn Asm.shl_cl(mut a: Asm, dst: Reg) {
+    clear_peephole(mut a)
+    emit_rex(mut a, 1, 0, 0, reg_hi(dst))
+    emit_u8(mut a, 0xD3)
+    emit_u8(mut a, modrm(3, 4, reg_lo(dst)))
+}
+
+/// `shr dst, cl` (64-bit logical shift right by `cl`).
+pub fn Asm.shr_cl(mut a: Asm, dst: Reg) {
+    clear_peephole(mut a)
+    emit_rex(mut a, 1, 0, 0, reg_hi(dst))
+    emit_u8(mut a, 0xD3)
+    emit_u8(mut a, modrm(3, 5, reg_lo(dst)))
+}
+
+/// `sar dst, cl` (64-bit arithmetic shift right by `cl`).
+pub fn Asm.sar_cl(mut a: Asm, dst: Reg) {
+    clear_peephole(mut a)
+    emit_rex(mut a, 1, 0, 0, reg_hi(dst))
+    emit_u8(mut a, 0xD3)
+    emit_u8(mut a, modrm(3, 7, reg_lo(dst)))
+}
+
+/// Patch a 32-bit little-endian immediate at `off` in the emitted code buffer.
+pub fn Asm.patch_i32_at(mut a: Asm, off: u64, val: i32) {
+    patch_i32_le(mut a.code, off, val)
+}
+
+/// Emit `sub rsp, imm32` using fixed 7-byte encoding and return the immediate offset for patching.
+pub fn Asm.sub_rsp_imm32_placeholder(mut a: Asm) -> u64 {
+    clear_peephole(mut a)
+    emit_u8(mut a, 0x48)
+    emit_u8(mut a, 0x81)
+    emit_u8(mut a, 0xEC)
+    let off = a.code.len()
+    emit_i32_le(mut a, 0)
+    off
+}
+
+/// Emit `mov dst, 0x1122334455667788` (fixed 10-byte encoding) and return offset of the 8-byte immediate.
+pub fn Asm.mov_ri64_placeholder(mut a: Asm, dst: Reg) -> u64 {
+    clear_peephole(mut a)
+    emit_rex(mut a, 1, 0, 0, reg_hi(dst))
+    emit_u8(mut a, 0xB8 | reg_lo(dst))
+    let off = a.code.len()
+    emit_u64_le(mut a, 0)
+    off
+}
+
+priv fn shift_ri(mut a: Asm, ext: u8, dst: Reg, count: u8) {
+    if a.peephole_enabled && count == 0 {
+        a.peephole_saved += 4
+        return
+    }
+    clear_peephole(mut a)
+    emit_rex(mut a, 1, 0, 0, reg_hi(dst))
+    if count == 1 {
+        emit_u8(mut a, 0xD1)
+        emit_u8(mut a, modrm(3, ext, reg_lo(dst)))
+    } else {
+        emit_u8(mut a, 0xC1)
+        emit_u8(mut a, modrm(3, ext, reg_lo(dst)))
+        emit_u8(mut a, count & 63)
+    }
+}
+
+pub fn Asm.shl_ri(mut a: Asm, dst: Reg, count: u8) {
+    shift_ri(mut a, 4, dst, count)
+}
+
+pub fn Asm.shr_ri(mut a: Asm, dst: Reg, count: u8) {
+    shift_ri(mut a, 5, dst, count)
+}
+
+pub fn Asm.sar_ri(mut a: Asm, dst: Reg, count: u8) {
+    shift_ri(mut a, 7, dst, count)
+}
+
+pub fn Asm.setcc_r(mut a: Asm, cond: Cond, dst: Reg) {
+    clear_peephole(mut a)
+    let hi = reg_hi(dst)
+    let lo = reg_lo(dst)
+    if hi != 0 || lo >= 4 {
+        emit_u8(mut a, rex_byte(0, 0, 0, hi))
+    }
+    emit_u8(mut a, 0x0F)
+    emit_u8(mut a, 0x90 | cond_code(cond))
+    emit_u8(mut a, modrm(3, 0, lo))
+}
+
+/// `jmp label` (near relative 32-bit jump with fixup).
+pub fn Asm.jmp_label(mut a: Asm, label: LabelId) fails { AsmError } {
+    clear_peephole(mut a)
+    if label.raw.to_u64() >= a.labels.len() { fail .InvalidLabel { id: label.raw } }
+    emit_u8(mut a, 0xE9)
+    let patch_off = a.code.len()
+    emit_i32_le(mut a, 0)
+    a.fixups.push(Fixup { patch_offset: patch_off, next_ip: a.code.len(), label: label })
+}
+
+/// `jcc label` (near relative 32-bit conditional jump with fixup).
+pub fn Asm.jcc_label(mut a: Asm, cond: Cond, label: LabelId) fails { AsmError } {
+    clear_peephole(mut a)
+    if label.raw.to_u64() >= a.labels.len() { fail .InvalidLabel { id: label.raw } }
+    emit_u8(mut a, 0x0F)
+    emit_u8(mut a, 0x80 | cond_code(cond))
+    let patch_off = a.code.len()
+    emit_i32_le(mut a, 0)
+    a.fixups.push(Fixup { patch_offset: patch_off, next_ip: a.code.len(), label: label })
+}
+
+/// `call label` (near relative 32-bit call with fixup).
+pub fn Asm.call_label(mut a: Asm, label: LabelId) fails { AsmError } {
+    clear_peephole(mut a)
+    if label.raw.to_u64() >= a.labels.len() { fail .InvalidLabel { id: label.raw } }
+    emit_u8(mut a, 0xE8)
+    let patch_off = a.code.len()
+    emit_i32_le(mut a, 0)
+    a.fixups.push(Fixup { patch_offset: patch_off, next_ip: a.code.len(), label: label })
+}
+
+pub fn Asm.jmp_r(mut a: Asm, dst: Reg) {
+    clear_peephole(mut a)
+    emit_rex(mut a, 0, 0, 0, reg_hi(dst))
+    emit_u8(mut a, 0xFF)
+    emit_u8(mut a, modrm(3, 4, reg_lo(dst)))
+}
+
+pub fn Asm.call_r(mut a: Asm, dst: Reg) {
+    clear_peephole(mut a)
+    emit_rex(mut a, 0, 0, 0, reg_hi(dst))
+    emit_u8(mut a, 0xFF)
+    emit_u8(mut a, modrm(3, 2, reg_lo(dst)))
+}
+
+/// Patch all label fixups and return the finalized machine-code buffer.
+pub fn Asm.finalize(move a: Asm) -> Vec<u8> fails { AsmError } {
+    let code = a.code
+    for i in 0..a.fixups.len() {
+        let fx = a.fixups[i]
+        let li = fx.label.raw.to_u64()
+        if li >= a.labels.len() { fail .InvalidLabel { id: fx.label.raw } }
+        let target = a.labels[li]
+        if target == UNBOUND { fail .UnboundLabel { id: fx.label.raw } }
+        let disp: i64 = target.to_u64().to_i64() - fx.next_ip.to_i64()
+        if disp < -2147483648i64 || disp > 2147483647i64 {
+            fail .RelOutOfRange { disp: disp }
+        }
+        patch_i32_le(mut code, fx.patch_offset, disp.to_i32())
+    }
+    code
+}
+
+priv fn emit_sum_loop_fn(mut a: Asm) fails { AsmError } {
+    // SysV ABI: sum(ptr=rdi, len=rsi) -> rax
+    let loop_lbl = a.create_label()
+    let done_lbl = a.create_label()
+    let rodata_lbl = a.create_label()
+    a.push_r(.Rbp)
+    a.mov_rr(.Rbp, .Rsp)
+    a.mov_ri64(.Rax, 0)
+    a.mov_ri64(.Rcx, 0)
+    a.test_rr(.Rsi, .Rsi)
+    a.jcc_label(.E, done_lbl)?
+    a.lea_rip_label(.R8, rodata_lbl)?
+    a.bind_label(loop_lbl)?
+    a.mov_rm(.Rdx, .IndexDisp { base: .Rdi, index: .Rcx, scale: 8, disp: 0 })?
+    a.alu_rr(.Add, .Rax, .Rdx)
+    a.alu_ri32(.Add, .Rcx, 1)
+    a.alu_rr(.Cmp, .Rcx, .Rsi)
+    a.jcc_label(.B, loop_lbl)?
+    a.bind_label(done_lbl)?
+    a.mov_mr(.BaseDisp { base: .Rsp, disp: -8 }, .Rax)?
+    a.pop_r(.Rbp)
+    a.ret()
+    a.bind_label(rodata_lbl)?
+    a.nop()
+}
+
+priv fn self_check() -> u64 fails { AsmError } {
+    let a = Asm.new()
+    let helper = a.create_label()
+    let skip = a.create_label()
+    let _ = a.offset()
+    let _ = a.peephole_saved_bytes()
+    emit_sum_loop_fn(mut a)?
+    a.int3()
+    a.syscall()
+    a.lea(.R9, .BaseDisp { base: .R12, disp: 16 })?
+    a.alu_rm(.Add, .R10, .RipRel { disp: 4 })?
+    a.imul_rr(.R11, .R12)
+    a.neg_r(.R13)
+    a.not_r(.R14)
+    a.shl_ri(.R15, 3)
+    a.shr_ri(.R15, 1)
+    a.sar_ri(.Rax, 2)
+    a.setcc_r(.NE, .Rax)
+    a.call_label(helper)?
+    a.jmp_label(skip)?
+    a.bind_label(helper)?
+    a.mov_ri64(.Rax, 0x123456789abcdef0i64)
+    a.ret()
+    a.bind_label(skip)?
+    a.call_r(.R10)
+    a.jmp_r(.R11)
+    a.ret()
+    // Exercise SysV ABI, SSE2/AVX2, peephole mul strength reduction, ET_REL relocs & regalloc
+    let _args = sysv_arg_regs()
+    let _cs = sysv_callee_saved_regs()
+    let _cl = sysv_caller_saved_regs()
+    let frame = sysv_frame_new([.Rbx], 8, 1)
+    let _ = a.emit_sysv_prologue(frame)
+    a.emit_sysv_load_arg(.Rax, 6)?
+    a.emit_mul_const_opt(.Rax, 3)?
+    a.movdqu_xx(.Xmm0, .Xmm1)
+    a.movdqa_xx(.Xmm0, .Xmm1)
+    a.movdqu_xm(.Xmm0, .BaseDisp { base: .Rbp, disp: -16 })?
+    a.movdqu_mx(.BaseDisp { base: .Rbp, disp: -16 }, .Xmm0)?
+    a.movsd_xx(.Xmm0, .Xmm1)
+    a.addpd_xx(.Xmm0, .Xmm1)
+    a.subpd_xx(.Xmm0, .Xmm1)
+    a.mulpd_xx(.Xmm0, .Xmm1)
+    a.addps_xx(.Xmm0, .Xmm1)
+    a.subps_xx(.Xmm0, .Xmm1)
+    a.mulps_xx(.Xmm0, .Xmm1)
+    a.pxor_xx(.Xmm0, .Xmm1)
+    a.pand_xx(.Xmm0, .Xmm1)
+    a.por_xx(.Xmm0, .Xmm1)
+    a.paddq_xx(.Xmm0, .Xmm1)
+    a.paddd_xx(.Xmm0, .Xmm1)
+    a.movq_xr(.Xmm0, .Rax)
+    a.movq_rx(.Rax, .Xmm0)
+    a.vzeroupper()
+    a.vmovdqu_yy(.Xmm0, .Xmm1)
+    a.vpaddd_yyy(.Xmm0, .Xmm1, .Xmm2)
+    a.vpaddq_yyy(.Xmm0, .Xmm1, .Xmm2)
+    a.vpxor_yyy(.Xmm0, .Xmm1, .Xmm2)
+    a.vaddpd_yyy(.Xmm0, .Xmm1, .Xmm2)
+    a.vmulpd_yyy(.Xmm0, .Xmm1, .Xmm2)
+    let _ = a.define_symbol("self_check", true, ".text")
+    let _ = a.call_sym("ext_fn")
+    let _ = a.jmp_sym("ext_tail")
+    let _ = a.lea_rip_sym(.Rdi, "ro_sym", 0)
+    let _ = a.mov_ri64_sym(.Rax, "abs_sym", 0)
+    let _ = a.mov_ri32s_sym(.Rbx, "sym32s", 0)
+    let _ = a.mov_ri32_sym(.Rcx, "sym32", 0)
+    let _ = a.emit_pc64_sym("pc64_sym", 0)
+    let _rv = a.relocs_view()
+    let _sv = a.symbols_view()
+    let _rc = reloc_type_code(.R_X86_64_PLT32)
+    a.emit_sysv_epilogue(frame)
+    let ra_insts: Vec<InstConstraints> = [
+        InstConstraints { pos: 0, defs: [0, 1], uses: [], fixed_defs: [], fixed_uses: [], clobbers: [] },
+        fixed_idiv_constraints(1, 0, 1, 2, 3),
+        fixed_shift_cl_constraints(2, 2, 3, 4),
+    ]
+    let ra_res = allocate_registers_default(ra_insts.view_of())
+    let _ = location_of(ra_res, 2, 1)
+    for m in 0..ra_res.split_moves.len() {
+        emit_split_move(mut a, ra_res.split_moves[m], .R11)?
+    }
+    let obj = Asm.finalize_object(move a)?
+    let bytes = obj.code
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0..bytes.len() {
+        h = hash_step(h, bytes[i].to_u64())
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn hash_step(h: u64, b: u64) -> u64 {
+    (h ^ b) * 0x100000001b3u64
+}
+
+priv fn run_bench(iters: u64) -> str needs { std.sys.Clock } fails { AsmError } {
+    let t0 = std.sys.Clock.now()
+    let total_bytes: u64 = 0
+    let chk: u64 = 0
+    for _i in 0..iters {
+        let a = Asm.with_capacity(128)
+        emit_sum_loop_fn(mut a)?
+        let out = Asm.finalize(move a)?
+        total_bytes += out.len()
+        chk = hash_step(chk, out.len())
+    }
+    let dt_ns = std.sys.Clock.now() - t0
+    let ms = dt_ns / 1000000
+    let mb_s = if dt_ns > 0 { (total_bytes * 1000) / dt_ns } else { 0 }
+    let ns_per_fn = if iters > 0 { dt_ns / iters } else { 0 }
+    "quarz_x86_64 bench (iters=$iters, bytes=$total_bytes)\n  encode: $total_bytes B in $ms ms ($mb_s MB/s, $ns_per_fn ns/fn, chk=$chk)\n"
+}
+
+priv fn usage() -> str {
+    "usage: quarz_x86_64 [ITERS]\n"
+}
+
+/// CLI entrypoint executing deterministic encoding self-check and assembler benchmark.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() > 0 && (args[0] == "-h" || args[0] == "--help") {
+            std.sys.Stdio.write_out(std.bytes.of_str(usage()).view_of()) catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        let iters: u64 = if args.len() > 0 {
+            std.num.parse_u64(args[0]) catch {
+                Malformed { .. } => {
+                    std.sys.Stdio.eprintln("quarz_x86_64: invalid ITERS")
+                    return 2
+                }
+                std.Overflow { .. } => {
+                    std.sys.Stdio.eprintln("quarz_x86_64: ITERS overflow")
+                    return 2
+                }
+            }
+        } else {
+            20000
+        }
+        if iters == 0 || iters > 1000000 {
+            std.sys.Stdio.eprintln("quarz_x86_64: ITERS must be 1..1000000")
+            return 2
+        }
+        let chk = self_check() catch {
+            AsmError.InvalidScale { .. } => { std.sys.Stdio.eprintln("quarz_x86_64: invalid scale"); return 1 }
+            AsmError.InvalidIndexReg {} => { std.sys.Stdio.eprintln("quarz_x86_64: invalid index reg"); return 1 }
+            AsmError.InvalidLabel { .. } => { std.sys.Stdio.eprintln("quarz_x86_64: invalid label"); return 1 }
+            AsmError.DuplicateLabel { .. } => { std.sys.Stdio.eprintln("quarz_x86_64: duplicate label"); return 1 }
+            AsmError.UnboundLabel { .. } => { std.sys.Stdio.eprintln("quarz_x86_64: unbound label"); return 1 }
+            AsmError.RelOutOfRange { .. } => { std.sys.Stdio.eprintln("quarz_x86_64: rel out of range"); return 1 }
+        }
+        let report = run_bench(iters) catch {
+            AsmError.InvalidScale { .. } => { std.sys.Stdio.eprintln("quarz_x86_64: bench invalid scale"); return 1 }
+            AsmError.InvalidIndexReg {} => { std.sys.Stdio.eprintln("quarz_x86_64: bench invalid index reg"); return 1 }
+            AsmError.InvalidLabel { .. } => { std.sys.Stdio.eprintln("quarz_x86_64: bench invalid label"); return 1 }
+            AsmError.DuplicateLabel { .. } => { std.sys.Stdio.eprintln("quarz_x86_64: bench duplicate label"); return 1 }
+            AsmError.UnboundLabel { .. } => { std.sys.Stdio.eprintln("quarz_x86_64: bench unbound label"); return 1 }
+            AsmError.RelOutOfRange { .. } => { std.sys.Stdio.eprintln("quarz_x86_64: bench rel out of range"); return 1 }
+        }
+        let out = "quarz_x86_64: ok (self_check=$chk)\n$report"
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of()) catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}

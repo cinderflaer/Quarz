@@ -1,0 +1,981 @@
+namespace quarz_store_extents
+
+// Immutable extent-aligned packed blob container (`QZEX01Q1`).
+// Mirrors `compiler/src/store/extents.zig` wire layout:
+//   Header (48 bytes):
+//     [0..8]   magic  = "QZEX01Q1"
+//     [8..40]  seal   = BLAKE3-256 over bytes [40..EOF]
+//     [40..48] count  = u64 LE
+//   Directory (count * 64 bytes, sorted strictly ascending by id):
+//     [0..32]  id     = BLAKE3-256 of uncompressed payload
+//     [32..40] offset = u64 LE byte offset in bundle
+//     [40..48] stored = u64 LE byte length in bundle
+//     [48..56] size   = u64 LE uncompressed byte length
+//     [56..64] flags  = u64 LE (bit 0 = compressed, bits 1..63 reserved = 0)
+//   Payload blocks:
+//     Uncompressed blocks are zero-padded to 4 KiB (small) or preferred_align (large).
+//     Compressed blocks (LZ4 independent block) are stored unpadded only if strictly smaller.
+
+pub const HEADER_SIZE: u64 = 48
+pub const ROW_SIZE: u64 = 64
+pub const MIN_ALIGNMENT: u64 = 4096
+pub const LARGE_ALIGNMENT: u64 = 65536
+pub const MAX_COMPRESSION_RATIO: u64 = 1024
+pub const MAX_UNCOMPRESSED_SIZE: u64 = 4_294_967_295
+pub const MAX_ENTRIES: u64 = 1_048_576
+pub const FLAG_COMPRESSED: u64 = 1
+pub const FLAG_COMPRESSED_ZSTD: u64 = 2
+pub const ZSTD_MAX_BLOCK_SIZE: u64 = 131_072
+
+priv const MAGIC: [u8; 8] = ['Q', 'Z', 'E', 'X', '0', '1', 'Q', '1']
+priv const HEX_DIGITS: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+]
+
+/// Compression codec selection for extent entries.
+@derive(Copy, Eq, Show)
+pub enum CompressionCodec {
+    None
+    Lz4
+    Zstd
+}
+
+/// Error reported by extent container packing, opening, verification, or compression codecs.
+@derive(Copy, Eq, Show)
+pub enum ExtentError {
+    BadMagic
+    BadSeal
+    Truncated
+    BadCount
+    UnsortedOrDuplicateId
+    BadFlags
+    BadOffset
+    BadAlignment
+    BadRatio
+    SizeTooLarge
+    CorruptLz4
+    CorruptZstd
+    IdMismatch
+    DuplicateInputId
+    BadPreferredAlign
+    BadHexId
+}
+
+/// Packing options for extent alignment and compression policy.
+@derive(Copy, Eq)
+pub struct PackOptions {
+    pub preferred_align: u64 = LARGE_ALIGNMENT
+    pub skip_compression: bool = false
+    pub default_codec: CompressionCodec = .Lz4
+}
+
+pub fn PackOptions.defaults() -> PackOptions {
+    PackOptions {}
+}
+
+/// One input blob to pack into an extent bundle.
+pub struct ExtentInput {
+    pub data: Vec<u8>
+    pub compress: bool = false
+    pub codec: CompressionCodec = .None
+}
+
+/// One decoded 64-byte directory row.
+@derive(Copy, Eq)
+pub struct ExtentRow {
+    pub id: [u8; 32]
+    pub offset: u64
+    pub stored: u64
+    pub size: u64
+    pub flags: u64
+}
+
+/// Opened, verified immutable extent bundle with zero-copy uncompressed slices.
+pub struct ExtentPack {
+    pub raw: Vec<u8>
+    pub inflated: Vec<u8>
+    pub rows: Vec<ExtentRow>
+    pub val_offsets: Vec<u64>
+    pub val_in_inflated: Vec<bool>
+}
+
+// ---------------------------------------------------------------------------
+// Low-level integer, hash, and ID helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_power_of_two(x: u64) -> bool {
+    x > 0 && (x & (x - 1)) == 0
+}
+
+priv fn read_u64_le(src: [u8], off: u64) -> u64 {
+    src[off].to_u64()
+        | (src[off + 1].to_u64() << 8)
+        | (src[off + 2].to_u64() << 16)
+        | (src[off + 3].to_u64() << 24)
+        | (src[off + 4].to_u64() << 32)
+        | (src[off + 5].to_u64() << 40)
+        | (src[off + 6].to_u64() << 48)
+        | (src[off + 7].to_u64() << 56)
+}
+
+priv fn write_u64_le(mut dst: Vec<u8>, off: u64, v: u64) {
+    let s = dst.items.slice_mut(off, off + 8)
+    s[0] = (v & 0xFF).to_u8()
+    s[1] = ((v >> 8) & 0xFF).to_u8()
+    s[2] = ((v >> 16) & 0xFF).to_u8()
+    s[3] = ((v >> 24) & 0xFF).to_u8()
+    s[4] = ((v >> 32) & 0xFF).to_u8()
+    s[5] = ((v >> 40) & 0xFF).to_u8()
+    s[6] = ((v >> 48) & 0xFF).to_u8()
+    s[7] = ((v >> 56) & 0xFF).to_u8()
+}
+
+priv fn copy_slice_into(mut dst: Vec<u8>, off: u64, src: [u8]) {
+    let s = dst.items.slice_mut(off, off + src.len())
+    for i in 0..src.len() {
+        s[i] = src[i]
+    }
+}
+
+priv fn push_zeros(mut dst: Vec<u8>, count: u64) {
+    for _ in 0..count {
+        dst.push(0)
+    }
+}
+
+priv fn push_slice(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0..src.len() {
+        dst.push(src[i])
+    }
+}
+
+/// Computes the 32-byte BLAKE3-256 content ID for `data` via `quarz_blake3`.
+pub fn hash_content(data: [u8]) -> [u8; 32] {
+    let raw = quarz_blake3.hash(data)
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        out[i] = raw[i]
+    }
+    out
+}
+
+priv fn id_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0..32 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn id_cmp(a: [u8; 32], b: [u8; 32]) -> Ordering {
+    for i in 0..32 {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    .Equal
+}
+
+priv fn id_less(a: [u8; 32], b: [u8; 32]) -> bool {
+    id_cmp(a, b) == .Less
+}
+
+priv fn read_id(src: [u8], off: u64) -> [u8; 32] {
+    let id: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        id[i] = src[off + i]
+    }
+    id
+}
+
+/// Formats a 32-byte content ID as 64 lowercase hex characters.
+pub fn id_to_hex(id: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let b = id[i]
+        out.push_byte(HEX_DIGITS[(b >> 4).to_u64()])
+        out.push_byte(HEX_DIGITS[(b & 0x0F).to_u64()])
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+/// Parses a 64-character hex string into a 32-byte content ID.
+pub fn hex_to_id(hex: str) -> [u8; 32] fails { ExtentError } {
+    if hex.len() != 64 {
+        fail .BadHexId
+    }
+    let id: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        let .Some(hi) = hex_val(hex.byte(i * 2)) else { fail .BadHexId }
+        let .Some(lo) = hex_val(hex.byte(i * 2 + 1)) else { fail .BadHexId }
+        id[i] = (hi << 4) | lo
+    }
+    id
+}
+
+/// Computes effective entry alignment: 4 KiB for small entries, `preferred` for large ones.
+pub fn entry_align(preferred: u64, size: u64) -> u64 fails { ExtentError } {
+    if preferred < MIN_ALIGNMENT || !is_power_of_two(preferred) {
+        fail .BadPreferredAlign
+    }
+    if size < preferred { MIN_ALIGNMENT } else { preferred }
+}
+
+// ---------------------------------------------------------------------------
+// Iterative heapsort for deterministic O(n log n) ID ordering
+// ---------------------------------------------------------------------------
+
+priv fn sift_down(mut order: Vec<u64>, ids: [[u8; 32]], start: u64, count: u64) {
+    let root = start
+    loop {
+        let left = root * 2 + 1
+        if left >= count { break }
+        let child = left
+        if child + 1 < count && id_less(ids[order[child]], ids[order[child + 1]]) {
+            child += 1
+        }
+        if id_less(ids[order[root]], ids[order[child]]) {
+            let s = order.items.slice_mut(0, order.len())
+            let tmp = s[root]
+            s[root] = s[child]
+            s[child] = tmp
+            root = child
+        } else {
+            break
+        }
+    }
+}
+
+priv fn sort_order_by_id(mut order: Vec<u64>, ids: [[u8; 32]]) {
+    let n = order.len()
+    if n < 2 { return }
+    let i = n / 2
+    while i > 0 {
+        i -= 1
+        sift_down(mut order, ids, i, n)
+    }
+    let end = n
+    while end > 1 {
+        end -= 1
+        let s = order.items.slice_mut(0, n)
+        let tmp = s[0]
+        s[0] = s[end]
+        s[end] = tmp
+        sift_down(mut order, ids, 0, end)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LZ4 & Zstd block codecs (via quarz_lz4 and quarz_zstd)
+// ---------------------------------------------------------------------------
+
+/// Compresses `src` as an independent LZ4 block into at most `max_out` bytes via `quarz_lz4`.
+/// Returns `.None` if compressed output does not fit within `max_out`.
+pub fn lz4_compress_block(src: [u8], max_out: u64) -> Option<Vec<u8>> {
+    if max_out == 0 { return .None }
+    let c = quarz_lz4.new_compressor()
+    let dst: Vec<u8> = []
+    match try { quarz_lz4.compress_block_into(mut c, src, mut dst)? } {
+        .Ok(()) => {
+            if dst.len() <= max_out { .Some(dst) } else { .None }
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Decompresses an independent LZ4 block into `dst` (appending) of exact length `expected_len` via `quarz_lz4`.
+pub fn lz4_decompress_into(src: [u8], expected_len: u64, mut dst: Vec<u8>) fails { ExtentError } {
+    let tmp: Vec<u8> = []
+    quarz_lz4.decompress_block_into(src, expected_len, mut tmp) catch {
+        _ => fail .CorruptLz4
+    }
+    if tmp.len() != expected_len {
+        fail .CorruptLz4
+    }
+    push_slice(mut dst, tmp.view_of())
+}
+
+priv fn push_u24_le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+    out.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn run_len_from(src: [u8], pos: u64, limit: u64) -> u64 {
+    let first = src[pos]
+    let n: u64 = 1
+    while n < limit && src[pos + n] == first {
+        n += 1
+    }
+    n
+}
+
+/// Compresses `src` as a valid RFC 8878 Zstd frame (RLE/Raw blocks + xxHash64 checksum).
+/// Returns `.None` if compressed output exceeds `max_out`.
+pub fn zstd_compress_block(src: [u8], max_out: u64) -> Option<Vec<u8>> {
+    if max_out == 0 { return .None }
+    let len = src.len()
+    let out: Vec<u8> = Vec.with_capacity(if len < 64 { 64 } else { len + 32 })
+    push_u32_le(mut out, quarz_zstd.ZSTD_MAGIC)
+    out.push(0xA4u8) // single_segment=1, checksum=1, fcs_flag=2 (4B)
+    push_u32_le(mut out, len.to_u32())
+
+    if len == 0 {
+        push_u24_le(mut out, 1)
+    } else {
+        let pos: u64 = 0
+        while pos < len {
+            let rem = len - pos
+            let chunk = if rem < ZSTD_MAX_BLOCK_SIZE { rem } else { ZSTD_MAX_BLOCK_SIZE }
+            let rle = run_len_from(src, pos, chunk)
+            if rle >= 8 {
+                let is_last: u64 = if pos + rle == len { 1 } else { 0 }
+                let bh = (rle << 3) | (1 << 1) | is_last
+                push_u24_le(mut out, bh)
+                out.push(src[pos])
+                pos += rle
+            } else {
+                let raw_end = pos + 1
+                while raw_end < pos + chunk {
+                    let left = pos + chunk - raw_end
+                    if left >= 16 && run_len_from(src, raw_end, 16) == 16 {
+                        break
+                    }
+                    raw_end += 1
+                }
+                let raw_len = raw_end - pos
+                let is_last: u64 = if raw_end == len { 1 } else { 0 }
+                let bh = (raw_len << 3) | is_last
+                push_u24_le(mut out, bh)
+                push_slice(mut out, src[pos..raw_end])
+                pos = raw_end
+            }
+            if out.len() > max_out { return .None }
+        }
+    }
+
+    let csum = quarz_zstd.xxh64(src, 0u64).to_u32()
+    push_u32_le(mut out, csum)
+    if out.len() <= max_out { .Some(out) } else { .None }
+}
+
+/// Decompresses a Zstd frame into `dst` of exact length `expected_len` via `quarz_zstd`.
+pub fn zstd_decompress_into(src: [u8], expected_len: u64, mut dst: Vec<u8>) fails { ExtentError } {
+    let start_out = dst.len()
+    quarz_zstd.decompress_into(src, expected_len, mut dst) catch {
+        _ => fail .CorruptZstd
+    }
+    if dst.len() - start_out != expected_len {
+        fail .CorruptZstd
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pack / Open / Verify / Binary-Search Lookup
+// ---------------------------------------------------------------------------
+
+/// Packs `entries` into an immutable, sealed `QZEX01Q1` extent bundle.
+/// Rejects invalid alignments and duplicate content IDs upfront.
+pub fn pack_extents(entries: Vec<ExtentInput>, opts: PackOptions) -> Vec<u8> fails { ExtentError } {
+    if opts.preferred_align < MIN_ALIGNMENT || !is_power_of_two(opts.preferred_align) {
+        fail .BadPreferredAlign
+    }
+    let count = entries.len()
+    if count > MAX_ENTRIES {
+        fail .BadCount
+    }
+    let ids: Vec<[u8; 32]> = Vec.with_capacity(count)
+    let order: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count {
+        ids.push(hash_content(entries[i].data.view_of()))
+        order.push(i)
+    }
+    sort_order_by_id(mut order, ids.view_of())
+    for i in 1..count {
+        if !id_less(ids[order[i - 1]], ids[order[i]]) {
+            fail .DuplicateInputId
+        }
+    }
+
+    let dir_end = HEADER_SIZE + count * ROW_SIZE
+    let est_cap = dir_end
+    for i in 0..count {
+        let sz = entries[order[i]].data.len()
+        if est_cap < 67_108_864 {
+            let page = entry_align(opts.preferred_align, sz)?
+            let pad = (page - (est_cap % page)) % page
+            if pad <= 67_108_864 - est_cap { est_cap += pad }
+            if sz <= 67_108_864 - est_cap { est_cap += sz }
+        }
+    }
+    let buf: Vec<u8> = Vec.with_capacity(est_cap)
+    push_zeros(mut buf, dir_end)
+
+    for pos in 0..count {
+        let orig = order[pos]
+        let src = entries[orig].data.view_of()
+        let size = src.len()
+        let id = ids[orig]
+
+        let stored: u64 = 0
+        let offset: u64 = 0
+        let flags: u64 = 0
+
+        let eff_codec: CompressionCodec = if opts.skip_compression {
+            .None
+        } else if entries[orig].codec != .None {
+            entries[orig].codec
+        } else if entries[orig].compress {
+            opts.default_codec
+        } else {
+            .None
+        }
+
+        let comp_flag: u64 = 0
+        let tried_compressed: Option<Vec<u8>> = if size >= 8 && size <= MAX_UNCOMPRESSED_SIZE {
+            match eff_codec {
+                .None => .None
+                .Lz4 => {
+                    comp_flag = FLAG_COMPRESSED
+                    lz4_compress_block(src, size - 1)
+                }
+                .Zstd => {
+                    comp_flag = FLAG_COMPRESSED_ZSTD
+                    zstd_compress_block(src, size - 1)
+                }
+            }
+        } else {
+            .None
+        }
+
+        match tried_compressed {
+            .Some(comp) => {
+                offset = buf.len()
+                stored = comp.len()
+                push_slice(mut buf, comp.view_of())
+                flags = comp_flag
+            }
+            .None => {
+                let page = entry_align(opts.preferred_align, size)?
+                let rem = buf.len() % page
+                if rem != 0 {
+                    push_zeros(mut buf, page - rem)
+                }
+                offset = buf.len()
+                stored = size
+                push_slice(mut buf, src)
+                flags = 0
+            }
+        }
+
+        let row_off = HEADER_SIZE + pos * ROW_SIZE
+        copy_slice_into(mut buf, row_off, id)
+        write_u64_le(mut buf, row_off + 32, offset)
+        write_u64_le(mut buf, row_off + 40, stored)
+        write_u64_le(mut buf, row_off + 48, size)
+        write_u64_le(mut buf, row_off + 56, flags)
+    }
+
+    copy_slice_into(mut buf, 0, MAGIC)
+    write_u64_le(mut buf, 40, count)
+    let seal = hash_content(buf.view_of()[40..buf.len()])
+    copy_slice_into(mut buf, 8, seal)
+    buf
+}
+
+priv fn validate_header_and_seal(data: [u8]) -> u64 fails { ExtentError } {
+    let len = data.len()
+    if len < HEADER_SIZE {
+        fail .Truncated
+    }
+    for i in 0..8 {
+        if data[i] != MAGIC[i] {
+            fail .BadMagic
+        }
+    }
+    let expected = read_id(data, 8)
+    let actual = hash_content(data[40..len])
+    if !id_eq(expected, actual) {
+        fail .BadSeal
+    }
+    let count = read_u64_le(data, 40)
+    if count > MAX_ENTRIES || count > (len - HEADER_SIZE) / ROW_SIZE {
+        fail .BadCount
+    }
+    count
+}
+
+priv fn decode_row(data: [u8], pos: u64) -> ExtentRow {
+    let off = HEADER_SIZE + pos * ROW_SIZE
+    ExtentRow {
+        id: read_id(data, off),
+        offset: read_u64_le(data, off + 32),
+        stored: read_u64_le(data, off + 40),
+        size: read_u64_le(data, off + 48),
+        flags: read_u64_le(data, off + 56),
+    }
+}
+
+priv fn check_ratio_bound(stored: u64, size: u64) fails { ExtentError } {
+    if size > MAX_UNCOMPRESSED_SIZE {
+        fail .SizeTooLarge
+    }
+    if stored == 0 || size <= stored {
+        fail .BadRatio
+    }
+    // Overflow-safe check for `size <= stored * MAX_COMPRESSION_RATIO`.
+    if (size - 1) / stored >= MAX_COMPRESSION_RATIO {
+        fail .BadRatio
+    }
+}
+
+/// Opens and strictly verifies an immutable `QZEX01Q1` extent bundle.
+/// Uncompressed payloads are borrowed directly from `raw` with zero extra copy.
+pub fn open_extents(move raw: Vec<u8>) -> ExtentPack fails { ExtentError } {
+    let data = raw.view_of()
+    let len = data.len()
+    let count = validate_header_and_seal(data)?
+    let dir_end = HEADER_SIZE + count * ROW_SIZE
+
+    let rows: Vec<ExtentRow> = Vec.with_capacity(count)
+    let val_offsets: Vec<u64> = Vec.with_capacity(count)
+    let val_in_inflated: Vec<bool> = Vec.with_capacity(count)
+    let inflated: Vec<u8> = []
+    let prev_id: [u8; 32] = [0; 32]
+
+    for i in 0..count {
+        let row = decode_row(data, i)
+        if row.flags != 0 && row.flags != FLAG_COMPRESSED && row.flags != FLAG_COMPRESSED_ZSTD {
+            fail .BadFlags
+        }
+        if i > 0 && !id_less(prev_id, row.id) {
+            fail .UnsortedOrDuplicateId
+        }
+        if row.offset < dir_end || row.offset > len || row.stored > len - row.offset {
+            fail .BadOffset
+        }
+        let block = data[row.offset..row.offset + row.stored]
+        if row.flags == FLAG_COMPRESSED || row.flags == FLAG_COMPRESSED_ZSTD {
+            check_ratio_bound(row.stored, row.size)?
+            let out_off = inflated.len()
+            if row.flags == FLAG_COMPRESSED {
+                lz4_decompress_into(block, row.size, mut inflated)?
+            } else {
+                zstd_decompress_into(block, row.size, mut inflated)?
+            }
+            let actual_id = hash_content(inflated.view_of()[out_off..out_off + row.size])
+            if !id_eq(actual_id, row.id) {
+                fail .IdMismatch
+            }
+            val_offsets.push(out_off)
+            val_in_inflated.push(true)
+        } else {
+            if row.offset % MIN_ALIGNMENT != 0 {
+                fail .BadAlignment
+            }
+            if row.size != row.stored {
+                fail .BadOffset
+            }
+            let actual_id = hash_content(block)
+            if !id_eq(actual_id, row.id) {
+                fail .IdMismatch
+            }
+            val_offsets.push(row.offset)
+            val_in_inflated.push(false)
+        }
+        prev_id = row.id
+        rows.push(row)
+    }
+    ExtentPack { raw, inflated, rows, val_offsets, val_in_inflated }
+}
+
+/// Verifies a `QZEX01Q1` bundle without retaining all inflated payloads in memory.
+/// Returns the verified entry count.
+pub fn verify_extents(data: [u8]) -> u64 fails { ExtentError } {
+    let len = data.len()
+    let count = validate_header_and_seal(data)?
+    let dir_end = HEADER_SIZE + count * ROW_SIZE
+    let scratch: Vec<u8> = []
+    let prev_id: [u8; 32] = [0; 32]
+
+    for i in 0..count {
+        let row = decode_row(data, i)
+        if row.flags != 0 && row.flags != FLAG_COMPRESSED && row.flags != FLAG_COMPRESSED_ZSTD {
+            fail .BadFlags
+        }
+        if i > 0 && !id_less(prev_id, row.id) {
+            fail .UnsortedOrDuplicateId
+        }
+        if row.offset < dir_end || row.offset > len || row.stored > len - row.offset {
+            fail .BadOffset
+        }
+        let block = data[row.offset..row.offset + row.stored]
+        if row.flags == FLAG_COMPRESSED || row.flags == FLAG_COMPRESSED_ZSTD {
+            check_ratio_bound(row.stored, row.size)?
+            scratch.clear()
+            if row.flags == FLAG_COMPRESSED {
+                lz4_decompress_into(block, row.size, mut scratch)?
+            } else {
+                zstd_decompress_into(block, row.size, mut scratch)?
+            }
+            if !id_eq(hash_content(scratch.view_of()), row.id) {
+                fail .IdMismatch
+            }
+        } else {
+            if row.offset % MIN_ALIGNMENT != 0 {
+                fail .BadAlignment
+            }
+            if row.size != row.stored {
+                fail .BadOffset
+            }
+            if !id_eq(hash_content(block), row.id) {
+                fail .IdMismatch
+            }
+        }
+        prev_id = row.id
+    }
+    count
+}
+
+/// Binary-searches the sorted directory for `id`, returning its row index if present.
+pub fn find_row_index(pack: ExtentPack, id: [u8; 32]) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = pack.rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match id_cmp(pack.rows[mid].id, id) {
+            .Equal => return .Some(mid)
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+        }
+    }
+    .None
+}
+
+/// Returns a borrowed slice of entry `idx`'s uncompressed payload.
+pub fn entry_bytes(pack: ExtentPack, idx: u64) -> [u8] from { pack } {
+    let off = pack.val_offsets[idx]
+    let sz = pack.rows[idx].size
+    if pack.val_in_inflated[idx] {
+        pack.inflated.view_of()[off..off + sz]
+    } else {
+        pack.raw.view_of()[off..off + sz]
+    }
+}
+
+/// Looks up `id` by binary search and returns its borrowed uncompressed payload slice.
+pub fn lookup_bytes(pack: ExtentPack, id: [u8; 32]) -> Option<[u8]> from { pack } {
+    let .Some(idx) = find_row_index(pack, id) else { return .None }
+    .Some(entry_bytes(pack, idx))
+}
+
+// ---------------------------------------------------------------------------
+// CLI & throughput benchmark
+// ---------------------------------------------------------------------------
+
+priv fn fmt_mbs(bytes: u64, elapsed_ns: u64) -> str {
+    let ns = if elapsed_ns == 0 { 1 } else { elapsed_ns }
+    let mb_x10 = (bytes.to_f64() * 10.0 / 1_048_576.0) / (ns.to_f64() / 1_000_000_000.0)
+    let scaled = mb_x10.to_u64()
+    "${scaled / 10}.${scaled % 10}"
+}
+
+@overflow(wrap)
+priv fn make_bench_entry(seed: u64, size: u64, compress: bool) -> ExtentInput {
+    let data: Vec<u8> = Vec.with_capacity(size)
+    let state = seed * 6364136223846793005u64 + 1442695040888963407u64
+    if compress {
+        // Structured semi-repetitive text simulating compiler IR / metadata payloads.
+        let pat = "fn extent_item(id: u64, off: u64) -> u64 { id + off }\n"
+        let pb = std.bytes.of_str(pat)
+        let pv = pb.view_of()
+        let head = "seed=$seed\n"
+        push_slice(mut data, std.bytes.of_str(head).view_of())
+        while data.len() < size {
+            let take = if size - data.len() < pv.len() { size - data.len() } else { pv.len() }
+            push_slice(mut data, pv[0..take])
+        }
+    } else {
+        for i in 0..size {
+            state = state * 1664525u64 + 1013904223u64
+            data.push(((state >> 24) ^ i).to_u8())
+        }
+    }
+    ExtentInput { data, compress }
+}
+
+priv fn run_bench(entry_count: u64, size_kb: u64) -> str needs { std.sys.Clock } fails { ExtentError } {
+    let size = size_kb * 1024
+    let entries: Vec<ExtentInput> = Vec.with_capacity(entry_count)
+    for i in 0..entry_count {
+        entries.push(make_bench_entry(i, size, (i % 2) == 0))
+    }
+    let raw_bytes = entry_count * size
+    let opts = PackOptions.defaults()
+
+    let t0 = std.sys.Clock.now()
+    let bundle = pack_extents(entries, opts)?
+    let t1 = std.sys.Clock.now()
+    let verified = verify_extents(bundle.view_of())?
+    let t2 = std.sys.Clock.now()
+    let pack = open_extents(move bundle)?
+    let t3 = std.sys.Clock.now()
+
+    let lookup_iters: u64 = 100_000
+    let hits: u64 = 0
+    let checksum: u64 = 0
+    for k in 0..lookup_iters {
+        let row_idx = (k * 2654435761u64) % verified
+        let target_id = pack.rows[row_idx].id
+        if lookup_bytes(pack, target_id) is .Some(val) {
+            hits += 1
+            if val.len() > 0 {
+                checksum += val[0].to_u64()
+            }
+        }
+    }
+    let t4 = std.sys.Clock.now()
+
+    let pack_ns = if t1 > t0 { t1 - t0 } else { 1 }
+    let ver_ns = if t2 > t1 { t2 - t1 } else { 1 }
+    let open_ns = if t3 > t2 { t3 - t2 } else { 1 }
+    let lookup_ns = if t4 > t3 { t4 - t3 } else { 1 }
+    let lookups_per_s = (lookup_iters.to_f64() / (lookup_ns.to_f64() / 1_000_000_000.0)).to_u64()
+
+    "quarz-store-extents bench: entries=$verified size_kb=$size_kb raw_bytes=$raw_bytes bundle_bytes=${pack.raw.len()}\n  pack:   ${fmt_mbs(raw_bytes, pack_ns)} MB/s (${pack_ns / 1_000_000} ms)\n  verify: ${fmt_mbs(raw_bytes, ver_ns)} MB/s (${ver_ns / 1_000_000} ms)\n  open:   ${fmt_mbs(raw_bytes, open_ns)} MB/s (${open_ns / 1_000_000} ms)\n  lookup: $lookups_per_s lookups/s (hits=$hits checksum=$checksum)\n"
+}
+
+priv fn usage() -> str {
+    "usage:\n  quarz-store-extents pack [--align 4096|65536] [--compress] OUT.qzex FILE...\n  quarz-store-extents list PACK.qzex\n  quarz-store-extents verify PACK.qzex\n  quarz-store-extents get PACK.qzex HEX_ID [OUT_FILE]\n  quarz-store-extents bench [ENTRIES] [SIZE_KB]\n"
+}
+
+priv fn write_out_bytes(data: [u8]) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(data) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("quarz-store-extents: stdout write failed")
+            return 1
+        }
+    }
+    0
+}
+
+priv fn write_out_str(text: str) -> u8 needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(text)
+    write_out_bytes(b.view_of())
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if args.len() == 0 || args[0] == "--help" || args[0] == "-h" {
+        return write_out_str(usage())
+    }
+    let cmd = args[0]
+    if cmd == "bench" {
+        let count: u64 = if args.len() >= 2 {
+            std.num.parse_u64(args[1]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    std.sys.Stdio.eprintln("quarz-store-extents: invalid ENTRIES")
+                    return 2
+                }
+            }
+        } else {
+            64
+        }
+        let size_kb: u64 = if args.len() >= 3 {
+            std.num.parse_u64(args[2]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    std.sys.Stdio.eprintln("quarz-store-extents: invalid SIZE_KB")
+                    return 2
+                }
+            }
+        } else {
+            64
+        }
+        if count == 0 || size_kb == 0 || count > 4096 || size_kb > 4096 {
+            std.sys.Stdio.eprintln("quarz-store-extents: ENTRIES and SIZE_KB must be 1..4096")
+            return 2
+        }
+        let report = run_bench(count, size_kb) catch {
+            e => {
+                std.sys.Stdio.eprintln("quarz-store-extents bench failed: $e")
+                return 1
+            }
+        }
+        return write_out_str(report)
+    }
+
+    if cmd == "pack" {
+        let opts = PackOptions.defaults()
+        let compress = false
+        let positional: Vec<str> = []
+        loop (i: u64 = 1) {
+            if i >= args.len() { break }
+            let a = args[i]
+            if a == "--compress" {
+                compress = true
+                continue(i + 1)
+            } else if a == "--zstd" {
+                compress = true
+                opts.default_codec = .Zstd
+                continue(i + 1)
+            } else if a == "--no-compress" {
+                opts.skip_compression = true
+                continue(i + 1)
+            } else if a == "--align" && i + 1 < args.len() {
+                let parsed = std.num.parse_u64(args[i + 1]) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => {
+                        std.sys.Stdio.eprintln("quarz-store-extents: invalid --align")
+                        return 2
+                    }
+                }
+                opts.preferred_align = parsed
+                continue(i + 2)
+            } else if a.starts_with("-") {
+                std.sys.Stdio.eprintln("quarz-store-extents: unknown flag '$a'")
+                return 2
+            } else {
+                positional.push(a.clone())
+                continue(i + 1)
+            }
+        }
+        if positional.len() < 2 {
+            std.sys.Stdio.eprintln(usage())
+            return 2
+        }
+        let out_path = positional[0]
+        let entries: Vec<ExtentInput> = Vec.with_capacity(positional.len() - 1)
+        for i in 1..positional.len() {
+            let path = positional[i]
+            let data = std.sys.Fs.read(path) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("quarz-store-extents: failed reading '$path'")
+                    return 1
+                }
+            }
+            entries.push(ExtentInput { data, compress })
+        }
+        let bundle = pack_extents(entries, opts) catch {
+            e => {
+                std.sys.Stdio.eprintln("quarz-store-extents: pack failed: $e")
+                return 1
+            }
+        }
+        std.sys.Fs.write_atomic(out_path, bundle.view_of()) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("quarz-store-extents: failed writing '$out_path'")
+                return 1
+            }
+        }
+        return write_out_str("packed ${entries.len()} entries (${bundle.len()} bytes) -> $out_path\n")
+    }
+
+    if cmd == "verify" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln(usage())
+            return 2
+        }
+        let raw = std.sys.Fs.read(args[1]) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("quarz-store-extents: failed reading '${args[1]}'")
+                return 1
+            }
+        }
+        let n = verify_extents(raw.view_of()) catch {
+            e => {
+                std.sys.Stdio.eprintln("quarz-store-extents: corrupt bundle: $e")
+                return 1
+            }
+        }
+        return write_out_str("ok $n entries\n")
+    }
+
+    if cmd == "list" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln(usage())
+            return 2
+        }
+        let raw = std.sys.Fs.read(args[1]) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("quarz-store-extents: failed reading '${args[1]}'")
+                return 1
+            }
+        }
+        let pack = open_extents(move raw) catch {
+            e => {
+                std.sys.Stdio.eprintln("quarz-store-extents: corrupt bundle: $e")
+                return 1
+            }
+        }
+        let out = ""
+        for i in 0..pack.rows.len() {
+            let r = pack.rows[i]
+            let kind = if r.flags == FLAG_COMPRESSED_ZSTD {
+                "zstd"
+            } else if r.flags == FLAG_COMPRESSED {
+                "lz4"
+            } else {
+                "raw"
+            }
+            out.push("${id_to_hex(r.id)}\toff=${r.offset}\tstored=${r.stored}\tsize=${r.size}\t$kind\n")
+        }
+        return write_out_str(out)
+    }
+
+    if cmd == "get" {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln(usage())
+            return 2
+        }
+        let target_id = hex_to_id(args[2]) catch {
+            e => {
+                std.sys.Stdio.eprintln("quarz-store-extents: invalid hex id: $e")
+                return 2
+            }
+        }
+        let raw = std.sys.Fs.read(args[1]) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("quarz-store-extents: failed reading '${args[1]}'")
+                return 1
+            }
+        }
+        let pack = open_extents(move raw) catch {
+            e => {
+                std.sys.Stdio.eprintln("quarz-store-extents: corrupt bundle: $e")
+                return 1
+            }
+        }
+        let .Some(val) = lookup_bytes(pack, target_id) else {
+            std.sys.Stdio.eprintln("quarz-store-extents: id not found")
+            return 1
+        }
+        if args.len() >= 4 {
+            std.sys.Fs.write_atomic(args[3], val) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("quarz-store-extents: failed writing '${args[3]}'")
+                    return 1
+                }
+            }
+            return 0
+        }
+        return write_out_bytes(val)
+    }
+
+    std.sys.Stdio.eprintln(usage())
+    2
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    run_cli(std.os.args())
+}

@@ -1,0 +1,928 @@
+namespace quarz_ar
+
+// Pure Blood Unix `ar` static library reader/writer supporting:
+// - GNU archives (`!<arch>\n`, `/` 32-bit BE symtab, `/SYM64/` 64-bit BE symtab, `//` long names)
+// - BSD archives (`#1/N` extended filenames, `__.SYMDEF` / `__.SYMDEF SORTED` LE symtab)
+// - Thin archives (`!<thin>\n`, inline special tables + header-only external member entries)
+
+pub const ARCHIVE_MAGIC: str = "!<arch>\n"
+pub const THIN_MAGIC: str = "!<thin>\n"
+pub const HEADER_SIZE: u64 = 60
+pub const DEFAULT_MAX_MEMBERS: u64 = 65_536
+pub const DEFAULT_MAX_SYMBOLS: u64 = 1_048_576
+priv const DEFAULT_MODE: u32 = 420
+priv const DEFAULT_BENCH_MEMBERS: u64 = 64
+priv const DEFAULT_BENCH_MEMBER_BYTES: u64 = 16_384
+
+@derive(Copy, Eq, Show)
+pub enum ArchiveKind {
+    Regular
+    Thin
+}
+
+@derive(Copy, Eq, Show)
+pub enum WriteFormat {
+    Gnu
+    Bsd
+    Thin
+}
+
+@derive(Copy, Eq, Show)
+pub enum ArError {
+    BadMagic
+    TruncatedHeader
+    BadTrailer
+    BadNumber
+    BadNameRef
+    BadMemberSize
+    InvalidSymtab
+    TooManyMembers
+    TooManySymbols
+}
+
+@derive(Copy, Eq, Show)
+pub struct ParseLimits {
+    pub max_members: u64 = DEFAULT_MAX_MEMBERS
+    pub max_symbols: u64 = DEFAULT_MAX_SYMBOLS
+}
+
+@derive(Eq, Show)
+pub struct Member {
+    pub name: str
+    pub mtime: u64 = 0
+    pub uid: u32 = 0
+    pub gid: u32 = 0
+    pub mode: u32 = DEFAULT_MODE
+    pub data: Vec<u8>
+    pub thin: bool = false
+    pub thin_size: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct SymEntry {
+    pub name: str
+    pub member_offset: u64
+    pub member_index: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct Archive {
+    pub kind: ArchiveKind
+    pub members: Vec<Member>
+    pub symbols: Vec<SymEntry>
+    pub gnu_sym64: bool = false
+}
+
+@derive(Eq, Show)
+pub struct WriteMember {
+    pub name: str
+    pub mtime: u64 = 0
+    pub uid: u32 = 0
+    pub gid: u32 = 0
+    pub mode: u32 = DEFAULT_MODE
+    pub data: Vec<u8>
+    pub symbols: Vec<str> = []
+}
+
+priv struct RawSym {
+    name: str
+    member_offset: u64
+}
+
+priv fn read_u32_be(data: [u8], pos: u64) -> u64 {
+    (data[pos].to_u64() << 24) |
+        (data[pos + 1].to_u64() << 16) |
+        (data[pos + 2].to_u64() << 8) |
+        data[pos + 3].to_u64()
+}
+
+priv fn read_u64_be(data: [u8], pos: u64) -> u64 {
+    (read_u32_be(data, pos) << 32) | read_u32_be(data, pos + 4)
+}
+
+priv fn read_u32_le(data: [u8], pos: u64) -> u64 {
+    data[pos].to_u64() |
+        (data[pos + 1].to_u64() << 8) |
+        (data[pos + 2].to_u64() << 16) |
+        (data[pos + 3].to_u64() << 24)
+}
+
+priv fn match_magic(data: [u8]) -> Result<ArchiveKind, ArError> {
+    if data.len() < 8 {
+        return .Err(.BadMagic)
+    }
+    let reg = std.bytes.of_str(ARCHIVE_MAGIC)
+    let thin = std.bytes.of_str(THIN_MAGIC)
+    let head = data[0..8]
+    if head == reg.view_of() {
+        .Ok(.Regular)
+    } else if head == thin.view_of() {
+        .Ok(.Thin)
+    } else {
+        .Err(.BadMagic)
+    }
+}
+
+priv fn parse_ascii_radix(field: [u8], radix: u64) -> Result<u64, ArError> {
+    let n = field.len()
+    let start = loop (i: u64 = 0) {
+        if i >= n { break i }
+        if field[i] == ' ' { continue(i + 1) }
+        break i
+    }
+    let end = loop (e: u64 = n) {
+        if e <= start { break e }
+        if field[e - 1] == ' ' { continue(e - 1) }
+        break e
+    }
+    if start == end {
+        return .Ok(0)
+    }
+    loop (i: u64 = start, acc: u64 = 0) {
+        if i >= end { break .Ok(acc) }
+        let b = field[i]
+        if b < '0' || b > '9' {
+            break .Err(.BadNumber)
+        }
+        let d = (b - '0').to_u64()
+        if d >= radix {
+            break .Err(.BadNumber)
+        }
+        if acc > (std.u64.MAX - d) / radix {
+            break .Err(.BadNumber)
+        }
+        continue(i + 1, acc * radix + d)
+    }
+}
+
+priv fn trim_right_spaces(field: [u8]) -> [u8] {
+    let end = loop (e: u64 = field.len()) {
+        if e == 0 { break 0 }
+        if field[e - 1] == ' ' { continue(e - 1) }
+        break e
+    }
+    field[0..end]
+}
+
+priv fn decode_utf8_field(bytes: [u8]) -> Result<str, ArError> {
+    let b = std.bytes.Bytes.with_capacity(bytes.len())
+    b.push_bytes(bytes)
+    match try b.to_str() {
+        .Ok(s) => .Ok(s),
+        .Err(_) => .Err(.BadNameRef),
+    }
+}
+
+priv fn decode_gnu_long_name(strtab: [u8], offset: u64) -> Result<str, ArError> {
+    let n = strtab.len()
+    if offset >= n {
+        return .Err(.BadNameRef)
+    }
+    let end = loop (i: u64 = offset) {
+        if i >= n { break i }
+        let b = strtab[i]
+        if b == '/' || b == '\n' || b == 0 {
+            break i
+        }
+        continue(i + 1)
+    }
+    decode_utf8_field(strtab[offset..end])
+}
+
+priv fn parse_gnu_symtab(payload: [u8], is64: bool, max_symbols: u64) -> Result<Vec<RawSym>, ArError> {
+    let entry_size: u64 = if is64 { 8 } else { 4 }
+    if payload.len() < entry_size {
+        return .Err(.InvalidSymtab)
+    }
+    let count = if is64 { read_u64_be(payload, 0) } else { read_u32_be(payload, 0) }
+    if count > max_symbols {
+        return .Err(.TooManySymbols)
+    }
+    if count > (payload.len() - entry_size) / entry_size {
+        return .Err(.InvalidSymtab)
+    }
+    let str_pos = entry_size + count * entry_size
+    let n = payload.len()
+    let out: Vec<RawSym> = Vec.with_capacity(count)
+    loop (i: u64 = 0, sp: u64 = str_pos) {
+        if i >= count { break .Ok(out) }
+        if sp >= n {
+            break .Err(.InvalidSymtab)
+        }
+        let nul: Option<u64> = loop (j: u64 = sp) {
+            if j >= n { break .None }
+            if payload[j] == 0 { break .Some(j) }
+            continue(j + 1)
+        }
+        let .Some(end_pos) = nul else {
+            break .Err(.InvalidSymtab)
+        }
+        let name = match decode_utf8_field(payload[sp..end_pos]) {
+            .Ok(s) => s,
+            .Err(_) => break .Err(.InvalidSymtab),
+        }
+        let off_at = entry_size + i * entry_size
+        let member_offset = if is64 { read_u64_be(payload, off_at) } else { read_u32_be(payload, off_at) }
+        out.push(RawSym { name: name, member_offset: member_offset })
+        continue(i + 1, end_pos + 1)
+    }
+}
+
+priv fn parse_bsd_symtab(payload: [u8], max_symbols: u64) -> Result<Vec<RawSym>, ArError> {
+    if payload.len() < 8 {
+        return .Err(.InvalidSymtab)
+    }
+    let ranlib_bytes = read_u32_le(payload, 0)
+    if (ranlib_bytes & 7) != 0 {
+        return .Err(.InvalidSymtab)
+    }
+    if ranlib_bytes > payload.len() - 4 {
+        return .Err(.InvalidSymtab)
+    }
+    let count = ranlib_bytes / 8
+    if count > max_symbols {
+        return .Err(.TooManySymbols)
+    }
+    let str_len_pos = 4 + ranlib_bytes
+    if str_len_pos + 4 > payload.len() {
+        return .Err(.InvalidSymtab)
+    }
+    let strtab_len = read_u32_le(payload, str_len_pos)
+    let strtab_start = str_len_pos + 4
+    if strtab_len > payload.len() - strtab_start {
+        return .Err(.InvalidSymtab)
+    }
+    let strtab = payload[strtab_start..strtab_start + strtab_len]
+    let out: Vec<RawSym> = Vec.with_capacity(count)
+    loop (i: u64 = 0) {
+        if i >= count { break .Ok(out) }
+        let entry_at = 4 + i * 8
+        let str_off = read_u32_le(payload, entry_at)
+        let member_off = read_u32_le(payload, entry_at + 4)
+        if str_off >= strtab_len {
+            break .Err(.InvalidSymtab)
+        }
+        let nul: Option<u64> = loop (j: u64 = str_off) {
+            if j >= strtab_len { break .None }
+            if strtab[j] == 0 { break .Some(j) }
+            continue(j + 1)
+        }
+        let .Some(end_pos) = nul else {
+            break .Err(.InvalidSymtab)
+        }
+        let name = match decode_utf8_field(strtab[str_off..end_pos]) {
+            .Ok(s) => s,
+            .Err(_) => break .Err(.InvalidSymtab),
+        }
+        out.push(RawSym { name: name, member_offset: member_off })
+        continue(i + 1)
+    }
+}
+
+priv fn strip_trailing_nuls(bytes: [u8]) -> [u8] {
+    let end = loop (e: u64 = bytes.len()) {
+        if e == 0 { break 0 }
+        if bytes[e - 1] == 0 { continue(e - 1) }
+        break e
+    }
+    bytes[0..end]
+}
+
+priv fn starts_with_bytes(hay: [u8], prefix: [u8]) -> bool {
+    let plen = prefix.len()
+    if hay.len() < plen {
+        return false
+    }
+    hay[0..plen] == prefix
+}
+
+priv fn is_special_name(trimmed: [u8]) -> bool {
+    let slash = std.bytes.of_str("/")
+    let dbl_slash = std.bytes.of_str("//")
+    let sym64 = std.bytes.of_str("/SYM64/")
+    let bsd1 = std.bytes.of_str("__.SYMDEF")
+    let bsd2 = std.bytes.of_str("__.SYMDEF SORTED")
+    trimmed == slash.view_of() ||
+        trimmed == dbl_slash.view_of() ||
+        trimmed == sym64.view_of() ||
+        trimmed == bsd1.view_of() ||
+        trimmed == bsd2.view_of()
+}
+
+// Parses a GNU, BSD, or thin Unix `ar` archive using default limits.
+pub fn parse(data: [u8]) -> Result<Archive, ArError> {
+    parse_with_limits(data, ParseLimits {})
+}
+
+// Parses a GNU, BSD, or thin Unix `ar` archive enforcing member and symbol limits.
+pub fn parse_with_limits(data: [u8], limits: ParseLimits) -> Result<Archive, ArError> {
+    let kind = match match_magic(data) {
+        .Ok(k) => k,
+        .Err(e) => return .Err(e),
+    }
+    let total = data.len()
+    let members: Vec<Member> = []
+    let member_offsets: Vec<u64> = []
+    let raw_syms: Vec<RawSym> = []
+    let gnu_strtab: Vec<u8> = []
+    let gnu_sym64 = false
+    let slash_b = std.bytes.of_str("/")
+    let dbl_slash_b = std.bytes.of_str("//")
+    let sym64_b = std.bytes.of_str("/SYM64/")
+    let bsd_sym_b = std.bytes.of_str("__.SYMDEF")
+    let bsd_sym_sorted_b = std.bytes.of_str("__.SYMDEF SORTED")
+    let bsd_ext_prefix = std.bytes.of_str("#1/")
+
+    let loop_res: Result<(), ArError> = loop (pos: u64 = 8) {
+        if pos == total { break .Ok(()) }
+        if pos > total || total - pos < HEADER_SIZE {
+            break .Err(.TruncatedHeader)
+        }
+        if data[pos + 58] != 0x60 || data[pos + 59] != 0x0A {
+            break .Err(.BadTrailer)
+        }
+        let raw_name = data[pos..pos + 16]
+        let trimmed = trim_right_spaces(raw_name)
+        let mtime = match parse_ascii_radix(data[pos + 16..pos + 28], 10) {
+            .Ok(v) => v,
+            .Err(e) => break .Err(e),
+        }
+        let uid_u64 = match parse_ascii_radix(data[pos + 28..pos + 34], 10) {
+            .Ok(v) => v,
+            .Err(e) => break .Err(e),
+        }
+        let gid_u64 = match parse_ascii_radix(data[pos + 34..pos + 40], 10) {
+            .Ok(v) => v,
+            .Err(e) => break .Err(e),
+        }
+        let mode_u64 = match parse_ascii_radix(data[pos + 40..pos + 48], 8) {
+            .Ok(v) => v,
+            .Err(e) => break .Err(e),
+        }
+        let size = match parse_ascii_radix(data[pos + 48..pos + 58], 10) {
+            .Ok(v) => v,
+            .Err(e) => break .Err(e),
+        }
+        let payload_start = pos + HEADER_SIZE
+        let special = is_special_name(trimmed)
+
+        if kind == .Thin && !special {
+            if members.len() >= limits.max_members {
+                break .Err(.TooManyMembers)
+            }
+            let name = if starts_with_bytes(trimmed, slash_b.view_of()) && trimmed.len() > 1 {
+                let off = match parse_ascii_radix(trimmed[1..trimmed.len()], 10) {
+                    .Ok(v) => v,
+                    .Err(_) => break .Err(.BadNameRef),
+                }
+                match decode_gnu_long_name(gnu_strtab.view_of(), off) {
+                    .Ok(s) => s,
+                    .Err(e) => break .Err(e),
+                }
+            } else {
+                let nlen = if trimmed.len() > 0 && trimmed[trimmed.len() - 1] == '/' {
+                    trimmed.len() - 1
+                } else {
+                    trimmed.len()
+                }
+                match decode_utf8_field(trimmed[0..nlen]) {
+                    .Ok(s) => s,
+                    .Err(e) => break .Err(e),
+                }
+            }
+            member_offsets.push(pos)
+            members.push(Member {
+                name: name,
+                mtime: mtime,
+                uid: uid_u64.to_u32(),
+                gid: gid_u64.to_u32(),
+                mode: mode_u64.to_u32(),
+                data: [],
+                thin: true,
+                thin_size: size,
+            })
+            continue(payload_start)
+        }
+
+        if size > total - payload_start {
+            break .Err(.BadMemberSize)
+        }
+        let payload_end = payload_start + size
+        let payload = data[payload_start..payload_end]
+        let next_pos = if (size & 1) == 1 && payload_end < total {
+            payload_end + 1
+        } else {
+            payload_end
+        }
+
+        if trimmed == slash_b.view_of() {
+            let parsed = match parse_gnu_symtab(payload, false, limits.max_symbols) {
+                .Ok(s) => s,
+                .Err(e) => break .Err(e),
+            }
+            Vec.append_move(mut raw_syms, move parsed)
+            continue(next_pos)
+        }
+        if trimmed == sym64_b.view_of() {
+            gnu_sym64 = true
+            let parsed = match parse_gnu_symtab(payload, true, limits.max_symbols) {
+                .Ok(s) => s,
+                .Err(e) => break .Err(e),
+            }
+            Vec.append_move(mut raw_syms, move parsed)
+            continue(next_pos)
+        }
+        if trimmed == dbl_slash_b.view_of() {
+            gnu_strtab = Vec.with_capacity(payload.len())
+            for i in 0..payload.len() {
+                gnu_strtab.push(payload[i])
+            }
+            continue(next_pos)
+        }
+        if trimmed == bsd_sym_b.view_of() || trimmed == bsd_sym_sorted_b.view_of() {
+            let parsed = match parse_bsd_symtab(payload, limits.max_symbols) {
+                .Ok(s) => s,
+                .Err(e) => break .Err(e),
+            }
+            Vec.append_move(mut raw_syms, move parsed)
+            continue(next_pos)
+        }
+
+        if starts_with_bytes(trimmed, bsd_ext_prefix.view_of()) {
+            let name_len = match parse_ascii_radix(trimmed[3..trimmed.len()], 10) {
+                .Ok(v) => v,
+                .Err(_) => break .Err(.BadNameRef),
+            }
+            if name_len > size {
+                break .Err(.BadNameRef)
+            }
+            let name_bytes = strip_trailing_nuls(payload[0..name_len])
+            let name = match decode_utf8_field(name_bytes) {
+                .Ok(s) => s,
+                .Err(e) => break .Err(e),
+            }
+            let body_slice = payload[name_len..size]
+            if name == "__.SYMDEF" || name == "__.SYMDEF SORTED" {
+                let parsed = match parse_bsd_symtab(body_slice, limits.max_symbols) {
+                    .Ok(s) => s,
+                    .Err(e) => break .Err(e),
+                }
+                Vec.append_move(mut raw_syms, move parsed)
+                continue(next_pos)
+            }
+            if members.len() >= limits.max_members {
+                break .Err(.TooManyMembers)
+            }
+            let body: Vec<u8> = Vec.with_capacity(body_slice.len())
+            for i in 0..body_slice.len() {
+                body.push(body_slice[i])
+            }
+            member_offsets.push(pos)
+            members.push(Member {
+                name: name,
+                mtime: mtime,
+                uid: uid_u64.to_u32(),
+                gid: gid_u64.to_u32(),
+                mode: mode_u64.to_u32(),
+                data: body,
+                thin: false,
+                thin_size: body_slice.len(),
+            })
+            continue(next_pos)
+        }
+
+        if members.len() >= limits.max_members {
+            break .Err(.TooManyMembers)
+        }
+
+        let name = if starts_with_bytes(trimmed, slash_b.view_of()) && trimmed.len() > 1 {
+            let off = match parse_ascii_radix(trimmed[1..trimmed.len()], 10) {
+                .Ok(v) => v,
+                .Err(_) => break .Err(.BadNameRef),
+            }
+            match decode_gnu_long_name(gnu_strtab.view_of(), off) {
+                .Ok(s) => s,
+                .Err(e) => break .Err(e),
+            }
+        } else {
+            let nlen = if trimmed.len() > 0 && trimmed[trimmed.len() - 1] == '/' {
+                trimmed.len() - 1
+            } else {
+                trimmed.len()
+            }
+            match decode_utf8_field(trimmed[0..nlen]) {
+                .Ok(s) => s,
+                .Err(e) => break .Err(e),
+            }
+        }
+
+        let body: Vec<u8> = Vec.with_capacity(size)
+        for i in 0..size {
+            body.push(payload[i])
+        }
+        member_offsets.push(pos)
+        members.push(Member {
+            name: name,
+            mtime: mtime,
+            uid: uid_u64.to_u32(),
+            gid: gid_u64.to_u32(),
+            mode: mode_u64.to_u32(),
+            data: body,
+            thin: false,
+            thin_size: size,
+        })
+        continue(next_pos)
+    }
+
+    if loop_res is .Err(e) {
+        return .Err(e)
+    }
+
+    // Index member header offsets to resolve symbol entries to member indices in O(1).
+    let off_map: Map<u64, u64> = Map.new()
+    for i in 0..member_offsets.len() {
+        off_map.insert(member_offsets[i], i)
+    }
+    let symbols: Vec<SymEntry> = Vec.with_capacity(raw_syms.len())
+    for rs in move raw_syms {
+        let idx = off_map.lookup(rs.member_offset)
+        symbols.push(SymEntry {
+            name: rs.name,
+            member_offset: rs.member_offset,
+            member_index: idx,
+        })
+    }
+    .Ok(Archive {
+        kind: kind,
+        members: members,
+        symbols: symbols,
+        gnu_sym64: gnu_sym64,
+    })
+}
+
+pub fn find_member(arch: Archive, name: str) -> Option<u64> {
+    for i in 0..arch.members.len() {
+        if arch.members[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn find_symbol(arch: Archive, sym: str) -> Option<u64> {
+    for i in 0..arch.symbols.len() {
+        if arch.symbols[i].name == sym {
+            return arch.symbols[i].member_index
+        }
+    }
+    .None
+}
+
+priv fn push_padded_str(mut out: std.bytes.Bytes, s: str, width: u64) {
+    let n = s.len()
+    let take = if n < width { n } else { width }
+    out.push_str(s[0..take])
+    for _ in take..width {
+        out.push_byte(' ')
+    }
+}
+
+priv fn push_padded_decimal(mut out: std.bytes.Bytes, val: u64, width: u64) {
+    let s: str = ""
+    std.text.push_u64(mut s, val)
+    push_padded_str(mut out, s, width)
+}
+
+priv fn format_octal(val: u64) -> str {
+    if val == 0 {
+        return "0"
+    }
+    let digits: Vec<u8> = []
+    loop (v: u64 = val) {
+        if v == 0 { break }
+        digits.push(('0' + (v & 7).to_u8()))
+        continue(v >> 3)
+    }
+    let out = std.bytes.Bytes.with_capacity(digits.len())
+    let n = digits.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        out.push_byte(digits[n - 1 - i])
+        continue(i + 1)
+    }
+    out.to_str() ?? "644"
+}
+
+priv fn push_header(mut out: std.bytes.Bytes, name: str, mtime: u64, uid: u32, gid: u32, mode: u32, size: u64) {
+    push_padded_str(mut out, name, 16)
+    push_padded_decimal(mut out, mtime, 12)
+    push_padded_decimal(mut out, uid.to_u64(), 6)
+    push_padded_decimal(mut out, gid.to_u64(), 6)
+    push_padded_str(mut out, format_octal(mode.to_u64()), 8)
+    push_padded_decimal(mut out, size, 10)
+    out.push_byte(0x60)
+    out.push_byte(0x0A)
+}
+
+priv fn align_even(n: u64) -> u64 {
+    if (n & 1) == 1 { n + 1 } else { n }
+}
+
+priv fn write_gnu_like(members: Vec<WriteMember>, thin: bool) -> std.bytes.Bytes {
+    let magic = if thin { THIN_MAGIC } else { ARCHIVE_MAGIC }
+    let long_tab = std.bytes.Bytes.new()
+    let hdr_names: Vec<str> = Vec.with_capacity(members.len())
+    let sym_names: Vec<str> = []
+    let sym_mems: Vec<u64> = []
+
+    for i in 0..members.len() {
+        let m = members[i]
+        if m.name.len() > 15 {
+            let off = long_tab.len()
+            long_tab.push_str(m.name)
+            long_tab.push_str("/\n")
+            let hname: str = "/"
+            std.text.push_u64(mut hname, off)
+            hdr_names.push(hname)
+        } else {
+            let hname = m.name.clone()
+            hname.push("/")
+            hdr_names.push(hname)
+        }
+        for j in 0..m.symbols.len() {
+            sym_names.push(m.symbols[j].clone())
+            sym_mems.push(i)
+        }
+    }
+
+    let sym_str_bytes: u64 = 0
+    for i in 0..sym_names.len() {
+        sym_str_bytes += sym_names[i].len() + 1
+    }
+    let sym_count = sym_names.len()
+    let symtab_size: u64 = if sym_count > 0 { 4 + sym_count * 4 + sym_str_bytes } else { 0 }
+    let symtab_section: u64 = if sym_count > 0 { HEADER_SIZE + align_even(symtab_size) } else { 0 }
+    let strtab_size = long_tab.len()
+    let strtab_section: u64 = if strtab_size > 0 { HEADER_SIZE + align_even(strtab_size) } else { 0 }
+
+    let member_offsets: Vec<u64> = Vec.with_capacity(members.len())
+    let cur: u64 = 8 + symtab_section + strtab_section
+    for i in 0..members.len() {
+        member_offsets.push(cur)
+        let body_sz = if thin { 0 } else { align_even(members[i].data.len()) }
+        cur += HEADER_SIZE + body_sz
+    }
+
+    let out = std.bytes.Bytes.with_capacity(cur)
+    out.push_str(magic)
+
+    if sym_count > 0 {
+        push_header(mut out, "/", 0, 0, 0, 0, symtab_size)
+        out.push_u32_be(sym_count.to_u32())
+        for i in 0..sym_count {
+            out.push_u32_be(member_offsets[sym_mems[i]].to_u32())
+        }
+        for i in 0..sym_count {
+            out.push_str(sym_names[i])
+            out.push_byte(0)
+        }
+        if (symtab_size & 1) == 1 {
+            out.push_byte('\n')
+        }
+    }
+
+    if strtab_size > 0 {
+        push_header(mut out, "//", 0, 0, 0, 0, strtab_size)
+        out.push_bytes(long_tab.view_of())
+        if (strtab_size & 1) == 1 {
+            out.push_byte('\n')
+        }
+    }
+
+    for i in 0..members.len() {
+        let m = members[i]
+        push_header(mut out, hdr_names[i], m.mtime, m.uid, m.gid, m.mode, m.data.len())
+        if !thin {
+            out.push_bytes(m.data.view_of())
+            if (m.data.len() & 1) == 1 {
+                out.push_byte('\n')
+            }
+        }
+    }
+    out
+}
+
+// Writes a GNU-format Unix `ar` archive with `/` symbol table and `//` long-name table.
+pub fn write_gnu(members: Vec<WriteMember>) -> std.bytes.Bytes {
+    write_gnu_like(members, false)
+}
+
+// Writes a thin Unix `ar` archive (`!<thin>\n`) with inline symbol/long-name tables and header-only members.
+pub fn write_thin(members: Vec<WriteMember>) -> std.bytes.Bytes {
+    write_gnu_like(members, true)
+}
+
+priv fn round_up_8(n: u64) -> u64 {
+    (n + 7) & (std.u64.MAX - 7)
+}
+
+// Writes a BSD-format Unix `ar` archive with `#1/N` long names and `__.SYMDEF SORTED` symbol table.
+pub fn write_bsd(members: Vec<WriteMember>) -> std.bytes.Bytes {
+    let hdr_names: Vec<str> = Vec.with_capacity(members.len())
+    let ext_lens: Vec<u64> = Vec.with_capacity(members.len())
+    let sym_names: Vec<str> = []
+    let sym_mems: Vec<u64> = []
+
+    for i in 0..members.len() {
+        let m = members[i]
+        if m.name.len() > 16 || m.name.contains(" ") {
+            let padded = round_up_8(m.name.len() + 1)
+            let hname: str = "#1/"
+            std.text.push_u64(mut hname, padded)
+            hdr_names.push(hname)
+            ext_lens.push(padded)
+        } else {
+            hdr_names.push(m.name.clone())
+            ext_lens.push(0)
+        }
+        for j in 0..m.symbols.len() {
+            sym_names.push(m.symbols[j].clone())
+            sym_mems.push(i)
+        }
+    }
+
+    let sym_count = sym_names.len()
+    let strtab = std.bytes.Bytes.new()
+    let str_offs: Vec<u64> = Vec.with_capacity(sym_count)
+    for i in 0..sym_count {
+        str_offs.push(strtab.len())
+        strtab.push_str(sym_names[i])
+        strtab.push_byte(0)
+    }
+    let symtab_header_name = "__.SYMDEF SORTED"
+    let ranlib_bytes = sym_count * 8
+    let strtab_bytes = strtab.len()
+    let padded_strtab = if (strtab_bytes & 3) == 0 { strtab_bytes } else { strtab_bytes + (4 - (strtab_bytes & 3)) }
+    let sym_payload_size: u64 = if sym_count > 0 { 4 + ranlib_bytes + 4 + padded_strtab } else { 0 }
+    let sym_section_name_pad = round_up_8(symtab_header_name.len() + 1)
+    let sym_total_size: u64 = if sym_count > 0 { sym_section_name_pad + sym_payload_size } else { 0 }
+    let sym_section: u64 = if sym_count > 0 { HEADER_SIZE + align_even(sym_total_size) } else { 0 }
+
+    let member_offsets: Vec<u64> = Vec.with_capacity(members.len())
+    let cur: u64 = 8 + sym_section
+    for i in 0..members.len() {
+        member_offsets.push(cur)
+        let msize = ext_lens[i] + members[i].data.len()
+        cur += HEADER_SIZE + align_even(msize)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(cur)
+    out.push_str(ARCHIVE_MAGIC)
+
+    if sym_count > 0 {
+        let hname: str = "#1/"
+        std.text.push_u64(mut hname, sym_section_name_pad)
+        push_header(mut out, hname, 0, 0, 0, 0, sym_total_size)
+        out.push_str(symtab_header_name)
+        for _ in symtab_header_name.len()..sym_section_name_pad {
+            out.push_byte(0)
+        }
+        out.push_u32_le(ranlib_bytes.to_u32())
+        for i in 0..sym_count {
+            out.push_u32_le(str_offs[i].to_u32())
+            out.push_u32_le(member_offsets[sym_mems[i]].to_u32())
+        }
+        out.push_u32_le(padded_strtab.to_u32())
+        out.push_bytes(strtab.view_of())
+        for _ in strtab_bytes..padded_strtab {
+            out.push_byte(0)
+        }
+        if (sym_total_size & 1) == 1 {
+            out.push_byte('\n')
+        }
+    }
+
+    for i in 0..members.len() {
+        let m = members[i]
+        let ext = ext_lens[i]
+        let total_size = ext + m.data.len()
+        push_header(mut out, hdr_names[i], m.mtime, m.uid, m.gid, m.mode, total_size)
+        if ext > 0 {
+            out.push_str(m.name)
+            for _ in m.name.len()..ext {
+                out.push_byte(0)
+            }
+        }
+        out.push_bytes(m.data.view_of())
+        if (total_size & 1) == 1 {
+            out.push_byte('\n')
+        }
+    }
+    out
+}
+
+pub fn write_archive(format: WriteFormat, members: Vec<WriteMember>) -> std.bytes.Bytes {
+    match format {
+        .Gnu => write_gnu(members),
+        .Bsd => write_bsd(members),
+        .Thin => write_thin(members),
+    }
+}
+
+priv fn make_bench_members(count: u64, member_bytes: u64) -> Vec<WriteMember> {
+    let out: Vec<WriteMember> = Vec.with_capacity(count)
+    for i in 0..count {
+        let name: str = if (i & 1) == 0 { "very_long_object_module_name_" } else { "obj_" }
+        std.text.push_u64(mut name, i)
+        name.push(".o")
+        let sym: str = "quarz_sym_"
+        std.text.push_u64(mut sym, i)
+        let data: Vec<u8> = Vec.with_capacity(member_bytes)
+        let seed = (i & 0xFF).to_u8()
+        for j in 0..member_bytes {
+            data.push((seed ^ (j & 0xFF).to_u8()))
+        }
+        out.push(WriteMember {
+            name: name,
+            mtime: 1_700_000_000 + i,
+            uid: 1000,
+            gid: 1000,
+            mode: DEFAULT_MODE,
+            data: data,
+            symbols: [sym],
+        })
+    }
+    out
+}
+
+priv fn parse_bench_members(args: Vec<str>) -> u64 {
+    let n = args.len()
+    loop (i: u64 = 0) {
+        if i >= n { break DEFAULT_BENCH_MEMBERS }
+        let a = args[i]
+        if a == "--bench" {
+            if i + 1 < n {
+                break (try std.num.parse_u64(args[i + 1])).ok() ?? DEFAULT_BENCH_MEMBERS
+            }
+            break DEFAULT_BENCH_MEMBERS
+        }
+        if !a.starts_with("-") {
+            break (try std.num.parse_u64(a)).ok() ?? DEFAULT_BENCH_MEMBERS
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn run_bench(member_count: u64) -> str needs { std.sys.Clock } {
+    let members = make_bench_members(member_count, DEFAULT_BENCH_MEMBER_BYTES)
+    let rounds: u64 = 16
+
+    // Smoke-exercise BSD + Thin + lookup helpers so every pub fn is reachable from main.
+    let bsd_smoke = write_archive(.Bsd, members)
+    let thin_smoke = write_archive(.Thin, members)
+    let bsd_ok: u64 = match parse(bsd_smoke.view_of()) {
+        .Ok(a) => a.members.len() + (find_member(a, "obj_1.o") ?? 0) + (find_symbol(a, "quarz_sym_0") ?? 0),
+        .Err(_) => 0,
+    }
+    let thin_ok: u64 = match parse_with_limits(thin_smoke.view_of(), ParseLimits {}) {
+        .Ok(a) => a.members.len(),
+        .Err(_) => 0,
+    }
+
+    let t0 = std.sys.Clock.now()
+    let last_buf = std.bytes.Bytes.new()
+    for _ in 0..rounds {
+        last_buf = write_gnu(members)
+    }
+    let t1 = std.sys.Clock.now()
+
+    let ar_bytes = last_buf.len()
+    let ar_view = last_buf.view_of()
+    let sink: u64 = bsd_ok + thin_ok
+    let t2 = std.sys.Clock.now()
+    for _ in 0..rounds {
+        match parse(ar_view) {
+            .Ok(arch) => {
+                sink += arch.members.len() + arch.symbols.len()
+            },
+            .Err(_) => { return "quarz-ar bench: ERROR parse failed\n" },
+        }
+    }
+    let t3 = std.sys.Clock.now()
+
+    let total_bytes = ar_bytes * rounds
+    let write_ns = if t1 > t0 { t1 - t0 } else { 1 }
+    let parse_ns = if t3 > t2 { t3 - t2 } else { 1 }
+    let write_mbs = (total_bytes * 1_000) / write_ns
+    let parse_mbs = (total_bytes * 1_000) / parse_ns
+    "quarz-ar bench: members=$member_count archive_bytes=$ar_bytes rounds=$rounds write_mbs=$write_mbs parse_mbs=$parse_mbs sink=$sink\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let count = parse_bench_members(std.os.args())
+    let line = run_bench(count)
+    if (try std.sys.Stdio.write_out(line)).is_err() {
+        return 1
+    }
+    0
+}

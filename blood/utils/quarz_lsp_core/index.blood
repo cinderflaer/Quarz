@@ -1,0 +1,1249 @@
+namespace quarz_lsp_core
+
+// Pure-Blood Rust workspace indexer: extracts symbols, types, params, `///` docs,
+// enclosing struct/enum/trait/impl containers, `use` imports, identifier references,
+// and call sites. Supports multi-threaded workspace scanning via `std.sys.Threads`.
+
+priv const MAX_SCAN_DEPTH: u64 = 24
+priv const MAX_THREADS: u64 = 16
+priv const MAX_SCAN_FILES: u64 = 20_000
+
+priv fn idx_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn idx_is_ident_char(b: u8) -> bool {
+    idx_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn idx_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r'
+}
+
+priv fn is_rust_keyword(w: str) -> bool {
+    w == "as" || w == "async" || w == "await" || w == "break" || w == "const" ||
+    w == "continue" || w == "crate" || w == "dyn" || w == "else" || w == "enum" ||
+    w == "extern" || w == "false" || w == "fn" || w == "for" || w == "if" ||
+    w == "impl" || w == "in" || w == "let" || w == "loop" || w == "match" ||
+    w == "mod" || w == "move" || w == "mut" || w == "pub" || w == "ref" ||
+    w == "return" || w == "self" || w == "Self" || w == "static" || w == "struct" ||
+    w == "super" || w == "trait" || w == "true" || w == "type" || w == "unsafe" ||
+    w == "use" || w == "where" || w == "while" || w == "yield"
+}
+
+priv fn is_ignored_dir(name: str) -> bool {
+    name == "target" || name == ".git" || name == "node_modules" ||
+    name == ".blood" || name == "dist" || name == "build" || name == ".jj"
+}
+
+priv fn make_line_range(line_no: u64, start_col: u64, end_col: u64) -> Range {
+    Range {
+        start: Position { line: line_no, character: start_col },
+        end: Position { line: line_no, character: end_col },
+    }
+}
+
+priv fn utf16_col_at_byte(line: str, target_byte: u64) -> u64 {
+    let limit = if target_byte > line.len() { line.len() } else { target_byte }
+    loop (i: u64 = 0, col: u64 = 0) {
+        if i >= limit { break col }
+        let b = line.byte(i)
+        let step = if b < 0x80 {
+            1
+        } else if b < 0xE0 {
+            2
+        } else if b < 0xF0 {
+            3
+        } else {
+            4
+        }
+        let units = if b >= 0xF0 { 2 } else { 1 }
+        if i + step > limit { break col }
+        continue(i + step, col + units)
+    }
+}
+
+priv fn trim_span(line: str, start: u64, end: u64) -> (u64, u64) {
+    let s = loop (i: u64 = start) {
+        if i >= end { break end }
+        if idx_is_ws(line.byte(i)) { continue(i + 1) }
+        break i
+    }
+    let e = loop (i: u64 = end) {
+        if i <= s { break s }
+        if idx_is_ws(line.byte(i - 1)) { continue(i - 1) }
+        break i
+    }
+    (s, e)
+}
+
+priv fn skip_ws_from(line: str, pos: u64) -> u64 {
+    let n = line.len()
+    loop (i: u64 = pos) {
+        if i >= n { break n }
+        if idx_is_ws(line.byte(i)) { continue(i + 1) }
+        break i
+    }
+}
+
+priv fn scan_ident_end(line: str, pos: u64) -> u64 {
+    let n = line.len()
+    if pos >= n || !idx_is_ident_start(line.byte(pos)) { return pos }
+    loop (i: u64 = pos + 1) {
+        if i >= n { break n }
+        if !idx_is_ident_char(line.byte(i)) { break i }
+        continue(i + 1)
+    }
+}
+
+priv fn skip_balanced(line: str, pos: u64, open_ch: u8, close_ch: u8) -> u64 {
+    let n = line.len()
+    if pos >= n || line.byte(pos) != open_ch { return pos }
+    loop (i: u64 = pos, depth: u64 = 0) {
+        if i >= n { break n }
+        let b = line.byte(i)
+        if b == open_ch {
+            continue(i + 1, depth + 1)
+        } else if b == close_ch {
+            if depth <= 1 { break i + 1 }
+            continue(i + 1, depth - 1)
+        }
+        continue(i + 1, depth)
+    }
+}
+
+priv fn skip_rust_modifiers(line: str, start: u64) -> (u64, bool) {
+    let is_pub = false
+    loop (pos: u64 = skip_ws_from(line, start)) {
+        let n = line.len()
+        if pos >= n { break (pos, is_pub) }
+        let tail: view str = line[pos..n]
+        if tail.starts_with("pub(") {
+            let after = skip_balanced(line, pos + 3, '(', ')')
+            is_pub = true
+            continue(skip_ws_from(line, after))
+        }
+        if tail.starts_with("pub ") || tail.starts_with("pub\t") {
+            is_pub = true
+            continue(skip_ws_from(line, pos + 3))
+        }
+        if tail.starts_with("async ") || tail.starts_with("async\t") {
+            continue(skip_ws_from(line, pos + 5))
+        }
+        if tail.starts_with("unsafe ") || tail.starts_with("unsafe\t") {
+            continue(skip_ws_from(line, pos + 6))
+        }
+        if tail.starts_with("default ") || tail.starts_with("default\t") {
+            continue(skip_ws_from(line, pos + 7))
+        }
+        if tail.starts_with("extern ") || tail.starts_with("extern\t") {
+            let p1 = skip_ws_from(line, pos + 6)
+            if p1 < n && line.byte(p1) == '"' {
+                let p2 = loop (j: u64 = p1 + 1) {
+                    if j >= n { break n }
+                    if line.byte(j) == '"' { break j + 1 }
+                    continue(j + 1)
+                }
+                continue(skip_ws_from(line, p2))
+            }
+            continue(p1)
+        }
+        // Handle `const fn` / `const unsafe fn` without consuming standalone `const NAME`.
+        if tail.starts_with("const ") || tail.starts_with("const\t") {
+            let p1 = skip_ws_from(line, pos + 5)
+            let t1: view str = line[p1..n]
+            if t1.starts_with("fn ") || t1.starts_with("fn\t") || t1.starts_with("unsafe ") || t1.starts_with("async ") {
+                continue(p1)
+            }
+            break (pos, is_pub)
+        }
+        break (pos, is_pub)
+    }
+}
+
+priv fn parse_params_str(params_str: str) -> Vec<ParamInfo> {
+    let out: Vec<ParamInfo> = []
+    let n = params_str.len()
+    let seg_start: u64 = 0
+    let depth: u64 = 0
+    for i in 0..=n {
+        let at_end = i == n
+        let ch: u8 = if at_end { ',' } else { params_str.byte(i) }
+        if !at_end {
+            if ch == '<' || ch == '(' || ch == '[' || ch == '{' {
+                depth += 1
+            } else if (ch == '>' || ch == ')' || ch == ']' || ch == '}') && depth > 0 {
+                depth -= 1
+            }
+        }
+        if ch == ',' && depth == 0 {
+            let (s, e) = trim_span(params_str, seg_start, i)
+            if e > s {
+                let part = params_str[s..e].clone()
+                if part == "self" || part == "&self" || part == "&mut self" || part == "mut self" {
+                    out.push(ParamInfo { name: "self", ty: part })
+                } else {
+                    let colon = try {
+                        part.find(":")?
+                    } catch {
+                        NotFound {} => part.len(),
+                    }
+                    if colon < part.len() {
+                        let (ns, ne) = trim_span(part, 0, colon)
+                        let (ts, te) = trim_span(part, colon + 1, part.len())
+                        let pname = part[ns..ne].clone()
+                        let pty = part[ts..te].clone()
+                        out.push(ParamInfo { name: pname, ty: pty })
+                    } else {
+                        out.push(ParamInfo { name: part, ty: "" })
+                    }
+                }
+            }
+            seg_start = i + 1
+        }
+    }
+    out
+}
+
+priv fn parse_fn_sig(line: str, after_name: u64) -> (Vec<ParamInfo>, str, str) {
+    let n = line.len()
+    let p0 = skip_ws_from(line, after_name)
+    let p1 = if p0 < n && line.byte(p0) == '<' {
+        skip_ws_from(line, skip_balanced(line, p0, '<', '>'))
+    } else {
+        p0
+    }
+    let params: Vec<ParamInfo> = []
+    let after_params = p1
+    if p1 < n && line.byte(p1) == '(' {
+        let p_end = skip_balanced(line, p1, '(', ')')
+        if p_end > p1 + 1 {
+            let inside = line[p1 + 1..p_end - 1].clone()
+            params = parse_params_str(inside)
+        }
+        after_params = p_end
+    }
+    let ret_ty = ""
+    let rpos = skip_ws_from(line, after_params)
+    if rpos + 1 < n && line.byte(rpos) == '-' && line.byte(rpos + 1) == '>' {
+        let rs = skip_ws_from(line, rpos + 2)
+        let re = loop (j: u64 = rs) {
+            if j >= n { break n }
+            let c = line.byte(j)
+            if c == '{' || c == ';' { break j }
+            if j + 5 <= n && line[j..j + 5] == "where" && (j == rs || !idx_is_ident_char(line.byte(j - 1))) {
+                break j
+            }
+            continue(j + 1)
+        }
+        let (ts, te) = trim_span(line, rs, re)
+        if te > ts {
+            ret_ty = line[ts..te].clone()
+        }
+    }
+    let (sig_s, sig_e) = trim_span(line, 0, n)
+    let sig_end = loop (j: u64 = sig_s) {
+        if j >= sig_e { break sig_e }
+        let c = line.byte(j)
+        if c == '{' || c == ';' { break j }
+        continue(j + 1)
+    }
+    let (fs, fe) = trim_span(line, sig_s, sig_end)
+    let sig = if fe > fs { line[fs..fe].clone() } else { "" }
+    (params, ret_ty, sig)
+}
+
+priv fn parse_type_after_colon(line: str, after_name: u64) -> str {
+    let n = line.len()
+    let p0 = skip_ws_from(line, after_name)
+    if p0 >= n || line.byte(p0) != ':' { return "" }
+    let ts = skip_ws_from(line, p0 + 1)
+    let te = loop (j: u64 = ts) {
+        if j >= n { break n }
+        let c = line.byte(j)
+        if c == '=' || c == ';' || c == ',' || c == '}' { break j }
+        continue(j + 1)
+    }
+    let (s, e) = trim_span(line, ts, te)
+    if e > s { line[s..e].clone() } else { "" }
+}
+
+priv fn parse_impl_target(line: str, after_impl: u64) -> (str, u64, u64) {
+    let n = line.len()
+    let p0 = skip_ws_from(line, after_impl)
+    let p1 = if p0 < n && line.byte(p0) == '<' {
+        skip_ws_from(line, skip_balanced(line, p0, '<', '>'))
+    } else {
+        p0
+    }
+    // Check for `impl Trait for Target`.
+    let for_pos: Option<u64> = .None
+    let depth: u64 = 0
+    for j in p1..n {
+        let c = line.byte(j)
+        if c == '{' { break }
+        if c == '<' || c == '(' {
+            depth += 1
+        } else if (c == '>' || c == ')') && depth > 0 {
+            depth -= 1
+        } else if depth == 0 && j + 4 <= n && line[j..j + 4] == "for " {
+            if j == p1 || idx_is_ws(line.byte(j - 1)) || line.byte(j - 1) == '>' {
+                for_pos = .Some(j + 4)
+            }
+        }
+    }
+    let target_start = match for_pos {
+        .Some(fp) => skip_ws_from(line, fp),
+        .None => p1,
+    }
+    // Walk past any path qualifiers `foo::bar::Type`.
+    let name_start = target_start
+    let name_end = target_start
+    loop (p: u64 = target_start) {
+        let s = skip_ws_from(line, p)
+        if s >= n || !idx_is_ident_start(line.byte(s)) { break }
+        let e = scan_ident_end(line, s)
+        name_start = s
+        name_end = e
+        if e + 1 < n && line.byte(e) == ':' && line.byte(e + 1) == ':' {
+            continue(e + 2)
+        }
+        break
+    }
+    if name_end > name_start {
+        (line[name_start..name_end].clone(), name_start, name_end)
+    } else {
+        ("", target_start, target_start)
+    }
+}
+
+priv fn push_import_path(mut out: Vec<ImportEntry>, uri: str, full_path: str, line_no: u64, start_col: u64, end_col: u64) {
+    let (ps, pe) = trim_span(full_path, 0, full_path.len())
+    if pe <= ps { return }
+    let trimmed = full_path[ps..pe].clone()
+    if trimmed == "*" || trimmed == "self" { return }
+    let path_part = trimmed.clone()
+    let local_name = ""
+    let as_pos = try {
+        trimmed.find(" as ")?
+    } catch {
+        NotFound {} => trimmed.len(),
+    }
+    if as_pos < trimmed.len() {
+        let (left_s, left_e) = trim_span(trimmed, 0, as_pos)
+        let (right_s, right_e) = trim_span(trimmed, as_pos + 4, trimmed.len())
+        path_part = trimmed[left_s..left_e].clone()
+        local_name = trimmed[right_s..right_e].clone()
+    } else {
+        // Take segment after last `::`.
+        let last_sep: u64 = 0
+        for i in 0..trimmed.len() {
+            if i + 1 < trimmed.len() && trimmed.byte(i) == ':' && trimmed.byte(i + 1) == ':' {
+                last_sep = i + 2
+            }
+        }
+        local_name = trimmed[last_sep..trimmed.len()].clone()
+    }
+    if local_name.is_empty() || local_name == "*" || local_name == "self" { return }
+    out.push(ImportEntry {
+        uri: uri.clone(),
+        path: path_part,
+        local_name,
+        range: make_line_range(line_no, start_col, end_col),
+    })
+}
+
+priv fn extract_use_imports(mut out: Vec<ImportEntry>, uri: str, line: str, after_use: u64, line_no: u64) {
+    let n = line.len()
+    let s = skip_ws_from(line, after_use)
+    let semi = loop (j: u64 = s) {
+        if j >= n { break n }
+        if line.byte(j) == ';' { break j }
+        continue(j + 1)
+    }
+    let (us, ue) = trim_span(line, s, semi)
+    if ue <= us { return }
+    let start_col = utf16_col_at_byte(line, us)
+    let end_col = utf16_col_at_byte(line, ue)
+    let body = line[us..ue].clone()
+    let brace_open = try {
+        body.find("{")?
+    } catch {
+        NotFound {} => body.len(),
+    }
+    if brace_open < body.len() {
+        let brace_close = try {
+            body.find("}")?
+        } catch {
+            NotFound {} => body.len(),
+        }
+        let prefix = body[0..brace_open].clone()
+        let inner = if brace_close > brace_open + 1 {
+            body[brace_open + 1..brace_close].clone()
+        } else {
+            ""
+        }
+        let parts = inner.split(",")
+        for part in parts {
+            let (ps, pe) = trim_span(part, 0, part.len())
+            if pe > ps {
+                let item = part[ps..pe].clone()
+                if item == "self" {
+                    let pclean = prefix.trim()
+                    let plen = if pclean.ends_with("::") && pclean.len() >= 2 { pclean.len() - 2 } else { pclean.len() }
+                    push_import_path(mut out, uri, pclean[0..plen].clone(), line_no, start_col, end_col)
+                } else {
+                    let full = "$prefix$item"
+                    push_import_path(mut out, uri, full, line_no, start_col, end_col)
+                }
+            }
+        }
+    } else {
+        push_import_path(mut out, uri, body, line_no, start_col, end_col)
+    }
+}
+
+priv fn prev_qualifier(line: str, ident_start: u64) -> str {
+    let p = loop (i: u64 = ident_start) {
+        if i == 0 { break 0 }
+        if idx_is_ws(line.byte(i - 1)) { continue(i - 1) }
+        break i
+    }
+    let q_end: u64 = 0
+    if p >= 1 && line.byte(p - 1) == '.' {
+        q_end = p - 1
+    } else if p >= 2 && line.byte(p - 1) == ':' && line.byte(p - 2) == ':' {
+        q_end = p - 2
+    } else {
+        return ""
+    }
+    let q_end2 = loop (i: u64 = q_end) {
+        if i == 0 { break 0 }
+        if idx_is_ws(line.byte(i - 1)) { continue(i - 1) }
+        break i
+    }
+    let q_start = loop (i: u64 = q_end2) {
+        if i == 0 { break 0 }
+        if !idx_is_ident_char(line.byte(i - 1)) { break i }
+        continue(i - 1)
+    }
+    if q_end2 > q_start {
+        line[q_start..q_end2].clone()
+    } else {
+        ""
+    }
+}
+
+priv fn scan_line_refs(mut out: Vec<RefEntry>, uri: str, line: str, line_no: u64, start_in_comment: bool) -> bool {
+    let in_block_comment = start_in_comment
+    let n = line.len()
+    let in_str = false
+    let in_chr = false
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = line.byte(i)
+        if in_block_comment {
+            if b == '*' && i + 1 < n && line.byte(i + 1) == '/' {
+                in_block_comment = false
+                continue(i + 2)
+            }
+            continue(i + 1)
+        }
+        if in_str {
+            if b == '\\' && i + 1 < n {
+                continue(i + 2)
+            }
+            if b == '"' {
+                in_str = false
+            }
+            continue(i + 1)
+        }
+        if in_chr {
+            if b == '\\' && i + 1 < n {
+                continue(i + 2)
+            }
+            if b == '\'' {
+                in_chr = false
+            }
+            continue(i + 1)
+        }
+        if b == '/' && i + 1 < n {
+            let nxt = line.byte(i + 1)
+            if nxt == '/' { break }
+            if nxt == '*' {
+                in_block_comment = true
+                continue(i + 2)
+            }
+        }
+        if b == '"' {
+            in_str = true
+            continue(i + 1)
+        }
+        if b == '\'' {
+            // Distinguish char literal `'a'` from lifetime `'a`.
+            if (i + 2 < n && line.byte(i + 2) == '\'') || (i + 1 < n && line.byte(i + 1) == '\\') {
+                in_chr = true
+            }
+            continue(i + 1)
+        }
+        if idx_is_ident_start(b) {
+            let end = scan_ident_end(line, i)
+            let word = line[i..end].clone()
+            if !is_rust_keyword(word) && word.len() >= 1 {
+                let after_ws = skip_ws_from(line, end)
+                let is_call = (after_ws < n && line.byte(after_ws) == '(') ||
+                    (after_ws + 2 < n && line.byte(after_ws) == ':' && line.byte(after_ws + 1) == ':' && line.byte(after_ws + 2) == '<')
+                let qual = prev_qualifier(line, i)
+                let sc = utf16_col_at_byte(line, i)
+                let ec = utf16_col_at_byte(line, end)
+                out.push(RefEntry {
+                    name: word,
+                    uri: uri.clone(),
+                    range: make_line_range(line_no, sc, ec),
+                    is_call,
+                    qualifier: qual,
+                })
+            }
+            continue(end)
+        }
+        continue(i + 1)
+    }
+    in_block_comment
+}
+
+priv fn count_brace_delta(line: str, start_in_comment: bool) -> (i64, bool) {
+    let in_block_comment = start_in_comment
+    let n = line.len()
+    let in_str = false
+    let delta: i64 = 0
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = line.byte(i)
+        if in_block_comment {
+            if b == '*' && i + 1 < n && line.byte(i + 1) == '/' {
+                in_block_comment = false
+                continue(i + 2)
+            }
+            continue(i + 1)
+        }
+        if in_str {
+            if b == '\\' && i + 1 < n { continue(i + 2) }
+            if b == '"' { in_str = false }
+            continue(i + 1)
+        }
+        if b == '/' && i + 1 < n {
+            if line.byte(i + 1) == '/' { break }
+            if line.byte(i + 1) == '*' {
+                in_block_comment = true
+                continue(i + 2)
+            }
+        }
+        if b == '"' {
+            in_str = true
+            continue(i + 1)
+        }
+        if b == '{' {
+            delta += 1
+        } else if b == '}' {
+            delta -= 1
+        }
+        continue(i + 1)
+    }
+    (delta, in_block_comment)
+}
+
+@derive(Copy, Eq)
+priv enum ScopeKind {
+    Other
+    ImplOrTrait
+    StructBody
+    EnumBody
+}
+
+priv struct ScopeFrame {
+    pub kind: ScopeKind
+    pub name: str
+    pub depth: u64
+}
+
+priv fn top_container(stack: Vec<ScopeFrame>) -> (ScopeKind, str) {
+    if stack.is_empty() { return (.Other, "") }
+    let i = stack.len()
+    loop (idx: u64 = i) {
+        if idx == 0 { break (.Other, "") }
+        let f = stack[idx - 1]
+        if f.kind != .Other && !f.name.is_empty() {
+            break (f.kind, f.name.clone())
+        }
+        continue(idx - 1)
+    }
+}
+
+priv fn pop_scopes_above(mut stack: Vec<ScopeFrame>, depth: u64) {
+    loop {
+        if stack.is_empty() { break }
+        let last = stack[stack.len() - 1]
+        if last.depth > depth {
+            try {
+                let _ = stack.pop()?
+            } catch {
+                NotFound {} => break,
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn join_docs(docs: Vec<str>) -> str {
+    if docs.is_empty() { return "" }
+    std.text.join(docs, "\n")
+}
+
+/// Indexes one Rust source file into symbols, imports, and references.
+pub fn index_file(input: IndexInput) -> FileIndex {
+    let uri = input.uri
+    let path = input.path
+    let module_path = input.module_path
+    let text = input.text
+    let symbols: Vec<SymbolEntry> = []
+    let imports: Vec<ImportEntry> = []
+    let refs: Vec<RefEntry> = []
+    let doc_lines: Vec<str> = []
+    let scopes: Vec<ScopeFrame> = []
+    let depth: u64 = 0
+    let in_comment_refs = false
+    let in_comment_braces = false
+    let line_no: u64 = 0
+
+    for line in text.lines() {
+        let n = line.len()
+        let ws_end = skip_ws_from(line, 0)
+        let trimmed: view str = line[ws_end..n]
+
+        // Scan references on this line first (skipping comments/strings).
+        in_comment_refs = scan_line_refs(mut refs, uri, line, line_no, in_comment_refs)
+
+        // Collect `///` doc comments.
+        if trimmed.starts_with("///") {
+            let doc_start = if ws_end + 3 < n && line.byte(ws_end + 3) == ' ' { ws_end + 4 } else { ws_end + 3 }
+            let (_, de) = trim_span(line, doc_start, n)
+            doc_lines.push(if de >= doc_start { line[doc_start..de].clone() } else { "" })
+            line_no += 1
+            continue
+        }
+        // Preserve pending docs across attributes like `#[derive(...)]` and blank lines.
+        let is_attr = trimmed.starts_with("#[") || trimmed.starts_with("#![")
+        let is_blank = ws_end >= n || trimmed.starts_with("//")
+
+        let (item_pos, is_pub) = skip_rust_modifiers(line, ws_end)
+        let after_mods: view str = if item_pos < n { line[item_pos..n] } else { "" }
+        let (scope_kind, scope_name) = top_container(scopes)
+        let matched_item = false
+
+        if after_mods.starts_with("use ") || after_mods.starts_with("use\t") {
+            extract_use_imports(mut imports, uri, line, item_pos + 3, line_no)
+            matched_item = true
+        } else if after_mods.starts_with("fn ") || after_mods.starts_with("fn\t") {
+            let ns = skip_ws_from(line, item_pos + 2)
+            let ne = scan_ident_end(line, ns)
+            if ne > ns {
+                let name = line[ns..ne].clone()
+                let (params, ret_ty, sig) = parse_fn_sig(line, ne)
+                let kind: SymbolKind = if scope_kind == .ImplOrTrait { .Method } else { .Function }
+                let container = if scope_kind == .ImplOrTrait { scope_name.clone() } else { "" }
+                let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
+                let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                symbols.push(SymbolEntry {
+                    name,
+                    kind,
+                    uri: uri.clone(),
+                    module_path: module_path.clone(),
+                    container,
+                    signature: sig,
+                    return_type: ret_ty,
+                    doc: join_docs(doc_lines),
+                    params,
+                    range: full_rg,
+                    selection_range: sel_rg,
+                    is_pub,
+                })
+                matched_item = true
+            }
+        } else if after_mods.starts_with("struct ") || after_mods.starts_with("struct\t") {
+            let ns = skip_ws_from(line, item_pos + 6)
+            let ne = scan_ident_end(line, ns)
+            if ne > ns {
+                let name = line[ns..ne].clone()
+                let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
+                let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                let (sig_s, sig_e) = trim_span(line, ws_end, n)
+                symbols.push(SymbolEntry {
+                    name: name.clone(),
+                    kind: .Struct,
+                    uri: uri.clone(),
+                    module_path: module_path.clone(),
+                    container: "",
+                    signature: if sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
+                    return_type: "",
+                    doc: join_docs(doc_lines),
+                    params: [],
+                    range: full_rg,
+                    selection_range: sel_rg,
+                    is_pub,
+                })
+                if line.contains("{") && !line.contains("}") {
+                    scopes.push(ScopeFrame { kind: .StructBody, name, depth: depth + 1 })
+                }
+                matched_item = true
+            }
+        } else if after_mods.starts_with("enum ") || after_mods.starts_with("enum\t") {
+            let ns = skip_ws_from(line, item_pos + 4)
+            let ne = scan_ident_end(line, ns)
+            if ne > ns {
+                let name = line[ns..ne].clone()
+                let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
+                let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                let (sig_s, sig_e) = trim_span(line, ws_end, n)
+                symbols.push(SymbolEntry {
+                    name: name.clone(),
+                    kind: .Enum,
+                    uri: uri.clone(),
+                    module_path: module_path.clone(),
+                    container: "",
+                    signature: if sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
+                    return_type: "",
+                    doc: join_docs(doc_lines),
+                    params: [],
+                    range: full_rg,
+                    selection_range: sel_rg,
+                    is_pub,
+                })
+                if line.contains("{") && !line.contains("}") {
+                    scopes.push(ScopeFrame { kind: .EnumBody, name, depth: depth + 1 })
+                }
+                matched_item = true
+            }
+        } else if after_mods.starts_with("trait ") || after_mods.starts_with("trait\t") {
+            let ns = skip_ws_from(line, item_pos + 5)
+            let ne = scan_ident_end(line, ns)
+            if ne > ns {
+                let name = line[ns..ne].clone()
+                let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
+                let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                let (sig_s, sig_e) = trim_span(line, ws_end, n)
+                symbols.push(SymbolEntry {
+                    name: name.clone(),
+                    kind: .Trait,
+                    uri: uri.clone(),
+                    module_path: module_path.clone(),
+                    container: "",
+                    signature: if sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
+                    return_type: "",
+                    doc: join_docs(doc_lines),
+                    params: [],
+                    range: full_rg,
+                    selection_range: sel_rg,
+                    is_pub,
+                })
+                if line.contains("{") && !line.contains("}") {
+                    scopes.push(ScopeFrame { kind: .ImplOrTrait, name, depth: depth + 1 })
+                }
+                matched_item = true
+            }
+        } else if after_mods.starts_with("impl ") || after_mods.starts_with("impl<") || after_mods.starts_with("impl\t") {
+            let (target, ns, ne) = parse_impl_target(line, item_pos + 4)
+            if !target.is_empty() {
+                let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
+                let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                let (sig_s, sig_e) = trim_span(line, ws_end, n)
+                symbols.push(SymbolEntry {
+                    name: target.clone(),
+                    kind: .Impl,
+                    uri: uri.clone(),
+                    module_path: module_path.clone(),
+                    container: target.clone(),
+                    signature: if sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
+                    return_type: "",
+                    doc: join_docs(doc_lines),
+                    params: [],
+                    range: full_rg,
+                    selection_range: sel_rg,
+                    is_pub: false,
+                })
+                if line.contains("{") && !line.contains("}") {
+                    scopes.push(ScopeFrame { kind: .ImplOrTrait, name: target, depth: depth + 1 })
+                }
+                matched_item = true
+            }
+        } else if after_mods.starts_with("mod ") || after_mods.starts_with("mod\t") {
+            let ns = skip_ws_from(line, item_pos + 3)
+            let ne = scan_ident_end(line, ns)
+            if ne > ns {
+                let name = line[ns..ne].clone()
+                let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
+                let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                symbols.push(SymbolEntry {
+                    name,
+                    kind: .Module,
+                    uri: uri.clone(),
+                    module_path: module_path.clone(),
+                    container: "",
+                    signature: trimmed.trim_view().to_owned(),
+                    return_type: "",
+                    doc: join_docs(doc_lines),
+                    params: [],
+                    range: full_rg,
+                    selection_range: sel_rg,
+                    is_pub,
+                })
+                matched_item = true
+            }
+        } else if after_mods.starts_with("const ") || after_mods.starts_with("const\t") {
+            let ns = skip_ws_from(line, item_pos + 5)
+            let ne = scan_ident_end(line, ns)
+            if ne > ns {
+                let name = line[ns..ne].clone()
+                let ty = parse_type_after_colon(line, ne)
+                let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
+                let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                symbols.push(SymbolEntry {
+                    name,
+                    kind: .Constant,
+                    uri: uri.clone(),
+                    module_path: module_path.clone(),
+                    container: if scope_kind == .ImplOrTrait { scope_name.clone() } else { "" },
+                    signature: trimmed.trim_view().to_owned(),
+                    return_type: ty,
+                    doc: join_docs(doc_lines),
+                    params: [],
+                    range: full_rg,
+                    selection_range: sel_rg,
+                    is_pub,
+                })
+                matched_item = true
+            }
+        } else if after_mods.starts_with("static ") || after_mods.starts_with("static\t") {
+            let ns0 = skip_ws_from(line, item_pos + 6)
+            let ns = if ns0 + 4 <= n && line[ns0..ns0 + 4] == "mut " {
+                skip_ws_from(line, ns0 + 4)
+            } else {
+                ns0
+            }
+            let ne = scan_ident_end(line, ns)
+            if ne > ns {
+                let name = line[ns..ne].clone()
+                let ty = parse_type_after_colon(line, ne)
+                let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
+                let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                symbols.push(SymbolEntry {
+                    name,
+                    kind: .Static,
+                    uri: uri.clone(),
+                    module_path: module_path.clone(),
+                    container: "",
+                    signature: trimmed.trim_view().to_owned(),
+                    return_type: ty,
+                    doc: join_docs(doc_lines),
+                    params: [],
+                    range: full_rg,
+                    selection_range: sel_rg,
+                    is_pub,
+                })
+                matched_item = true
+            }
+        } else if after_mods.starts_with("type ") || after_mods.starts_with("type\t") {
+            let ns = skip_ws_from(line, item_pos + 4)
+            let ne = scan_ident_end(line, ns)
+            if ne > ns {
+                let name = line[ns..ne].clone()
+                let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
+                let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                symbols.push(SymbolEntry {
+                    name,
+                    kind: .TypeAlias,
+                    uri: uri.clone(),
+                    module_path: module_path.clone(),
+                    container: if scope_kind == .ImplOrTrait { scope_name.clone() } else { "" },
+                    signature: trimmed.trim_view().to_owned(),
+                    return_type: "",
+                    doc: join_docs(doc_lines),
+                    params: [],
+                    range: full_rg,
+                    selection_range: sel_rg,
+                    is_pub,
+                })
+                matched_item = true
+            }
+        } else if after_mods.starts_with("macro_rules!") {
+            let ns = skip_ws_from(line, item_pos + 12)
+            let ne = scan_ident_end(line, ns)
+            if ne > ns {
+                let name = line[ns..ne].clone()
+                let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
+                let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                symbols.push(SymbolEntry {
+                    name,
+                    kind: .Macro,
+                    uri: uri.clone(),
+                    module_path: module_path.clone(),
+                    container: "",
+                    signature: trimmed.trim_view().to_owned(),
+                    return_type: "",
+                    doc: join_docs(doc_lines),
+                    params: [],
+                    range: full_rg,
+                    selection_range: sel_rg,
+                    is_pub,
+                })
+                matched_item = true
+            }
+        } else if scope_kind == .StructBody && !is_blank && !is_attr && !trimmed.starts_with("}") {
+            let ns = item_pos
+            let ne = scan_ident_end(line, ns)
+            if ne > ns {
+                let after_id = skip_ws_from(line, ne)
+                if after_id < n && line.byte(after_id) == ':' {
+                    let name = line[ns..ne].clone()
+                    if !is_rust_keyword(name) {
+                        let ty = parse_type_after_colon(line, ne)
+                        let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
+                        let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                        symbols.push(SymbolEntry {
+                            name,
+                            kind: .Field,
+                            uri: uri.clone(),
+                            module_path: module_path.clone(),
+                            container: scope_name.clone(),
+                            signature: trimmed.trim_view().to_owned(),
+                            return_type: ty,
+                            doc: join_docs(doc_lines),
+                            params: [],
+                            range: full_rg,
+                            selection_range: sel_rg,
+                            is_pub,
+                        })
+                        matched_item = true
+                    }
+                }
+            }
+        } else if scope_kind == .EnumBody && !is_blank && !is_attr && !trimmed.starts_with("}") && !scopes.is_empty() && depth == scopes[scopes.len() - 1].depth {
+            let ns = ws_end
+            let ne = scan_ident_end(line, ns)
+            if ne > ns {
+                let name = line[ns..ne].clone()
+                if !is_rust_keyword(name) {
+                    let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
+                    let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                    symbols.push(SymbolEntry {
+                        name,
+                        kind: .Variant,
+                        uri: uri.clone(),
+                        module_path: module_path.clone(),
+                        container: scope_name.clone(),
+                        signature: trimmed.trim_view().to_owned(),
+                        return_type: "",
+                        doc: join_docs(doc_lines),
+                        params: [],
+                        range: full_rg,
+                        selection_range: sel_rg,
+                        is_pub: true,
+                    })
+                    matched_item = true
+                }
+            }
+        }
+
+        if matched_item || (!is_attr && !is_blank) {
+            doc_lines.clear()
+        }
+
+        let (delta, next_cb) = count_brace_delta(line, in_comment_braces)
+        in_comment_braces = next_cb
+        let next_depth = if delta >= 0 {
+            depth + delta.to_u64()
+        } else {
+            let dec = (0 - delta).to_u64()
+            if dec >= depth { 0 } else { depth - dec }
+        }
+        if next_depth < depth {
+            pop_scopes_above(mut scopes, next_depth)
+        }
+        depth = next_depth
+        line_no += 1
+    }
+
+    FileIndex {
+        uri: uri.clone(),
+        path: path.clone(),
+        module_path: module_path.clone(),
+        text: text.clone(),
+        symbols,
+        imports,
+        refs,
+    }
+}
+
+pub fn WorkspaceIndex.new(root_dir: str) -> WorkspaceIndex {
+    WorkspaceIndex { root_dir: root_dir.clone() }
+}
+
+priv fn remove_uri_from_tables(mut idx: WorkspaceIndex, uri: str) {
+    let old_syms: Vec<str> = []
+    let old_refs: Vec<str> = []
+    if idx.files.get_view(uri) is .Some(fi) {
+        if idx.total_symbols >= fi.symbols.len() {
+            idx.total_symbols -= fi.symbols.len()
+        } else {
+            idx.total_symbols = 0
+        }
+        for s in fi.symbols {
+            old_syms.push(s.name.clone())
+        }
+        for r in fi.refs {
+            old_refs.push(r.name.clone())
+        }
+    }
+    let _ = idx.files.remove(uri)
+    for name in old_syms {
+        if idx.by_name.get_view(name) is .Some(list) {
+            let kept: Vec<SymbolEntry> = []
+            for entry in list.to_owned() {
+                if entry.uri != uri {
+                    kept.push(entry.clone())
+                }
+            }
+            if kept.is_empty() {
+                let _ = idx.by_name.remove(name)
+            } else {
+                idx.by_name.insert(name.clone(), move kept)
+            }
+        }
+    }
+    for name in old_refs {
+        if idx.refs_by_name.get_view(name) is .Some(list) {
+            let kept: Vec<RefEntry> = []
+            for entry in list.to_owned() {
+                if entry.uri != uri {
+                    kept.push(entry.clone())
+                }
+            }
+            if kept.is_empty() {
+                let _ = idx.refs_by_name.remove(name)
+            } else {
+                idx.refs_by_name.insert(name.clone(), move kept)
+            }
+        }
+    }
+}
+
+pub fn WorkspaceIndex.upsert_file(mut idx: WorkspaceIndex, move fi: FileIndex) {
+    let uri = fi.uri.clone()
+    if idx.files.contains(uri) {
+        remove_uri_from_tables(mut idx, uri)
+    }
+    for s in fi.symbols {
+        let key = s.name.clone()
+        let entry = s.clone()
+        let existing: Vec<SymbolEntry> = if idx.by_name.get_view(key) is .Some(v) {
+            v.to_owned()
+        } else {
+            []
+        }
+        existing.push(move entry)
+        idx.by_name.insert(move key, move existing)
+    }
+    for r in fi.refs {
+        let key = r.name.clone()
+        let entry = r.clone()
+        let existing: Vec<RefEntry> = if idx.refs_by_name.get_view(key) is .Some(v) {
+            v.to_owned()
+        } else {
+            []
+        }
+        existing.push(move entry)
+        idx.refs_by_name.insert(move key, move existing)
+    }
+    idx.total_symbols += fi.symbols.len()
+    idx.files.insert(move uri, move fi)
+    idx.total_files = idx.files.len()
+}
+
+pub fn WorkspaceIndex.remove_file(mut idx: WorkspaceIndex, uri: str) {
+    if idx.files.contains(uri) {
+        remove_uri_from_tables(mut idx, uri)
+    }
+    idx.total_files = idx.files.len()
+}
+
+pub fn WorkspaceIndex.find_symbols(idx: WorkspaceIndex, name: str) -> Vec<SymbolEntry> {
+    if idx.by_name.get_view(name) is .Some(v) {
+        return v.to_owned()
+    }
+    []
+}
+
+pub fn WorkspaceIndex.find_methods_of(idx: WorkspaceIndex, type_name: str) -> Vec<SymbolEntry> {
+    let out: Vec<SymbolEntry> = []
+    idx.by_name.for_each { _k, list =>
+        for s in list {
+            if s.container == type_name && (s.kind == .Method || s.kind == .Field || s.kind == .Variant || s.kind == .Constant || s.kind == .TypeAlias) {
+                out.push(s.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn WorkspaceIndex.find_refs(idx: WorkspaceIndex, name: str) -> Vec<RefEntry> {
+    if idx.refs_by_name.get_view(name) is .Some(v) {
+        return v.to_owned()
+    }
+    []
+}
+
+priv fn derive_module_path(root_dir: str, full_path: str) -> str {
+    let rel: view str = if !root_dir.is_empty() && full_path.starts_with(root_dir) {
+        let start = root_dir.len()
+        if start < full_path.len() && full_path.byte(start) == '/' {
+            full_path[start + 1..full_path.len()]
+        } else {
+            full_path[start..full_path.len()]
+        }
+    } else {
+        full_path[0..full_path.len()]
+    }
+    let no_src: view str = if rel.starts_with("src/") { rel[4..rel.len()] } else { rel }
+    let no_ext: view str = if no_src.ends_with(".rs") && no_src.len() >= 3 {
+        no_src[0..no_src.len() - 3]
+    } else {
+        no_src
+    }
+    let no_mod: view str = if no_ext.ends_with("/mod") && no_ext.len() >= 4 {
+        no_ext[0..no_ext.len() - 4]
+    } else if no_ext == "lib" || no_ext == "main" {
+        "crate"
+    } else {
+        no_ext
+    }
+    no_mod.to_owned().replace("/", "::")
+}
+
+priv fn collect_rs_files(dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > MAX_SCAN_DEPTH || out.len() >= MAX_SCAN_FILES { return }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    for entry in entries {
+        if out.len() >= MAX_SCAN_FILES { return }
+        if entry.kind == .Dir {
+            if !is_ignored_dir(entry.name) {
+                let child = std.path.join(dir, entry.name)
+                collect_rs_files(child, depth + 1, mut out)
+            }
+        } else if entry.kind == .File && entry.name.ends_with(".rs") {
+            let child = std.path.join(dir, entry.name)
+            out.push(child)
+        }
+    }
+}
+
+priv struct RawFileInput {
+    pub uri: str
+    pub path: str
+    pub module_path: str
+    pub text: str
+}
+
+priv fn index_raw_chunk(items: Vec<RawFileInput>) -> Vec<FileIndex> {
+    let out: Vec<FileIndex> = []
+    for item in items {
+        out.push(index_file(IndexInput {
+            uri: item.uri.clone(),
+            path: item.path.clone(),
+            module_path: item.module_path.clone(),
+            text: item.text.clone(),
+        }))
+    }
+    out
+}
+
+priv fn upsert_all_files(mut idx: WorkspaceIndex, mut fi_list: Vec<FileIndex>) {
+    loop {
+        let popped = try {
+            fi_list.pop()?
+        } catch {
+            NotFound {} => break,
+        }
+        WorkspaceIndex.upsert_file(mut idx, move popped)
+    }
+}
+
+/// Recursively scans `root_dir` for `.rs` files and indexes them in parallel
+/// across `num_threads` OS threads using `std.sys.Threads`.
+pub fn WorkspaceIndex.scan_workspace(root_dir: str, num_threads: u64) -> WorkspaceIndex needs { std.sys.Fs, std.sys.Threads } {
+    let idx = WorkspaceIndex.new(root_dir)
+    if root_dir.is_empty() { return idx }
+    let paths: Vec<str> = []
+    collect_rs_files(root_dir, 0, mut paths)
+    let raw_files: Vec<RawFileInput> = []
+    for p in paths {
+        let text = try {
+            std.sys.Fs.read_text(p)?
+        } catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let uri = path_to_uri(p)
+        let mod_path = derive_module_path(root_dir, p)
+        raw_files.push(RawFileInput { uri, path: p.clone(), module_path: mod_path, text })
+    }
+    let total = raw_files.len()
+    if total == 0 { return idx }
+
+    let want = if num_threads == 0 { 1 } else if num_threads > MAX_THREADS { MAX_THREADS } else { num_threads }
+    let workers = if want > total { total } else { want }
+
+    if workers <= 1 {
+        let fi_list = index_raw_chunk(raw_files)
+        upsert_all_files(mut idx, mut fi_list)
+        return idx
+    }
+
+    let chunk_size = (total + workers - 1) / workers
+    let handles = Vec.new_linear<std.sys.Thread<Vec<FileIndex>>>()
+    let start: u64 = 0
+    while start < total {
+        let end = if start + chunk_size > total { total } else { start + chunk_size }
+        let shard: Vec<RawFileInput> = []
+        for i in start..end {
+            let rf = raw_files[i]
+            shard.push(RawFileInput {
+                uri: rf.uri.clone(),
+                path: rf.path.clone(),
+                module_path: rf.module_path.clone(),
+                text: rf.text.clone(),
+            })
+        }
+        let spawned = std.sys.Thread.spawn(move shard) { move chunk =>
+            index_raw_chunk(chunk)
+        }
+        match spawned {
+            .Ok(handle) => handles.push_linear(move handle),
+            .Err(err) => {
+                // Fallback inline if OS refuses thread spawn.
+                let fi_list = index_raw_chunk(err.arg)
+                upsert_all_files(mut idx, mut fi_list)
+            },
+        }
+        start = end
+    }
+
+    handles.drain_with { move handle =>
+        let fi_list = std.sys.Thread.join(move handle)
+        upsert_all_files(mut idx, mut fi_list)
+    }
+    idx
+}

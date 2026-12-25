@@ -1,0 +1,240 @@
+namespace quarz_cas
+
+test "digest64 matches official xxHash64 vectors" {
+    assert(digest64(std.bytes.of_str("").view_of()) == 0xef46_db37_51d8_e999u64)
+    assert(digest64(std.bytes.of_str("abc").view_of()) == 0x44bc_2cf5_ad77_0999u64)
+    assert(key_of(std.bytes.of_str("abc").view_of()) == "44bc2cf5ad770999")
+}
+
+test "validate_key blocks traversal, slashes, uppercase, and wrong length" {
+    assert(validate_key("44bc2cf5ad770999")? == "44bc2cf5ad770999")
+    let p = object_path("/store", "44bc2cf5ad770999")?
+    assert(p == "/store/44/bc2cf5ad770999")
+
+    let r_short = try { validate_key("abcd")? }
+    assert(r_short.is_err())
+    let r_upper = try { validate_key("44BC2CF5AD770999")? }
+    assert(r_upper.is_err())
+    let r_trav = try { validate_key("../../etc/passwd")? }
+    assert(r_trav.is_err())
+    let r_slash = try { validate_key("44bc2cf5/d770999")? }
+    assert(r_slash.is_err())
+}
+
+test "encode_object and decode_object round-trip and reject corruption" {
+    let payload = std.bytes.of_str("hello quarz content-addressed store!")
+    let frame = encode_object(payload.view_of())?
+    assert(frame.len() == HEADER_SIZE + payload.len())
+    let hdr = decode_header(frame.view_of())?
+    assert(hdr.version == FORMAT_VERSION)
+    assert(hdr.raw_len == payload.len())
+    assert(hdr.payload_len == payload.len())
+    assert(hdr.digest == digest64(payload.view_of()))
+
+    let decoded = decode_object(frame.view_of())?
+    assert(decoded.view_of() == payload.view_of())
+
+    // Corrupt magic.
+    let bad_magic = frame.clone()
+    bad_magic[0] = 88u8
+    let r1 = try { decode_object(bad_magic.view_of())? }
+    assert(r1.is_err())
+
+    // Corrupt version.
+    let bad_ver = frame.clone()
+    bad_ver[4] = 9u8
+    let r2 = try { decode_object(bad_ver.view_of())? }
+    assert(r2.is_err())
+
+    // Corrupt payload byte (digest mismatch).
+    let bad_body = frame.clone()
+    bad_body[HEADER_SIZE] = bad_body[HEADER_SIZE] ^ 1u8
+    let r3 = try { decode_object(bad_body.view_of())? }
+    assert(r3.is_err())
+
+    // Truncated frame.
+    let r4 = try { decode_object(frame.view_of()[0..10])? }
+    assert(r4.is_err())
+}
+
+test "cas_put, dedup, cas_get, corruption detection, and cas_stats" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("quarz-cas-")?
+        defer { tmp.close() catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cleanup warning") } }
+        let root = tmp.path()
+
+        let msg1 = std.bytes.of_str("first immutable blob")
+        let msg2 = std.bytes.of_str("second immutable blob")
+        let k1 = cas_put(root, msg1.view_of())?
+        let k1_dup = cas_put(root, msg1.view_of())?
+        let k2 = cas_put(root, msg2.view_of())?
+        assert(k1 == k1_dup)
+        assert(k1 != k2)
+
+        let got1 = cas_get(root, k1)?
+        assert(got1.view_of() == msg1.view_of())
+
+        let st_ok = cas_stats(root)?
+        assert(st_ok.objects == 2)
+        assert(st_ok.raw_bytes == msg1.len() + msg2.len())
+        assert(st_ok.disk_bytes == msg1.len() + msg2.len() + HEADER_SIZE * 2)
+        assert(st_ok.corrupt == 0)
+
+        // Flip a byte in stored object k2 and verify detection.
+        let p2 = object_path(root, k2)?
+        let raw2 = std.sys.Fs.read(p2)?
+        raw2[HEADER_SIZE + 1] = raw2[HEADER_SIZE + 1] ^ 255u8
+        std.sys.Fs.write_atomic(p2, raw2.view_of())?
+
+        let saw_corrupt = false
+        let _ignored = cas_get(root, k2) catch {
+            CasError { .. } => {
+                saw_corrupt = true
+                Vec.new<u8>()
+            }
+            std.sys.IoError { .. } => Vec.new<u8>()
+        }
+        assert(saw_corrupt)
+
+        let st_bad = cas_stats(root)?
+        assert(st_bad.objects == 2)
+        assert(st_bad.corrupt == 1)
+    }
+}
+
+priv fn make_repeated_text(reps: u64) -> Vec<u8> {
+    let unit = std.bytes.of_str("fn sample(a: u64, b: u64) -> u64 { a + b }\n")
+    let out = Vec.with_capacity<u8>(reps * unit.len())
+    for _ in 0..reps {
+        for i in 0..unit.len() {
+            out.push(unit[i])
+        }
+    }
+    out
+}
+
+test "v2 compact QRZC round-trip with Raw, LZ4, Zstd and corruption rejection" {
+    let text = make_repeated_text(64)
+    let f_raw = encode_compact_object(text.view_of(), .Raw)?
+    let h_raw = decode_compact_header(f_raw.view_of())?
+    assert(h_raw.version == FORMAT_VERSION_V2)
+    assert(h_raw.codec == CODEC_RAW)
+    assert(h_raw.raw_len == text.len())
+    assert(h_raw.payload_len == text.len())
+    assert(decode_compact_object(f_raw.view_of())?.view_of() == text.view_of())
+
+    let f_lz4 = encode_compact_object(text.view_of(), .Lz4)?
+    let h_lz4 = decode_compact_header(f_lz4.view_of())?
+    assert(h_lz4.codec == CODEC_LZ4)
+    assert(h_lz4.payload_len < text.len())
+    assert(decode_compact_object(f_lz4.view_of())?.view_of() == text.view_of())
+
+    // Compressible run shrinks dramatically under Zstd RLE framing.
+    let zeros: Vec<u8> = Vec.filled<u8>(16384, 0u8)
+    let f_zstd = encode_compact_object(zeros.view_of(), .Zstd)?
+    let h_zstd = decode_compact_header(f_zstd.view_of())?
+    assert(h_zstd.codec == CODEC_ZSTD)
+    assert(h_zstd.payload_len < 64)
+    assert(decode_compact_object(f_zstd.view_of())?.view_of() == zeros.view_of())
+
+    // Incompressible tiny payload auto-falls back to CODEC_RAW.
+    let tiny = std.bytes.of_str("hi")
+    let f_tiny = encode_compact_object(tiny.view_of(), .Lz4)?
+    assert(decode_compact_header(f_tiny.view_of())?.codec == CODEC_RAW)
+    let f_tiny_z = encode_compact_object(tiny.view_of(), .Zstd)?
+    assert(decode_compact_header(f_tiny_z.view_of())?.codec == CODEC_RAW)
+
+    // Corrupt digest byte in v2 header fails verification.
+    let bad_dig = f_lz4.clone()
+    bad_dig[24] = bad_dig[24] ^ 0xFFu8
+    let r_dig = try { decode_compact_object(bad_dig.view_of())? }
+    assert(r_dig.is_err())
+
+    // Corrupt body byte in Zstd v2 frame fails verification.
+    let bad_z = f_zstd.clone()
+    bad_z[HEADER_SIZE_V2] = bad_z[HEADER_SIZE_V2] ^ 0x55u8
+    let r_z = try { decode_compact_object(bad_z.view_of())? }
+    assert(r_z.is_err())
+
+    // Invalid codec flag rejected.
+    let bad_codec = f_raw.clone()
+    bad_codec[6] = 9u8
+    let r_c = try { decode_compact_header(bad_codec.view_of())? }
+    assert(r_c.is_err())
+}
+
+test "parse_size_bytes handles B/K/M/G/T and rejects malformed input" {
+    assert(parse_size_bytes("0")? == 0)
+    assert(parse_size_bytes("512B")? == 512)
+    assert(parse_size_bytes("4K")? == 4096)
+    assert(parse_size_bytes("4KiB")? == 4096)
+    assert(parse_size_bytes("16m")? == 16 * 1_048_576)
+    assert(parse_size_bytes("4G")? == 4_294_967_296)
+    assert(parse_size_bytes("1TB")? == 1_099_511_627_776)
+
+    assert((try { parse_size_bytes("")? }).is_err())
+    assert((try { parse_size_bytes("G")? }).is_err())
+    assert((try { parse_size_bytes("-4G")? }).is_err())
+    assert((try { parse_size_bytes("10Z")? }).is_err())
+}
+
+test "hard-cap quota evicts oldest entries to stay under max_bytes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("quarz-cas-quota-")?
+        defer { tmp.close() catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cleanup warning") } }
+        let root = tmp.path()
+
+        let quota = CasQuotaConfig { max_bytes: 600 }
+        let keys: Vec<str> = []
+        for i in 0..8 {
+            let p = Vec.filled<u8>(200, (65 + i).to_u8())
+            let k = cas_put_compact(root, p.view_of(), .Raw, quota)?
+            keys.push(k)
+        }
+        let st = cas_stats(root)?
+        assert(st.disk_bytes <= 600)
+        assert(st.corrupt == 0)
+        assert(st.objects >= 1 && st.objects < 8)
+    }
+}
+
+test "per-crate object artifact cache hit, miss, and invalidation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("quarz-cas-obj-")?
+        defer { tmp.close() catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cleanup warning") } }
+        let root = tmp.path()
+
+        let zero_d: [u8; 32] = [0u8; 32]
+        let alt_d: [u8; 32] = [1u8; 32]
+        let k1 = ArtifactKey {
+            crate_name: "core_lib"
+            crate_version: "1.2.3"
+            source_digest: zero_d
+            deps_digest: zero_d
+            compiler_digest: zero_d
+            flags_hash: zero_d
+        }
+        let k2 = ArtifactKey {
+            crate_name: "core_lib"
+            crate_version: "1.2.3"
+            source_digest: alt_d
+            deps_digest: zero_d
+            compiler_digest: zero_d
+            flags_hash: zero_d
+        }
+        assert(artifact_key_hex(k1) != artifact_key_hex(k2))
+        assert(get_object_artifact(root, k1)?.is_none())
+
+        let fake_obj = make_repeated_text(32)
+        let quota = CasQuotaConfig { max_bytes: DEFAULT_CACHE_MAX_BYTES }
+        let stored_hex = put_object_artifact(root, k1, fake_obj.view_of(), quota)?
+        assert(stored_hex == artifact_key_hex(k1))
+
+        let hit = get_object_artifact(root, k1)?
+        let .Some(got) = hit else { assert(false); return }
+        assert(got.view_of() == fake_obj.view_of())
+
+        // Changing source_digest invalidates the lookup.
+        assert(get_object_artifact(root, k2)?.is_none())
+    }
+}

@@ -1,0 +1,235 @@
+namespace quarz_x86_64
+
+// Comprehensive tests for SysV AMD64 ABI, SSE2/AVX2 encodings, ET_REL relocations,
+// peephole strength reduction, and linear-scan register allocation (splits/spills/fixed regs).
+
+priv fn assert_bytes_eq(got: [u8], want: [u8]) {
+    assert got.len() == want.len()
+    for i in 0..want.len() {
+        assert got[i] == want[i]
+    }
+}
+
+test "sysv amd64 frame alignment and prologue epilogue" {
+    // Entry rsp % 16 == 8. After push rbp (8B), rsp % 16 == 0.
+    // 1 callee-saved reg (8B) -> total 16B -> needs 0 pad if spill=0, or 8B pad?
+    // Wait: (1+1)*8 = 16 -> 16 % 16 == 0 -> alloc = 0.
+    assert sysv_frame_alloc(0, 0) == 8
+    assert sysv_frame_alloc(1, 0) == 0
+    assert sysv_frame_alloc(2, 0) == 8
+    assert sysv_frame_alloc(1, 24) == 32
+    assert sysv_frame_alloc(2, 24) == 24
+
+    let args = sysv_arg_regs()
+    assert args.len() == 6
+    assert args[0] == .Rdi
+    assert args[5] == .R9
+
+    let frame = sysv_frame_new([.Rbx, .R12, .Rbp, .Rbx], 16, 2)
+    assert frame.used_callee_saved.len() == 2
+    assert frame.alloc_bytes == 24
+
+    let a = Asm.new()
+    let imm_off = a.emit_sysv_prologue(frame)
+    assert imm_off is .Some(_)
+    // Load arg 0 (rdi -> rdi, no-op) and arg 6 (stack [rbp + 16] -> rax)
+    a.emit_sysv_load_arg(.Rdi, 0)?
+    a.emit_sysv_load_arg(.Rax, 6)?
+    a.emit_sysv_load_arg(.Rcx, 7)?
+    a.emit_sysv_epilogue(frame)
+    let code = Asm.finalize(move a)?
+    // Check push rbp (0x55), mov rbp, rsp (48 89 E5), push rbx (0x53), push r12 (41 54)
+    assert code[0] == 0x55
+    assert code[1] == 0x48 && code[2] == 0x89 && code[3] == 0xE5
+    assert code[4] == 0x53
+    assert code[5] == 0x41 && code[6] == 0x54
+    // Ends with ret (0xC3)
+    assert code[code.len() - 1] == 0xC3
+}
+
+test "sse2 and avx2 exact machine code encodings" {
+    let a = Asm.new()
+    a.movdqu_xx(.Xmm0, .Xmm1)          // F3 0F 6F C1
+    a.movdqa_xx(.Xmm2, .Xmm3)          // 66 0F 6F D3
+    a.addpd_xx(.Xmm0, .Xmm1)           // 66 0F 58 C1
+    a.mulpd_xx(.Xmm8, .Xmm9)           // 66 45 0F 59 C1
+    a.pxor_xx(.Xmm4, .Xmm4)            // 66 0F EF E4
+    a.movq_xr(.Xmm0, .Rax)             // 66 48 0F 6E C0
+    a.movq_rx(.Rdx, .Xmm0)             // 66 48 0F 7E C2
+    a.vzeroupper()                     // C5 F8 77
+    a.vmovdqu_yy(.Xmm0, .Xmm1)         // C5 FE 6F C1
+    a.vpaddd_yyy(.Xmm2, .Xmm1, .Xmm3)  // C5 F5 FE D3
+    a.vpaddq_yyy(.Xmm0, .Xmm1, .Xmm2)  // C5 F5 D4 C2
+    a.vpxor_yyy(.Xmm0, .Xmm0, .Xmm0)   // C5 FD EF C0
+    a.vaddpd_yyy(.Xmm8, .Xmm1, .Xmm9)  // C4 41 75 58 C1
+    let b = Asm.finalize(move a)?
+    assert_bytes_eq(b.view_of(), [
+        0xF3, 0x0F, 0x6F, 0xC1,
+        0x66, 0x0F, 0x6F, 0xD3,
+        0x66, 0x0F, 0x58, 0xC1,
+        0x66, 0x45, 0x0F, 0x59, 0xC1,
+        0x66, 0x0F, 0xEF, 0xE4,
+        0x66, 0x48, 0x0F, 0x6E, 0xC0,
+        0x66, 0x48, 0x0F, 0x7E, 0xC2,
+        0xC5, 0xF8, 0x77,
+        0xC5, 0xFE, 0x6F, 0xC1,
+        0xC5, 0xF5, 0xFE, 0xD3,
+        0xC5, 0xF5, 0xD4, 0xC2,
+        0xC5, 0xFD, 0xEF, 0xC0,
+        0xC4, 0x41, 0x75, 0x58, 0xC1,
+    ])
+}
+
+test "peephole lea strength reduction and simd self-move" {
+    let a = Asm.new()
+    a.set_peephole(true)
+    a.emit_mul_const_opt(.Rax, 1)?
+    a.emit_mul_const_opt(.Rax, 3)?
+    a.emit_mul_const_opt(.Rax, 5)?
+    a.emit_mul_const_opt(.Rax, 8)?
+    a.movdqu_xx(.Xmm0, .Xmm0)
+    a.vmovdqu_yy(.Xmm3, .Xmm3)
+    assert a.peephole_saved_bytes() > 0
+    let b = Asm.finalize(move a)?
+    // lea rax, [rax + rax*2] (48 8D 04 40); lea rax, [rax + rax*4] (48 8D 04 80); shl rax, 3 (48 C1 E0 03)
+    assert_bytes_eq(b.view_of(), [
+        0x48, 0x8D, 0x04, 0x40,
+        0x48, 0x8D, 0x04, 0x80,
+        0x48, 0xC1, 0xE0, 0x03,
+    ])
+}
+
+test "et_rel relocation recording for all 6 x86-64 reloc kinds" {
+    let a = Asm.new()
+    let _ = a.define_symbol("my_fn", true, ".text")
+    let off_plt = a.call_sym("ext_fn")
+    let off_pc32 = a.lea_rip_sym(.Rdi, "ro_msg", 0)
+    let off_64 = a.mov_ri64_sym(.Rax, "abs_sym", 8)
+    let off_32s = a.mov_ri32s_sym(.Rbx, "sym_32s", 4)
+    let off_32 = a.mov_ri32_sym(.Rcx, "sym_32", 0)
+    let off_pc64 = a.emit_pc64_sym("pc64_sym", -8)
+    a.ret()
+
+    let obj = Asm.finalize_object(move a)?
+    assert obj.relocs.len() == 6
+    assert obj.symbols.len() == 7
+
+    assert obj.relocs[0].offset == off_plt
+    assert reloc_type_code(obj.relocs[0].kind) == 4 // R_X86_64_PLT32
+    assert obj.relocs[0].addend == -4
+
+    assert obj.relocs[1].offset == off_pc32
+    assert reloc_type_code(obj.relocs[1].kind) == 2 // R_X86_64_PC32
+    assert obj.relocs[1].addend == -4
+
+    assert obj.relocs[2].offset == off_64
+    assert reloc_type_code(obj.relocs[2].kind) == 1 // R_X86_64_64
+    assert obj.relocs[2].addend == 8
+
+    assert obj.relocs[3].offset == off_32s
+    assert reloc_type_code(obj.relocs[3].kind) == 11 // R_X86_64_32S
+    assert obj.relocs[3].addend == 4
+
+    assert obj.relocs[4].offset == off_32
+    assert reloc_type_code(obj.relocs[4].kind) == 10 // R_X86_64_32
+
+    assert obj.relocs[5].offset == off_pc64
+    assert reloc_type_code(obj.relocs[5].kind) == 24 // R_X86_64_PC64
+    assert obj.relocs[5].addend == -8
+
+    assert obj.symbols[0].name == "my_fn"
+    assert obj.symbols[0].is_defined
+    assert obj.symbols[0].is_global
+}
+
+test "linear-scan regalloc handles 22 simultaneous live vregs with spills and splits" {
+    let insts: Vec<InstConstraints> = []
+    // Define 22 vregs at positions 0..21; all stay live until position 25.
+    for i in 0u32..22 {
+        insts.push(InstConstraints {
+            pos: i
+            defs: [i]
+            uses: []
+            fixed_defs: []
+            fixed_uses: []
+            clobbers: []
+        })
+    }
+    let all_uses: Vec<u32> = []
+    for i in 0u32..22 {
+        all_uses.push(i)
+    }
+    insts.push(InstConstraints {
+        pos: 25
+        defs: []
+        uses: all_uses
+        fixed_defs: []
+        fixed_uses: []
+        clobbers: []
+    })
+
+    let res = allocate_registers_default(insts.view_of())
+    assert res.spill_slots >= 9
+    assert res.spill_bytes == res.spill_slots.to_u64() * 8
+    assert res.spills_count >= 9
+    assert res.used_callee_saved.len() > 0
+
+    // Every vreg must have a valid location at its def and final use.
+    for i in 0u32..22 {
+        assert location_of(res, i, i) is .Some(_)
+        assert location_of(res, i, 25) is .Some(_)
+    }
+
+    // Emit split moves into an actual Asm buffer to verify valid encoding.
+    let a = Asm.new()
+    for m in 0..res.split_moves.len() {
+        emit_split_move(mut a, res.split_moves[m], .R11)?
+    }
+    let _ = Asm.finalize(move a)?
+}
+
+test "linear-scan regalloc fixed constraints for idiv and variable shift" {
+    let insts: Vec<InstConstraints> = [
+        InstConstraints {
+            pos: 0
+            defs: [0, 1]
+            uses: []
+            fixed_defs: []
+            fixed_uses: []
+            clobbers: []
+        },
+        fixed_idiv_constraints(2, 0, 1, 2, 3),
+        fixed_shift_cl_constraints(4, 2, 3, 4),
+        InstConstraints {
+            pos: 6
+            defs: []
+            uses: [0, 1, 2, 3, 4]
+            fixed_defs: []
+            fixed_uses: []
+            clobbers: []
+        },
+    ]
+
+    let pool: Vec<Reg> = [.Rax, .Rcx, .Rdx, .Rbx]
+    let res = allocate_registers_x86_64(insts.view_of(), pool.view_of())
+
+    // Fixed defs for idiv must map to Rax (quot) and Rdx (rem).
+    match location_of(res, 2, 2) {
+        .Some(loc) => match loc {
+            .InReg { reg } => assert reg == .Rax
+            _ => assert false
+        }
+        .None => assert false
+    }
+    match location_of(res, 3, 2) {
+        .Some(loc) => match loc {
+            .InReg { reg } => assert reg == .Rdx
+            _ => assert false
+        }
+        .None => assert false
+    }
+    // Check that we never assign nothing to any live vreg.
+    for v in 0u32..5 {
+        assert location_of(res, v, 6) is .Some(_)
+    }
+}

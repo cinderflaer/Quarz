@@ -1,0 +1,628 @@
+namespace quarz_cas
+
+// ---------------------------------------------------------------------------
+// QRZC v2 compact framing (56-byte header, little-endian):
+//   [0..4]   magic       = "QRZC" (0x51, 0x52, 0x5A, 0x43)
+//   [4..6]   version     = 2u16
+//   [6..8]   flags       = codec flag (0 = raw, 1 = lz4, 2 = zstd)
+//   [8..16]  raw_len     = u64 LE (uncompressed length)
+//   [16..24] payload_len = u64 LE (stored payload length)
+//   [24..56] digest      = 32-byte BLAKE3-256 of raw uncompressed payload
+// ---------------------------------------------------------------------------
+
+pub const HEADER_SIZE_V2: u64 = 56
+pub const FORMAT_VERSION_V2: u16 = 2u16
+pub const CODEC_RAW: u16 = 0u16
+pub const CODEC_LZ4: u16 = 1u16
+pub const CODEC_ZSTD: u16 = 2u16
+pub const MAX_COMPRESSION_RATIO_V2: u64 = 1024
+pub const DEFAULT_CACHE_MAX_BYTES: u64 = 4_294_967_296
+pub const ZSTD_MAX_BLOCK_SIZE: u64 = 131_072
+
+/// Compression codec for v2 compact `QRZC` objects.
+@derive(Copy, std.Eq, std.Show)
+pub enum CasCodec {
+    Raw
+    Lz4
+    Zstd
+}
+
+/// Decoded 56-byte `QRZC` v2 object header.
+@derive(Copy, std.Eq, std.Show)
+pub struct CasHeaderV2 {
+    pub version: u16
+    pub codec: u16
+    pub raw_len: u64
+    pub payload_len: u64
+    pub digest: [u8; 32]
+}
+
+/// Hard-cap quota configuration for a CAS directory.
+@derive(Copy, std.Eq, std.Show)
+pub struct CasQuotaConfig {
+    pub max_bytes: u64 = DEFAULT_CACHE_MAX_BYTES
+}
+
+/// Content-addressed key for a compiled crate object (`.o`) artifact.
+pub struct ArtifactKey {
+    pub crate_name: str
+    pub crate_version: str
+    pub source_digest: [u8; 32]
+    pub deps_digest: [u8; 32]
+    pub compiler_digest: [u8; 32]
+    pub flags_hash: [u8; 32]
+}
+
+// ---------------------------------------------------------------------------
+// BLAKE3-256 & hex helpers (via quarz_blake3)
+// ---------------------------------------------------------------------------
+
+/// Computes the 32-byte BLAKE3-256 digest of `data`.
+pub fn blake3_digest(data: [u8]) -> [u8; 32] {
+    let raw = quarz_blake3.hash(data)
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = raw[i]
+    }
+    out
+}
+
+/// Formats a 32-byte digest as 64 lowercase hex characters.
+pub fn digest_to_hex(d: [u8; 32]) -> str {
+    quarz_blake3.to_hex(d)
+}
+
+priv fn digest_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0..32 {
+        if (a[i] != b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Strictly validates a 64-char lowercase hex v2 CAS key.
+pub fn validate_compact_key(key: str) -> str fails { CasError } {
+    if (key.len() != 64) {
+        fail CasError { reason: "v2 key must be exactly 64 lowercase hex chars" }
+    }
+    for i in 0..64 {
+        let ch = key.byte(i)
+        let is_digit = ch >= 48 && ch <= 57
+        let is_lower_hex = ch >= 97 && ch <= 102
+        if (!is_digit && !is_lower_hex) {
+            fail CasError { reason: "v2 key contains non-hex or uppercase character" }
+        }
+    }
+    key.clone()
+}
+
+/// Maps a validated 64-char v2 key to `<root>/<key[0..2]>/<key[2..64]>`.
+pub fn compact_object_path(root: str, key: str) -> str fails { CasError } {
+    let _checked = validate_compact_key(key)?
+    let shard = key[0..2].clone()
+    let leaf = key[2..64].clone()
+    std.path.join(std.path.join(root, shard), leaf)
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood RFC 8878 Zstd frame encoder (RLE + Raw blocks with xxHash64)
+// Decodes via `quarz_zstd.decompress_into` (supports full RFC 8878 frames).
+// ---------------------------------------------------------------------------
+
+priv fn push_u24_le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+}
+
+priv fn push_u32_le_vec(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8) & 0xFFu32).to_u8())
+    out.push(((v >> 16) & 0xFFu32).to_u8())
+    out.push(((v >> 24) & 0xFFu32).to_u8())
+}
+
+priv fn run_len_from(src: [u8], pos: u64, limit: u64) -> u64 {
+    let first = src[pos]
+    let n: u64 = 1
+    while (n < limit && src[pos + n] == first) {
+        n += 1
+    }
+    n
+}
+
+/// Encodes `src` as a valid RFC 8878 Zstandard frame using RLE and Raw blocks
+/// with a trailing 32-bit xxHash64 content checksum.
+pub fn zstd_encode_frame(src: [u8]) -> Vec<u8> {
+    let len = src.len()
+    let out = Vec.with_capacity<u8>(if (len < 64) { 64 } else { len + 32 })
+    push_u32_le_vec(mut out, quarz_zstd.ZSTD_MAGIC)
+    // single_segment = 1, content_checksum = 1, fcs_flag = 2 (4-byte FCS) => 0xA4
+    out.push(0xA4u8)
+    push_u32_le_vec(mut out, len.to_u32())
+
+    if (len == 0) {
+        // Empty last raw block
+        push_u24_le(mut out, 1)
+    } else {
+        let pos: u64 = 0
+        while (pos < len) {
+            let rem = len - pos
+            let chunk = if (rem < ZSTD_MAX_BLOCK_SIZE) { rem } else { ZSTD_MAX_BLOCK_SIZE }
+            let rle = run_len_from(src, pos, chunk)
+            if (rle >= 8) {
+                let is_last: u64 = if (pos + rle == len) { 1 } else { 0 }
+                // block_type = 1 (RLE)
+                let bh = (rle << 3) | (1 << 1) | is_last
+                push_u24_le(mut out, bh)
+                out.push(src[pos])
+                pos += rle
+            } else {
+                // Gather up to chunk bytes, stopping early if an RLE run of >= 16 bytes begins.
+                let raw_end = pos + 1
+                while (raw_end < pos + chunk) {
+                    let left = pos + chunk - raw_end
+                    if (left >= 16 && run_len_from(src, raw_end, 16) == 16) {
+                        break
+                    }
+                    raw_end += 1
+                }
+                let raw_len = raw_end - pos
+                let is_last: u64 = if (raw_end == len) { 1 } else { 0 }
+                // block_type = 0 (Raw)
+                let bh = (raw_len << 3) | is_last
+                push_u24_le(mut out, bh)
+                for i in pos..raw_end {
+                    out.push(src[i])
+                }
+                pos = raw_end
+            }
+        }
+    }
+
+    let csum = quarz_zstd.xxh64(src, 0u64).to_u32()
+    push_u32_le_vec(mut out, csum)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// QRZC v2 encoder / decoder
+// ---------------------------------------------------------------------------
+
+priv fn check_v2_ratio(stored: u64, raw_len: u64) fails { CasError } {
+    if (raw_len > MAX_OBJECT_BYTES) {
+        fail CasError { reason: "v2 object exceeds MAX_OBJECT_BYTES" }
+    }
+    if (stored == 0 || raw_len <= stored) {
+        fail CasError { reason: "v2 compressed payload ratio invalid" }
+    }
+    if ((raw_len - 1) / stored >= MAX_COMPRESSION_RATIO_V2) {
+        fail CasError { reason: "v2 compression ratio exceeds safety bound" }
+    }
+}
+
+/// Encodes `payload` into a 56-byte-header `QRZC` v2 frame with BLAKE3-256 digest.
+/// Uses compressed payload only when strictly smaller than `payload`.
+pub fn encode_compact_object(payload: [u8], codec: CasCodec) -> Vec<u8> fails { CasError } {
+    let raw_len = payload.len()
+    if (raw_len > MAX_OBJECT_BYTES) {
+        fail CasError { reason: "object exceeds MAX_OBJECT_BYTES" }
+    }
+    let digest = blake3_digest(payload)
+
+    let chosen_codec = CODEC_RAW
+    let compressed: Vec<u8> = []
+
+    match codec {
+        .Raw => ()
+        .Lz4 => {
+            if (raw_len > 0) {
+                let c = quarz_lz4.new_compressor()
+                let tmp: Vec<u8> = []
+                let ok = match (try { quarz_lz4.compress_block_into(mut c, payload, mut tmp)? }) {
+                    .Ok(()) => tmp.len() < raw_len
+                    .Err(_) => false
+                }
+                if (ok) {
+                    chosen_codec = CODEC_LZ4
+                    compressed = tmp
+                }
+            }
+        }
+        .Zstd => {
+            if (raw_len > 0) {
+                let tmp = zstd_encode_frame(payload)
+                if (tmp.len() < raw_len) {
+                    chosen_codec = CODEC_ZSTD
+                    compressed = tmp
+                }
+            }
+        }
+    }
+
+    let body = if (chosen_codec == CODEC_RAW) { payload } else { compressed.view_of() }
+    let payload_len = body.len()
+    let b = std.bytes.Bytes.with_capacity(HEADER_SIZE_V2 + payload_len)
+    b.push_byte(81u8) // 'Q'
+    b.push_byte(82u8) // 'R'
+    b.push_byte(90u8) // 'Z'
+    b.push_byte(67u8) // 'C'
+    b.push_u16_le(FORMAT_VERSION_V2)
+    b.push_u16_le(chosen_codec)
+    b.push_u64_le(raw_len)
+    b.push_u64_le(payload_len)
+    b.push_bytes(digest)
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes and validates a 56-byte `QRZC` v2 header.
+pub fn decode_compact_header(frame: [u8]) -> CasHeaderV2 fails { CasError } {
+    if (frame.len() < HEADER_SIZE_V2) {
+        fail CasError { reason: "truncated QRZC v2 header" }
+    }
+    if (frame[0] != 81u8 || frame[1] != 82u8 || frame[2] != 90u8 || frame[3] != 67u8) {
+        fail CasError { reason: "invalid QRZC v2 magic" }
+    }
+    let version = read_u16_le(frame, 4)
+    if (version != FORMAT_VERSION_V2) {
+        fail CasError { reason: "unsupported QRZC v2 version" }
+    }
+    let codec = read_u16_le(frame, 6)
+    if (codec != CODEC_RAW && codec != CODEC_LZ4 && codec != CODEC_ZSTD) {
+        fail CasError { reason: "unsupported QRZC v2 codec flag" }
+    }
+    let raw_len = read_u64_le(frame, 8)
+    let payload_len = read_u64_le(frame, 16)
+    if (raw_len > MAX_OBJECT_BYTES || payload_len > MAX_OBJECT_BYTES) {
+        fail CasError { reason: "v2 header length exceeds MAX_OBJECT_BYTES" }
+    }
+    if (codec == CODEC_RAW && raw_len != payload_len) {
+        fail CasError { reason: "uncompressed v2 frame raw_len != payload_len" }
+    }
+    if (codec != CODEC_RAW) {
+        check_v2_ratio(payload_len, raw_len)?
+    }
+    let digest: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        digest[i] = frame[24 + i]
+    }
+    CasHeaderV2 {
+        version: version
+        codec: codec
+        raw_len: raw_len
+        payload_len: payload_len
+        digest: digest
+    }
+}
+
+/// Decodes a `QRZC` v2 frame, decompresses as needed, and verifies its BLAKE3-256 digest.
+pub fn decode_compact_object(frame: [u8]) -> Vec<u8> fails { CasError } {
+    let hdr = decode_compact_header(frame)?
+    let expected_total = HEADER_SIZE_V2 + hdr.payload_len
+    if (frame.len() != expected_total) {
+        fail CasError { reason: "v2 frame size mismatch" }
+    }
+    let body = frame[HEADER_SIZE_V2..expected_total]
+    let out: Vec<u8> = if (hdr.codec == CODEC_RAW) {
+        let v = Vec.with_capacity<u8>(body.len())
+        for i in 0..body.len() {
+            v.push(body[i])
+        }
+        v
+    } else if (hdr.codec == CODEC_LZ4) {
+        let v = Vec.with_capacity<u8>(hdr.raw_len)
+        quarz_lz4.decompress_block_into(body, hdr.raw_len, mut v) catch {
+            _ => fail CasError { reason: "corrupt LZ4 payload in QRZC v2 frame" }
+        }
+        if (v.len() != hdr.raw_len) {
+            fail CasError { reason: "LZ4 decompressed length mismatch" }
+        }
+        v
+    } else {
+        let v = Vec.with_capacity<u8>(hdr.raw_len)
+        quarz_zstd.decompress_into(body, hdr.raw_len, mut v) catch {
+            _ => fail CasError { reason: "corrupt Zstd payload in QRZC v2 frame" }
+        }
+        if (v.len() != hdr.raw_len) {
+            fail CasError { reason: "Zstd decompressed length mismatch" }
+        }
+        v
+    }
+    let got = blake3_digest(out.view_of())
+    if (!digest_eq(got, hdr.digest)) {
+        fail CasError { reason: "v2 payload BLAKE3 digest mismatch" }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Hard-cap quota parsing & deterministic oldest-first LRU eviction
+// ---------------------------------------------------------------------------
+
+/// Parses a byte quota such as `"4G"`, `"512M"`, `"64KiB"`, or `"1024"`.
+/// Supports B, K/KB/KiB, M/MB/MiB, G/GB/GiB, T/TB/TiB (case-insensitive).
+pub fn parse_size_bytes(spec: str) -> u64 fails { CasError } {
+    let s = spec.trim()
+    if (s.len() == 0) {
+        fail CasError { reason: "empty size specification" }
+    }
+    let split: u64 = 0
+    while (split < s.len()) {
+        let ch = s.byte(split)
+        if (ch >= 48 && ch <= 57) {
+            split += 1
+        } else {
+            break
+        }
+    }
+    if (split == 0) {
+        fail CasError { reason: "missing numeric prefix in size specification" }
+    }
+    let num_str = s[0..split].clone()
+    let unit = s[split..s.len()].trim()
+    let base = std.num.parse_u64(num_str) catch {
+        _ => fail CasError { reason: "invalid numeric prefix in size specification" }
+    }
+    let mult: u64 = if (unit.len() == 0 || unit == "B" || unit == "b") {
+        1
+    } else if (unit == "K" || unit == "k" || unit == "KB" || unit == "kb" || unit == "KiB" || unit == "kib") {
+        1024
+    } else if (unit == "M" || unit == "m" || unit == "MB" || unit == "mb" || unit == "MiB" || unit == "mib") {
+        1_048_576
+    } else if (unit == "G" || unit == "g" || unit == "GB" || unit == "gb" || unit == "GiB" || unit == "gib") {
+        1_073_741_824
+    } else if (unit == "T" || unit == "t" || unit == "TB" || unit == "tb" || unit == "TiB" || unit == "tib") {
+        1_099_511_627_776
+    } else {
+        fail CasError { reason: "unknown unit suffix in size specification" }
+    }
+    if (base > std.u64.MAX / mult) {
+        fail CasError { reason: "size specification overflows u64" }
+    }
+    base * mult
+}
+
+/// Loads `CasQuotaConfig` from `QUARZ_CACHE_MAX` (defaults to 4 GiB).
+pub fn quota_from_env() -> CasQuotaConfig needs { std.sys.Env } fails { CasError } {
+    match std.sys.Env.var("QUARZ_CACHE_MAX") {
+        .Some(raw) => {
+            if (raw.trim().len() == 0) {
+                CasQuotaConfig { max_bytes: DEFAULT_CACHE_MAX_BYTES }
+            } else {
+                CasQuotaConfig { max_bytes: parse_size_bytes(raw)? }
+            }
+        }
+        .None => CasQuotaConfig { max_bytes: DEFAULT_CACHE_MAX_BYTES }
+    }
+}
+
+priv struct EvictCandidate {
+    path: str
+    len: u64
+    mtime_ns: i64
+}
+
+priv fn is_strictly_inside(root_prefix: str, candidate: str) -> bool {
+    if (root_prefix.len() == 0 || candidate.len() <= root_prefix.len()) {
+        return false
+    }
+    if (!candidate.starts_with(root_prefix)) {
+        return false
+    }
+    if (root_prefix.ends_with("/")) {
+        return true
+    }
+    candidate.byte(root_prefix.len()) == 47u8 // '/'
+}
+
+priv fn collect_shard_candidates(
+    base_dir: str,
+    root_prefix: str,
+    mut out: Vec<EvictCandidate>,
+) -> u64 needs { std.sys.Fs } {
+    let total: u64 = 0
+    let top = std.sys.Fs.list(base_dir) catch { std.sys.IoError { .. } => return 0 }
+    for i in 0..top.len() {
+        let entry = top[i]
+        match entry.kind {
+            std.sys.FileKind.Dir => {
+                if (!is_two_hex(entry.name)) {
+                    continue
+                }
+                let shard_dir = std.path.join(base_dir, entry.name)
+                let leaves = std.sys.Fs.list(shard_dir) catch { std.sys.IoError { .. } => continue }
+                for j in 0..leaves.len() {
+                    let leaf = leaves[j]
+                    match leaf.kind {
+                        std.sys.FileKind.File => {
+                            let leaf_path = std.path.join(shard_dir, leaf.name)
+                            let resolved = std.sys.Fs.resolve(leaf_path) catch { std.sys.IoError { .. } => continue }
+                            if (!is_strictly_inside(root_prefix, resolved)) {
+                                continue
+                            }
+                            let st = std.sys.Fs.lstat(leaf_path) catch { std.sys.IoError { .. } => continue }
+                            match st.kind {
+                                std.sys.FileKind.File => {
+                                    total += st.len
+                                    out.push(EvictCandidate {
+                                        path: resolved
+                                        len: st.len
+                                        mtime_ns: st.modified.ns
+                                    })
+                                }
+                                _ => ()
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    total
+}
+
+priv fn candidate_less(a: EvictCandidate, b: EvictCandidate) -> Ordering {
+    if (a.mtime_ns < b.mtime_ns) { return .Less }
+    if (a.mtime_ns > b.mtime_ns) { return .Greater }
+    if (a.path < b.path) { return .Less }
+    if (a.path > b.path) { return .Greater }
+    .Equal
+}
+
+/// Evicts oldest files (by mtime, tie-broken by path) strictly inside `root`
+/// until total stored size is `<= max_bytes`. Returns total bytes evicted.
+pub fn enforce_cache_quota(root: str, max_bytes: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let exists = std.sys.Fs.exists(root) catch { std.sys.IoError { .. } => false }
+    if (!exists) {
+        return 0
+    }
+    let root_resolved = std.sys.Fs.resolve(root)?
+    let candidates: Vec<EvictCandidate> = []
+    let total = collect_shard_candidates(root_resolved, root_resolved, mut candidates)
+    let artifacts_dir = std.path.join(root_resolved, "artifacts")
+    if (std.sys.Fs.exists(artifacts_dir) catch { std.sys.IoError { .. } => false }) {
+        total += collect_shard_candidates(artifacts_dir, root_resolved, mut candidates)
+    }
+    if (total <= max_bytes) {
+        return 0
+    }
+    candidates.sort_by { a, b => candidate_less(a, b) }
+    let evicted: u64 = 0
+    for i in 0..candidates.len() {
+        if (total <= max_bytes) {
+            break
+        }
+        let c = candidates[i]
+        if (!is_strictly_inside(root_resolved, c.path)) {
+            continue
+        }
+        let removed = match (try { std.sys.Fs.remove(c.path)? }) {
+            .Ok(()) => true
+            .Err(_) => false
+        }
+        if (removed) {
+            if (total >= c.len) {
+                total -= c.len
+            } else {
+                total = 0
+            }
+            evicted += c.len
+        }
+    }
+    evicted
+}
+
+/// Atomically stores `payload` as a compact `QRZC` v2 object (BLAKE3-256 keyed)
+/// and enforces `quota.max_bytes` via deterministic oldest-first LRU eviction.
+pub fn cas_put_compact(
+    root: str,
+    payload: [u8],
+    codec: CasCodec,
+    quota: CasQuotaConfig,
+) -> str needs { std.sys.Fs } fails { CasError, std.sys.IoError } {
+    let frame = encode_compact_object(payload, codec)?
+    let hdr = decode_compact_header(frame.view_of())?
+    let key = digest_to_hex(hdr.digest)
+    let path = compact_object_path(root, key)?
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if (exists) {
+        let existing = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] }
+        let ok = match (try { decode_compact_object(existing.view_of())? }) {
+            .Ok(raw) => digest_to_hex(blake3_digest(raw.view_of())) == key
+            .Err(_) => false
+        }
+        if (ok) {
+            let _evicted = enforce_cache_quota(root, quota.max_bytes)?
+            return key
+        }
+    }
+    let shard_dir = std.path.join(root, key[0..2].clone())
+    std.sys.Fs.make_dir_all(shard_dir)?
+    std.sys.Fs.write_atomic(path, frame.view_of())?
+    let _evicted = enforce_cache_quota(root, quota.max_bytes)?
+    key
+}
+
+/// Reads and verifies a compact `QRZC` v2 object stored under its 64-char BLAKE3 hex key.
+pub fn cas_get_compact(root: str, key: str) -> Vec<u8> needs { std.sys.Fs } fails { CasError, std.sys.IoError } {
+    let path = compact_object_path(root, key)?
+    let frame = std.sys.Fs.read(path)?
+    let payload = decode_compact_object(frame.view_of())?
+    let actual_key = digest_to_hex(blake3_digest(payload.view_of()))
+    if (actual_key != key) {
+        fail CasError { reason: "stored v2 object key mismatch" }
+    }
+    payload
+}
+
+// ---------------------------------------------------------------------------
+// Content-addressed per-crate compiled object (.o) artifact cache
+// ---------------------------------------------------------------------------
+
+priv fn feed_len_prefixed(mut h: quarz_blake3.Hasher, s: str) {
+    let len_bytes = std.bytes.Bytes.with_capacity(8)
+    len_bytes.push_u64_le(s.len())
+    quarz_blake3.hasher_update(mut h, len_bytes.view_of())
+    quarz_blake3.hasher_update(mut h, std.bytes.of_str(s).view_of())
+}
+
+/// Computes the deterministic 64-char lowercase hex BLAKE3-256 key for an `ArtifactKey`.
+pub fn artifact_key_hex(key: ArtifactKey) -> str {
+    let h = quarz_blake3.hasher_new()
+    let domain = std.bytes.of_str("quarz-artifact-v1\0")
+    quarz_blake3.hasher_update(mut h, domain.view_of())
+    feed_len_prefixed(mut h, key.crate_name)
+    feed_len_prefixed(mut h, key.crate_version)
+    quarz_blake3.hasher_update(mut h, key.source_digest)
+    quarz_blake3.hasher_update(mut h, key.deps_digest)
+    quarz_blake3.hasher_update(mut h, key.compiler_digest)
+    quarz_blake3.hasher_update(mut h, key.flags_hash)
+    let raw = quarz_blake3.hasher_finalize_32(h)
+    quarz_blake3.to_hex(raw.view_of())
+}
+
+priv fn artifact_path(root: str, key_hex: str) -> str fails { CasError } {
+    let _checked = validate_compact_key(key_hex)?
+    let shard = key_hex[0..2].clone()
+    let leaf = "${key_hex[2..64].clone()}.qzobj"
+    std.path.join(std.path.join(std.path.join(root, "artifacts"), shard), leaf)
+}
+
+/// Stores a compiled `.o` artifact under its content-addressed `ArtifactKey`
+/// using LZ4-compressed `QRZC` v2 framing and enforces `quota`.
+pub fn put_object_artifact(
+    root: str,
+    key: ArtifactKey,
+    obj_bytes: [u8],
+    quota: CasQuotaConfig,
+) -> str needs { std.sys.Fs } fails { CasError, std.sys.IoError } {
+    let hex = artifact_key_hex(key)
+    let path = artifact_path(root, hex)?
+    let frame = encode_compact_object(obj_bytes, .Lz4)?
+    let shard_dir = std.path.join(std.path.join(root, "artifacts"), hex[0..2].clone())
+    std.sys.Fs.make_dir_all(shard_dir)?
+    std.sys.Fs.write_atomic(path, frame.view_of())?
+    let _evicted = enforce_cache_quota(root, quota.max_bytes)?
+    hex
+}
+
+/// Retrieves a compiled `.o` artifact for `key`, verifying its BLAKE3-256 digest.
+/// Returns `.None` if absent.
+pub fn get_object_artifact(
+    root: str,
+    key: ArtifactKey,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { CasError, std.sys.IoError } {
+    let hex = artifact_key_hex(key)
+    let path = artifact_path(root, hex)?
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if (!exists) {
+        return .None
+    }
+    let frame = std.sys.Fs.read(path)?
+    let payload = decode_compact_object(frame.view_of())?
+    .Some(payload)
+}

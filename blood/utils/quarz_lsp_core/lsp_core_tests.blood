@@ -1,0 +1,192 @@
+namespace quarz_lsp_core
+
+test "Content-Length framing encodes, decodes, handles partials, and rejects invalid headers" {
+    let body = "{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}"
+    let frame = encode_message(body)
+    let view = frame.view_of()
+    assert parse_frame(view[0..10]) is .NeedMore
+    assert parse_frame(view[0..(view.len() - 1)]) is .NeedMore
+    match parse_frame(view) {
+        .Complete { body: got, consumed } => {
+            assert got == body
+            assert consumed == view.len()
+        },
+        _ => assert false,
+    }
+
+    let missing = std.bytes.of_str("Content-Type: application/json\r\n\r\n{}")
+    assert parse_frame(missing.view_of()) is .Invalid
+}
+
+test "UTF-16 positions handle ASCII, multi-byte BMP, and astral emoji surrogates" {
+    // '🦀' is 4 UTF-8 bytes and 2 UTF-16 code units.
+    let s = "a🦀b\néc"
+    assert utf16_pos_to_byte(s, Position { line: 0, character: 0 }) == .Ok(0)
+    assert utf16_pos_to_byte(s, Position { line: 0, character: 1 }) == .Ok(1)
+    assert utf16_pos_to_byte(s, Position { line: 0, character: 2 }) is .Err(_)
+    assert utf16_pos_to_byte(s, Position { line: 0, character: 3 }) == .Ok(5)
+    assert utf16_pos_to_byte(s, Position { line: 1, character: 0 }) == .Ok(7)
+    assert utf16_pos_to_byte(s, Position { line: 1, character: 1 }) == .Ok(9)
+
+    assert byte_to_utf16_pos(s, 5) == Position { line: 0, character: 3 }
+    assert byte_to_utf16_pos(s, 9) == Position { line: 1, character: 1 }
+}
+
+test "incremental and full document edits update text accurately" {
+    let src = "fn main() {\n    let x = 1;\n}\n"
+    let rg = Range { start: Position { line: 1, character: 12 }, end: Position { line: 1, character: 13 } }
+    assert apply_edit(src, .Some(rg), "42") == .Ok("fn main() {\n    let x = 42;\n}\n")
+    assert apply_edit(src, .None, "replaced") == .Ok("replaced")
+    let bad_rg = Range { start: Position { line: 1, character: 5 }, end: Position { line: 1, character: 2 } }
+    assert apply_edit(src, .Some(bad_rg), "x") is .Err(_)
+}
+
+test "word_at_position and URI path helpers handle boundaries and percent-encoding" {
+    let src = "let total = compute_sum(a, b);"
+    match word_at_position(src, Position { line: 0, character: 14 }) {
+        .Some((w, rg)) => {
+            assert w == "compute_sum"
+            assert rg.start == Position { line: 0, character: 12 }
+            assert rg.end == Position { line: 0, character: 23 }
+        },
+        .None => assert false,
+    }
+    assert word_at_position(src, Position { line: 0, character: 10 }) is .None
+
+    let p = "/tmp/my project/src/lib.rs"
+    let uri = path_to_uri(p)
+    assert uri == "file:///tmp/my%20project/src/lib.rs"
+    assert uri_to_path(uri) == p
+}
+
+test "document symbol extraction and JSON builders emit valid RFC 8259 JSON" {
+    let src = "pub struct Point { x: u64 }\npub fn norm(p: Point) -> u64 { p.x }\nconst MAX: u64 = 10\n"
+    let syms = extract_document_symbols(src)
+    assert syms.len() == 3
+    assert syms[0].name == "Point" && syms[0].kind == .Struct
+    assert syms[1].name == "norm" && syms[1].kind == .Function
+    assert syms[2].name == "MAX" && syms[2].kind == .Constant
+
+    let resp = build_document_symbols_response("7", syms)
+    let rb = std.bytes.of_str(resp)
+    assert std.json.Cursor.new(rb.view_of()).field("id")?.as_u64()? == 7
+
+    let diag = LspDiagnostic {
+        range: Range { start: Position { line: 0, character: 0 }, end: Position { line: 0, character: 3 } },
+        severity: .Error,
+        code: "E0308",
+        message: "mismatched \"types\"",
+    }
+    let note = build_diagnostics_notification("file:///a.rs", .Some(3), [diag])
+    let nb = std.bytes.of_str(note)
+    assert std.json.Cursor.new(nb.view_of()).field("method")?.as_str()? == "textDocument/publishDiagnostics"
+
+    let hover = build_hover_response("9", "`fn norm`", .None)
+    let hb = std.bytes.of_str(hover)
+    assert std.json.Cursor.new(hb.view_of()).field("id")?.as_u64()? == 9
+}
+
+test "lifecycle, cancellation, and document sync state machine" {
+    let srv = LspServer {}
+    // Request before initialize returns -32002.
+    let early = dispatch_message(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/hover\"}")
+    assert early.response is .Some(r) && r.contains("-32002")
+
+    let init = dispatch_message(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\"}")
+    assert srv.state == .Initialized
+    assert init.response is .Some(r) && r.contains("quarz-lsp")
+
+    assert handle_did_open(mut srv, "file:///a.rs", "rust", 1, "fn a() {}\n") is .Ok(())
+    let rg = Range { start: Position { line: 0, character: 3 }, end: Position { line: 0, character: 4 } }
+    assert handle_did_change(mut srv, "file:///a.rs", 2, .Some(rg), "alpha") is .Ok(())
+    assert handle_did_save(mut srv, "file:///a.rs", .None) is .Ok(())
+
+    let sym_out = dispatch_message(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.rs\"}}}")
+    assert sym_out.response is .Some(r) && r.contains("\"alpha\"")
+
+    let _ = dispatch_message(mut srv, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":4}}")
+    let cancelled = dispatch_message(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/hover\"}")
+    assert cancelled.response is .Some(r) && r.contains("-32800")
+
+    let shut = dispatch_message(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\"}")
+    assert srv.state == .ShuttingDown && shut.response is .Some(r) && r.contains("null")
+    let ex = dispatch_message(mut srv, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+    assert ex.exit_now && srv.exit_code == 0
+}
+
+test "index_file extracts symbols, docs, params, return types, containers, imports, and refs" {
+    let src = "use crate::math::{Point, Vec2 as V2};\n/// A 2D point\npub struct Point {\n    pub x: u64,\n    pub y: u64,\n}\nimpl Point {\n    /// Computes norm squared\n    pub fn norm_sq(&self, scale: u64) -> u64 {\n        helper(self.x * scale)\n    }\n}\npub enum Mode {\n    Fast,\n    Exact,\n}\npub const LIMIT: usize = 42;\npub fn helper(v: u64) -> u64 { v }\n"
+    let fi = index_file(IndexInput { uri: "file:///src/geom.rs", path: "/src/geom.rs", module_path: "geom", text: src })
+    assert fi.imports.len() == 2
+    assert fi.imports[0].path == "crate::math::Point" && fi.imports[0].local_name == "Point"
+    assert fi.imports[1].path == "crate::math::Vec2" && fi.imports[1].local_name == "V2"
+
+    let idx = WorkspaceIndex.new("/src")
+    WorkspaceIndex.upsert_file(mut idx, move fi)
+    assert idx.total_files == 1
+
+    let pt = WorkspaceIndex.find_symbols(idx, "Point")
+    assert pt.len() >= 1
+    assert pt[0].kind == .Struct && pt[0].doc == "A 2D point"
+
+    let methods = WorkspaceIndex.find_methods_of(idx, "Point")
+    let saw_norm = false
+    let saw_x = false
+    for m in methods {
+        if m.name == "norm_sq" && m.kind == .Method && m.return_type == "u64" && m.doc == "Computes norm squared" {
+            assert m.params.len() == 2
+            saw_norm = true
+        }
+        if m.name == "x" && m.kind == .Field && m.return_type == "u64" {
+            saw_x = true
+        }
+    }
+    assert saw_norm && saw_x
+
+    let refs = WorkspaceIndex.find_refs(idx, "helper")
+    let saw_call = false
+    for r in refs {
+        if r.is_call { saw_call = true }
+    }
+    assert saw_call
+
+    // Updating a file replaces old symbols cleanly without duplicates.
+    let fi2 = index_file(IndexInput { uri: "file:///src/geom.rs", path: "/src/geom.rs", module_path: "geom", text: "pub fn fresh() -> bool { true }\n" })
+    WorkspaceIndex.upsert_file(mut idx, move fi2)
+    assert WorkspaceIndex.find_symbols(idx, "Point").is_empty()
+    assert WorkspaceIndex.find_symbols(idx, "fresh").len() == 1
+    assert idx.total_files == 1
+
+    WorkspaceIndex.remove_file(mut idx, "file:///src/geom.rs")
+    assert idx.total_files == 0
+    assert idx.total_symbols == 0
+}
+
+test "scan_workspace indexes multi-file Rust directory across multiple threads" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("quarz-lsp-scan")?
+        let root = tmp.path().clone()
+        let src_dir = std.path.join(root, "src")
+        let target_dir = std.path.join(root, "target")
+        let ok = try {
+            std.sys.Fs.make_dir_all(src_dir)?
+            std.sys.Fs.make_dir_all(target_dir)?
+
+            std.sys.write_text(std.path.join(src_dir, "lib.rs"), "pub mod alpha;\npub mod beta;\n")?
+            std.sys.write_text(std.path.join(src_dir, "alpha.rs"), "pub struct Alpha { pub v: u32 }\npub fn make_alpha() -> Alpha { Alpha { v: 1 } }\n")?
+            std.sys.write_text(std.path.join(src_dir, "beta.rs"), "pub fn use_alpha() -> u32 { crate::alpha::make_alpha().v }\n")?
+            // Must be ignored under target/.
+            std.sys.write_text(std.path.join(target_dir, "ignored.rs"), "pub fn should_skip() {}\n")?
+
+            let idx = WorkspaceIndex.scan_workspace(root, 4)
+            idx.total_files == 3 &&
+                WorkspaceIndex.find_symbols(idx, "Alpha").len() == 1 &&
+                WorkspaceIndex.find_symbols(idx, "make_alpha").len() == 1 &&
+                WorkspaceIndex.find_symbols(idx, "should_skip").is_empty()
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        tmp.close()?
+        assert ok
+    }
+}

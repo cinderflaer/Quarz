@@ -1,0 +1,1364 @@
+namespace quarz_regex
+
+// Linear-time Thompson NFA (PikeVM) + Lazy DFA regex engine in pure Blood.
+// Guarantees O(M*N) worst-case matching (zero ReDoS) with char classes,
+// bounded quantifiers, anchors, capture groups, and a lazy byte-transition DFA.
+
+pub const MAX_GROUPS: u64 = 16
+pub const MAX_REPEAT: u64 = 64
+pub const MAX_DEPTH: u64 = 64
+pub const MAX_NFA_STATES: u64 = 1024
+pub const MAX_DFA_STATES: u64 = 256
+pub const STATE_WORDS: u64 = 16
+pub const DFA_UNKNOWN: u64 = 18_446_744_073_709_551_614
+pub const DFA_DEAD: u64 = 18_446_744_073_709_551_613
+
+@derive(Copy, Eq)
+pub enum InstKind {
+    Char
+    Any
+    Class
+    Split
+    Jump
+    Save
+    AssertStart
+    AssertEnd
+    AssertWord
+    AssertNonWord
+    Match
+}
+
+// Compact NFA instruction (24 bytes).
+@derive(Copy, Eq)
+pub struct Inst {
+    pub kind: InstKind
+    pub a: u64
+    pub b: u64
+}
+
+// 256-bit byte membership bitmap (32 bytes, O(1) lookup).
+@derive(Copy, Eq)
+pub struct ByteClass {
+    pub w0: u64
+    pub w1: u64
+    pub w2: u64
+    pub w3: u64
+}
+
+pub struct RegexError {
+    pub offset: u64
+    pub msg: str
+}
+
+@derive(Copy, Eq)
+pub struct MatchSpan {
+    pub start: u64
+    pub end: u64
+}
+
+pub struct Captures {
+    pub slots: Vec<u64>
+    pub num_groups: u64
+}
+
+pub struct Regex {
+    pub insts: Vec<Inst>
+    pub classes: Vec<ByteClass>
+    pub start: u64
+    pub num_groups: u64
+    pub has_anchors: bool
+    pub state_words: u64
+    pub can_dfa: bool
+}
+
+priv fn bc_empty() -> ByteClass {
+    ByteClass { w0: 0, w1: 0, w2: 0, w3: 0 }
+}
+
+priv fn bc_set(mut bc: ByteClass, b: u8) {
+    let idx = b.to_u64()
+    let word = idx >> 6
+    let bit: u64 = 1 << (idx & 63)
+    if word == 0 { bc.w0 |= bit }
+    else if word == 1 { bc.w1 |= bit }
+    else if word == 2 { bc.w2 |= bit }
+    else { bc.w3 |= bit }
+}
+
+priv fn bc_set_range(mut bc: ByteClass, lo: u8, hi: u8) {
+    let cur = lo.to_u64()
+    let end = hi.to_u64()
+    while cur <= end {
+        bc_set(mut bc, cur.to_u8())
+        cur += 1
+    }
+}
+
+priv fn bc_contains(bc: ByteClass, b: u8) -> bool {
+    let idx = b.to_u64()
+    let word = idx >> 6
+    let bit: u64 = 1 << (idx & 63)
+    if word == 0 { (bc.w0 & bit) != 0 }
+    else if word == 1 { (bc.w1 & bit) != 0 }
+    else if word == 2 { (bc.w2 & bit) != 0 }
+    else { (bc.w3 & bit) != 0 }
+}
+
+priv fn bc_invert(bc: ByteClass) -> ByteClass {
+    ByteClass {
+        w0: bc.w0 ^ std.u64.MAX,
+        w1: bc.w1 ^ std.u64.MAX,
+        w2: bc.w2 ^ std.u64.MAX,
+        w3: bc.w3 ^ std.u64.MAX,
+    }
+}
+
+priv fn bc_union(a: ByteClass, b: ByteClass) -> ByteClass {
+    ByteClass {
+        w0: a.w0 | b.w0,
+        w1: a.w1 | b.w1,
+        w2: a.w2 | b.w2,
+        w3: a.w3 | b.w3,
+    }
+}
+
+priv fn bc_digits() -> ByteClass {
+    let bc = bc_empty()
+    bc_set_range(mut bc, '0', '9')
+    bc
+}
+
+priv fn bc_word() -> ByteClass {
+    let bc = bc_digits()
+    bc_set_range(mut bc, 'a', 'z')
+    bc_set_range(mut bc, 'A', 'Z')
+    bc_set(mut bc, '_')
+    bc
+}
+
+priv fn bc_space() -> ByteClass {
+    let bc = bc_empty()
+    bc_set(mut bc, ' ')
+    bc_set(mut bc, '\t')
+    bc_set(mut bc, '\n')
+    bc_set(mut bc, '\r')
+    bc_set(mut bc, 0x0B)
+    bc_set(mut bc, 0x0C)
+    bc
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+// AST node for regex parsing before Thompson compilation.
+@derive(Copy, Eq)
+pub enum AstKind {
+    Empty
+    Lit
+    Any
+    Class
+    AnchorStart
+    AnchorEnd
+    AnchorWord
+    AnchorNonWord
+    Cat
+    Alt
+    Star
+    Plus
+    Quest
+    Repeat
+    Capture
+}
+
+@derive(Copy, Eq)
+pub struct AstNode {
+    pub kind: AstKind
+    pub a: u64
+    pub b: u64
+    pub c: u64
+    pub d: u64
+}
+
+priv struct Compiler {
+    pat: str
+    pos: u64
+    depth: u64
+    nodes: Vec<AstNode>
+    classes: Vec<ByteClass>
+    num_groups: u64
+    has_anchors: bool
+}
+
+priv fn c_err(offset: u64, msg: str) -> RegexError {
+    RegexError { offset: offset, msg: msg.clone() }
+}
+
+priv fn c_push(mut c: Compiler, node: AstNode) -> u64 {
+    let id = c.nodes.len()
+    c.nodes.push(node)
+    id
+}
+
+priv fn c_push_class(mut c: Compiler, bc: ByteClass) -> u64 {
+    let id = c.classes.len()
+    c.classes.push(bc)
+    id
+}
+
+priv fn c_peek(c: Compiler) -> Option<u8> {
+    if c.pos < c.pat.len() { .Some(c.pat.byte(c.pos)) } else { .None }
+}
+
+priv fn c_bump(mut c: Compiler) -> Option<u8> {
+    if c.pos < c.pat.len() {
+        let b = c.pat.byte(c.pos)
+        c.pos += 1
+        .Some(b)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_escape_class(b: u8) -> Option<ByteClass> {
+    match b {
+        'd' => .Some(bc_digits()),
+        'D' => .Some(bc_invert(bc_digits())),
+        'w' => .Some(bc_word()),
+        'W' => .Some(bc_invert(bc_word())),
+        's' => .Some(bc_space()),
+        'S' => .Some(bc_invert(bc_space())),
+        _ => .None,
+    }
+}
+
+priv fn parse_escape_char(b: u8) -> u8 {
+    match b {
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        _ => b,
+    }
+}
+
+priv fn parse_char_class(mut c: Compiler) -> Result<u64, RegexError> {
+    let start_off = c.pos
+    let _ = c_bump(mut c)
+    let negated = false
+    if c_peek(c) == .Some('^') {
+        negated = true
+        let _ = c_bump(mut c)
+    }
+    let bc = bc_empty()
+    let first = true
+    let closed = false
+    while c.pos < c.pat.len() {
+        let b = c.pat.byte(c.pos)
+        if b == ']' && !first {
+            let _ = c_bump(mut c)
+            closed = true
+            break
+        }
+        first = false
+        let _ = c_bump(mut c)
+        if b == '\\' {
+            let .Some(esc) = c_bump(mut c) else {
+                return .Err(c_err(c.pos, "trailing backslash in character class"))
+            }
+            if parse_escape_class(esc) is .Some(cls) {
+                bc = bc_union(bc, cls)
+                continue
+            }
+            let ch = parse_escape_char(esc)
+            if c.pos + 1 < c.pat.len() && c.pat.byte(c.pos) == '-' && c.pat.byte(c.pos + 1) != ']' {
+                let _ = c_bump(mut c)
+                let .Some(end_raw) = c_bump(mut c) else {
+                    return .Err(c_err(c.pos, "unterminated range in character class"))
+                }
+                let end_ch = if end_raw == '\\' {
+                    let .Some(e2) = c_bump(mut c) else {
+                        return .Err(c_err(c.pos, "trailing backslash in range"))
+                    }
+                    parse_escape_char(e2)
+                } else {
+                    end_raw
+                }
+                if ch > end_ch {
+                    return .Err(c_err(c.pos, "reversed range in character class"))
+                }
+                bc_set_range(mut bc, ch, end_ch)
+            } else {
+                bc_set(mut bc, ch)
+            }
+        } else {
+            if c.pos + 1 < c.pat.len() && c.pat.byte(c.pos) == '-' && c.pat.byte(c.pos + 1) != ']' {
+                let _ = c_bump(mut c)
+                let .Some(end_raw) = c_bump(mut c) else {
+                    return .Err(c_err(c.pos, "unterminated range in character class"))
+                }
+                let end_ch = if end_raw == '\\' {
+                    let .Some(e2) = c_bump(mut c) else {
+                        return .Err(c_err(c.pos, "trailing backslash in range"))
+                    }
+                    parse_escape_char(e2)
+                } else {
+                    end_raw
+                }
+                if b > end_ch {
+                    return .Err(c_err(c.pos, "reversed range in character class"))
+                }
+                bc_set_range(mut bc, b, end_ch)
+            } else {
+                bc_set(mut bc, b)
+            }
+        }
+    }
+    if !closed {
+        return .Err(c_err(start_off, "unclosed character class `[`"))
+    }
+    if negated {
+        bc = bc_invert(bc)
+    }
+    let cls_id = c_push_class(mut c, bc)
+    .Ok(c_push(mut c, AstNode { kind: .Class, a: cls_id, b: 0, c: 0, d: 0 }))
+}
+
+priv fn parse_digits_u64(mut c: Compiler) -> Option<u64> {
+    let start = c.pos
+    let val: u64 = 0
+    while c.pos < c.pat.len() {
+        let b = c.pat.byte(c.pos)
+        if b >= '0' && b <= '9' {
+            if val <= 100000 {
+                val = val * 10 + (b - '0').to_u64()
+            }
+            c.pos += 1
+        } else {
+            break
+        }
+    }
+    if c.pos == start { .None } else { .Some(val) }
+}
+
+priv fn parse_repeat_brace(mut c: Compiler, atom: u64) -> Result<u64, RegexError> {
+    let open_off = c.pos
+    let _ = c_bump(mut c)
+    let .Some(lo) = parse_digits_u64(mut c) else {
+        return .Err(c_err(open_off, "expected minimum count in `{m,n}`"))
+    }
+    if lo > MAX_REPEAT {
+        return .Err(c_err(open_off, "repetition bound exceeds limit (64)"))
+    }
+    if c_peek(c) == .Some('}') {
+        let _ = c_bump(mut c)
+        return .Ok(c_push(mut c, AstNode { kind: .Repeat, a: atom, b: lo, c: lo, d: 1 }))
+    }
+    if c_peek(c) != .Some(',') {
+        return .Err(c_err(c.pos, "expected `,` or `}` in repetition"))
+    }
+    let _ = c_bump(mut c)
+    if c_peek(c) == .Some('}') {
+        let _ = c_bump(mut c)
+        let lazy_flag: u64 = if c_peek(c) == .Some('?') {
+            let _ = c_bump(mut c)
+            2
+        } else {
+            0
+        }
+        return .Ok(c_push(mut c, AstNode { kind: .Repeat, a: atom, b: lo, c: 0, d: lazy_flag }))
+    }
+    let .Some(hi) = parse_digits_u64(mut c) else {
+        return .Err(c_err(c.pos, "expected maximum count in `{m,n}`"))
+    }
+    if hi > MAX_REPEAT || hi < lo {
+        return .Err(c_err(open_off, "invalid repetition upper bound"))
+    }
+    if c_peek(c) != .Some('}') {
+        return .Err(c_err(c.pos, "expected `}` closing repetition"))
+    }
+    let _ = c_bump(mut c)
+    let lazy_flag: u64 = if c_peek(c) == .Some('?') {
+        let _ = c_bump(mut c)
+        2
+    } else {
+        0
+    }
+    .Ok(c_push(mut c, AstNode { kind: .Repeat, a: atom, b: lo, c: hi, d: 1 | lazy_flag }))
+}
+
+priv fn parse_atom(mut c: Compiler) -> Result<u64, RegexError> {
+    let .Some(b) = c_peek(c) else {
+        return .Err(c_err(c.pos, "unexpected end of pattern"))
+    }
+    if b == '(' {
+        let open_off = c.pos
+        let _ = c_bump(mut c)
+        if c.depth >= MAX_DEPTH {
+            return .Err(c_err(open_off, "maximum nesting depth exceeded"))
+        }
+        c.depth += 1
+        let is_non_cap = c.pos + 1 < c.pat.len() && c.pat.byte(c.pos) == '?' && c.pat.byte(c.pos + 1) == ':'
+        let group_idx: u64 = 0
+        if is_non_cap {
+            c.pos += 2
+        } else {
+            if c.num_groups >= MAX_GROUPS {
+                return .Err(c_err(open_off, "too many capture groups (max 16)"))
+            }
+            c.num_groups += 1
+            group_idx = c.num_groups
+        }
+        let inner = match parse_alt(mut c) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        c.depth -= 1
+        if c_peek(c) != .Some(')') {
+            return .Err(c_err(open_off, "unclosed group `(`"))
+        }
+        let _ = c_bump(mut c)
+        if is_non_cap {
+            .Ok(inner)
+        } else {
+            .Ok(c_push(mut c, AstNode { kind: .Capture, a: inner, b: group_idx, c: 0, d: 0 }))
+        }
+    } else if b == '[' {
+        parse_char_class(mut c)
+    } else if b == '.' {
+        let _ = c_bump(mut c)
+        .Ok(c_push(mut c, AstNode { kind: .Any, a: 0, b: 0, c: 0, d: 0 }))
+    } else if b == '^' {
+        let _ = c_bump(mut c)
+        c.has_anchors = true
+        .Ok(c_push(mut c, AstNode { kind: .AnchorStart, a: 0, b: 0, c: 0, d: 0 }))
+    } else if b == '$' {
+        let _ = c_bump(mut c)
+        c.has_anchors = true
+        .Ok(c_push(mut c, AstNode { kind: .AnchorEnd, a: 0, b: 0, c: 0, d: 0 }))
+    } else if b == '\\' {
+        let _ = c_bump(mut c)
+        let .Some(esc) = c_bump(mut c) else {
+            return .Err(c_err(c.pos, "trailing backslash"))
+        }
+        if esc == 'b' {
+            c.has_anchors = true
+            return .Ok(c_push(mut c, AstNode { kind: .AnchorWord, a: 0, b: 0, c: 0, d: 0 }))
+        }
+        if esc == 'B' {
+            c.has_anchors = true
+            return .Ok(c_push(mut c, AstNode { kind: .AnchorNonWord, a: 0, b: 0, c: 0, d: 0 }))
+        }
+        if parse_escape_class(esc) is .Some(cls) {
+            let cid = c_push_class(mut c, cls)
+            return .Ok(c_push(mut c, AstNode { kind: .Class, a: cid, b: 0, c: 0, d: 0 }))
+        }
+        let ch = parse_escape_char(esc)
+        .Ok(c_push(mut c, AstNode { kind: .Lit, a: ch.to_u64(), b: 0, c: 0, d: 0 }))
+    } else if b == '*' || b == '+' || b == '?' || b == '{' {
+        .Err(c_err(c.pos, "quantifier has nothing to repeat"))
+    } else {
+        let _ = c_bump(mut c)
+        .Ok(c_push(mut c, AstNode { kind: .Lit, a: b.to_u64(), b: 0, c: 0, d: 0 }))
+    }
+}
+
+priv fn parse_quant(mut c: Compiler) -> Result<u64, RegexError> {
+    let atom = match parse_atom(mut c) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    while true {
+        match c_peek(c) {
+            .Some('*') => {
+                let _ = c_bump(mut c)
+                let lazy: u64 = if c_peek(c) == .Some('?') {
+                    let _ = c_bump(mut c)
+                    1
+                } else {
+                    0
+                }
+                atom = c_push(mut c, AstNode { kind: .Star, a: atom, b: lazy, c: 0, d: 0 })
+            },
+            .Some('+') => {
+                let _ = c_bump(mut c)
+                let lazy: u64 = if c_peek(c) == .Some('?') {
+                    let _ = c_bump(mut c)
+                    1
+                } else {
+                    0
+                }
+                atom = c_push(mut c, AstNode { kind: .Plus, a: atom, b: lazy, c: 0, d: 0 })
+            },
+            .Some('?') => {
+                let _ = c_bump(mut c)
+                let lazy: u64 = if c_peek(c) == .Some('?') {
+                    let _ = c_bump(mut c)
+                    1
+                } else {
+                    0
+                }
+                atom = c_push(mut c, AstNode { kind: .Quest, a: atom, b: lazy, c: 0, d: 0 })
+            },
+            .Some('{') => {
+                atom = match parse_repeat_brace(mut c, atom) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+            },
+            _ => break,
+        }
+    }
+    .Ok(atom)
+}
+
+priv fn parse_cat(mut c: Compiler) -> Result<u64, RegexError> {
+    let acc = c_push(mut c, AstNode { kind: .Empty, a: 0, b: 0, c: 0, d: 0 })
+    let has_any = false
+    while c.pos < c.pat.len() {
+        let b = c.pat.byte(c.pos)
+        if b == '|' || b == ')' { break }
+        let part = match parse_quant(mut c) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if !has_any {
+            acc = part
+            has_any = true
+        } else {
+            acc = c_push(mut c, AstNode { kind: .Cat, a: acc, b: part, c: 0, d: 0 })
+        }
+    }
+    .Ok(acc)
+}
+
+priv fn parse_alt(mut c: Compiler) -> Result<u64, RegexError> {
+    let acc = match parse_cat(mut c) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    while c_peek(c) == .Some('|') {
+        let _ = c_bump(mut c)
+        let rhs = match parse_cat(mut c) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        acc = c_push(mut c, AstNode { kind: .Alt, a: acc, b: rhs, c: 0, d: 0 })
+    }
+    .Ok(acc)
+}
+
+priv fn emit_inst(mut insts: Vec<Inst>, kind: InstKind, a: u64, b: u64) -> Result<u64, RegexError> {
+    if insts.len() >= MAX_NFA_STATES {
+        return .Err(c_err(0, "compiled NFA exceeds state limit (1024)"))
+    }
+    let id = insts.len()
+    insts.push(Inst { kind: kind, a: a, b: b })
+    .Ok(id)
+}
+
+priv fn emit_node(nodes: Vec<AstNode>, node_id: u64, mut insts: Vec<Inst>) -> Result<(), RegexError> {
+    let node = nodes[node_id]
+    match node.kind {
+        .Empty => .Ok(()),
+        .Lit => {
+            let _ = match emit_inst(mut insts, .Char, node.a, 0) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            .Ok(())
+        },
+        .Any => {
+            let _ = match emit_inst(mut insts, .Any, 0, 0) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            .Ok(())
+        },
+        .Class => {
+            let _ = match emit_inst(mut insts, .Class, node.a, 0) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            .Ok(())
+        },
+        .AnchorStart => {
+            let _ = match emit_inst(mut insts, .AssertStart, 0, 0) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            .Ok(())
+        },
+        .AnchorEnd => {
+            let _ = match emit_inst(mut insts, .AssertEnd, 0, 0) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            .Ok(())
+        },
+        .AnchorWord => {
+            let _ = match emit_inst(mut insts, .AssertWord, 0, 0) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            .Ok(())
+        },
+        .AnchorNonWord => {
+            let _ = match emit_inst(mut insts, .AssertNonWord, 0, 0) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            .Ok(())
+        },
+        .Cat => {
+            match emit_node(nodes, node.a, mut insts) {
+                .Ok(_) => emit_node(nodes, node.b, mut insts),
+                .Err(e) => .Err(e),
+            }
+        },
+        .Alt => {
+            let sp = match emit_inst(mut insts, .Split, 0, 0) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let l1 = insts.len()
+            match emit_node(nodes, node.a, mut insts) {
+                .Ok(_) => {},
+                .Err(e) => return .Err(e),
+            }
+            let jmp = match emit_inst(mut insts, .Jump, 0, 0) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let l2 = insts.len()
+            match emit_node(nodes, node.b, mut insts) {
+                .Ok(_) => {},
+                .Err(e) => return .Err(e),
+            }
+            let l3 = insts.len()
+            insts[sp].a = l1
+            insts[sp].b = l2
+            insts[jmp].a = l3
+            .Ok(())
+        },
+        .Star => {
+            let lazy = node.b != 0
+            let l1 = insts.len()
+            let sp = match emit_inst(mut insts, .Split, 0, 0) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let l2 = insts.len()
+            match emit_node(nodes, node.a, mut insts) {
+                .Ok(_) => {},
+                .Err(e) => return .Err(e),
+            }
+            let _ = match emit_inst(mut insts, .Jump, l1, 0) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let l3 = insts.len()
+            if lazy {
+                insts[sp].a = l3
+                insts[sp].b = l2
+            } else {
+                insts[sp].a = l2
+                insts[sp].b = l3
+            }
+            .Ok(())
+        },
+        .Plus => {
+            let lazy = node.b != 0
+            let l1 = insts.len()
+            match emit_node(nodes, node.a, mut insts) {
+                .Ok(_) => {},
+                .Err(e) => return .Err(e),
+            }
+            let sp = match emit_inst(mut insts, .Split, l1, 0) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let l3 = insts.len()
+            if lazy {
+                insts[sp].a = l3
+                insts[sp].b = l1
+            } else {
+                insts[sp].a = l1
+                insts[sp].b = l3
+            }
+            .Ok(())
+        },
+        .Quest => {
+            let lazy = node.b != 0
+            let sp = match emit_inst(mut insts, .Split, 0, 0) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let l1 = insts.len()
+            match emit_node(nodes, node.a, mut insts) {
+                .Ok(_) => {},
+                .Err(e) => return .Err(e),
+            }
+            let l2 = insts.len()
+            if lazy {
+                insts[sp].a = l2
+                insts[sp].b = l1
+            } else {
+                insts[sp].a = l1
+                insts[sp].b = l2
+            }
+            .Ok(())
+        },
+        .Repeat => {
+            let inner = node.a
+            let lo = node.b
+            let hi = node.c
+            let has_hi = (node.d & 1) != 0
+            let lazy = (node.d & 2) != 0
+            for _ in 0..lo {
+                match emit_node(nodes, inner, mut insts) {
+                    .Ok(_) => {},
+                    .Err(e) => return .Err(e),
+                }
+            }
+            if has_hi {
+                let extra = hi - lo
+                for _ in 0..extra {
+                    let sp = match emit_inst(mut insts, .Split, 0, 0) {
+                        .Ok(v) => v,
+                        .Err(e) => return .Err(e),
+                    }
+                    let l1 = insts.len()
+                    match emit_node(nodes, inner, mut insts) {
+                        .Ok(_) => {},
+                        .Err(e) => return .Err(e),
+                    }
+                    let l2 = insts.len()
+                    if lazy {
+                        insts[sp].a = l2
+                        insts[sp].b = l1
+                    } else {
+                        insts[sp].a = l1
+                        insts[sp].b = l2
+                    }
+                }
+            } else {
+                let l1 = insts.len()
+                let sp = match emit_inst(mut insts, .Split, 0, 0) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                let l2 = insts.len()
+                match emit_node(nodes, inner, mut insts) {
+                    .Ok(_) => {},
+                    .Err(e) => return .Err(e),
+                }
+                let _ = match emit_inst(mut insts, .Jump, l1, 0) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                let l3 = insts.len()
+                if lazy {
+                    insts[sp].a = l3
+                    insts[sp].b = l2
+                } else {
+                    insts[sp].a = l2
+                    insts[sp].b = l3
+                }
+            }
+            .Ok(())
+        },
+        .Capture => {
+            let slot_open = node.b * 2
+            let slot_close = slot_open + 1
+            let _ = match emit_inst(mut insts, .Save, slot_open, 0) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            match emit_node(nodes, node.a, mut insts) {
+                .Ok(_) => {},
+                .Err(e) => return .Err(e),
+            }
+            let _ = match emit_inst(mut insts, .Save, slot_close, 0) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            .Ok(())
+        },
+    }
+}
+
+pub fn compile(pattern: str) -> Result<Regex, RegexError> {
+    let c = Compiler {
+        pat: pattern.clone(),
+        pos: 0,
+        depth: 0,
+        nodes: [],
+        classes: [],
+        num_groups: 0,
+        has_anchors: false,
+    }
+    let root = match parse_alt(mut c) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if c.pos < c.pat.len() {
+        return .Err(c_err(c.pos, "unexpected closing parenthesis `)`"))
+    }
+    let insts: Vec<Inst> = []
+    let _ = match emit_inst(mut insts, .Save, 0, 0) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    match emit_node(c.nodes, root, mut insts) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    let _ = match emit_inst(mut insts, .Save, 1, 0) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let _ = match emit_inst(mut insts, .Match, 0, 0) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let words = (insts.len() + 63) / 64
+    if words == 0 { words = 1 }
+    let can_dfa = !c.has_anchors && words <= STATE_WORDS
+    .Ok(Regex {
+        insts: insts,
+        classes: c.classes,
+        start: 0,
+        num_groups: c.num_groups,
+        has_anchors: c.has_anchors,
+        state_words: words,
+        can_dfa: can_dfa,
+    })
+}
+
+priv fn assert_holds(kind: InstKind, text: str, pos: u64) -> bool {
+    let n = text.len()
+    match kind {
+        .AssertStart => pos == 0,
+        .AssertEnd => pos == n,
+        .AssertWord => {
+            let prev_w = pos > 0 && is_word_byte(text.byte(pos - 1))
+            let next_w = pos < n && is_word_byte(text.byte(pos))
+            prev_w != next_w
+        },
+        .AssertNonWord => {
+            let prev_w = pos > 0 && is_word_byte(text.byte(pos - 1))
+            let next_w = pos < n && is_word_byte(text.byte(pos))
+            prev_w == next_w
+        },
+        _ => true,
+    }
+}
+
+priv fn is_consuming_match(re: Regex, inst: Inst, b: u8) -> bool {
+    match inst.kind {
+        .Char => b.to_u64() == inst.a,
+        .Any => b != '\n',
+        .Class => bc_contains(re.classes[inst.a], b),
+        _ => false,
+    }
+}
+
+// Epsilon-closure push for Thompson NFA (no captures, anchor-aware).
+priv fn add_nfa_state(
+    re: Regex,
+    pc: u64,
+    text: str,
+    pos: u64,
+    gen: u64,
+    mut seen: Vec<u64>,
+    mut out: Vec<u64>,
+) {
+    let stack: Vec<u64> = [pc]
+    while !stack.is_empty() {
+        let top = stack.len() - 1
+        let cur = stack[top]
+        stack.truncate(top)
+        if cur >= re.insts.len() || seen[cur] == gen { continue }
+        seen[cur] = gen
+        let inst = re.insts[cur]
+        match inst.kind {
+            .Jump => stack.push(inst.a),
+            .Split => {
+                stack.push(inst.b)
+                stack.push(inst.a)
+            },
+            .Save => stack.push(cur + 1),
+            .AssertStart | .AssertEnd | .AssertWord | .AssertNonWord => {
+                if assert_holds(inst.kind, text, pos) {
+                    stack.push(cur + 1)
+                }
+            },
+            _ => out.push(cur),
+        }
+    }
+}
+
+// Explicit PikeVM/Thompson NFA match check (O(M*N) worst-case, zero ReDoS).
+pub fn is_match_nfa(re: Regex, text: str) -> bool {
+    let nstates = re.insts.len()
+    let seen: Vec<u64> = Vec.filled(nstates, 0)
+    let cur: Vec<u64> = Vec.with_capacity(nstates)
+    let nxt: Vec<u64> = Vec.with_capacity(nstates)
+    let gen: u64 = 1
+    let n = text.len()
+    for pos in 0..=n {
+        add_nfa_state(re, re.start, text, pos, gen, mut seen, mut cur)
+        for pc in cur {
+            if re.insts[pc].kind == .Match {
+                return true
+            }
+        }
+        if pos == n { break }
+        let ch = text.byte(pos)
+        gen += 1
+        nxt.clear()
+        for pc in cur {
+            if is_consuming_match(re, re.insts[pc], ch) {
+                add_nfa_state(re, pc + 1, text, pos + 1, gen, mut seen, mut nxt)
+            }
+        }
+        std.mem.swap(mut cur, mut nxt)
+    }
+    false
+}
+
+// Lazy DFA state cache for O(N) anchor-free scanning (1 table lookup / byte).
+priv struct LazyDfa {
+    state_keys: Vec<u64>
+    state_is_match: Vec<bool>
+    trans: Vec<u64>
+    num_states: u64
+    words: u64
+}
+
+priv fn new_lazy_dfa(words: u64) -> LazyDfa {
+    LazyDfa {
+        state_keys: [],
+        state_is_match: [],
+        trans: [],
+        num_states: 0,
+        words: words,
+    }
+}
+
+priv fn dfa_intern_state(mut dfa: LazyDfa, key: Vec<u64>, is_m: bool) -> u64 {
+    let w = dfa.words
+    for sid in 0..dfa.num_states {
+        let base = sid * w
+        let eq = for k in 0..w {
+            if dfa.state_keys[base + k] != key[k] {
+                break false
+            }
+        } else {
+            true
+        }
+        if eq { return sid }
+    }
+    if dfa.num_states >= MAX_DFA_STATES {
+        return DFA_UNKNOWN
+    }
+    let sid = dfa.num_states
+    for k in 0..w {
+        dfa.state_keys.push(key[k])
+    }
+    dfa.state_is_match.push(is_m)
+    for _ in 0..256 {
+        dfa.trans.push(DFA_UNKNOWN)
+    }
+    dfa.num_states += 1
+    sid
+}
+
+priv fn dfa_eps_closure_key(re: Regex, seed_pc: u64, mut key: Vec<u64>, mut stack: Vec<u64>) -> bool {
+    stack.push(seed_pc)
+    let matched = false
+    while !stack.is_empty() {
+        let top = stack.len() - 1
+        let pc = stack[top]
+        stack.truncate(top)
+        if pc >= re.insts.len() { continue }
+        let wi = pc >> 6
+        let bit: u64 = 1 << (pc & 63)
+        if (key[wi] & bit) != 0 { continue }
+        key[wi] |= bit
+        let inst = re.insts[pc]
+        match inst.kind {
+            .Jump => stack.push(inst.a),
+            .Split => {
+                stack.push(inst.b)
+                stack.push(inst.a)
+            },
+            .Save => stack.push(pc + 1),
+            .Match => matched = true,
+            _ => {},
+        }
+    }
+    matched
+}
+
+priv fn dfa_step(re: Regex, mut dfa: LazyDfa, sid: u64, b: u8, start_key: Vec<u64>) -> u64 {
+    let w = dfa.words
+    let next_key: Vec<u64> = Vec.filled(w, 0)
+    let stack: Vec<u64> = []
+    let base = sid * w
+    let is_m = false
+    // Unanchored search: always allow starting a new match at this byte.
+    for k in 0..w {
+        next_key[k] = start_key[k]
+    }
+    for pc in 0..re.insts.len() {
+        let wi = pc >> 6
+        let bit: u64 = 1 << (pc & 63)
+        if (dfa.state_keys[base + wi] & bit) != 0 {
+            let inst = re.insts[pc]
+            if is_consuming_match(re, inst, b) {
+                if dfa_eps_closure_key(re, pc + 1, mut next_key, mut stack) {
+                    is_m = true
+                }
+            }
+        }
+    }
+    let next_sid = dfa_intern_state(mut dfa, next_key, is_m)
+    if next_sid != DFA_UNKNOWN {
+        dfa.trans[sid * 256 + b.to_u64()] = next_sid
+    }
+    next_sid
+}
+
+priv fn is_match_dfa(re: Regex, text: str) -> Option<bool> {
+    let dfa = new_lazy_dfa(re.state_words)
+    let start_key: Vec<u64> = Vec.filled(re.state_words, 0)
+    let stack: Vec<u64> = []
+    let start_m = dfa_eps_closure_key(re, re.start, mut start_key, mut stack)
+    if start_m { return .Some(true) }
+    let start_sid = dfa_intern_state(mut dfa, start_key, false)
+    let sid = start_sid
+    let n = text.len()
+    for i in 0..n {
+        let b = text.byte(i)
+        let cached = dfa.trans[sid * 256 + b.to_u64()]
+        if cached == DFA_UNKNOWN {
+            cached = dfa_step(re, mut dfa, sid, b, start_key)
+            if cached == DFA_UNKNOWN {
+                return .None
+            }
+        }
+        sid = cached
+        if dfa.state_is_match[sid] {
+            return .Some(true)
+        }
+    }
+    .Some(false)
+}
+
+// Primary match check: uses lazy DFA fast path when anchor-free, else PikeVM.
+pub fn is_match(re: Regex, text: str) -> bool {
+    if re.can_dfa {
+        if is_match_dfa(re, text) is .Some(ans) {
+            return ans
+        }
+    }
+    is_match_nfa(re, text)
+}
+
+// PikeVM thread list for leftmost-first find() and captures().
+priv struct ThreadList {
+    pcs: Vec<u64>
+    slots: Vec<u64>
+    seen: Vec<u64>
+    stride: u64
+}
+
+priv fn new_thread_list(nstates: u64, stride: u64) -> ThreadList {
+    ThreadList {
+        pcs: Vec.with_capacity(nstates),
+        slots: Vec.with_capacity(nstates * stride),
+        seen: Vec.filled(nstates, 0),
+        stride: stride,
+    }
+}
+
+priv fn tl_clear(mut tl: ThreadList) {
+    tl.pcs.clear()
+    tl.slots.clear()
+}
+
+priv fn tl_add_thread(
+    re: Regex,
+    pc: u64,
+    in_slots: Vec<u64>,
+    in_base: u64,
+    text: str,
+    pos: u64,
+    gen: u64,
+    mut tl: ThreadList,
+) {
+    let stack_pc: Vec<u64> = [pc]
+    let stack_save_slot: Vec<u64> = [DFA_UNKNOWN]
+    let stack_save_prev: Vec<u64> = [DFA_UNKNOWN]
+    let scratch: Vec<u64> = Vec.with_capacity(tl.stride)
+    for k in 0..tl.stride {
+        scratch.push(in_slots[in_base + k])
+    }
+    while !stack_pc.is_empty() {
+        let top = stack_pc.len() - 1
+        let cur = stack_pc[top]
+        let undo_slot = stack_save_slot[top]
+        let undo_prev = stack_save_prev[top]
+        stack_pc.truncate(top)
+        stack_save_slot.truncate(top)
+        stack_save_prev.truncate(top)
+        if undo_slot != DFA_UNKNOWN {
+            scratch[undo_slot] = undo_prev
+            continue
+        }
+        if cur >= re.insts.len() || tl.seen[cur] == gen { continue }
+        tl.seen[cur] = gen
+        let inst = re.insts[cur]
+        match inst.kind {
+            .Jump => {
+                stack_pc.push(inst.a)
+                stack_save_slot.push(DFA_UNKNOWN)
+                stack_save_prev.push(DFA_UNKNOWN)
+            },
+            .Split => {
+                stack_pc.push(inst.b)
+                stack_save_slot.push(DFA_UNKNOWN)
+                stack_save_prev.push(DFA_UNKNOWN)
+                stack_pc.push(inst.a)
+                stack_save_slot.push(DFA_UNKNOWN)
+                stack_save_prev.push(DFA_UNKNOWN)
+            },
+            .Save => {
+                let s = inst.a
+                if s < tl.stride {
+                    let prev_val = scratch[s]
+                    stack_pc.push(0)
+                    stack_save_slot.push(s)
+                    stack_save_prev.push(prev_val)
+                    scratch[s] = pos
+                }
+                stack_pc.push(cur + 1)
+                stack_save_slot.push(DFA_UNKNOWN)
+                stack_save_prev.push(DFA_UNKNOWN)
+            },
+            .AssertStart | .AssertEnd | .AssertWord | .AssertNonWord => {
+                if assert_holds(inst.kind, text, pos) {
+                    stack_pc.push(cur + 1)
+                    stack_save_slot.push(DFA_UNKNOWN)
+                    stack_save_prev.push(DFA_UNKNOWN)
+                }
+            },
+            _ => {
+                tl.pcs.push(cur)
+                for k in 0..tl.stride {
+                    tl.slots.push(scratch[k])
+                }
+            },
+        }
+    }
+}
+
+priv fn pike_search_from(re: Regex, text: str, from: u64) -> Option<Captures> {
+    let n = text.len()
+    if from > n { return .None }
+    let stride = (re.num_groups + 1) * 2
+    let nstates = re.insts.len()
+    let cur = new_thread_list(nstates, stride)
+    let nxt = new_thread_list(nstates, stride)
+    let empty_slots: Vec<u64> = Vec.filled(stride, DFA_UNKNOWN)
+    let best: Vec<u64> = Vec.filled(stride, DFA_UNKNOWN)
+    let matched = false
+    let gen: u64 = 1
+
+    for pos in from..=n {
+        if !matched {
+            tl_add_thread(re, re.start, empty_slots, 0, text, pos, gen, mut cur)
+        }
+        let nthreads = cur.pcs.len()
+        for ti in 0..nthreads {
+            let pc = cur.pcs[ti]
+            if re.insts[pc].kind == .Match {
+                let base = ti * stride
+                for k in 0..stride {
+                    best[k] = cur.slots[base + k]
+                }
+                matched = true
+                break
+            }
+        }
+        if matched && pos == n { break }
+        if pos == n { break }
+        let b = text.byte(pos)
+        gen += 1
+        tl_clear(mut nxt)
+        for ti in 0..nthreads {
+            let pc = cur.pcs[ti]
+            if re.insts[pc].kind == .Match {
+                break
+            }
+            if is_consuming_match(re, re.insts[pc], b) {
+                tl_add_thread(re, pc + 1, cur.slots, ti * stride, text, pos + 1, gen, mut nxt)
+            }
+        }
+        std.mem.swap(mut cur, mut nxt)
+        if matched && cur.pcs.is_empty() { break }
+    }
+    if matched {
+        .Some(Captures { slots: best, num_groups: re.num_groups })
+    } else {
+        .None
+    }
+}
+
+pub fn captures(re: Regex, text: str) -> Option<Captures> {
+    pike_search_from(re, text, 0)
+}
+
+pub fn capture_group(caps: Captures, idx: u64) -> Option<MatchSpan> {
+    if idx > caps.num_groups { return .None }
+    let s = caps.slots[idx * 2]
+    let e = caps.slots[idx * 2 + 1]
+    if s == DFA_UNKNOWN || e == DFA_UNKNOWN { .None } else { .Some(MatchSpan { start: s, end: e }) }
+}
+
+pub fn find(re: Regex, text: str) -> Option<MatchSpan> {
+    match pike_search_from(re, text, 0) {
+        .Some(caps) => capture_group(caps, 0),
+        .None => .None,
+    }
+}
+
+pub fn find_all_count(re: Regex, text: str) -> u64 {
+    let pos: u64 = 0
+    let count: u64 = 0
+    let n = text.len()
+    while pos <= n {
+        match pike_search_from(re, text, pos) {
+            .Some(caps) => {
+                count += 1
+                match capture_group(caps, 0) {
+                    .Some(sp) => {
+                        if sp.end > pos { pos = sp.end } else { pos += 1 }
+                    },
+                    .None => break,
+                }
+            },
+            .None => break,
+        }
+    }
+    count
+}
+
+pub fn format_summary(re: Regex) -> str {
+    let out: str = "states="
+    std.text.push_u64(mut out, re.insts.len())
+    out.push(" classes=")
+    std.text.push_u64(mut out, re.classes.len())
+    out.push(" groups=")
+    std.text.push_u64(mut out, re.num_groups)
+    out.push(if re.can_dfa { " dfa=yes" } else { " dfa=no" })
+    out
+}
+
+priv fn build_bench_haystack(repeats: u64) -> str {
+    let line = "2026-12-25 INFO worker=bc-1 pkg=quarz_regex latency_ms=12 status=ok\n"
+    let out: str = ""
+    for _ in 0..repeats {
+        out.push(line)
+    }
+    out.push("2026-12-25 ERROR code=E0381 path=src/main.rs:42:7\n")
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let re_err = match compile("ERROR code=E[0-9]{4}") {
+        .Ok(r) => r,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("quarz_regex: compile failed: ${e.msg}")
+            return 1
+        },
+    }
+    let re_cap = match compile("pkg=([a-z_]+) latency_ms=(\\d+)") {
+        .Ok(r) => r,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("quarz_regex: cap compile failed: ${e.msg}")
+            return 1
+        },
+    }
+    let re_redos = match compile("(a+)+b") {
+        .Ok(r) => r,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("quarz_regex: redos compile failed: ${e.msg}")
+            return 1
+        },
+    }
+
+    let hay = build_bench_haystack(200)
+    let is_m = is_match(re_err, hay)
+    if !is_m || !is_match_nfa(re_err, hay) || find(re_err, hay) is .None {
+        std.sys.Stdio.eprintln("quarz_regex: match self-check failed")
+        return 1
+    }
+    let caps = match captures(re_cap, hay) {
+        .Some(c) => c,
+        .None => {
+            std.sys.Stdio.eprintln("quarz_regex: capture self-check failed")
+            return 1
+        },
+    }
+    if capture_group(caps, 1) is .None || capture_group(caps, 2) is .None {
+        std.sys.Stdio.eprintln("quarz_regex: capture group missing")
+        return 1
+    }
+    if find_all_count(re_err, hay) != 1 {
+        std.sys.Stdio.eprintln("quarz_regex: find_all_count self-check failed")
+        return 1
+    }
+    let aaa: str = ""
+    for _ in 0..80 { aaa.push("a") }
+    if is_match(re_redos, aaa) {
+        std.sys.Stdio.eprintln("quarz_regex: redos self-check failed")
+        return 1
+    }
+
+    let iters: u64 = 200
+    let t0 = std.perf.now_ns()
+    let hits: u64 = 0
+    for _ in 0..iters {
+        if is_match(re_err, hay) { hits += 1 }
+    }
+    let elapsed_ns = std.perf.now_ns() - t0
+    let _ = hits.black_box()
+
+    let total_bytes = hay.len() * iters
+    let mb_x100: u64 = if elapsed_ns > 0 { (total_bytes * 100_000) / elapsed_ns } else { 0 }
+    let mb_whole = mb_x100 / 100
+    let mb_frac = mb_x100 % 100
+
+    let msg: str = "quarz_regex: ok "
+    msg.push(format_summary(re_err))
+    msg.push(" hay=")
+    std.text.push_u64(mut msg, hay.len())
+    msg.push(" dfa=")
+    std.text.push_u64(mut msg, mb_whole)
+    msg.push(".")
+    if mb_frac < 10 { msg.push("0") }
+    std.text.push_u64(mut msg, mb_frac)
+    msg.push(" MB/s\n")
+
+    try {
+        std.sys.Stdio.write_out(msg)?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("quarz_regex: $path: $kind")
+            1
+        },
+    }
+}

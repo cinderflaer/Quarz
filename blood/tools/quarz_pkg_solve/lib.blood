@@ -1,0 +1,1505 @@
+namespace quarz_pkg_solve
+
+// Pure-Blood Cargo/Quarz dependency resolver.
+// Mirrors `compiler/src/rust/package/{semver,solve}.zig`:
+//   - Strict SemVer 2.0 version & requirement parser (caret, tilde, exact, range, wildcard, prerelease rules).
+//   - Preference-ranked selection (locked edge -> locked version -> unlocked non-yanked).
+//   - Semver-compatibility uniqueness & `links` uniqueness invariants.
+//   - Fixed-point feature unification (`default`, `dep/feat`, optional `dep:feat`, weak `dep?/feat`).
+//   - Conflict-directed backjumping on `VersionConflict`, `UnknownFeature`, and `LinksConflict`.
+
+pub const MAX_COMPARATORS: u64 = 32
+pub const DEFAULT_MAX_BACKTRACKS: u64 = 256
+
+/// Errors returned by SemVer parsing and dependency resolution.
+@derive(Copy, Eq, Show)
+pub enum SolveError {
+    InvalidVersion
+    InvalidRequirement
+    TooManyComparators
+    EmptyWorkspace
+    VersionConflict
+    UnknownFeature
+    LinksConflict
+    CyclicDependency
+    ResolutionBudget
+}
+
+/// Cargo dependency section kind.
+@derive(Copy, Eq, Show)
+pub enum DepKind {
+    Normal
+    Dev
+    Build
+}
+
+/// Parsed SemVer 2.0 version. Build metadata is validated and discarded for precedence.
+@derive(Eq)
+pub struct Version {
+    pub major: u64
+    pub minor: u64 = 0
+    pub patch: u64 = 0
+    pub pre: str = ""
+}
+
+/// Comparison operator for a single SemVer requirement clause.
+@derive(Copy, Eq, Show)
+pub enum ComparatorOp {
+    Exact
+    Lt
+    Le
+    Gt
+    Ge
+    Tilde
+    Caret
+}
+
+/// One parsed comparator inside a comma-separated `VersionReq`.
+@derive(Eq)
+pub struct Comparator {
+    pub base: Version
+    pub fields: u8
+    pub op: ComparatorOp
+}
+
+/// Conjunction of SemVer comparators (or bare wildcard `*`/`x`/`X`).
+@derive(Eq)
+pub struct VersionReq {
+    pub comparators: Vec<Comparator> = []
+    pub is_wild: bool = false
+}
+
+/// A dependency edge declared by a package release.
+pub struct DepSpec {
+    pub package: str
+    pub req: str
+    pub kind: DepKind = .Normal
+    pub optional: bool = false
+    pub default_features: bool = true
+    pub features: Vec<str> = []
+}
+
+/// A feature declaration mapping `name` to activated features (`feat`, `dep/feat`, `dep?/feat`, `dep:pkg`).
+pub struct FeatureRule {
+    pub name: str
+    pub enables: Vec<str> = []
+}
+
+/// One published package version in the solver registry (or a workspace root).
+pub struct PkgRelease {
+    pub name: str
+    pub version: str
+    pub parsed_ver: Version
+    pub yanked: bool = false
+    pub links: str = ""
+    pub deps: Vec<DepSpec> = []
+    pub default_features: Vec<str> = []
+    pub features: Vec<FeatureRule> = []
+}
+
+/// Lockfile entry pinning a version and its preferred resolved edges (`"name@version"`).
+pub struct LockEntry {
+    pub name: str
+    pub version: str
+    pub edges: Vec<str> = []
+}
+
+/// Existing lockfile pins consulted during candidate scoring.
+pub struct Lockfile {
+    pub entries: Vec<LockEntry> = []
+}
+
+/// In-memory package index mapping package names to available releases (newest first recommended).
+pub struct Registry {
+    pub packages: Map<str, Vec<PkgRelease>>
+}
+
+/// Solver inputs describing workspace roots, lockfile, and feature selection.
+pub struct SolveInput {
+    pub roots: Vec<PkgRelease>
+    pub lock: Lockfile = Lockfile {}
+    pub root_features: Vec<str> = []
+    pub default_features: bool = true
+    pub all_features: bool = false
+    pub include_dev: bool = false
+    pub include_build: bool = true
+    pub reject_cycles: bool = false
+    pub max_backtracks: u64 = DEFAULT_MAX_BACKTRACKS
+}
+
+/// One resolved package node in the output dependency graph.
+pub struct ResolvedNode {
+    pub name: str
+    pub version: str
+    pub root: bool
+    pub features: Vec<str>
+    pub deps: Vec<str>
+}
+
+/// Output of a successful dependency resolution.
+pub struct SolveResult {
+    pub nodes: Vec<ResolvedNode>
+    pub backtracks: u64
+    pub clash: str = ""
+}
+
+/// Diagnostic outcome pairing either a resolved graph or a clash message.
+pub struct SolveOutcome {
+    pub ok: bool
+    pub err: SolveError = .EmptyWorkspace
+    pub clash: str = ""
+    pub result: SolveResult = SolveResult { nodes: [], backtracks: 0 }
+}
+
+// ---------------------------------------------------------------------------
+// SemVer 2.0 parsing, comparison, compatibility, and requirement matching
+// ---------------------------------------------------------------------------
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_alpha_num(b: u8) -> bool {
+    is_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_wild_tok(s: view str) -> bool {
+    s.len() == 1 && (s.byte(0) == '*' || s.byte(0) == 'x' || s.byte(0) == 'X')
+}
+
+priv fn parse_number(s: view str, start: u64) -> (u64, u64) fails { SolveError } {
+    let n = s.len()
+    let val: u64 = 0
+    let p = start
+    while p < n && is_digit(s.byte(p)) {
+        let d = (s.byte(p) - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10 {
+            fail .InvalidVersion
+        }
+        val = val * 10 + d
+        p += 1
+    }
+    let digits_len = p - start
+    if digits_len == 0 || (digits_len > 1 && s.byte(start) == '0') {
+        fail .InvalidVersion
+    }
+    (val, p)
+}
+
+priv fn all_digits(s: view str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !is_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn validate_ident_list(s: view str, is_pre: bool) fails { SolveError } {
+    if s.is_empty() { fail .InvalidVersion }
+    let n = s.len()
+    let seg_start: u64 = 0
+    loop (i: u64 = 0) {
+        if i == n || s.byte(i) == '.' {
+            let seg: view str = s[seg_start..i]
+            if seg.is_empty() { fail .InvalidVersion }
+            for k in 0..seg.len() {
+                let c = seg.byte(k)
+                if c != '-' && !is_alpha_num(c) { fail .InvalidVersion }
+            }
+            if is_pre && seg.len() > 1 && seg.byte(0) == '0' && all_digits(seg) {
+                fail .InvalidVersion
+            }
+            if i == n { break }
+            seg_start = i + 1
+            continue(i + 1)
+        }
+        continue(i + 1)
+    }
+}
+
+// Helper returning owned `str` from a `view str`.
+priv fn view_str_to_owned(v: view str) -> str {
+    let b = std.bytes.Bytes.with_capacity(v.len())
+    b.push_str(v)
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn parse_suffix_owned(s: view str, start: u64) -> str fails { SolveError } {
+    if start >= s.len() { return "" }
+    let rest_end = s.len()
+    for i in start..s.len() {
+        if s.byte(i) == '+' {
+            let build: view str = s[i + 1..s.len()]
+            validate_ident_list(build, false)?
+            rest_end = i
+            break
+        }
+    }
+    if start == rest_end { return "" }
+    if s.byte(start) != '-' { fail .InvalidVersion }
+    let pre: view str = s[start + 1..rest_end]
+    validate_ident_list(pre, true)?
+    view_str_to_owned(pre)
+}
+
+/// Parses a strict SemVer 2.0 version (`MAJOR.MINOR.PATCH[-PRE][+BUILD]`).
+pub fn parse_version(text: str) -> Version fails { SolveError } {
+    let s: view str = text[0..text.len()]
+    let (major, p1) = parse_number(s, 0)?
+    if p1 >= s.len() || s.byte(p1) != '.' { fail .InvalidVersion }
+    let (minor, p2) = parse_number(s, p1 + 1)?
+    if p2 >= s.len() || s.byte(p2) != '.' { fail .InvalidVersion }
+    let (patch, p3) = parse_number(s, p2 + 1)?
+    let pre = parse_suffix_owned(s, p3)?
+    Version { major, minor, patch, pre }
+}
+
+/// Returns true if two versions are Cargo-semver-compatible (share the same left-most non-zero component).
+pub fn version_compatible(a: Version, b: Version) -> bool {
+    if a.major != b.major { return false }
+    if a.major != 0 { return true }
+    if a.minor != b.minor { return false }
+    a.minor != 0 || a.patch == b.patch
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_bytes_lex(a: view str, b: view str) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    cmp_u64(a.len(), b.len())
+}
+
+priv fn cmp_numeric_fields(a: Version, b: Version, fields: u8) -> Ordering {
+    if a.major != b.major { return cmp_u64(a.major, b.major) }
+    if fields < 2 { return .Equal }
+    if a.minor != b.minor { return cmp_u64(a.minor, b.minor) }
+    if fields < 3 { return .Equal }
+    cmp_u64(a.patch, b.patch)
+}
+
+priv fn next_dot_seg(s: view str, start: u64) -> (view str, u64, bool) {
+    if start > s.len() { return (s[0..0], start, false) }
+    let n = s.len()
+    let end = start
+    while end < n && s.byte(end) != '.' {
+        end += 1
+    }
+    let next_start = if end < n { end + 1 } else { n + 1 }
+    (s[start..end], next_start, true)
+}
+
+priv fn pre_cmp(a: view str, b: view str) -> Ordering {
+    if a.is_empty() {
+        return if b.is_empty() { .Equal } else { .Greater }
+    }
+    if b.is_empty() { return .Less }
+    let pa: u64 = 0
+    let pb: u64 = 0
+    loop {
+        let (sa, npa, has_a) = next_dot_seg(a, pa)
+        let (sb, npb, has_b) = next_dot_seg(b, pb)
+        if !has_a && !has_b { return .Equal }
+        if !has_a { return .Less }
+        if !has_b { return .Greater }
+        if cmp_bytes_lex(sa, sb) != .Equal {
+            let da = all_digits(sa)
+            let db = all_digits(sb)
+            if da != db {
+                return if da { .Less } else { .Greater }
+            }
+            if da && sa.len() != sb.len() {
+                return cmp_u64(sa.len(), sb.len())
+            }
+            return cmp_bytes_lex(sa, sb)
+        }
+        pa = npa
+        pb = npb
+    }
+}
+
+/// Compares two SemVer 2.0 versions (build metadata ignored).
+pub fn version_cmp(a: Version, b: Version) -> Ordering {
+    let n = cmp_numeric_fields(a, b, 3)
+    if n != .Equal { return n }
+    pre_cmp(a.pre[0..a.pre.len()], b.pre[0..b.pre.len()])
+}
+
+priv fn trim_ascii_left(s: view str, start: u64) -> u64 {
+    let p = start
+    while p < s.len() && (s.byte(p) == ' ' || s.byte(p) == '\t') {
+        p += 1
+    }
+    p
+}
+
+priv fn trim_ascii_right(s: view str, start: u64, end: u64) -> u64 {
+    let p = end
+    while p > start && (s.byte(p - 1) == ' ' || s.byte(p - 1) == '\t') {
+        p -= 1
+    }
+    p
+}
+
+priv fn parse_comparator(raw: view str) -> Comparator fails { SolveError } {
+    let lo = trim_ascii_left(raw, 0)
+    let hi = trim_ascii_right(raw, lo, raw.len())
+    if lo >= hi { fail .InvalidRequirement }
+    let s: view str = raw[lo..hi]
+    let p: u64 = 0
+    let explicit_op = false
+    let op: ComparatorOp = .Caret
+    let b0 = s.byte(0)
+    if b0 == '>' {
+        explicit_op = true
+        if s.len() > 1 && s.byte(1) == '=' { op = .Ge; p = 2 } else { op = .Gt; p = 1 }
+    } else if b0 == '<' {
+        explicit_op = true
+        if s.len() > 1 && s.byte(1) == '=' { op = .Le; p = 2 } else { op = .Lt; p = 1 }
+    } else if b0 == '=' {
+        explicit_op = true
+        op = .Exact
+        p = 1
+    } else if b0 == '~' {
+        explicit_op = true
+        op = .Tilde
+        p = 1
+    } else if b0 == '^' {
+        explicit_op = true
+        op = .Caret
+        p = 1
+    }
+    p = trim_ascii_left(s, p)
+    let (major, p1) = parse_number(s, p) catch {
+        SolveError.InvalidVersion => fail .InvalidRequirement
+        e => fail e
+    }
+    let minor: u64 = 0
+    let patch: u64 = 0
+    let fields: u8 = 1
+    let wild_seen = false
+    let cur = p1
+    // Optional minor component.
+    if cur < s.len() && s.byte(cur) == '.' {
+        cur += 1
+        if cur < s.len() && (s.byte(cur) == '*' || s.byte(cur) == 'x' || s.byte(cur) == 'X') {
+            wild_seen = true
+            cur += 1
+            if !explicit_op { op = .Exact }
+        } else {
+            let (m, nm) = parse_number(s, cur) catch {
+                SolveError.InvalidVersion => fail .InvalidRequirement
+                e => fail e
+            }
+            minor = m
+            cur = nm
+            fields = 2
+        }
+    }
+    // Optional patch component.
+    if cur < s.len() && s.byte(cur) == '.' {
+        cur += 1
+        if cur < s.len() && (s.byte(cur) == '*' || s.byte(cur) == 'x' || s.byte(cur) == 'X') {
+            wild_seen = true
+            cur += 1
+            if !explicit_op { op = .Exact }
+        } else {
+            if wild_seen { fail .InvalidRequirement }
+            let (pt, np) = parse_number(s, cur) catch {
+                SolveError.InvalidVersion => fail .InvalidRequirement
+                e => fail e
+            }
+            patch = pt
+            cur = np
+            fields = 3
+        }
+    }
+    let pre = if fields == 3 {
+        parse_suffix_owned(s, cur) catch {
+            SolveError.InvalidVersion => fail .InvalidRequirement
+            e => fail e
+        }
+    } else {
+        if cur != s.len() { fail .InvalidRequirement }
+        ""
+    }
+    Comparator {
+        base: Version { major, minor, patch, pre },
+        fields,
+        op,
+    }
+}
+
+/// Parses a Cargo SemVer requirement string (e.g. `"^1.2.0"`, `">=1.0, <2.0"`, `"*"`).
+pub fn parse_req(text: str) -> VersionReq fails { SolveError } {
+    let s: view str = text[0..text.len()]
+    let lo = trim_ascii_left(s, 0)
+    let hi = trim_ascii_right(s, lo, s.len())
+    let trimmed: view str = s[lo..hi]
+    if is_wild_tok(trimmed) {
+        return VersionReq { comparators: [], is_wild: true }
+    }
+    let comps: Vec<Comparator> = []
+    let seg_start = lo
+    loop (i: u64 = lo) {
+        if i == hi || s.byte(i) == ',' {
+            if comps.len() >= MAX_COMPARATORS { fail .TooManyComparators }
+            let clause: view str = s[seg_start..i]
+            comps.push(parse_comparator(clause)?)
+            if i == hi { break }
+            seg_start = i + 1
+            continue(i + 1)
+        }
+        continue(i + 1)
+    }
+    VersionReq { comparators: comps, is_wild: false }
+}
+
+/// Returns true if `ver` satisfies `req` using Cargo prerelease admission semantics.
+pub fn req_matches(req: VersionReq, ver: Version) -> bool {
+    if req.is_wild {
+        return ver.pre.is_empty()
+    }
+    let admit = ver.pre.is_empty()
+    for i in 0..req.comparators.len() {
+        let c = req.comparators[i]
+        let n = cmp_numeric_fields(ver, c.base, c.fields)
+        if n == .Equal && !c.base.pre.is_empty() {
+            admit = true
+        }
+        let ord = if n == .Equal && c.fields == 3 {
+            pre_cmp(ver.pre[0..ver.pre.len()], c.base.pre[0..c.base.pre.len()])
+        } else {
+            n
+        }
+        let exact = ord == .Equal && (c.fields == 3 || ver.pre.is_empty())
+        let ok = match c.op {
+            .Lt => ord == .Less
+            .Le => ord == .Less || exact
+            .Gt => ord == .Greater
+            .Ge => ord == .Greater || exact
+            .Exact => exact
+            .Tilde => {
+                ver.major == c.base.major
+                    && (c.fields == 1 || ver.minor == c.base.minor)
+                    && (ord == .Greater || exact)
+            }
+            .Caret => {
+                if c.fields == 3 {
+                    version_compatible(ver, c.base) && ord != .Less
+                } else {
+                    ver.major == c.base.major
+                        && (c.fields == 1 || (if c.base.major == 0 { ver.minor == c.base.minor } else { ver.minor >= c.base.minor }))
+                }
+            }
+        }
+        if !ok { return false }
+    }
+    admit
+}
+
+// ---------------------------------------------------------------------------
+// Registry, lockfile, and conflict-directed backtracking solver
+// ---------------------------------------------------------------------------
+
+pub fn Registry.new() -> Registry {
+    Registry { packages: Map.new() }
+}
+
+pub fn Registry.add_release(mut reg: Registry, move rel: PkgRelease) {
+    let key = rel.name.clone()
+    let list: Vec<PkgRelease> = reg.packages.remove(key) ?? []
+    list.push(move rel)
+    reg.packages.insert(key, move list)
+}
+
+priv fn lock_find(lock: Lockfile, name: str, version: str) -> Option<u64> {
+    for i in 0..lock.entries.len() {
+        let e = lock.entries[i]
+        if e.name == name && e.version == version {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn lock_has_edge(lock: Lockfile, from_idx: u64, dep_name: str, dep_ver: str) -> bool {
+    let needle = "$dep_name@$dep_ver"
+    let edges = lock.entries[from_idx].edges
+    for i in 0..edges.len() {
+        if edges[i] == needle { return true }
+    }
+    false
+}
+
+priv fn contains_str(xs: Vec<str>, needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+priv fn push_unique_str(mut xs: Vec<str>, val: str) -> bool {
+    if contains_str(xs, val) { return false }
+    xs.push(val.clone())
+    true
+}
+
+@derive(Copy)
+priv struct Decision {
+    skip: u64 = 0
+    more: bool = false
+}
+
+priv struct SelectedEntry {
+    ver: Version
+    node_id: u64
+}
+
+@derive(Copy)
+priv struct NodeEdge {
+    dep_idx: u64
+    child_id: u64
+}
+
+priv struct SolverNode {
+    pkg: PkgRelease
+    root: bool
+    queued: bool = false
+    defaults: bool = false
+    requested: Vec<str> = []
+    enabled_feats: Vec<str> = []
+    edges: Vec<NodeEdge> = []
+    choice: Option<u64> = .None
+}
+
+priv fn clone_release(rel: PkgRelease) -> PkgRelease {
+    let deps: Vec<DepSpec> = Vec.with_capacity(rel.deps.len())
+    for i in 0..rel.deps.len() {
+        let d = rel.deps[i]
+        let fs: Vec<str> = Vec.with_capacity(d.features.len())
+        for j in 0..d.features.len() { fs.push(d.features[j].clone()) }
+        deps.push(DepSpec {
+            package: d.package.clone(),
+            req: d.req.clone(),
+            kind: d.kind,
+            optional: d.optional,
+            default_features: d.default_features,
+            features: fs,
+        })
+    }
+    let defs: Vec<str> = Vec.with_capacity(rel.default_features.len())
+    for i in 0..rel.default_features.len() { defs.push(rel.default_features[i].clone()) }
+    let frs: Vec<FeatureRule> = Vec.with_capacity(rel.features.len())
+    for i in 0..rel.features.len() {
+        let fr = rel.features[i]
+        let en: Vec<str> = Vec.with_capacity(fr.enables.len())
+        for j in 0..fr.enables.len() { en.push(fr.enables[j].clone()) }
+        frs.push(FeatureRule { name: fr.name.clone(), enables: en })
+    }
+    PkgRelease {
+        name: rel.name.clone(),
+        version: rel.version.clone(),
+        parsed_ver: Version {
+            major: rel.parsed_ver.major,
+            minor: rel.parsed_ver.minor,
+            patch: rel.parsed_ver.patch,
+            pre: rel.parsed_ver.pre.clone(),
+        },
+        yanked: rel.yanked,
+        links: rel.links.clone(),
+        deps,
+        default_features: defs,
+        features: frs,
+    }
+}
+
+priv fn find_dep_idx(deps: Vec<DepSpec>, name: view str) -> Option<u64> {
+    for i in 0..deps.len() {
+        if deps[i].package[0..deps[i].package.len()] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_feature_rule(rules: Vec<FeatureRule>, name: view str) -> Option<u64> {
+    for i in 0..rules.len() {
+        if rules[i].name[0..rules[i].name.len()] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv struct DepRequest {
+    dep_idx: u64
+    features: Vec<str>
+}
+
+priv fn ensure_dep_req(mut reqs: Vec<DepRequest>, dep_idx: u64) -> u64 {
+    for i in 0..reqs.len() {
+        if reqs[i].dep_idx == dep_idx { return i }
+    }
+    let idx = reqs.len()
+    reqs.push(DepRequest { dep_idx, features: [] })
+    idx
+}
+
+priv fn dep_enabled_for_node(dep: DepSpec, is_root: bool, include_dev: bool, include_build: bool) -> bool {
+    match dep.kind {
+        .Normal => true
+        .Build => include_build
+        .Dev => is_root && include_dev
+    }
+}
+
+// Evaluates feature closure for one node, supporting `default`, `dep:pkg`, `dep/feat`, and weak `dep?/feat`
+// across normal, build, and (for root packages) dev dependencies.
+priv fn compute_feature_closure(
+    node: SolverNode,
+    include_dev: bool,
+    include_build: bool,
+) -> (Vec<str>, Vec<DepRequest>, str, bool) {
+    let pkg = node.pkg
+    let active_feats: Vec<str> = []
+    let work: Vec<str> = []
+    let reqs: Vec<DepRequest> = []
+    let weak_pending: Vec<(u64, str)> = []
+
+    // Non-optional active deps are always enabled.
+    for d in 0..pkg.deps.len() {
+        if !pkg.deps[d].optional && dep_enabled_for_node(pkg.deps[d], node.root, include_dev, include_build) {
+            let _ = ensure_dep_req(mut reqs, d)
+        }
+    }
+    // Seed default features when requested.
+    if node.defaults {
+        for i in 0..pkg.default_features.len() {
+            let f = pkg.default_features[i]
+            if push_unique_str(mut active_feats, f) {
+                work.push(f.clone())
+            }
+        }
+    }
+    // Seed explicitly requested features.
+    for i in 0..node.requested.len() {
+        let f = node.requested[i]
+        if push_unique_str(mut active_feats, f) {
+            work.push(f.clone())
+        }
+    }
+
+    // Drain feature worklist.
+    loop (wi: u64 = 0) {
+        if wi >= work.len() { break }
+        let feat_name = work[wi].clone()
+        let fv: view str = feat_name[0..feat_name.len()]
+        if find_feature_rule(pkg.features, fv) is .Some(ridx) {
+            let enables = pkg.features[ridx].enables
+            for j in 0..enables.len() {
+                let item = enables[j]
+                let iv: view str = item[0..item.len()]
+                if iv.starts_with("dep:") {
+                    let dep_name: view str = iv[4..iv.len()]
+                    let .Some(didx) = find_dep_idx(pkg.deps, dep_name) else {
+                        return (active_feats, reqs, "unknown dep '$dep_name' in feature '$feat_name'", false)
+                    }
+                    let _ = ensure_dep_req(mut reqs, didx)
+                } else if (try iv.find("/")).ok() is .Some(slash) {
+                    let raw_dep: view str = iv[0..slash]
+                    let sub_feat: view str = iv[slash + 1..iv.len()]
+                    let is_weak = raw_dep.ends_with("?")
+                    let dep_name: view str = if is_weak { raw_dep[0..raw_dep.len() - 1] } else { raw_dep }
+                    let .Some(didx) = find_dep_idx(pkg.deps, dep_name) else {
+                        return (active_feats, reqs, "unknown dep '$dep_name' in feature '$feat_name'", false)
+                    }
+                    let sub_owned = view_str_to_owned(sub_feat)
+                    if is_weak {
+                        weak_pending.push((didx, sub_owned))
+                    } else {
+                        let ri = ensure_dep_req(mut reqs, didx)
+                        let target_list = reqs.items.slice_mut(ri, ri + 1)
+                        let _ = push_unique_str(mut target_list[0].features, sub_owned)
+                    }
+                } else {
+                    if push_unique_str(mut active_feats, item) {
+                        work.push(item.clone())
+                    }
+                }
+            }
+        } else if find_dep_idx(pkg.deps, fv) is .Some(didx) {
+            // Bare optional dependency name implicitly enables that dependency.
+            if pkg.deps[didx].optional {
+                let _ = ensure_dep_req(mut reqs, didx)
+            } else {
+                return (active_feats, reqs, "${pkg.name} ${pkg.version} has no feature $feat_name", false)
+            }
+        } else {
+            return (active_feats, reqs, "${pkg.name} ${pkg.version} has no feature $feat_name", false)
+        }
+        continue(wi + 1)
+    }
+
+    // Apply weak `dep?/feat` activations ONLY for deps that are now enabled.
+    for i in 0..weak_pending.len() {
+        let (didx, sub_feat) = weak_pending[i]
+        for r in 0..reqs.len() {
+            if reqs[r].dep_idx == didx {
+                let target_list = reqs.items.slice_mut(r, r + 1)
+                let _ = push_unique_str(mut target_list[0].features, sub_feat)
+                break
+            }
+        }
+    }
+
+    (active_feats, reqs, "", true)
+}
+
+priv fn sort_strings(mut xs: Vec<str>) {
+    xs.sort()
+}
+
+priv struct SolverState {
+    nodes: Vec<SolverNode> = []
+    queue: Vec<u64> = []
+    selected: Map<str, Vec<SelectedEntry>>
+    links: Map<str, u64>
+    conflict: Vec<u64> = []
+    clash: str = ""
+    next_decision: u64 = 0
+}
+
+priv fn state_enqueue(mut st: SolverState, id: u64) {
+    let slot = st.nodes.items.slice_mut(id, id + 1)
+    if slot[0].queued { return }
+    slot[0].queued = true
+    st.queue.push(id)
+}
+
+priv fn state_request(mut st: SolverState, id: u64, feats: Vec<str>, defaults: bool) {
+    let changed = false
+    {
+        let slot = st.nodes.items.slice_mut(id, id + 1)
+        if defaults && !slot[0].defaults {
+            slot[0].defaults = true
+            changed = true
+        }
+        for i in 0..feats.len() {
+            if push_unique_str(mut slot[0].requested, feats[i]) {
+                changed = true
+            }
+        }
+    }
+    if changed {
+        state_enqueue(mut st, id)
+    }
+}
+
+priv fn state_add_node(mut st: SolverState, move rel: PkgRelease, root: bool, choice: Option<u64>) -> u64 fails { SolveError } {
+    let id = st.nodes.len()
+    if !rel.links.is_empty() {
+        let link_key = rel.links.clone()
+        if st.links.lookup(link_key) is .Some(prev_id) {
+            st.conflict.push(prev_id)
+            st.clash = "links conflict on '${rel.links}' between ${st.nodes[prev_id].pkg.name} ${st.nodes[prev_id].pkg.version} and ${rel.name} ${rel.version}"
+            fail .LinksConflict
+        }
+        st.links.insert(link_key, id)
+    }
+    st.nodes.push(SolverNode { pkg: move rel, root, choice })
+    state_enqueue(mut st, id)
+    id
+}
+
+priv fn collect_all_features(rel: PkgRelease) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..rel.features.len() {
+        out.push(rel.features[i].name.clone())
+    }
+    out
+}
+
+priv fn state_choose_dep(
+    mut st: SolverState,
+    reg: Registry,
+    lock: Lockfile,
+    mut decisions: Vec<Decision>,
+    parent_id: u64,
+    dep: DepSpec,
+) -> u64 fails { SolveError } {
+    let req = parse_req(dep.req)?
+    let from_name = st.nodes[parent_id].pkg.name.clone()
+    let from_ver = st.nodes[parent_id].pkg.version.clone()
+    let has_lock = lock.entries.len() > 0
+    let from_lock_idx: Option<u64> = if has_lock { lock_find(lock, from_name, from_ver) } else { .None }
+
+    let reuse: Option<u64> = .None
+    if st.selected.get_view(dep.package) is .Some(prev_list) {
+        for i in 0..prev_list.len() {
+            let entry = prev_list[i]
+            if req_matches(req, entry.ver) {
+                reuse = .Some(entry.node_id)
+                if from_lock_idx is .Some(fidx) {
+                    if lock_has_edge(lock, fidx, dep.package, st.nodes[entry.node_id].pkg.version) {
+                        return entry.node_id
+                    }
+                }
+            }
+        }
+    }
+    if !has_lock {
+        if reuse is .Some(rid) {
+            return rid
+        }
+    }
+
+    let dec_idx = st.next_decision
+    if dec_idx == decisions.len() {
+        decisions.push(Decision {})
+    }
+    let skip = decisions[dec_idx].skip
+    let found_more = false
+    let best_rel_idx: Option<u64> = .None
+
+    let rel_list_opt = reg.packages.get_view(dep.package)
+    let start_pass: u64 = if has_lock { 0 } else { 2 }
+    if rel_list_opt is .Some(rels) {
+        let pass = start_pass
+        while pass < 3 {
+            if pass > 0 && reuse.is_some() { break }
+            let later = false
+            for i in 0..rels.len() {
+                let rel = rels[i]
+                if !req_matches(req, rel.parsed_ver) { continue }
+                let locked = has_lock && lock_find(lock, dep.package, rel.version).is_some()
+                if rel.yanked && !locked { continue }
+                let edge_locked = if locked {
+                    if from_lock_idx is .Some(fidx) {
+                        lock_has_edge(lock, fidx, dep.package, rel.version)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+                let score: u64 = if locked {
+                    if edge_locked { 0 } else { 1 }
+                } else {
+                    2
+                }
+                if score < pass || (score > pass && reuse.is_some()) { continue }
+                let compat_clash = false
+                if st.selected.get_view(dep.package) is .Some(prev_list) {
+                    for p in 0..prev_list.len() {
+                        if version_compatible(prev_list[p].ver, rel.parsed_ver) {
+                            compat_clash = true
+                            break
+                        }
+                    }
+                }
+                if compat_clash { continue }
+                if score > pass {
+                    later = true
+                    if best_rel_idx.is_some() {
+                        found_more = true
+                        pass = 3
+                        break
+                    }
+                    continue
+                }
+                if skip > 0 {
+                    skip -= 1
+                    continue
+                }
+                if best_rel_idx.is_some() {
+                    found_more = true
+                    pass = 3
+                    break
+                }
+                best_rel_idx = .Some(i)
+                if later {
+                    found_more = true
+                    pass = 3
+                    break
+                }
+            }
+            if best_rel_idx.is_some() || !later { break }
+            pass += 1
+        }
+    }
+
+    let dec_slot = decisions.items.slice_mut(dec_idx, dec_idx + 1)
+    dec_slot[0].more = found_more
+
+    let .Some(chosen_idx) = best_rel_idx else {
+        if reuse is .Some(rid) {
+            return rid
+        }
+        let msg = "$from_name $from_ver needs ${dep.package} ${dep.req}"
+        if st.selected.get_view(dep.package) is .Some(prev_list) {
+            if prev_list.len() > 0 {
+                msg.push(", incompatible with already selected:")
+                for p in 0..prev_list.len() {
+                    let pn = st.nodes[prev_list[p].node_id].pkg.version
+                    msg.push(" $pn")
+                    st.conflict.push(prev_list[p].node_id)
+                }
+            }
+        }
+        st.clash = msg
+        fail .VersionConflict
+    }
+
+    st.next_decision += 1
+    let .Some(rels_view) = reg.packages.get_view(dep.package) else {
+        fail .VersionConflict
+    }
+    let chosen_rel = clone_release(rels_view[chosen_idx])
+    let ver_copy = Version {
+        major: chosen_rel.parsed_ver.major,
+        minor: chosen_rel.parsed_ver.minor,
+        patch: chosen_rel.parsed_ver.patch,
+        pre: chosen_rel.parsed_ver.pre.clone(),
+    }
+    let pkg_key = chosen_rel.name.clone()
+    let child_id = state_add_node(mut st, move chosen_rel, false, .Some(dec_idx))?
+    let sel_list: Vec<SelectedEntry> = st.selected.remove(pkg_key) ?? []
+    sel_list.push(SelectedEntry { ver: ver_copy, node_id: child_id })
+    st.selected.insert(pkg_key, move sel_list)
+    child_id
+}
+
+// Conflict-directed backjump: walks parent edges from conflicting nodes to find
+// the deepest decision with remaining unexplored alternatives (`more == true`).
+priv fn compute_backjump(st: SolverState, mut decisions: Vec<Decision>) -> bool {
+    let n = st.nodes.len()
+    let parents: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for _ in 0..n { parents.push([]) }
+    for i in 0..n {
+        let edges = st.nodes[i].edges
+        for e in 0..edges.len() {
+            let slot = parents.items.slice_mut(edges[e].child_id, edges[e].child_id + 1)
+            slot[0].push(i)
+        }
+    }
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let work: Vec<u64> = []
+    for i in 0..st.conflict.len() { work.push(st.conflict[i]) }
+    let end: u64 = 0
+    while work.len() > 0 {
+        let last = work.len() - 1
+        let id = work[last]
+        work.truncate(last)
+        if id >= n || seen[id] { continue }
+        let sslot = seen.items.slice_mut(id, id + 1)
+        sslot[0] = true
+        if st.nodes[id].choice is .Some(k) {
+            if k < decisions.len() && decisions[k].more {
+                if k + 1 > end { end = k + 1 }
+            }
+        }
+        let ps = parents[id]
+        for j in 0..ps.len() { work.push(ps[j]) }
+    }
+    if end == 0 { return false }
+    decisions.truncate(end)
+    let target = decisions.items.slice_mut(end - 1, end)
+    target[0].skip += 1
+    true
+}
+
+priv fn run_attempt(
+    input: SolveInput,
+    reg: Registry,
+    mut decisions: Vec<Decision>,
+) -> (Vec<ResolvedNode>, str, bool, SolveError) {
+    let st = SolverState {
+        selected: Map.new(),
+        links: Map.new(),
+    }
+    for i in 0..input.roots.len() {
+        let root_rel = clone_release(input.roots[i])
+        let init_feats = if input.all_features {
+            collect_all_features(root_rel)
+        } else {
+            let fs: Vec<str> = []
+            for j in 0..input.root_features.len() { fs.push(input.root_features[j].clone()) }
+            fs
+        }
+        let id = state_add_node(mut st, move root_rel, true, .None) catch {
+            e => return ([], st.clash, false, e)
+        }
+        state_request(mut st, id, init_feats, input.default_features)
+    }
+
+    loop (qi: u64 = 0) {
+        if qi >= st.queue.len() { break }
+        let id = st.queue[qi]
+        {
+            let slot = st.nodes.items.slice_mut(id, id + 1)
+            slot[0].queued = false
+        }
+        let (feats, reqs, err_msg, ok) = compute_feature_closure(st.nodes[id], input.include_dev, input.include_build)
+        if !ok {
+            st.conflict.push(id)
+            st.clash = err_msg
+            return ([], st.clash, compute_backjump(st, mut decisions), .UnknownFeature)
+        }
+        {
+            let slot = st.nodes.items.slice_mut(id, id + 1)
+            slot[0].enabled_feats = feats
+        }
+        for r in 0..reqs.len() {
+            let dep_idx = reqs[r].dep_idx
+            let dep_copy = {
+                let d = st.nodes[id].pkg.deps[dep_idx]
+                let fs: Vec<str> = []
+                for k in 0..d.features.len() { fs.push(d.features[k].clone()) }
+                DepSpec {
+                    package: d.package.clone(),
+                    req: d.req.clone(),
+                    kind: d.kind,
+                    optional: d.optional,
+                    default_features: d.default_features,
+                    features: fs,
+                }
+            }
+            let child_id = state_choose_dep(mut st, reg, input.lock, mut decisions, id, dep_copy) catch {
+                e => {
+                    st.conflict.push(id)
+                    let can_retry = match e {
+                        .VersionConflict => compute_backjump(st, mut decisions)
+                        .UnknownFeature => compute_backjump(st, mut decisions)
+                        .LinksConflict => compute_backjump(st, mut decisions)
+                        _ => false
+                    }
+                    return ([], st.clash, can_retry, e)
+                }
+            }
+            {
+                let slot = st.nodes.items.slice_mut(id, id + 1)
+                let exists = for ei in 0..slot[0].edges.len() {
+                    if slot[0].edges[ei].dep_idx == dep_idx { break true }
+                } else {
+                    false
+                }
+                if !exists {
+                    slot[0].edges.push(NodeEdge { dep_idx, child_id })
+                }
+            }
+            // Merge dependency-declared features + feature-rule-activated features onto child.
+            let combined_feats: Vec<str> = []
+            for k in 0..dep_copy.features.len() { let _ = push_unique_str(mut combined_feats, dep_copy.features[k]) }
+            let extra = reqs[r].features
+            for k in 0..extra.len() { let _ = push_unique_str(mut combined_feats, extra[k]) }
+            state_request(mut st, child_id, combined_feats, dep_copy.default_features)
+        }
+        continue(qi + 1)
+    }
+
+    let out: Vec<ResolvedNode> = Vec.with_capacity(st.nodes.len())
+    for i in 0..st.nodes.len() {
+        let n = st.nodes[i]
+        let fcopy: Vec<str> = []
+        for k in 0..n.enabled_feats.len() { fcopy.push(n.enabled_feats[k].clone()) }
+        sort_strings(mut fcopy)
+        let dep_names: Vec<str> = []
+        for k in 0..n.edges.len() {
+            let cn = st.nodes[n.edges[k].child_id].pkg
+            dep_names.push("${cn.name}@${cn.version}")
+        }
+        sort_strings(mut dep_names)
+        out.push(ResolvedNode {
+            name: n.pkg.name.clone(),
+            version: n.pkg.version.clone(),
+            root: n.root,
+            features: fcopy,
+            deps: dep_names,
+        })
+    }
+    out.sort_by({ a, b =>
+        let nc = cmp_bytes_lex(a.name[0..a.name.len()], b.name[0..b.name.len()])
+        if nc != .Equal { nc } else { cmp_bytes_lex(a.version[0..a.version.len()], b.version[0..b.version.len()]) }
+    })
+    (out, "", false, .EmptyWorkspace)
+}
+
+priv fn find_resolved_idx(nodes: Vec<ResolvedNode>, id: view str) -> Option<u64> {
+    for i in 0..nodes.len() {
+        let key = "${nodes[i].name}@${nodes[i].version}"
+        if key[0..key.len()] == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn cycle_dfs(
+    nodes: Vec<ResolvedNode>,
+    u: u64,
+    mut color: Vec<u8>,
+    mut stack: Vec<u64>,
+    mut cycles: Vec<str>,
+) {
+    let slot = color.items.slice_mut(u, u + 1)
+    slot[0] = 1
+    stack.push(u)
+    let deps = nodes[u].deps
+    for i in 0..deps.len() {
+        let dv: view str = deps[i][0..deps[i].len()]
+        let .Some(v) = find_resolved_idx(nodes, dv) else { continue }
+        if color[v] == 1 {
+            // Record deterministic cycle path starting at v.
+            let msg = ""
+            let started = false
+            for k in 0..stack.len() {
+                if stack[k] == v { started = true }
+                if started {
+                    if !msg.is_empty() { msg.push(" -> ") }
+                    msg.push("${nodes[stack[k]].name}@${nodes[stack[k]].version}")
+                }
+            }
+            msg.push(" -> ${nodes[v].name}@${nodes[v].version}")
+            let _ = push_unique_str(mut cycles, msg)
+        } else if color[v] == 0 {
+            cycle_dfs(nodes, v, mut color, mut stack, mut cycles)
+        }
+    }
+    if stack.len() > 0 {
+        stack.truncate(stack.len() - 1)
+    }
+    let slot_done = color.items.slice_mut(u, u + 1)
+    slot_done[0] = 2
+}
+
+/// Detects dependency cycles in a resolved graph using 3-color DFS.
+/// Returns deterministic cycle descriptions (`"a@1.0.0 -> b@1.0.0 -> a@1.0.0"`).
+pub fn detect_cycles(res: SolveResult) -> Vec<str> {
+    let n = res.nodes.len()
+    let color: Vec<u8> = Vec.filled(n, 0)
+    let stack: Vec<u64> = []
+    let cycles: Vec<str> = []
+    for i in 0..n {
+        if color[i] == 0 {
+            cycle_dfs(res.nodes, i, mut color, mut stack, mut cycles)
+        }
+    }
+    sort_strings(mut cycles)
+    cycles
+}
+
+/// Returns true if the resolved dependency graph contains at least one cycle.
+pub fn has_cycle(res: SolveResult) -> bool {
+    detect_cycles(res).len() > 0
+}
+
+/// Builds a deterministic lockfile sorted by `(name, version)` with sorted edges.
+pub fn generate_lockfile(res: SolveResult) -> Lockfile {
+    let entries: Vec<LockEntry> = Vec.with_capacity(res.nodes.len())
+    for i in 0..res.nodes.len() {
+        let n = res.nodes[i]
+        let edges: Vec<str> = Vec.with_capacity(n.deps.len())
+        for k in 0..n.deps.len() { edges.push(n.deps[k].clone()) }
+        sort_strings(mut edges)
+        entries.push(LockEntry {
+            name: n.name.clone(),
+            version: n.version.clone(),
+            edges,
+        })
+    }
+    entries.sort_by({ a, b =>
+        let nc = cmp_bytes_lex(a.name[0..a.name.len()], b.name[0..b.name.len()])
+        if nc != .Equal { nc } else { cmp_bytes_lex(a.version[0..a.version.len()], b.version[0..b.version.len()]) }
+    })
+    Lockfile { entries }
+}
+
+/// Renders a deterministic Cargo.lock v3 TOML document.
+pub fn render_lockfile_toml(lock: Lockfile) -> str {
+    let out = "# This file is automatically @generated by quarz_pkg_solve.\n# It is not intended for manual editing.\nversion = 3\n"
+    for i in 0..lock.entries.len() {
+        let e = lock.entries[i]
+        out.push("\n[[package]]\nname = \"${e.name}\"\nversion = \"${e.version}\"\n")
+        if e.edges.len() > 0 {
+            out.push("dependencies = [\n")
+            for k in 0..e.edges.len() {
+                out.push(" \"${e.edges[k]}\",\n")
+            }
+            out.push("]\n")
+        }
+    }
+    out
+}
+
+/// Solves workspace dependencies with conflict-directed backjumping and feature unification.
+pub fn resolve_dependencies(input: SolveInput, reg: Registry) -> SolveOutcome {
+    if input.roots.len() == 0 {
+        return SolveOutcome { ok: false, err: .EmptyWorkspace, clash: "empty workspace" }
+    }
+    let decisions: Vec<Decision> = []
+    let max_tries = if input.max_backtracks == 0 { 1 } else { input.max_backtracks }
+    for attempt in 0..max_tries {
+        let (nodes, clash, can_retry, err) = run_attempt(input, reg, mut decisions)
+        if clash.is_empty() {
+            let res = SolveResult { nodes, backtracks: attempt, clash: "" }
+            if input.reject_cycles {
+                let cycles = detect_cycles(res)
+                if cycles.len() > 0 {
+                    return SolveOutcome {
+                        ok: false,
+                        err: .CyclicDependency,
+                        clash: "dependency cycle: ${cycles[0]}",
+                    }
+                }
+            }
+            return SolveOutcome { ok: true, result: res }
+        }
+        if !can_retry {
+            return SolveOutcome { ok: false, err, clash }
+        }
+    }
+    SolveOutcome { ok: false, err: .ResolutionBudget, clash: "backtrack budget exceeded" }
+}
+
+/// Formats a resolved dependency graph into a deterministic human-readable report.
+pub fn format_resolution(res: SolveResult) -> str {
+    let out = "resolved ${res.nodes.len()} packages (backtracks=${res.backtracks})\n"
+    for i in 0..res.nodes.len() {
+        let n = res.nodes[i]
+        out.push("  ${n.name}@${n.version}")
+        if n.features.len() > 0 {
+            out.push(" [")
+            for k in 0..n.features.len() {
+                if k > 0 { out.push(",") }
+                out.push(n.features[k])
+            }
+            out.push("]")
+        }
+        if n.deps.len() > 0 {
+            out.push(" -> ")
+            for k in 0..n.deps.len() {
+                if k > 0 { out.push(", ") }
+                out.push(n.deps[k])
+            }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Realistic conflict+backtrack+feature scenario used by `demo` and `bench`
+// ---------------------------------------------------------------------------
+
+priv fn clone_dep(d: DepSpec) -> DepSpec {
+    let fs: Vec<str> = Vec.with_capacity(d.features.len())
+    for j in 0..d.features.len() { fs.push(d.features[j].clone()) }
+    DepSpec {
+        package: d.package.clone(),
+        req: d.req.clone(),
+        kind: d.kind,
+        optional: d.optional,
+        default_features: d.default_features,
+        features: fs,
+    }
+}
+
+priv fn clone_feature_rule(fr: FeatureRule) -> FeatureRule {
+    let en: Vec<str> = Vec.with_capacity(fr.enables.len())
+    for j in 0..fr.enables.len() { en.push(fr.enables[j].clone()) }
+    FeatureRule { name: fr.name.clone(), enables: en }
+}
+
+priv fn make_release(name: str, ver: str, yanked: bool, links: str, deps: Vec<DepSpec>, default_features: Vec<str>, features: Vec<FeatureRule>) -> PkgRelease {
+    let parsed = parse_version(ver) catch {
+        e => {
+            assert (e == .InvalidVersion && false)
+            Version { major: 0, minor: 0, patch: 0 }
+        }
+    }
+    let dc: Vec<DepSpec> = Vec.with_capacity(deps.len())
+    for i in 0..deps.len() { dc.push(clone_dep(deps[i])) }
+    let dfc: Vec<str> = Vec.with_capacity(default_features.len())
+    for i in 0..default_features.len() { dfc.push(default_features[i].clone()) }
+    let fc: Vec<FeatureRule> = Vec.with_capacity(features.len())
+    for i in 0..features.len() { fc.push(clone_feature_rule(features[i])) }
+    PkgRelease {
+        name: name.clone(),
+        version: ver.clone(),
+        parsed_ver: parsed,
+        yanked,
+        links: links.clone(),
+        deps: dc,
+        default_features: dfc,
+        features: fc,
+    }
+}
+
+priv fn build_demo_fixture() -> (SolveInput, Registry) {
+    let reg = Registry.new()
+    // `core` 2.0.0 and 1.2.0 and 1.1.0 (1.3.0 yanked).
+    Registry.add_release(mut reg, make_release("core", "2.0.0", false, "", [], [], [FeatureRule { name: "serde" }, FeatureRule { name: "std" }]))
+    Registry.add_release(mut reg, make_release("core", "1.3.0", true, "", [], [], [FeatureRule { name: "serde" }, FeatureRule { name: "std" }]))
+    Registry.add_release(mut reg, make_release("core", "1.2.0", false, "", [], ["std"], [FeatureRule { name: "serde" }, FeatureRule { name: "std" }]))
+    Registry.add_release(mut reg, make_release("core", "1.1.0", false, "", [], [], [FeatureRule { name: "std" }]))
+
+    // `net` 2.0.0 needs `core ^2.0` (conflicts with `log` needing `core ^1.0`); `net` 1.5.0 needs `core ^1.1`.
+    Registry.add_release(mut reg, make_release(
+        "net", "2.0.0", false, "",
+        [DepSpec { package: "core", req: "^2.0", features: ["serde"] }],
+        [], [],
+    ))
+    Registry.add_release(mut reg, make_release(
+        "net", "1.5.0", false, "",
+        [DepSpec { package: "core", req: "^1.1", features: ["std"] }],
+        [], [FeatureRule { name: "json", enables: ["core/serde"] }],
+    ))
+
+    // `log` 1.0.0 needs `core ^1.0` with `serde`.
+    Registry.add_release(mut reg, make_release(
+        "log", "1.0.0", false, "",
+        [DepSpec { package: "core", req: "^1.0", features: ["serde"] }],
+        [], [],
+    ))
+
+    // `app` depends on `net ^1.0 || ^2.0` modeled as `>=1.0, <3.0` and `log ^1.0`.
+    let root = make_release(
+        "app", "0.1.0", false, "",
+        [
+            DepSpec { package: "net", req: ">=1.0, <3.0", features: [] },
+            DepSpec { package: "log", req: "^1.0", features: [] },
+        ],
+        [],
+        [FeatureRule { name: "full", enables: ["net?/json"] }],
+    )
+    let input = SolveInput {
+        roots: [root],
+        root_features: ["full"],
+        default_features: true,
+    }
+    (input, reg)
+}
+
+priv fn run_bench(iters: u64) -> str needs { std.sys.Clock } {
+    let (input, reg) = build_demo_fixture()
+    let t0 = std.sys.Clock.now()
+    let ok_count: u64 = 0
+    let bt_sum: u64 = 0
+    let node_sum: u64 = 0
+    for _ in 0..iters {
+        let out = resolve_dependencies(input, reg)
+        if out.ok {
+            ok_count += 1
+            bt_sum += out.result.backtracks
+            node_sum += out.result.nodes.len()
+        }
+    }
+    let t1 = std.sys.Clock.now()
+    let elapsed_ns = if t1 > t0 { t1 - t0 } else { 1 }
+    let rate = (iters.to_f64() / (elapsed_ns.to_f64() / 1_000_000_000.0)).to_u64()
+    "quarz-pkg-solve bench: iters=$iters ok=$ok_count nodes=$node_sum backtracks=$bt_sum elapsed_ms=${elapsed_ns / 1_000_000} rate=$rate resolves/s\n"
+}
+
+priv fn usage() -> str {
+    "usage:\n  quarz-pkg-solve semver REQ VERSION\n  quarz-pkg-solve cmp VER_A VER_B\n  quarz-pkg-solve demo\n  quarz-pkg-solve bench [ITERS]\n"
+}
+
+priv fn write_out(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("quarz-pkg-solve: stdout write failed")
+            return 1
+        }
+    }
+    0
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    if args.len() == 0 || args[0] == "--help" || args[0] == "-h" {
+        return write_out(usage())
+    }
+    let cmd = args[0]
+    if cmd == "semver" {
+        if args.len() < 3 { std.sys.Stdio.eprintln(usage()); return 2 }
+        let req = parse_req(args[1]) catch {
+            e => { std.sys.Stdio.eprintln("quarz-pkg-solve: bad req: $e"); return 2 }
+        }
+        let ver = parse_version(args[2]) catch {
+            e => { std.sys.Stdio.eprintln("quarz-pkg-solve: bad version: $e"); return 2 }
+        }
+        if req_matches(req, ver) {
+            let _ = write_out("match\n")
+            return 0
+        }
+        let _ = write_out("no-match\n")
+        return 1
+    }
+    if cmd == "cmp" {
+        if args.len() < 3 { std.sys.Stdio.eprintln(usage()); return 2 }
+        let a = parse_version(args[1]) catch {
+            e => { std.sys.Stdio.eprintln("quarz-pkg-solve: bad version: $e"); return 2 }
+        }
+        let b = parse_version(args[2]) catch {
+            e => { std.sys.Stdio.eprintln("quarz-pkg-solve: bad version: $e"); return 2 }
+        }
+        let sym = match version_cmp(a, b) {
+            .Less => "<\n"
+            .Equal => "=\n"
+            .Greater => ">\n"
+        }
+        return write_out(sym)
+    }
+    if cmd == "demo" {
+        let (input, reg) = build_demo_fixture()
+        let out = resolve_dependencies(input, reg)
+        if !out.ok {
+            std.sys.Stdio.eprintln("quarz-pkg-solve: ${out.err}: ${out.clash}")
+            return 1
+        }
+        if has_cycle(out.result) {
+            std.sys.Stdio.eprintln("quarz-pkg-solve: warning: cycle detected")
+        }
+        return write_out(format_resolution(out.result))
+    }
+    if cmd == "lock" {
+        let (input, reg) = build_demo_fixture()
+        let out = resolve_dependencies(input, reg)
+        if !out.ok {
+            std.sys.Stdio.eprintln("quarz-pkg-solve: ${out.err}: ${out.clash}")
+            return 1
+        }
+        let lock = generate_lockfile(out.result)
+        return write_out(render_lockfile_toml(lock))
+    }
+    if cmd == "bench" {
+        let iters: u64 = if args.len() >= 2 {
+            std.num.parse_u64(args[1]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    std.sys.Stdio.eprintln("quarz-pkg-solve: invalid ITERS")
+                    return 2
+                }
+            }
+        } else {
+            10_000
+        }
+        if iters == 0 || iters > 1_000_000 {
+            std.sys.Stdio.eprintln("quarz-pkg-solve: ITERS must be 1..1000000")
+            return 2
+        }
+        return write_out(run_bench(iters))
+    }
+    std.sys.Stdio.eprintln(usage())
+    2
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    run_cli(std.os.args())
+}

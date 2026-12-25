@@ -1,0 +1,1219 @@
+namespace quarz_rust_mir
+
+// Pure-Blood AST -> MIR lowering for full Rust constructs:
+// structs (named/tuple/unit, field projection & update), enums/tagged unions
+// (discriminant read/write, variant downcast), tuples, arrays/slices (indexing
+// with bounds Assert), references (&T/&mut T, deref), closures (capture env
+// struct + call lowering), traits/vtables (dynamic dispatch descriptors + fat
+// pointer lowering), match switches (SwitchInt + decision tables), and
+// structured Drop / StorageLive / StorageDead elaboration on scope exit and
+// early return/break.
+
+// ---------------------------------------------------------------------------
+// Aggregate kinds (stored in Rvalue.Aggregate.kind)
+// ---------------------------------------------------------------------------
+
+pub const AGGR_UNIT: u32 = 0u32
+pub const AGGR_TUPLE: u32 = 1u32
+pub const AGGR_ARRAY: u32 = 2u32
+pub const AGGR_STRUCT: u32 = 3u32
+pub const AGGR_ENUM: u32 = 4u32
+pub const AGGR_CLOSURE: u32 = 5u32
+pub const AGGR_FAT_PTR: u32 = 6u32
+pub const AGGR_SLICE_FAT_PTR: u32 = 7u32
+
+// ---------------------------------------------------------------------------
+// Type / Struct / Enum / Trait / Vtable Metadata
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show)
+pub enum StructKind {
+    Named
+    Tuple
+    Unit
+}
+
+pub struct FieldDef {
+    pub name: str
+    pub ty_id: u32
+    pub offset: u32
+}
+
+pub struct StructDef {
+    pub ty_id: u32
+    pub name: str
+    pub kind: StructKind
+    pub fields: Vec<FieldDef>
+    pub needs_drop: bool
+}
+
+pub struct VariantDef {
+    pub name: str
+    pub discriminant: u64
+    pub payload_tys: Vec<u32>
+}
+
+pub struct EnumDef {
+    pub ty_id: u32
+    pub name: str
+    pub variants: Vec<VariantDef>
+    pub needs_drop: bool
+}
+
+pub struct VtableDesc {
+    pub trait_name: str
+    pub concrete_ty: u32
+    pub size_bytes: u64
+    pub align_bytes: u64
+    pub drop_sym: str
+    pub method_syms: Vec<str>
+}
+
+pub struct ClosureDesc {
+    pub closure_id: u32
+    pub env_ty_id: u32
+    pub body_fn_sym: str
+    pub capture_count: u64
+}
+
+pub struct TypeRegistry {
+    pub structs: Vec<StructDef>
+    pub enums: Vec<EnumDef>
+    pub vtables: Vec<VtableDesc>
+    pub drop_tys: Vec<bool>
+}
+
+pub fn TypeRegistry.new() -> TypeRegistry {
+    TypeRegistry {
+        structs: []
+        enums: []
+        vtables: []
+        drop_tys: []
+    }
+}
+
+pub fn TypeRegistry.register_drop(mut r: TypeRegistry, ty_id: u32, needs_drop: bool) {
+    let idx = ty_id.to_u64()
+    if (r.drop_tys.len() <= idx) {
+        r.drop_tys.reserve(idx + 1 - r.drop_tys.len())
+        while (r.drop_tys.len() <= idx) {
+            r.drop_tys.push(false)
+        }
+    }
+    r.drop_tys[idx] = needs_drop
+}
+
+pub fn TypeRegistry.ty_needs_drop(r: TypeRegistry, ty_id: u32) -> bool {
+    let idx = ty_id.to_u64()
+    if (idx < r.drop_tys.len()) {
+        return r.drop_tys[idx]
+    }
+    for i in 0u64..r.structs.len() {
+        if (r.structs[i].ty_id == ty_id) {
+            return r.structs[i].needs_drop
+        }
+    }
+    for i in 0u64..r.enums.len() {
+        if (r.enums[i].ty_id == ty_id) {
+            return r.enums[i].needs_drop
+        }
+    }
+    false
+}
+
+pub fn TypeRegistry.add_struct(mut r: TypeRegistry, move def: StructDef) -> u32 {
+    let tid = def.ty_id
+    let nd = def.needs_drop
+    r.structs.push(move def)
+    r.register_drop(tid, nd)
+    tid
+}
+
+pub fn TypeRegistry.add_enum(mut r: TypeRegistry, move def: EnumDef) -> u32 {
+    let tid = def.ty_id
+    let nd = def.needs_drop
+    r.enums.push(move def)
+    r.register_drop(tid, nd)
+    tid
+}
+
+pub fn TypeRegistry.add_vtable(mut r: TypeRegistry, move vt: VtableDesc) -> u32 {
+    let id = r.vtables.len().to_u32()
+    r.vtables.push(move vt)
+    id
+}
+
+pub fn TypeRegistry.find_struct_field(r: TypeRegistry, ty_id: u32, field_name: str) -> Option<u32> {
+    for i in 0u64..r.structs.len() {
+        if (r.structs[i].ty_id == ty_id) {
+            for fi in 0u64..r.structs[i].fields.len() {
+                if (r.structs[i].fields[fi].name == field_name) {
+                    return .Some(fi.to_u32())
+                }
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Lowering Errors & Match Decision Table
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LowerError {
+    UnknownLocal
+    InvalidExprId { id: u32 }
+    InvalidStmtId { id: u32 }
+    InvalidVtable { id: u32 }
+    InvalidMethodIndex { vtable: u32, method: u32 }
+    BreakOutsideLoop
+    ContinueOutsideLoop
+    EmptyMatch
+    Mir { err: MirError }
+}
+
+@derive(Copy)
+pub struct DecisionEntry {
+    pub value: u64
+    pub arm_index: u32
+}
+
+pub struct DecisionTable {
+    pub entries: Vec<DecisionEntry>
+    pub has_wildcard: bool
+    pub wildcard_arm: u32
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MatchPattern {
+    Wildcard
+    Int { val: u64 }
+    Bool { val: bool }
+    Variant { discriminant: u64, has_binding: bool }
+}
+
+pub struct MatchArm {
+    pub pattern: MatchPattern
+    pub binding_name: str
+    pub binding_ty_id: u32
+    pub body: u32
+}
+
+pub fn build_decision_table(arms: [MatchArm]) -> DecisionTable {
+    let entries: Vec<DecisionEntry> = []
+    let has_wildcard = false
+    let wildcard_arm: u32 = INVALID_U32
+    for i in 0u64..arms.len() {
+        match (arms[i].pattern) {
+            .Wildcard => {
+                if (!has_wildcard) {
+                    has_wildcard = true
+                    wildcard_arm = i.to_u32()
+                }
+            }
+            .Int { val } => {
+                let dup = false
+                for k in 0u64..entries.len() {
+                    if (entries[k].value == val) {
+                        dup = true
+                    }
+                }
+                if (!dup) {
+                    entries.push(DecisionEntry { value: val, arm_index: i.to_u32() })
+                }
+            }
+            .Bool { val } => {
+                let v: u64 = if (val) { 1u64 } else { 0u64 }
+                let dup = false
+                for k in 0u64..entries.len() {
+                    if (entries[k].value == v) {
+                        dup = true
+                    }
+                }
+                if (!dup) {
+                    entries.push(DecisionEntry { value: v, arm_index: i.to_u32() })
+                }
+            }
+            .Variant { discriminant, has_binding } => {
+                let _ = has_binding
+                let dup = false
+                for k in 0u64..entries.len() {
+                    if (entries[k].value == discriminant) {
+                        dup = true
+                    }
+                }
+                if (!dup) {
+                    entries.push(DecisionEntry { value: discriminant, arm_index: i.to_u32() })
+                }
+            }
+        }
+    }
+    DecisionTable {
+        entries: move entries
+        has_wildcard: has_wildcard
+        wildcard_arm: wildcard_arm
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Arena-based Rust AST (statements & expressions)
+// ---------------------------------------------------------------------------
+
+pub enum AstStmt {
+    Let {
+        name: str
+        ty_id: u32
+        is_mut: bool
+        needs_drop: bool
+        init: u32
+    }
+    AssignLocal {
+        name: str
+        value: u32
+    }
+    AssignField {
+        base: u32
+        field_idx: u32
+        value: u32
+    }
+    AssignDeref {
+        target: u32
+        value: u32
+    }
+    AssignIndex {
+        base: u32
+        index: u32
+        value: u32
+        len_hint: u64
+    }
+    Expr {
+        expr: u32
+    }
+}
+
+pub enum AstExpr {
+    Unit
+    Bool { val: bool }
+    Int { val: u64 }
+    Var { name: str }
+    Binary { op: BinOp, lhs: u32, rhs: u32, ty_id: u32 }
+    Unary { op: UnOp, operand: u32, ty_id: u32 }
+    Block { stmts: Vec<u32>, tail: u32, has_tail: bool, ty_id: u32 }
+    If { cond: u32, then_expr: u32, else_expr: u32, has_else: bool, ty_id: u32 }
+    Match { scrutinee: u32, arms: Vec<MatchArm>, ty_id: u32 }
+    Loop { body: u32, ty_id: u32 }
+    Break
+    Continue
+    Return { value: u32, has_value: bool }
+    StructInit { ty_id: u32, fields: Vec<u32> }
+    StructUpdate { ty_id: u32, base: u32, field_idx: u32, value: u32 }
+    FieldGet { base: u32, field_idx: u32, ty_id: u32 }
+    TupleInit { ty_id: u32, elems: Vec<u32> }
+    ArrayInit { ty_id: u32, elems: Vec<u32> }
+    SliceCreate { ty_id: u32, base: u32, from: u32, to: u32 }
+    Index { base: u32, index: u32, len_hint: u64, ty_id: u32 }
+    EnumInit { ty_id: u32, variant: u32, payload: u32, has_payload: bool }
+    DiscriminantOf { expr: u32 }
+    VariantDowncast { expr: u32, variant: u32, field_idx: u32, ty_id: u32 }
+    Ref { is_mut: bool, target: u32, ty_id: u32 }
+    Deref { target: u32, ty_id: u32 }
+    ClosureInit { closure_id: u32, env_ty_id: u32, body_fn_sym: str, captures: Vec<u32> }
+    CallDirect { func_sym: str, args: Vec<u32>, ret_ty_id: u32 }
+    CallClosure { closure_expr: u32, body_fn_sym: str, args: Vec<u32>, ret_ty_id: u32 }
+    MakeTraitObject { data_expr: u32, vtable_id: u32, ty_id: u32 }
+    CallTraitMethod { receiver: u32, vtable_id: u32, method_idx: u32, args: Vec<u32>, ret_ty_id: u32 }
+}
+
+pub struct AstArena {
+    pub stmts: Vec<AstStmt>
+    pub exprs: Vec<AstExpr>
+}
+
+pub fn AstArena.new() -> AstArena {
+    AstArena { stmts: [], exprs: [] }
+}
+
+pub fn AstArena.add_expr(mut a: AstArena, move e: AstExpr) -> u32 {
+    let id = a.exprs.len().to_u32()
+    a.exprs.push(move e)
+    id
+}
+
+pub fn AstArena.add_stmt(mut a: AstArena, move s: AstStmt) -> u32 {
+    let id = a.stmts.len().to_u32()
+    a.stmts.push(move s)
+    id
+}
+
+pub struct ParamSpec {
+    pub name: str
+    pub ty_id: u32
+    pub needs_drop: bool
+}
+
+pub struct LowerResult {
+    pub body: MirBody
+    pub vtables: Vec<VtableDesc>
+    pub closures: Vec<ClosureDesc>
+    pub drops_elaborated: u64
+    pub bounds_checks: u64
+    pub decision_tables: Vec<DecisionTable>
+}
+
+// ---------------------------------------------------------------------------
+// Scope / Drop Elaboration Helpers
+// ---------------------------------------------------------------------------
+
+priv struct Binding {
+    name: str
+    local: LocalId
+    needs_drop: bool
+    moved: bool
+}
+
+priv struct Scope {
+    locals: Vec<LocalId>
+}
+
+@derive(Copy)
+priv struct LoopTarget {
+    header_bb: BlockId
+    exit_bb: BlockId
+    scope_depth: u64
+}
+
+pub struct LowerCtx {
+    pub mir: MirBody
+    pub reg: TypeRegistry
+    pub closures: Vec<ClosureDesc>
+    pub decision_tables: Vec<DecisionTable>
+    pub drops_elaborated: u64
+    pub bounds_checks: u64
+    priv bindings: Vec<Binding>
+    priv scopes: Vec<Scope>
+    priv loops: Vec<LoopTarget>
+}
+
+priv fn LowerCtx.push_scope(mut ctx: LowerCtx) {
+    ctx.scopes.push(Scope { locals: [] })
+}
+
+priv fn LowerCtx.record_local(mut ctx: LowerCtx, name: str, local: LocalId, needs_drop: bool) {
+    ctx.bindings.push(Binding {
+        name: name.clone()
+        local: local
+        needs_drop: needs_drop
+        moved: false
+    })
+    if (ctx.scopes.len() > 0) {
+        let top = ctx.scopes.len() - 1
+        ctx.scopes[top].locals.push(local)
+    }
+}
+
+priv fn LowerCtx.lookup_local(ctx: LowerCtx, name: str) -> Option<LocalId> {
+    let n = ctx.bindings.len()
+    for rev in 0u64..n {
+        let idx = n - 1 - rev
+        if (ctx.bindings[idx].name == name) {
+            return .Some(ctx.bindings[idx].local)
+        }
+    }
+    .None
+}
+
+priv fn LowerCtx.local_needs_drop(ctx: LowerCtx, local: LocalId) -> bool {
+    let li = local.raw.to_u64()
+    if (li < ctx.mir.locals.len()) {
+        return ctx.mir.locals[li].needs_drop
+    }
+    false
+}
+
+/// Emits structured Drop terminators (for `needs_drop` locals) and StorageDead
+/// statements in LIFO reverse order starting at `cur_bb`, ending by jumping to
+/// `after_bb` (or returning the final block if `after_bb` is invalid).
+pub fn elaborate_scope_drops(
+    mut m: MirBody
+    cur_bb: BlockId
+    active_locals: [LocalId]
+    after_bb: BlockId
+) -> (BlockId, u64) fails { MirError } {
+    let bb = cur_bb
+    let drops: u64 = 0
+    let n = active_locals.len()
+    for rev in 0u64..n {
+        let local = active_locals[n - 1 - rev]
+        let li = local.raw.to_u64()
+        let needs_drop = li < m.locals.len() && m.locals[li].needs_drop
+        if (needs_drop) {
+            let next_bb = m.new_block(false)
+            m.set_terminator(bb, .Drop {
+                place: Place.local_only(local)
+                target: next_bb
+                unwind: BlockId.none()
+            })?
+            bb = next_bb
+            drops += 1
+        }
+        m.push_stmt(bb, .StorageDead { local: local })?
+    }
+    if (after_bb.is_valid()) {
+        m.set_terminator(bb, .Goto { target: after_bb })?
+        return (after_bb, drops)
+    }
+    (bb, drops)
+}
+
+priv fn LowerCtx.emit_drops_from_depth(mut ctx: LowerCtx, cur_bb: BlockId, target_depth: u64) -> BlockId fails { MirError } {
+    let locals_to_drop: Vec<LocalId> = []
+    let s_len = ctx.scopes.len()
+    if (s_len > target_depth) {
+        for depth in target_depth..s_len {
+            let sc = ctx.scopes[depth].locals.view_of()
+            for i in 0u64..sc.len() {
+                locals_to_drop.push(sc[i])
+            }
+        }
+    }
+    let res = elaborate_scope_drops(mut ctx.mir, cur_bb, locals_to_drop.view_of(), BlockId.none())?
+    ctx.drops_elaborated += res.1
+    res.0
+}
+
+priv fn LowerCtx.pop_scope(mut ctx: LowerCtx, cur_bb: BlockId) -> BlockId fails { MirError } {
+    if (ctx.scopes.len() == 0) {
+        return cur_bb
+    }
+    let top_idx = ctx.scopes.len() - 1
+    let to_drop = ctx.scopes[top_idx].locals.view_of()
+    let locals_copy: Vec<LocalId> = []
+    for i in 0u64..to_drop.len() {
+        locals_copy.push(to_drop[i])
+    }
+    let res = elaborate_scope_drops(mut ctx.mir, cur_bb, locals_copy.view_of(), BlockId.none())?
+    ctx.drops_elaborated += res.1
+    ctx.scopes.truncate(top_idx)
+    res.0
+}
+
+priv fn LowerCtx.assign_temp(mut ctx: LowerCtx, bb: BlockId, ty_id: u32, rv: Rvalue) -> LocalId fails { MirError } {
+    let tmp = ctx.mir.add_temp(ty_id, ctx.reg.ty_needs_drop(ty_id))
+    ctx.mir.push_stmt(bb, .StorageLive { local: tmp })?
+    ctx.mir.push_stmt(bb, .Assign { place: Place.local_only(tmp), rvalue: rv })?
+    tmp
+}
+
+priv fn LowerCtx.lower_stmt(mut ctx: LowerCtx, arena: AstArena, stmt_id: u32, cur_bb: BlockId) -> (BlockId, bool) fails { LowerError, MirError } {
+    if (stmt_id.to_u64() >= arena.stmts.len()) {
+        fail LowerError.InvalidStmtId { id: stmt_id }
+    }
+    let s = arena.stmts[stmt_id.to_u64()]
+    match (s) {
+        .Let { name, ty_id, is_mut, needs_drop, init } => {
+            let flags: u32 = if (is_mut) { LOCAL_MUT } else { 0u32 }
+            let nd = needs_drop || ctx.reg.ty_needs_drop(ty_id)
+            if (nd) {
+                flags = flags | LOCAL_DROP
+            }
+            let loc = ctx.mir.add_local(ty_id, name, flags)
+            ctx.mir.push_stmt(cur_bb, .StorageLive { local: loc })?
+            let er = ctx.lower_expr(arena, init, cur_bb)?
+            if (er.terminated) {
+                return (er.bb, true)
+            }
+            ctx.mir.push_stmt(er.bb, .Assign {
+                place: Place.local_only(loc)
+                rvalue: .Use { operand: .Copy { place: Place.local_only(er.local) } }
+            })?
+            ctx.record_local(name, loc, nd)
+            (er.bb, false)
+        }
+        .AssignLocal { name, value } => {
+            let .Some(loc) = ctx.lookup_local(name) else {
+                fail LowerError.UnknownLocal
+            }
+            let er = ctx.lower_expr(arena, value, cur_bb)?
+            if (er.terminated) {
+                return (er.bb, true)
+            }
+            let bb = er.bb
+            if (ctx.local_needs_drop(loc)) {
+                let next_bb = ctx.mir.new_block(false)
+                ctx.mir.set_terminator(bb, .Drop {
+                    place: Place.local_only(loc)
+                    target: next_bb
+                    unwind: BlockId.none()
+                })?
+                ctx.drops_elaborated += 1
+                bb = next_bb
+            }
+            ctx.mir.push_stmt(bb, .Assign {
+                place: Place.local_only(loc)
+                rvalue: .Use { operand: .Copy { place: Place.local_only(er.local) } }
+            })?
+            (bb, false)
+        }
+        .AssignField { base, field_idx, value } => {
+            let br = ctx.lower_expr(arena, base, cur_bb)?
+            if (br.terminated) { return (br.bb, true) }
+            let vr = ctx.lower_expr(arena, value, br.bb)?
+            if (vr.terminated) { return (vr.bb, true) }
+            let dst = ctx.mir.make_place(br.local, [.Field { index: field_idx }])?
+            ctx.mir.push_stmt(vr.bb, .Assign {
+                place: dst
+                rvalue: .Use { operand: .Copy { place: Place.local_only(vr.local) } }
+            })?
+            (vr.bb, false)
+        }
+        .AssignDeref { target, value } => {
+            let tr = ctx.lower_expr(arena, target, cur_bb)?
+            if (tr.terminated) { return (tr.bb, true) }
+            let vr = ctx.lower_expr(arena, value, tr.bb)?
+            if (vr.terminated) { return (vr.bb, true) }
+            let dst = ctx.mir.make_place(tr.local, [.Deref])?
+            ctx.mir.push_stmt(vr.bb, .Assign {
+                place: dst
+                rvalue: .Use { operand: .Copy { place: Place.local_only(vr.local) } }
+            })?
+            (vr.bb, false)
+        }
+        .AssignIndex { base, index, value, len_hint } => {
+            let br = ctx.lower_expr(arena, base, cur_bb)?
+            if (br.terminated) { return (br.bb, true) }
+            let ir = ctx.lower_expr(arena, index, br.bb)?
+            if (ir.terminated) { return (ir.bb, true) }
+            let bb = ir.bb
+            if (len_hint > 0) {
+                let cond = ctx.assign_temp(bb, 3u32, .Binary {
+                    op: .Lt
+                    lhs: .Copy { place: Place.local_only(ir.local) }
+                    rhs: .Const { value: .Int { val: len_hint } }
+                })?
+                let ok_bb = ctx.mir.new_block(false)
+                ctx.mir.set_terminator(bb, .Assert {
+                    cond: .Copy { place: Place.local_only(cond) }
+                    expected: true
+                    target: ok_bb
+                    unwind: BlockId.none()
+                })?
+                ctx.bounds_checks += 1
+                bb = ok_bb
+            }
+            let vr = ctx.lower_expr(arena, value, bb)?
+            if (vr.terminated) { return (vr.bb, true) }
+            let dst = ctx.mir.make_place(br.local, [.Index { local: ir.local }])?
+            ctx.mir.push_stmt(vr.bb, .Assign {
+                place: dst
+                rvalue: .Use { operand: .Copy { place: Place.local_only(vr.local) } }
+            })?
+            (vr.bb, false)
+        }
+        .Expr { expr } => {
+            let er = ctx.lower_expr(arena, expr, cur_bb)?
+            (er.bb, er.terminated)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ExprResult {
+    bb: BlockId
+    local: LocalId
+    terminated: bool
+}
+
+priv fn LowerCtx.lower_expr(mut ctx: LowerCtx, arena: AstArena, expr_id: u32, cur_bb: BlockId) -> ExprResult fails { LowerError, MirError } {
+    if (expr_id.to_u64() >= arena.exprs.len()) {
+        fail LowerError.InvalidExprId { id: expr_id }
+    }
+    let e = arena.exprs[expr_id.to_u64()]
+    match (e) {
+        .Unit => {
+            let t = ctx.assign_temp(cur_bb, 0u32, .Use { operand: .Const { value: .Unit } })?
+            ExprResult { bb: cur_bb, local: t, terminated: false }
+        }
+        .Bool { val } => {
+            let t = ctx.assign_temp(cur_bb, 3u32, .Use { operand: .Const { value: .Bool { val: val } } })?
+            ExprResult { bb: cur_bb, local: t, terminated: false }
+        }
+        .Int { val } => {
+            let t = ctx.assign_temp(cur_bb, 1u32, .Use { operand: .Const { value: .Int { val: val } } })?
+            ExprResult { bb: cur_bb, local: t, terminated: false }
+        }
+        .Var { name } => {
+            let .Some(loc) = ctx.lookup_local(name) else {
+                fail LowerError.UnknownLocal
+            }
+            ExprResult { bb: cur_bb, local: loc, terminated: false }
+        }
+        .Binary { op, lhs, rhs, ty_id } => {
+            let lr = ctx.lower_expr(arena, lhs, cur_bb)?
+            if (lr.terminated) { return lr }
+            let rr = ctx.lower_expr(arena, rhs, lr.bb)?
+            if (rr.terminated) { return rr }
+            let t = ctx.assign_temp(rr.bb, ty_id, .Binary {
+                op: op
+                lhs: .Copy { place: Place.local_only(lr.local) }
+                rhs: .Copy { place: Place.local_only(rr.local) }
+            })?
+            ExprResult { bb: rr.bb, local: t, terminated: false }
+        }
+        .Unary { op, operand, ty_id } => {
+            let or_r = ctx.lower_expr(arena, operand, cur_bb)?
+            if (or_r.terminated) { return or_r }
+            let t = ctx.assign_temp(or_r.bb, ty_id, .Unary {
+                op: op
+                operand: .Copy { place: Place.local_only(or_r.local) }
+            })?
+            ExprResult { bb: or_r.bb, local: t, terminated: false }
+        }
+        .Block { stmts, tail, has_tail, ty_id } => {
+            ctx.push_scope()
+            let bb = cur_bb
+            for i in 0u64..stmts.len() {
+                let sr = ctx.lower_stmt(arena, stmts[i], bb)?
+                bb = sr.0
+                if (sr.1) {
+                    let top = ctx.scopes.len() - 1
+                    ctx.scopes.truncate(top)
+                    return ExprResult { bb: bb, local: LocalId.from_raw(0), terminated: true }
+                }
+            }
+            let out_loc = LocalId.from_raw(0)
+            if (has_tail) {
+                let tr = ctx.lower_expr(arena, tail, bb)?
+                if (tr.terminated) {
+                    let top = ctx.scopes.len() - 1
+                    ctx.scopes.truncate(top)
+                    return tr
+                }
+                bb = tr.bb
+                out_loc = ctx.assign_temp(bb, ty_id, .Use { operand: .Copy { place: Place.local_only(tr.local) } })?
+            } else {
+                out_loc = ctx.assign_temp(bb, 0u32, .Use { operand: .Const { value: .Unit } })?
+            }
+            bb = ctx.pop_scope(bb)?
+            ExprResult { bb: bb, local: out_loc, terminated: false }
+        }
+        .If { cond, then_expr, else_expr, has_else, ty_id } => {
+            let cr = ctx.lower_expr(arena, cond, cur_bb)?
+            if (cr.terminated) { return cr }
+            let b_then = ctx.mir.new_block(false)
+            let b_else = ctx.mir.new_block(false)
+            let b_join = ctx.mir.new_block(false)
+            let res_loc = ctx.mir.add_temp(ty_id, ctx.reg.ty_needs_drop(ty_id))
+            ctx.mir.push_stmt(cr.bb, .StorageLive { local: res_loc })?
+            ctx.mir.set_switch(
+                cr.bb
+                .Copy { place: Place.local_only(cr.local) }
+                [SwitchTarget { value: 0, target: b_else }]
+                b_then
+            )?
+
+            let tr = ctx.lower_expr(arena, then_expr, b_then)?
+            let any_live = false
+            if (!tr.terminated) {
+                ctx.mir.push_stmt(tr.bb, .Assign {
+                    place: Place.local_only(res_loc)
+                    rvalue: .Use { operand: .Copy { place: Place.local_only(tr.local) } }
+                })?
+                ctx.mir.set_terminator(tr.bb, .Goto { target: b_join })?
+                any_live = true
+            }
+            if (has_else) {
+                let er = ctx.lower_expr(arena, else_expr, b_else)?
+                if (!er.terminated) {
+                    ctx.mir.push_stmt(er.bb, .Assign {
+                        place: Place.local_only(res_loc)
+                        rvalue: .Use { operand: .Copy { place: Place.local_only(er.local) } }
+                    })?
+                    ctx.mir.set_terminator(er.bb, .Goto { target: b_join })?
+                    any_live = true
+                }
+            } else {
+                ctx.mir.push_stmt(b_else, .Assign {
+                    place: Place.local_only(res_loc)
+                    rvalue: .Use { operand: .Const { value: .Unit } }
+                })?
+                ctx.mir.set_terminator(b_else, .Goto { target: b_join })?
+                any_live = true
+            }
+            if (!any_live) {
+                ctx.mir.set_terminator(b_join, .Unreachable)?
+                return ExprResult { bb: b_join, local: res_loc, terminated: true }
+            }
+            ExprResult { bb: b_join, local: res_loc, terminated: false }
+        }
+        .Match { scrutinee, arms, ty_id } => {
+            if (arms.len() == 0) {
+                fail LowerError.EmptyMatch
+            }
+            let sr = ctx.lower_expr(arena, scrutinee, cur_bb)?
+            if (sr.terminated) { return sr }
+            let discr = ctx.assign_temp(sr.bb, 1u32, .Discriminant { place: Place.local_only(sr.local) })?
+            let dt = build_decision_table(arms.view_of())
+            let arm_bbs: Vec<BlockId> = []
+            for _ in 0u64..arms.len() {
+                arm_bbs.push(ctx.mir.new_block(false))
+            }
+            let b_join = ctx.mir.new_block(false)
+            let res_loc = ctx.mir.add_temp(ty_id, ctx.reg.ty_needs_drop(ty_id))
+            ctx.mir.push_stmt(sr.bb, .StorageLive { local: res_loc })?
+
+            let otherwise_bb = if (dt.has_wildcard) {
+                arm_bbs[dt.wildcard_arm.to_u64()]
+            } else {
+                let b_unreach = ctx.mir.new_block(false)
+                ctx.mir.set_terminator(b_unreach, .Unreachable)?
+                b_unreach
+            }
+
+            if (dt.entries.len() > 0) {
+                let targets: Vec<SwitchTarget> = []
+                for k in 0u64..dt.entries.len() {
+                    let ent = dt.entries[k]
+                    targets.push(SwitchTarget {
+                        value: ent.value
+                        target: arm_bbs[ent.arm_index.to_u64()]
+                    })
+                }
+                ctx.mir.set_switch(
+                    sr.bb
+                    .Copy { place: Place.local_only(discr) }
+                    targets.view_of()
+                    otherwise_bb
+                )?
+            } else {
+                ctx.mir.set_terminator(sr.bb, .Goto { target: otherwise_bb })?
+            }
+
+            ctx.decision_tables.push(move dt)
+            let any_live = false
+            for ai in 0u64..arms.len() {
+                let arm = arms[ai]
+                let abb = arm_bbs[ai]
+                ctx.push_scope()
+                if (arm.pattern is .Variant { discriminant, has_binding }) {
+                    if (has_binding) {
+                        let b_loc = ctx.mir.add_local(arm.binding_ty_id, arm.binding_name, 0u32)
+                        ctx.mir.push_stmt(abb, .StorageLive { local: b_loc })?
+                        let downcast_place = ctx.mir.make_place(sr.local, [.Downcast { variant: discriminant.to_u32() }, .Field { index: 0 }])?
+                        ctx.mir.push_stmt(abb, .Assign {
+                            place: Place.local_only(b_loc)
+                            rvalue: .Use { operand: .Copy { place: downcast_place } }
+                        })?
+                        ctx.record_local(arm.binding_name, b_loc, ctx.reg.ty_needs_drop(arm.binding_ty_id))
+                    }
+                }
+                let ar = ctx.lower_expr(arena, arm.body, abb)?
+                if (!ar.terminated) {
+                    ctx.mir.push_stmt(ar.bb, .Assign {
+                        place: Place.local_only(res_loc)
+                        rvalue: .Use { operand: .Copy { place: Place.local_only(ar.local) } }
+                    })?
+                    let popped = ctx.pop_scope(ar.bb)?
+                    ctx.mir.set_terminator(popped, .Goto { target: b_join })?
+                    any_live = true
+                } else {
+                    let top = ctx.scopes.len() - 1
+                    ctx.scopes.truncate(top)
+                }
+            }
+            if (!any_live) {
+                ctx.mir.set_terminator(b_join, .Unreachable)?
+                return ExprResult { bb: b_join, local: res_loc, terminated: true }
+            }
+            ExprResult { bb: b_join, local: res_loc, terminated: false }
+        }
+        .Loop { body, ty_id } => {
+            let b_header = ctx.mir.new_block(false)
+            let b_exit = ctx.mir.new_block(false)
+            ctx.mir.set_terminator(cur_bb, .Goto { target: b_header })?
+            ctx.loops.push(LoopTarget {
+                header_bb: b_header
+                exit_bb: b_exit
+                scope_depth: ctx.scopes.len()
+            })
+            let br = ctx.lower_expr(arena, body, b_header)?
+            if (!br.terminated) {
+                ctx.mir.set_terminator(br.bb, .Goto { target: b_header })?
+            }
+            let ltop = ctx.loops.len() - 1
+            ctx.loops.truncate(ltop)
+            let out_loc = ctx.assign_temp(b_exit, ty_id, .Use { operand: .Const { value: .Unit } })?
+            ExprResult { bb: b_exit, local: out_loc, terminated: false }
+        }
+        .Break => {
+            if (ctx.loops.len() == 0) {
+                fail LowerError.BreakOutsideLoop
+            }
+            let lt = ctx.loops[ctx.loops.len() - 1]
+            let drop_bb = ctx.emit_drops_from_depth(cur_bb, lt.scope_depth)?
+            ctx.mir.set_terminator(drop_bb, .Goto { target: lt.exit_bb })?
+            ExprResult { bb: drop_bb, local: LocalId.from_raw(0), terminated: true }
+        }
+        .Continue => {
+            if (ctx.loops.len() == 0) {
+                fail LowerError.ContinueOutsideLoop
+            }
+            let lt = ctx.loops[ctx.loops.len() - 1]
+            let drop_bb = ctx.emit_drops_from_depth(cur_bb, lt.scope_depth)?
+            ctx.mir.set_terminator(drop_bb, .Goto { target: lt.header_bb })?
+            ExprResult { bb: drop_bb, local: LocalId.from_raw(0), terminated: true }
+        }
+        .Return { value, has_value } => {
+            let bb = cur_bb
+            if (has_value) {
+                let vr = ctx.lower_expr(arena, value, bb)?
+                if (vr.terminated) { return vr }
+                bb = vr.bb
+                ctx.mir.push_stmt(bb, .Assign {
+                    place: Place.local_only(LocalId.from_raw(0))
+                    rvalue: .Use { operand: .Copy { place: Place.local_only(vr.local) } }
+                })?
+            }
+            let drop_bb = ctx.emit_drops_from_depth(bb, 0u64)?
+            ctx.mir.set_terminator(drop_bb, .Return)?
+            ExprResult { bb: drop_bb, local: LocalId.from_raw(0), terminated: true }
+        }
+        .StructInit { ty_id, fields } => {
+            let ops: Vec<Operand> = []
+            let bb = cur_bb
+            for i in 0u64..fields.len() {
+                let fr = ctx.lower_expr(arena, fields[i], bb)?
+                if (fr.terminated) { return fr }
+                bb = fr.bb
+                ops.push(.Copy { place: Place.local_only(fr.local) })
+            }
+            let range = ctx.mir.push_operands(ops.view_of())
+            let t = ctx.assign_temp(bb, ty_id, .Aggregate {
+                kind: AGGR_STRUCT
+                args_start: range.0
+                args_len: range.1
+            })?
+            ExprResult { bb: bb, local: t, terminated: false }
+        }
+        .StructUpdate { ty_id, base, field_idx, value } => {
+            let br = ctx.lower_expr(arena, base, cur_bb)?
+            if (br.terminated) { return br }
+            let vr = ctx.lower_expr(arena, value, br.bb)?
+            if (vr.terminated) { return vr }
+            let t = ctx.assign_temp(vr.bb, ty_id, .Use { operand: .Copy { place: Place.local_only(br.local) } })?
+            let dst = ctx.mir.make_place(t, [.Field { index: field_idx }])?
+            ctx.mir.push_stmt(vr.bb, .Assign {
+                place: dst
+                rvalue: .Use { operand: .Copy { place: Place.local_only(vr.local) } }
+            })?
+            ExprResult { bb: vr.bb, local: t, terminated: false }
+        }
+        .FieldGet { base, field_idx, ty_id } => {
+            let br = ctx.lower_expr(arena, base, cur_bb)?
+            if (br.terminated) { return br }
+            let p = ctx.mir.make_place(br.local, [.Field { index: field_idx }])?
+            let t = ctx.assign_temp(br.bb, ty_id, .Use { operand: .Copy { place: p } })?
+            ExprResult { bb: br.bb, local: t, terminated: false }
+        }
+        .TupleInit { ty_id, elems } => {
+            let ops: Vec<Operand> = []
+            let bb = cur_bb
+            for i in 0u64..elems.len() {
+                let er = ctx.lower_expr(arena, elems[i], bb)?
+                if (er.terminated) { return er }
+                bb = er.bb
+                ops.push(.Copy { place: Place.local_only(er.local) })
+            }
+            let range = ctx.mir.push_operands(ops.view_of())
+            let t = ctx.assign_temp(bb, ty_id, .Aggregate {
+                kind: AGGR_TUPLE
+                args_start: range.0
+                args_len: range.1
+            })?
+            ExprResult { bb: bb, local: t, terminated: false }
+        }
+        .ArrayInit { ty_id, elems } => {
+            let ops: Vec<Operand> = []
+            let bb = cur_bb
+            for i in 0u64..elems.len() {
+                let er = ctx.lower_expr(arena, elems[i], bb)?
+                if (er.terminated) { return er }
+                bb = er.bb
+                ops.push(.Copy { place: Place.local_only(er.local) })
+            }
+            let range = ctx.mir.push_operands(ops.view_of())
+            let t = ctx.assign_temp(bb, ty_id, .Aggregate {
+                kind: AGGR_ARRAY
+                args_start: range.0
+                args_len: range.1
+            })?
+            ExprResult { bb: bb, local: t, terminated: false }
+        }
+        .SliceCreate { ty_id, base, from, to } => {
+            let br = ctx.lower_expr(arena, base, cur_bb)?
+            if (br.terminated) { return br }
+            let sub_place = ctx.mir.make_place(br.local, [.Subslice { from: from, to: to }])?
+            let data_ref = ctx.assign_temp(br.bb, ty_id, .Ref { is_mut: false, place: sub_place })?
+            let len_val: u64 = if (to >= from) { (to - from).to_u64() } else { 0u64 }
+            let range = ctx.mir.push_operands([
+                .Copy { place: Place.local_only(data_ref) }
+                .Const { value: .Int { val: len_val } }
+            ])
+            let slice_loc = ctx.assign_temp(br.bb, ty_id, .Aggregate {
+                kind: AGGR_SLICE_FAT_PTR
+                args_start: range.0
+                args_len: range.1
+            })?
+            ExprResult { bb: br.bb, local: slice_loc, terminated: false }
+        }
+        .Index { base, index, len_hint, ty_id } => {
+            let br = ctx.lower_expr(arena, base, cur_bb)?
+            if (br.terminated) { return br }
+            let ir = ctx.lower_expr(arena, index, br.bb)?
+            if (ir.terminated) { return ir }
+            let bb = ir.bb
+            if (len_hint > 0) {
+                let cond = ctx.assign_temp(bb, 3u32, .Binary {
+                    op: .Lt
+                    lhs: .Copy { place: Place.local_only(ir.local) }
+                    rhs: .Const { value: .Int { val: len_hint } }
+                })?
+                let ok_bb = ctx.mir.new_block(false)
+                ctx.mir.set_terminator(bb, .Assert {
+                    cond: .Copy { place: Place.local_only(cond) }
+                    expected: true
+                    target: ok_bb
+                    unwind: BlockId.none()
+                })?
+                ctx.bounds_checks += 1
+                bb = ok_bb
+            }
+            let p = ctx.mir.make_place(br.local, [.Index { local: ir.local }])?
+            let t = ctx.assign_temp(bb, ty_id, .Use { operand: .Copy { place: p } })?
+            ExprResult { bb: bb, local: t, terminated: false }
+        }
+        .EnumInit { ty_id, variant, payload, has_payload } => {
+            let bb = cur_bb
+            let ops: Vec<Operand> = [.Const { value: .Int { val: variant.to_u64() } }]
+            if (has_payload) {
+                let pr = ctx.lower_expr(arena, payload, bb)?
+                if (pr.terminated) { return pr }
+                bb = pr.bb
+                ops.push(.Copy { place: Place.local_only(pr.local) })
+            }
+            let range = ctx.mir.push_operands(ops.view_of())
+            let t = ctx.assign_temp(bb, ty_id, .Aggregate {
+                kind: AGGR_ENUM
+                args_start: range.0
+                args_len: range.1
+            })?
+            ExprResult { bb: bb, local: t, terminated: false }
+        }
+        .DiscriminantOf { expr } => {
+            let er = ctx.lower_expr(arena, expr, cur_bb)?
+            if (er.terminated) { return er }
+            let t = ctx.assign_temp(er.bb, 1u32, .Discriminant { place: Place.local_only(er.local) })?
+            ExprResult { bb: er.bb, local: t, terminated: false }
+        }
+        .VariantDowncast { expr, variant, field_idx, ty_id } => {
+            let er = ctx.lower_expr(arena, expr, cur_bb)?
+            if (er.terminated) { return er }
+            let p = ctx.mir.make_place(er.local, [.Downcast { variant: variant }, .Field { index: field_idx }])?
+            let t = ctx.assign_temp(er.bb, ty_id, .Use { operand: .Copy { place: p } })?
+            ExprResult { bb: er.bb, local: t, terminated: false }
+        }
+        .Ref { is_mut, target, ty_id } => {
+            let tr = ctx.lower_expr(arena, target, cur_bb)?
+            if (tr.terminated) { return tr }
+            let t = ctx.assign_temp(tr.bb, ty_id, .Ref { is_mut: is_mut, place: Place.local_only(tr.local) })?
+            ExprResult { bb: tr.bb, local: t, terminated: false }
+        }
+        .Deref { target, ty_id } => {
+            let tr = ctx.lower_expr(arena, target, cur_bb)?
+            if (tr.terminated) { return tr }
+            let p = ctx.mir.make_place(tr.local, [.Deref])?
+            let t = ctx.assign_temp(tr.bb, ty_id, .Use { operand: .Copy { place: p } })?
+            ExprResult { bb: tr.bb, local: t, terminated: false }
+        }
+        .ClosureInit { closure_id, env_ty_id, body_fn_sym, captures } => {
+            let ops: Vec<Operand> = []
+            let bb = cur_bb
+            for i in 0u64..captures.len() {
+                let cr = ctx.lower_expr(arena, captures[i], bb)?
+                if (cr.terminated) { return cr }
+                bb = cr.bb
+                ops.push(.Copy { place: Place.local_only(cr.local) })
+            }
+            let range = ctx.mir.push_operands(ops.view_of())
+            let env_loc = ctx.assign_temp(bb, env_ty_id, .Aggregate {
+                kind: AGGR_CLOSURE
+                args_start: range.0
+                args_len: range.1
+            })?
+            ctx.closures.push(ClosureDesc {
+                closure_id: closure_id
+                env_ty_id: env_ty_id
+                body_fn_sym: body_fn_sym.clone()
+                capture_count: captures.len()
+            })
+            ExprResult { bb: bb, local: env_loc, terminated: false }
+        }
+        .CallDirect { func_sym, args, ret_ty_id } => {
+            let ops: Vec<Operand> = []
+            let bb = cur_bb
+            for i in 0u64..args.len() {
+                let ar = ctx.lower_expr(arena, args[i], bb)?
+                if (ar.terminated) { return ar }
+                bb = ar.bb
+                ops.push(.Copy { place: Place.local_only(ar.local) })
+            }
+            let sym = ctx.mir.intern_sym(func_sym)
+            let dest = ctx.mir.add_temp(ret_ty_id, ctx.reg.ty_needs_drop(ret_ty_id))
+            let next_bb = ctx.mir.new_block(false)
+            ctx.mir.push_stmt(bb, .StorageLive { local: dest })?
+            ctx.mir.set_call(
+                bb
+                .Const { value: .Sym { sym: sym } }
+                ops.view_of()
+                Place.local_only(dest)
+                next_bb
+                BlockId.none()
+            )?
+            ExprResult { bb: next_bb, local: dest, terminated: false }
+        }
+        .CallClosure { closure_expr, body_fn_sym, args, ret_ty_id } => {
+            let cr = ctx.lower_expr(arena, closure_expr, cur_bb)?
+            if (cr.terminated) { return cr }
+            let bb = cr.bb
+            let ops: Vec<Operand> = [.Copy { place: Place.local_only(cr.local) }]
+            for i in 0u64..args.len() {
+                let ar = ctx.lower_expr(arena, args[i], bb)?
+                if (ar.terminated) { return ar }
+                bb = ar.bb
+                ops.push(.Copy { place: Place.local_only(ar.local) })
+            }
+            let sym = ctx.mir.intern_sym(body_fn_sym)
+            let dest = ctx.mir.add_temp(ret_ty_id, ctx.reg.ty_needs_drop(ret_ty_id))
+            let next_bb = ctx.mir.new_block(false)
+            ctx.mir.push_stmt(bb, .StorageLive { local: dest })?
+            ctx.mir.set_call(
+                bb
+                .Const { value: .Sym { sym: sym } }
+                ops.view_of()
+                Place.local_only(dest)
+                next_bb
+                BlockId.none()
+            )?
+            ExprResult { bb: next_bb, local: dest, terminated: false }
+        }
+        .MakeTraitObject { data_expr, vtable_id, ty_id } => {
+            if (vtable_id.to_u64() >= ctx.reg.vtables.len()) {
+                fail LowerError.InvalidVtable { id: vtable_id }
+            }
+            let dr = ctx.lower_expr(arena, data_expr, cur_bb)?
+            if (dr.terminated) { return dr }
+            let vt_name = "vtable::${ctx.reg.vtables[vtable_id.to_u64()].trait_name}"
+            let vt_sym = ctx.mir.intern_sym(vt_name)
+            let data_ptr = ctx.assign_temp(dr.bb, ty_id, .Ref { is_mut: false, place: Place.local_only(dr.local) })?
+            let range = ctx.mir.push_operands([
+                .Copy { place: Place.local_only(data_ptr) }
+                .Const { value: .Sym { sym: vt_sym } }
+            ])
+            let fat = ctx.assign_temp(dr.bb, ty_id, .Aggregate {
+                kind: AGGR_FAT_PTR
+                args_start: range.0
+                args_len: range.1
+            })?
+            ExprResult { bb: dr.bb, local: fat, terminated: false }
+        }
+        .CallTraitMethod { receiver, vtable_id, method_idx, args, ret_ty_id } => {
+            if (vtable_id.to_u64() >= ctx.reg.vtables.len()) {
+                fail LowerError.InvalidVtable { id: vtable_id }
+            }
+            let vt_methods = ctx.reg.vtables[vtable_id.to_u64()].method_syms.view_of()
+            if (method_idx.to_u64() >= vt_methods.len()) {
+                fail LowerError.InvalidMethodIndex { vtable: vtable_id, method: method_idx }
+            }
+            let rr = ctx.lower_expr(arena, receiver, cur_bb)?
+            if (rr.terminated) { return rr }
+            let bb = rr.bb
+            // Extract fat pointer fields: .0 = data ptr, .1 = vtable ptr
+            let data_place = ctx.mir.make_place(rr.local, [.Field { index: 0 }])?
+            let vt_place = ctx.mir.make_place(rr.local, [.Field { index: 1 }])?
+            let data_loc = ctx.assign_temp(bb, 1u32, .Use { operand: .Copy { place: data_place } })?
+            let vt_loc = ctx.assign_temp(bb, 1u32, .Use { operand: .Copy { place: vt_place } })?
+            let slot_place = ctx.mir.make_place(vt_loc, [.Field { index: method_idx }])?
+            let fn_loc = ctx.assign_temp(bb, 1u32, .Use { operand: .Copy { place: slot_place } })?
+            let ops: Vec<Operand> = [.Copy { place: Place.local_only(data_loc) }]
+            for i in 0u64..args.len() {
+                let ar = ctx.lower_expr(arena, args[i], bb)?
+                if (ar.terminated) { return ar }
+                bb = ar.bb
+                ops.push(.Copy { place: Place.local_only(ar.local) })
+            }
+            let dest = ctx.mir.add_temp(ret_ty_id, ctx.reg.ty_needs_drop(ret_ty_id))
+            let next_bb = ctx.mir.new_block(false)
+            ctx.mir.push_stmt(bb, .StorageLive { local: dest })?
+            ctx.mir.set_call(
+                bb
+                .Copy { place: Place.local_only(fn_loc) }
+                ops.view_of()
+                Place.local_only(dest)
+                next_bb
+                BlockId.none()
+            )?
+            ExprResult { bb: next_bb, local: dest, terminated: false }
+        }
+    }
+}
+
+/// Lowers an AST function body into a validated MirBody with structured scope
+/// drops, StorageLive/StorageDead markers, decision tables, closure descriptors,
+/// and vtable metadata.
+pub fn lower_function(
+    func_name: str
+    ret_ty_id: u32
+    params: [ParamSpec]
+    arena: AstArena
+    body_expr: u32
+    move reg: TypeRegistry
+) -> LowerResult fails { LowerError, MirError } {
+    let m = MirBody.new(func_name, ret_ty_id)
+    let ctx = LowerCtx {
+        mir: move m
+        reg: move reg
+        closures: []
+        decision_tables: []
+        drops_elaborated: 0
+        bounds_checks: 0
+        bindings: []
+        scopes: []
+        loops: []
+    }
+    ctx.push_scope()
+    let entry = ctx.mir.new_block(false)
+    for i in 0u64..params.len() {
+        let p = params[i]
+        let nd = p.needs_drop || ctx.reg.ty_needs_drop(p.ty_id)
+        let loc = ctx.mir.add_arg(p.ty_id, p.name, nd)
+        ctx.record_local(p.name, loc, nd)
+    }
+    let res = ctx.lower_expr(arena, body_expr, entry)?
+    if (!res.terminated) {
+        ctx.mir.push_stmt(res.bb, .Assign {
+            place: Place.local_only(LocalId.from_raw(0))
+            rvalue: .Use { operand: .Copy { place: Place.local_only(res.local) } }
+        })?
+        let end_bb = ctx.pop_scope(res.bb)?
+        ctx.mir.set_terminator(end_bb, .Return)?
+    }
+    validate(ctx.mir)?
+    LowerResult {
+        body: move ctx.mir
+        vtables: move ctx.reg.vtables
+        closures: move ctx.closures
+        drops_elaborated: ctx.drops_elaborated
+        bounds_checks: ctx.bounds_checks
+        decision_tables: move ctx.decision_tables
+    }
+}

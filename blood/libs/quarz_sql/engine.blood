@@ -1,0 +1,1090 @@
+namespace quarz_sql
+
+// In-memory SQL query execution engine for `quarz_sql`.
+// Supports CREATE TABLE, INSERT INTO, SELECT with INNER JOIN (hash equijoin
+// fast path + nested-loop fallback), WHERE, GROUP BY + aggregates, DISTINCT,
+// ORDER BY, LIMIT/OFFSET, and SQL NULL semantics.
+
+priv struct RowSchemaCol {
+    table_alias: str,
+    table_name: str,
+    col_name: str,
+    col_lower: str,
+}
+
+priv struct RowSchema {
+    cols: Vec<RowSchemaCol>,
+    exact_map: Map<str, u64>,
+    name_count: Map<str, u64>,
+    name_index: Map<str, u64>,
+}
+
+priv fn add_table_to_schema(mut s: RowSchema, alias: str, tbl: Table) {
+    let alias_l = ascii_lower(alias)
+    let tname_l = ascii_lower(tbl.name)
+    for c in tbl.columns {
+        let idx = s.cols.len()
+        let cl = ascii_lower(c.name)
+        s.cols.push(RowSchemaCol {
+            table_alias: alias_l.clone(),
+            table_name: tname_l.clone(),
+            col_name: c.name.clone(),
+            col_lower: cl.clone(),
+        })
+        s.exact_map.insert("$alias_l.$cl", idx)
+        if (tname_l != alias_l) {
+            s.exact_map.insert("$tname_l.$cl", idx)
+        }
+        let prev = s.name_count.lookup(cl) ?? 0
+        s.name_count.insert(cl.clone(), prev + 1)
+        if (prev == 0) {
+            s.name_index.insert(cl, idx)
+        }
+    }
+}
+
+priv fn new_schema() -> RowSchema {
+    RowSchema {
+        cols: [],
+        exact_map: Map.new(),
+        name_count: Map.new(),
+        name_index: Map.new(),
+    }
+}
+
+priv fn resolve_col(s: RowSchema, table_qual: str, col_name: str) -> u64 fails { SqlError } {
+    let cl = ascii_lower(col_name)
+    if (!table_qual.is_empty()) {
+        let tl = ascii_lower(table_qual)
+        let key = "$tl.$cl"
+        match (s.exact_map.lookup(key)) {
+            .Some(idx) => return idx,
+            .None => fail runtime_error(.UnknownColumn, "unknown column '$table_qual.$col_name'"),
+        }
+    }
+    let cnt = s.name_count.lookup(cl) ?? 0
+    if (cnt == 0) {
+        fail runtime_error(.UnknownColumn, "unknown column '$col_name'")
+    }
+    if (cnt > 1) {
+        fail runtime_error(.AmbiguousColumn, "ambiguous column '$col_name'")
+    }
+    s.name_index.lookup(cl) ?? 0
+}
+
+// =========================================================================
+// LIKE Pattern Matcher (iterative O(N*M) worst case, no recursion)
+// =========================================================================
+
+pub fn sql_like(text: str, pattern: str) -> bool {
+    let tn = text.len()
+    let pn = pattern.len()
+    let ti: u64 = 0
+    let pi: u64 = 0
+    let star_pi: u64 = 0
+    let star_ti: u64 = 0
+    let has_star = false
+
+    while (ti < tn) {
+        if (pi < pn && pattern.byte(pi) == '%') {
+            has_star = true
+            star_pi = pi
+            star_ti = ti
+            pi += 1
+        } else if (pi < pn && (pattern.byte(pi) == '_' || pattern.byte(pi) == text.byte(ti))) {
+            pi += 1
+            ti += 1
+        } else if (has_star) {
+            pi = star_pi + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while (pi < pn && pattern.byte(pi) == '%') {
+        pi += 1
+    }
+    pi == pn
+}
+
+// =========================================================================
+// Value Comparison, Coercion & Arithmetic
+// =========================================================================
+
+priv fn value_key(v: Value) -> str {
+    match (v) {
+        .Null => "N:",
+        .Int(n) => {
+            let s = "I:"
+            std.text.push_i64(mut s, n)
+            s
+        },
+        .Real(r) => "R:$r",
+        .Text(t) => "S:$t",
+        .Bool(b) => if (b) { "B:1" } else { "B:0" },
+    }
+}
+
+priv fn row_key(vals: [Value]) -> str fails { SqlError } {
+    let out = std.bytes.Bytes.new()
+    for i in 0..vals.len() {
+        if (i > 0) {
+            out.push_byte(0x1fu8)
+        }
+        let k = value_key(vals[i])
+        out.push_u64(k.len())
+        out.push_byte(':')
+        out.push_str(k)
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => fail runtime_error(.InvalidQuery, "invalid utf-8 in row key"),
+    }
+}
+
+priv fn as_f64(v: Value) -> Option<f64> {
+    match (v) {
+        .Int(n) => .Some(n.to_f64()),
+        .Real(r) => .Some(r),
+        _ => .None,
+    }
+}
+
+priv fn cmp_values_opt(a: Value, b: Value) -> Option<Ordering> {
+    match (a) {
+        .Null => .None,
+        .Int(ai) => match (b) {
+            .Null => .None,
+            .Int(bi) => .Some(if (ai < bi) { .Less } else if (ai > bi) { .Greater } else { .Equal }),
+            .Real(br) => {
+                let af = ai.to_f64()
+                .Some(if (af < br) { .Less } else if (af > br) { .Greater } else { .Equal })
+            },
+            _ => .None,
+        },
+        .Real(ar) => match (b) {
+            .Null => .None,
+            .Int(bi) => {
+                let bf = bi.to_f64()
+                .Some(if (ar < bf) { .Less } else if (ar > bf) { .Greater } else { .Equal })
+            },
+            .Real(br) => .Some(if (ar < br) { .Less } else if (ar > br) { .Greater } else { .Equal }),
+            _ => .None,
+        },
+        .Text(at) => match (b) {
+            .Null => .None,
+            .Text(bt) => .Some(if (at < bt) { .Less } else if (at > bt) { .Greater } else { .Equal }),
+            _ => .None,
+        },
+        .Bool(ab) => match (b) {
+            .Null => .None,
+            .Bool(bb) => .Some(if (ab == bb) { .Equal } else if (!ab && bb) { .Less } else { .Greater }),
+            _ => .None,
+        },
+    }
+}
+
+// Total ordering for ORDER BY (NULL sorts first).
+priv fn cmp_values_total(a: Value, b: Value) -> Ordering {
+    match (a) {
+        .Null => match (b) {
+            .Null => .Equal,
+            _ => .Less,
+        },
+        _ => match (b) {
+            .Null => .Greater,
+            _ => cmp_values_opt(a, b) ?? .Equal,
+        },
+    }
+}
+
+priv fn value_is_truthy(v: Value) -> bool {
+    match (v) {
+        .Bool(b) => b,
+        _ => false,
+    }
+}
+
+priv fn eval_binary(op: BinOp, lv: Value, rv: Value) -> Value fails { SqlError } {
+    match (op) {
+        .And => {
+            if (lv is .Bool(false) || rv is .Bool(false)) { return .Bool(false) }
+            if (lv is .Bool(true) && rv is .Bool(true)) { return .Bool(true) }
+            .Null
+        },
+        .Or => {
+            if (lv is .Bool(true) || rv is .Bool(true)) { return .Bool(true) }
+            if (lv is .Bool(false) && rv is .Bool(false)) { return .Bool(false) }
+            .Null
+        },
+        .Eq => match (cmp_values_opt(lv, rv)) {
+            .Some(ord) => .Bool(ord is .Equal),
+            .None => .Null,
+        },
+        .Neq => match (cmp_values_opt(lv, rv)) {
+            .Some(ord) => .Bool(!(ord is .Equal)),
+            .None => .Null,
+        },
+        .Lt => match (cmp_values_opt(lv, rv)) {
+            .Some(ord) => .Bool(ord is .Less),
+            .None => .Null,
+        },
+        .Le => match (cmp_values_opt(lv, rv)) {
+            .Some(ord) => .Bool(ord is .Less || ord is .Equal),
+            .None => .Null,
+        },
+        .Gt => match (cmp_values_opt(lv, rv)) {
+            .Some(ord) => .Bool(ord is .Greater),
+            .None => .Null,
+        },
+        .Ge => match (cmp_values_opt(lv, rv)) {
+            .Some(ord) => .Bool(ord is .Greater || ord is .Equal),
+            .None => .Null,
+        },
+        .Like => match (lv) {
+            .Null => .Null,
+            .Text(ts) => match (rv) {
+                .Null => .Null,
+                .Text(ps) => .Bool(sql_like(ts, ps)),
+                _ => fail runtime_error(.TypeMismatch, "LIKE pattern must be TEXT"),
+            },
+            _ => fail runtime_error(.TypeMismatch, "LIKE operand must be TEXT"),
+        },
+        .NotLike => match (lv) {
+            .Null => .Null,
+            .Text(ts) => match (rv) {
+                .Null => .Null,
+                .Text(ps) => .Bool(!sql_like(ts, ps)),
+                _ => fail runtime_error(.TypeMismatch, "NOT LIKE pattern must be TEXT"),
+            },
+            _ => fail runtime_error(.TypeMismatch, "NOT LIKE operand must be TEXT"),
+        },
+        .Add => {
+            if (lv is .Null || rv is .Null) { return .Null }
+            match (lv) {
+                .Int(ai) => match (rv) {
+                    .Int(bi) => .Int(ai + bi),
+                    .Real(br) => .Real(ai.to_f64() + br),
+                    _ => fail runtime_error(.TypeMismatch, "cannot add non-numeric values"),
+                },
+                .Real(ar) => match (as_f64(rv)) {
+                    .Some(bf) => .Real(ar + bf),
+                    .None => fail runtime_error(.TypeMismatch, "cannot add non-numeric values"),
+                },
+                _ => fail runtime_error(.TypeMismatch, "cannot add non-numeric values"),
+            }
+        },
+        .Sub => {
+            if (lv is .Null || rv is .Null) { return .Null }
+            match (lv) {
+                .Int(ai) => match (rv) {
+                    .Int(bi) => .Int(ai - bi),
+                    .Real(br) => .Real(ai.to_f64() - br),
+                    _ => fail runtime_error(.TypeMismatch, "cannot subtract non-numeric values"),
+                },
+                .Real(ar) => match (as_f64(rv)) {
+                    .Some(bf) => .Real(ar - bf),
+                    .None => fail runtime_error(.TypeMismatch, "cannot subtract non-numeric values"),
+                },
+                _ => fail runtime_error(.TypeMismatch, "cannot subtract non-numeric values"),
+            }
+        },
+        .Mul => {
+            if (lv is .Null || rv is .Null) { return .Null }
+            match (lv) {
+                .Int(ai) => match (rv) {
+                    .Int(bi) => .Int(ai * bi),
+                    .Real(br) => .Real(ai.to_f64() * br),
+                    _ => fail runtime_error(.TypeMismatch, "cannot multiply non-numeric values"),
+                },
+                .Real(ar) => match (as_f64(rv)) {
+                    .Some(bf) => .Real(ar * bf),
+                    .None => fail runtime_error(.TypeMismatch, "cannot multiply non-numeric values"),
+                },
+                _ => fail runtime_error(.TypeMismatch, "cannot multiply non-numeric values"),
+            }
+        },
+        .Div => {
+            if (lv is .Null || rv is .Null) { return .Null }
+            match (lv) {
+                .Int(ai) => match (rv) {
+                    .Int(bi) => {
+                        if (bi == 0) { fail runtime_error(.DivisionByZero, "division by zero") }
+                        .Int(ai / bi)
+                    },
+                    .Real(br) => {
+                        if (br == 0.0) { fail runtime_error(.DivisionByZero, "division by zero") }
+                        .Real(ai.to_f64() / br)
+                    },
+                    _ => fail runtime_error(.TypeMismatch, "cannot divide non-numeric values"),
+                },
+                .Real(ar) => match (as_f64(rv)) {
+                    .Some(bf) => {
+                        if (bf == 0.0) { fail runtime_error(.DivisionByZero, "division by zero") }
+                        .Real(ar / bf)
+                    },
+                    .None => fail runtime_error(.TypeMismatch, "cannot divide non-numeric values"),
+                },
+                _ => fail runtime_error(.TypeMismatch, "cannot divide non-numeric values"),
+            }
+        },
+    }
+}
+
+priv fn eval_expr(exprs: [Expr], id: u64, schema: RowSchema, row: [Value]) -> Value fails { SqlError } {
+    match (exprs[id]) {
+        .Literal(v) => v.clone(),
+        .Column { table, name } => {
+            let idx = resolve_col(schema, table, name)?
+            row[idx].clone()
+        },
+        .Unary { op, operand } => {
+            let v = eval_expr(exprs, operand, schema, row)?
+            match (op) {
+                .Not => match (v) {
+                    .Null => .Null,
+                    .Bool(b) => .Bool(!b),
+                    _ => fail runtime_error(.TypeMismatch, "NOT requires a BOOL operand"),
+                },
+                .Neg => match (v) {
+                    .Null => .Null,
+                    .Int(n) => .Int(-n),
+                    .Real(r) => .Real(-r),
+                    _ => fail runtime_error(.TypeMismatch, "unary '-' requires numeric operand"),
+                },
+            }
+        },
+        .Binary { op, left, right } => {
+            let lv = eval_expr(exprs, left, schema, row)?
+            // Short-circuit boolean AND/OR when safe? Keep simple & exact for SQL 3VL.
+            let rv = eval_expr(exprs, right, schema, row)?
+            eval_binary(op, lv, rv)?
+        },
+        .IsNull { operand, negated } => {
+            let v = eval_expr(exprs, operand, schema, row)?
+            let is_n = v is .Null
+            .Bool(if (negated) { !is_n } else { is_n })
+        },
+        .Agg => fail runtime_error(.InvalidQuery, "aggregate function not allowed in this context"),
+    }
+}
+
+priv fn validate_expr(exprs: [Expr], id: u64, schema: RowSchema) fails { SqlError } {
+    match (exprs[id]) {
+        .Literal(_) => (),
+        .Column { table, name } => {
+            let _idx = resolve_col(schema, table, name)?
+        },
+        .Unary { operand, .. } => validate_expr(exprs, operand, schema)?,
+        .Binary { left, right, .. } => {
+            validate_expr(exprs, left, schema)?
+            validate_expr(exprs, right, schema)?
+        },
+        .IsNull { operand, .. } => validate_expr(exprs, operand, schema)?,
+        .Agg { kind, arg } => match (kind) {
+            .CountStar => (),
+            _ => validate_expr(exprs, arg, schema)?,
+        },
+    }
+}
+
+priv fn expr_has_agg(exprs: [Expr], id: u64) -> bool {
+    match (exprs[id]) {
+        .Literal(_) | .Column => false,
+        .Unary { operand, .. } => expr_has_agg(exprs, operand),
+        .Binary { left, right, .. } => expr_has_agg(exprs, left) || expr_has_agg(exprs, right),
+        .IsNull { operand, .. } => expr_has_agg(exprs, operand),
+        .Agg => true,
+    }
+}
+
+priv fn expr_default_name(exprs: [Expr], id: u64) -> str {
+    match (exprs[id]) {
+        .Column { name, .. } => name.clone(),
+        .Agg { kind, arg } => match (kind) {
+            .CountStar => "COUNT(*)",
+            .Count => "COUNT(${expr_default_name(exprs, arg)})",
+            .Sum => "SUM(${expr_default_name(exprs, arg)})",
+            .Min => "MIN(${expr_default_name(exprs, arg)})",
+            .Max => "MAX(${expr_default_name(exprs, arg)})",
+            .Avg => "AVG(${expr_default_name(exprs, arg)})",
+        },
+        _ => "expr_$id",
+    }
+}
+
+priv fn eval_agg_group(
+    exprs: [Expr],
+    kind: AggKind,
+    arg: u64,
+    schema: RowSchema,
+    rows: [Vec<Value>],
+    group_idxs: [u64],
+) -> Value fails { SqlError } {
+    match (kind) {
+        .CountStar => .Int(group_idxs.len().to_i64()),
+        .Count => {
+            let cnt: i64 = 0
+            for ri in group_idxs {
+                let v = eval_expr(exprs, arg, schema, rows[ri].view_of())?
+                if (!(v is .Null)) {
+                    cnt += 1
+                }
+            }
+            .Int(cnt)
+        },
+        .Sum => {
+            let has_any = false
+            let has_real = false
+            let sum_i: i64 = 0
+            let sum_r: f64 = 0.0
+            for ri in group_idxs {
+                let v = eval_expr(exprs, arg, schema, rows[ri].view_of())?
+                match (v) {
+                    .Null => (),
+                    .Int(n) => {
+                        has_any = true
+                        sum_i += n
+                        sum_r += n.to_f64()
+                    },
+                    .Real(r) => {
+                        has_any = true
+                        has_real = true
+                        sum_r += r
+                    },
+                    _ => fail runtime_error(.TypeMismatch, "SUM requires numeric values"),
+                }
+            }
+            if (!has_any) { .Null } else if (has_real) { .Real(sum_r) } else { .Int(sum_i) }
+        },
+        .Avg => {
+            let cnt: i64 = 0
+            let sum_r: f64 = 0.0
+            for ri in group_idxs {
+                let v = eval_expr(exprs, arg, schema, rows[ri].view_of())?
+                match (v) {
+                    .Null => (),
+                    .Int(n) => {
+                        cnt += 1
+                        sum_r += n.to_f64()
+                    },
+                    .Real(r) => {
+                        cnt += 1
+                        sum_r += r
+                    },
+                    _ => fail runtime_error(.TypeMismatch, "AVG requires numeric values"),
+                }
+            }
+            if (cnt == 0) { .Null } else { .Real(sum_r / cnt.to_f64()) }
+        },
+        .Min => {
+            let best: Value = .Null
+            for ri in group_idxs {
+                let v = eval_expr(exprs, arg, schema, rows[ri].view_of())?
+                if (v is .Null) { continue }
+                if (best is .Null) {
+                    best = v
+                } else if (cmp_values_opt(v, best) is .Some(.Less)) {
+                    best = v
+                }
+            }
+            best
+        },
+        .Max => {
+            let best: Value = .Null
+            for ri in group_idxs {
+                let v = eval_expr(exprs, arg, schema, rows[ri].view_of())?
+                if (v is .Null) { continue }
+                if (best is .Null) {
+                    best = v
+                } else if (cmp_values_opt(v, best) is .Some(.Greater)) {
+                    best = v
+                }
+            }
+            best
+        },
+    }
+}
+
+priv fn eval_expr_grouped(
+    exprs: [Expr],
+    id: u64,
+    schema: RowSchema,
+    rows: [Vec<Value>],
+    group_idxs: [u64],
+) -> Value fails { SqlError } {
+    match (exprs[id]) {
+        .Literal(v) => v.clone(),
+        .Column { table, name } => {
+            let idx = resolve_col(schema, table, name)?
+            if (group_idxs.is_empty()) {
+                .Null
+            } else {
+                rows[group_idxs[0]][idx].clone()
+            }
+        },
+        .Unary { op, operand } => {
+            let v = eval_expr_grouped(exprs, operand, schema, rows, group_idxs)?
+            match (op) {
+                .Not => match (v) {
+                    .Null => .Null,
+                    .Bool(b) => .Bool(!b),
+                    _ => fail runtime_error(.TypeMismatch, "NOT requires a BOOL operand"),
+                },
+                .Neg => match (v) {
+                    .Null => .Null,
+                    .Int(n) => .Int(-n),
+                    .Real(r) => .Real(-r),
+                    _ => fail runtime_error(.TypeMismatch, "unary '-' requires numeric operand"),
+                },
+            }
+        },
+        .Binary { op, left, right } => {
+            let lv = eval_expr_grouped(exprs, left, schema, rows, group_idxs)?
+            let rv = eval_expr_grouped(exprs, right, schema, rows, group_idxs)?
+            eval_binary(op, lv, rv)?
+        },
+        .IsNull { operand, negated } => {
+            let v = eval_expr_grouped(exprs, operand, schema, rows, group_idxs)?
+            let is_n = v is .Null
+            .Bool(if (negated) { !is_n } else { is_n })
+        },
+        .Agg { kind, arg } => eval_agg_group(exprs, kind, arg, schema, rows, group_idxs)?,
+    }
+}
+
+priv fn coerce_for_column(move v: Value, ty: SqlType, col_name: str) -> Value fails { SqlError } {
+    if (v is .Null) { return .Null }
+    match (ty) {
+        .Null => v,
+        .Int => match (v) {
+            .Int(n) => .Int(n),
+            _ => fail runtime_error(.TypeMismatch, "column '$col_name' expects INT"),
+        },
+        .Real => match (v) {
+            .Real(r) => .Real(r),
+            .Int(n) => .Real(n.to_f64()),
+            _ => fail runtime_error(.TypeMismatch, "column '$col_name' expects REAL"),
+        },
+        .Text => match (v) {
+            .Text(s) => .Text(s.clone()),
+            _ => fail runtime_error(.TypeMismatch, "column '$col_name' expects TEXT"),
+        },
+        .Bool => match (v) {
+            .Bool(b) => .Bool(b),
+            _ => fail runtime_error(.TypeMismatch, "column '$col_name' expects BOOL"),
+        },
+    }
+}
+
+// =========================================================================
+// Statement Execution
+// =========================================================================
+
+priv fn exec_create_table(mut db: Database, stmt: CreateTableStmt) -> QueryResult fails { SqlError } {
+    let key = ascii_lower(stmt.name)
+    if (db.tables.contains(key)) {
+        if (stmt.if_not_exists) {
+            return empty_result()
+        }
+        fail runtime_error(.TableExists, "table '${stmt.name}' already exists")
+    }
+    let col_index: Map<str, u64> = Map.new()
+    for i in 0..stmt.columns.len() {
+        let cl = ascii_lower(stmt.columns[i].name)
+        if (col_index.contains(cl)) {
+            fail runtime_error(.InvalidQuery, "duplicate column '${stmt.columns[i].name}'")
+        }
+        col_index.insert(cl, i)
+    }
+    let tbl = Table {
+        name: stmt.name.clone(),
+        columns: stmt.columns.clone(),
+        col_index: col_index,
+        rows: [],
+    }
+    db.tables.insert(key, tbl)
+    empty_result()
+}
+
+priv fn exec_insert(mut db: Database, stmt: InsertStmt) -> QueryResult fails { SqlError } {
+    let key = ascii_lower(stmt.table)
+    let tbl_opt = db.tables.remove(key)
+    let .Some(tbl) = tbl_opt else {
+        fail runtime_error(.UnknownTable, "unknown table '${stmt.table}'")
+    }
+
+    let empty_schema = new_schema()
+    let empty_row: Vec<Value> = []
+    let col_map: Vec<u64> = []
+    let ncols = tbl.columns.len()
+
+    if (stmt.columns.is_empty()) {
+        for i in 0..ncols {
+            col_map.push(i)
+        }
+    } else {
+        for cname in stmt.columns {
+            let cl = ascii_lower(cname)
+            match (tbl.col_index.lookup(cl)) {
+                .Some(idx) => col_map.push(idx),
+                .None => {
+                    let tname = tbl.name.clone()
+                    db.tables.insert(key, tbl)
+                    fail runtime_error(.UnknownColumn, "unknown column '$cname' in table '$tname'")
+                },
+            }
+        }
+    }
+
+    let inserted: u64 = 0
+    for r_exprs in stmt.rows {
+        if (r_exprs.len() != col_map.len()) {
+            db.tables.insert(key, tbl)
+            fail runtime_error(.InvalidArity, "expected ${col_map.len()} values, got ${r_exprs.len()}")
+        }
+        let row: Vec<Value> = Vec.filled(ncols, .Null)
+        for i in 0..r_exprs.len() {
+            let val_res = try eval_expr(stmt.exprs.view_of(), r_exprs[i], empty_schema, empty_row.view_of())
+            match (val_res) {
+                .Ok(raw_v) => {
+                    let target_idx = col_map[i]
+                    let c_res = try coerce_for_column(raw_v, tbl.columns[target_idx].ty, tbl.columns[target_idx].name)
+                    match (c_res) {
+                        .Ok(cv) => row[target_idx] = cv,
+                        .Err(e) => {
+                            db.tables.insert(key, tbl)
+                            fail e
+                        },
+                    }
+                },
+                .Err(e) => {
+                    db.tables.insert(key, tbl)
+                    fail e
+                },
+            }
+        }
+        tbl.rows.push(row)
+        inserted += 1
+    }
+
+    db.tables.insert(key, tbl)
+    QueryResult { columns: [], rows: [], rows_affected: inserted }
+}
+
+// Fast check for simple equijoin ON left_col = right_col.
+priv fn try_hash_equijoin(
+    left_schema: RowSchema,
+    left_rows: [Vec<Value>],
+    right_schema: RowSchema,
+    right_tbl: Table,
+    combined_schema: RowSchema,
+    exprs: [Expr],
+    on_expr: u64,
+) -> Option<Vec<Vec<Value>>> {
+    let .Binary { op, left, right } = exprs[on_expr] else { return .None }
+    if (!(op is .Eq)) { return .None }
+    let .Column { table: lt, name: ln } = exprs[left] else { return .None }
+    let .Column { table: rt, name: rn } = exprs[right] else { return .None }
+
+    let left_col_idx: u64 = 0
+    let right_col_idx: u64 = 0
+    let matched_order = false
+
+    let l_in_l = try resolve_col(left_schema, lt, ln)
+    let r_in_r = try resolve_col(right_schema, rt, rn)
+    if (l_in_l.is_ok() && r_in_r.is_ok()) {
+        left_col_idx = l_in_l.ok() ?? 0
+        right_col_idx = r_in_r.ok() ?? 0
+        matched_order = true
+    } else {
+        let r_in_l = try resolve_col(left_schema, rt, rn)
+        let l_in_r = try resolve_col(right_schema, lt, ln)
+        if (r_in_l.is_ok() && l_in_r.is_ok()) {
+            left_col_idx = r_in_l.ok() ?? 0
+            right_col_idx = l_in_r.ok() ?? 0
+            matched_order = true
+        }
+    }
+    if (!matched_order) { return .None }
+    let _c = combined_schema
+
+    // Build hash table on right table's join key.
+    let buckets: Map<str, Vec<u64>> = Map.new()
+    for ri in 0..right_tbl.rows.len() {
+        let rv = right_tbl.rows[ri][right_col_idx].clone()
+        if (rv is .Null) { continue }
+        let k = value_key(rv)
+        let b = buckets.remove(k) ?? []
+        b.push(ri)
+        buckets.insert(k, b)
+    }
+
+    let out: Vec<Vec<Value>> = []
+    for lrow in left_rows {
+        let lv = lrow[left_col_idx].clone()
+        if (lv is .Null) { continue }
+        let k = value_key(lv)
+        match (buckets.get_view(k)) {
+            .Some(matches) => {
+                for mi in 0..matches.len() {
+                    let ri = matches[mi]
+                    let rrow = right_tbl.rows[ri].view_of()
+                    let merged: Vec<Value> = Vec.with_capacity(lrow.len() + rrow.len())
+                    for v in lrow {
+                        merged.push(v.clone())
+                    }
+                    for v in rrow {
+                        merged.push(v.clone())
+                    }
+                    out.push(merged)
+                }
+            },
+            .None => (),
+        }
+    }
+    .Some(out)
+}
+
+priv struct SortKeyRow {
+    out_row: Vec<Value>,
+    keys: Vec<Value>,
+}
+
+priv fn exec_select(db: Database, stmt: SelectStmt) -> QueryResult fails { SqlError } {
+    let from_key = ascii_lower(stmt.from.name)
+    let .Some(from_tbl_v) = db.tables.get_view(from_key) else {
+        fail runtime_error(.UnknownTable, "unknown table '${stmt.from.name}'")
+    }
+    let from_tbl = from_tbl_v.clone()
+
+    let schema = new_schema()
+    add_table_to_schema(mut schema, stmt.from.alias, from_tbl)
+
+    let working: Vec<Vec<Value>> = Vec.with_capacity(from_tbl.rows.len())
+    for r in from_tbl.rows {
+        working.push(r.clone())
+    }
+
+    // Execute INNER JOIN clauses
+    for j in stmt.joins {
+        let j_key = ascii_lower(j.table.name)
+        let .Some(j_tbl_v) = db.tables.get_view(j_key) else {
+            fail runtime_error(.UnknownTable, "unknown table '${j.table.name}'")
+        }
+        let j_tbl = j_tbl_v.clone()
+
+        let right_schema = new_schema()
+        add_table_to_schema(mut right_schema, j.table.alias, j_tbl)
+
+        let combined_schema = new_schema()
+        for c in schema.cols {
+            let idx = combined_schema.cols.len()
+            combined_schema.cols.push(c.clone())
+            combined_schema.exact_map.insert("${c.table_alias}.${c.col_lower}", idx)
+            if (c.table_name != c.table_alias) {
+                combined_schema.exact_map.insert("${c.table_name}.${c.col_lower}", idx)
+            }
+            let prev = combined_schema.name_count.lookup(c.col_lower) ?? 0
+            combined_schema.name_count.insert(c.col_lower.clone(), prev + 1)
+            if (prev == 0) {
+                combined_schema.name_index.insert(c.col_lower.clone(), idx)
+            }
+        }
+        add_table_to_schema(mut combined_schema, j.table.alias, j_tbl)
+
+        let joined_opt = try_hash_equijoin(
+            schema,
+            working.view_of(),
+            right_schema,
+            j_tbl,
+            combined_schema,
+            stmt.exprs.view_of(),
+            j.on_expr,
+        )
+        let next_rows: Vec<Vec<Value>> = []
+        match (joined_opt) {
+            .Some(fast_rows) => {
+                next_rows = fast_rows
+            },
+            .None => {
+                for lrow in working {
+                    for rrow in j_tbl.rows {
+                        let merged: Vec<Value> = Vec.with_capacity(lrow.len() + rrow.len())
+                        for v in lrow {
+                            merged.push(v.clone())
+                        }
+                        for v in rrow {
+                            merged.push(v.clone())
+                        }
+                        let cond = eval_expr(stmt.exprs.view_of(), j.on_expr, combined_schema, merged.view_of())?
+                        if (value_is_truthy(cond)) {
+                            next_rows.push(merged)
+                        }
+                    }
+                }
+            },
+        }
+        working = next_rows
+        schema = combined_schema
+    }
+
+    // Apply WHERE filter
+    let filtered: Vec<Vec<Value>> = []
+    if (stmt.has_where) {
+        for r in working {
+            let cond = eval_expr(stmt.exprs.view_of(), stmt.where_expr, schema, r.view_of())?
+            if (value_is_truthy(cond)) {
+                filtered.push(r.clone())
+            }
+        }
+    } else {
+        filtered = working
+    }
+
+    // Detect aggregation mode
+    let any_agg = !stmt.group_by.is_empty()
+    if (!any_agg) {
+        for it in stmt.items {
+            if (!it.is_star && expr_has_agg(stmt.exprs.view_of(), it.expr)) {
+                any_agg = true
+                break
+            }
+        }
+    }
+
+    // Build output column names & expanded projections
+    let out_cols: Vec<str> = []
+    let out_alias_map: Map<str, u64> = Map.new()
+    let proj_exprs: Vec<u64> = []
+    let proj_col_idxs: Vec<u64> = []
+    let proj_is_direct: Vec<bool> = []
+
+    for it in stmt.items {
+        if (it.is_star) {
+            let qual_l = ascii_lower(it.star_table)
+            let matched = false
+            for ci in 0..schema.cols.len() {
+                let c = schema.cols[ci]
+                if (qual_l.is_empty() || c.table_alias == qual_l || c.table_name == qual_l) {
+                    matched = true
+                    let out_idx = out_cols.len()
+                    out_cols.push(c.col_name.clone())
+                    out_alias_map.insert(c.col_lower.clone(), out_idx)
+                    proj_exprs.push(0)
+                    proj_col_idxs.push(ci)
+                    proj_is_direct.push(true)
+                }
+            }
+            if (!matched && !qual_l.is_empty()) {
+                fail runtime_error(.UnknownTable, "unknown table alias '${it.star_table}' in SELECT *")
+            }
+        } else {
+            let name = if (!it.alias.is_empty()) { it.alias.clone() } else { expr_default_name(stmt.exprs.view_of(), it.expr) }
+            let out_idx = out_cols.len()
+            out_cols.push(name.clone())
+            out_alias_map.insert(ascii_lower(name), out_idx)
+            proj_exprs.push(it.expr)
+            proj_col_idxs.push(0)
+            proj_is_direct.push(false)
+        }
+    }
+
+    // Validate column references even when the table is empty.
+    if (stmt.has_where) {
+        validate_expr(stmt.exprs.view_of(), stmt.where_expr, schema)?
+    }
+    for ge in stmt.group_by {
+        validate_expr(stmt.exprs.view_of(), ge, schema)?
+    }
+    for pi in 0..proj_exprs.len() {
+        if (!proj_is_direct[pi]) {
+            validate_expr(stmt.exprs.view_of(), proj_exprs[pi], schema)?
+        }
+    }
+
+    // Materialize projected rows + compute ORDER BY keys
+    let has_order = !stmt.order_by.is_empty()
+    let order_rows: Vec<SortKeyRow> = []
+    let plain_rows: Vec<Vec<Value>> = []
+
+    if (any_agg) {
+        let groups: Vec<Vec<u64>> = []
+        if (stmt.group_by.is_empty()) {
+            let all_idxs: Vec<u64> = Vec.with_capacity(filtered.len())
+            for ri in 0..filtered.len() {
+                all_idxs.push(ri)
+            }
+            groups.push(all_idxs)
+        } else {
+            let gmap: Map<str, u64> = Map.new()
+            for ri in 0..filtered.len() {
+                let gvals: Vec<Value> = Vec.with_capacity(stmt.group_by.len())
+                for ge in stmt.group_by {
+                    gvals.push(eval_expr(stmt.exprs.view_of(), ge, schema, filtered[ri].view_of())?)
+                }
+                let gk = row_key(gvals.view_of())?
+                match (gmap.lookup(gk)) {
+                    .Some(gi) => groups[gi].push(ri),
+                    .None => {
+                        let gi = groups.len()
+                        let gvec: Vec<u64> = []
+                        gvec.push(ri)
+                        groups.push(gvec)
+                        gmap.insert(gk, gi)
+                    },
+                }
+            }
+        }
+
+        for g in groups {
+            let out_row: Vec<Value> = Vec.with_capacity(proj_exprs.len())
+            for pi in 0..proj_exprs.len() {
+                if (proj_is_direct[pi]) {
+                    let v: Value = if (g.is_empty()) { .Null } else { filtered[g[0]][proj_col_idxs[pi]].clone() }
+                    out_row.push(v)
+                } else {
+                    out_row.push(eval_expr_grouped(stmt.exprs.view_of(), proj_exprs[pi], schema, filtered.view_of(), g.view_of())?)
+                }
+            }
+            if (has_order) {
+                let keys: Vec<Value> = Vec.with_capacity(stmt.order_by.len())
+                for oi in stmt.order_by {
+                    let resolved_alias = false
+                    if (stmt.exprs[oi.expr] is .Column { table: ot, name: on } && ot.is_empty()) {
+                        match (out_alias_map.lookup(ascii_lower(on))) {
+                            .Some(aidx) => {
+                                keys.push(out_row[aidx].clone())
+                                resolved_alias = true
+                            },
+                            .None => (),
+                        }
+                    }
+                    if (!resolved_alias) {
+                        keys.push(eval_expr_grouped(stmt.exprs.view_of(), oi.expr, schema, filtered.view_of(), g.view_of())?)
+                    }
+                }
+                order_rows.push(SortKeyRow { out_row: out_row, keys: keys })
+            } else {
+                plain_rows.push(out_row)
+            }
+        }
+    } else {
+        for r in filtered {
+            let out_row: Vec<Value> = Vec.with_capacity(proj_exprs.len())
+            for pi in 0..proj_exprs.len() {
+                if (proj_is_direct[pi]) {
+                    out_row.push(r[proj_col_idxs[pi]].clone())
+                } else {
+                    out_row.push(eval_expr(stmt.exprs.view_of(), proj_exprs[pi], schema, r.view_of())?)
+                }
+            }
+            if (has_order) {
+                let keys: Vec<Value> = Vec.with_capacity(stmt.order_by.len())
+                for oi in stmt.order_by {
+                    let resolved_alias = false
+                    if (stmt.exprs[oi.expr] is .Column { table: ot, name: on } && ot.is_empty()) {
+                        match (out_alias_map.lookup(ascii_lower(on))) {
+                            .Some(aidx) => {
+                                keys.push(out_row[aidx].clone())
+                                resolved_alias = true
+                            },
+                            .None => (),
+                        }
+                    }
+                    if (!resolved_alias) {
+                        keys.push(eval_expr(stmt.exprs.view_of(), oi.expr, schema, r.view_of())?)
+                    }
+                }
+                order_rows.push(SortKeyRow { out_row: out_row, keys: keys })
+            } else {
+                plain_rows.push(out_row)
+            }
+        }
+    }
+
+    // Apply ORDER BY
+    if (has_order) {
+        let descs: Vec<bool> = Vec.with_capacity(stmt.order_by.len())
+        for oi in stmt.order_by {
+            descs.push(oi.desc)
+        }
+        order_rows.sort_by { a, b =>
+            let ord: Ordering = .Equal
+            for ki in 0..descs.len() {
+                let c = cmp_values_total(a.keys[ki], b.keys[ki])
+                if (!(c is .Equal)) {
+                    ord = if (descs[ki]) {
+                        match (c) {
+                            .Less => .Greater,
+                            .Greater => .Less,
+                            .Equal => .Equal,
+                        }
+                    } else {
+                        c
+                    }
+                    break
+                }
+            }
+            ord
+        }
+        for sr in order_rows {
+            plain_rows.push(sr.out_row.clone())
+        }
+    }
+
+    // Apply DISTINCT
+    if (stmt.distinct) {
+        let seen: Set<str> = Set.new()
+        let deduped: Vec<Vec<Value>> = []
+        for r in plain_rows {
+            let k = row_key(r.view_of())?
+            if (seen.insert(k)) {
+                deduped.push(r.clone())
+            }
+        }
+        plain_rows = deduped
+    }
+
+    // Apply OFFSET / LIMIT
+    let start = if (stmt.has_offset) { stmt.offset } else { 0 }
+    if (start >= plain_rows.len()) {
+        plain_rows = []
+    } else {
+        let end = plain_rows.len()
+        if (stmt.has_limit && stmt.limit < end - start) {
+            end = start + stmt.limit
+        }
+        if (start > 0 || end < plain_rows.len()) {
+            let sliced: Vec<Vec<Value>> = Vec.with_capacity(end - start)
+            for i in start..end {
+                sliced.push(plain_rows[i].clone())
+            }
+            plain_rows = sliced
+        }
+    }
+
+    QueryResult { columns: out_cols, rows: plain_rows, rows_affected: 0 }
+}
+
+pub fn exec_stmt(mut db: Database, stmt: Stmt) -> QueryResult fails { SqlError } {
+    match (stmt) {
+        .CreateTable(ct) => exec_create_table(mut db, ct)?,
+        .Insert(ins) => exec_insert(mut db, ins)?,
+        .Select(sel) => exec_select(db, sel)?,
+    }
+}
+
+pub fn exec(mut db: Database, sql: str) -> QueryResult fails { SqlError } {
+    let stmt = parse(sql)?
+    exec_stmt(mut db, stmt)?
+}
+
+pub fn exec_many(mut db: Database, sql: str) -> QueryResult fails { SqlError } {
+    let stmts = parse_many(sql)?
+    let last = empty_result()
+    for stmt in stmts {
+        last = exec_stmt(mut db, stmt)?
+    }
+    last
+}

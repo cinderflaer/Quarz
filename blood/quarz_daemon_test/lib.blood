@@ -1,0 +1,752 @@
+namespace quarz_daemon_test
+
+// Pure Blood rewrite of `compiler/tools/daemon/main.zig`.
+//
+// End-to-end test runner for the resident Unix-socket `quarz`/`blaze` daemon:
+// exercises lifecycle, auto-connect, bypass flags, stdout/stderr/exit parity,
+// stale-socket recovery after SIGKILL, concurrent auto-spawn race, dirty
+// invalidation (edit/create/delete), idle exit, and isolated store/runtime dirs.
+
+priv const MAX_POLL_STEPS: u64 = 200
+priv const POLL_SLEEP_NS: u64 = 50_000_000
+priv const MAX_CONCURRENT: u64 = 6
+priv const MAX_DIR_ENTRIES: u64 = 256
+priv const MAX_COPY_ENTRIES: u64 = 100_000
+priv const MAX_COPY_DEPTH: u64 = 32
+priv const SIGKILL: i32 = 9
+priv const DIR_MODE_0700: u32 = 448
+
+priv const VALID_PROJECT_BL: str = "name: \"daemon_probe\",\n"
+priv const VALID_LIB_RS: str = "pub fn add(x: u32, y: u32) -> u32 {\n    x + y\n}\n"
+priv const BROKEN_LIB_RS: str = "pub fn add(x: u32, y: u32) -> u32 {\n    x + \"bad\"\n}\n"
+priv const MOD_LIB_RS: str = "pub mod extra;\npub fn add(x: u32, y: u32) -> u32 {\n    x + y + extra::bonus()\n}\n"
+priv const EXTRA_RS: str = "pub fn bonus() -> u32 {\n    1\n}\n"
+
+@derive(Eq, Show)
+pub struct RunResult {
+    pub stdout: str
+    pub stderr: str
+    pub exit_code: u8
+}
+
+pub struct DaemonStatus {
+    pub running: bool
+    pub pid: Option<i32>
+    pub raw: RunResult
+}
+
+pub struct DaemonConfig {
+    pub binary: str = ""
+    pub work_dir: str = ""
+    pub env_prefix: str = "BLAZE"
+    pub socket_subdir: str = "blaze"
+    pub home_subdir: str = ".blaze"
+}
+
+pub struct Env {
+    pub binary: str
+    pub env_prefix: str
+    pub socket_subdir: str
+    pub home_subdir: str
+    pub work_dir: str
+    pub home_dir: str
+    pub runtime_dir: str
+    pub store_dir: str
+    pub crate_dir: str
+    pub bad_crate_dir: str
+    pub base_env: Vec<str>
+    pub owns_runtime_dir: bool
+}
+
+pub struct RuntimePick {
+    pub path: str
+    pub owned: bool
+}
+
+pub struct SocketScan {
+    pub count: u64
+    pub first_name: Option<str>
+}
+
+priv fn sun_path_safe_max() -> u64 {
+    if std.os.macos() { 64 } else { 68 }
+}
+
+priv fn detect_prefix(binary: str) -> str {
+    let base = posix_basename(binary)
+    if base.contains("quarz") { "QUARZ" } else { "BLAZE" }
+}
+
+priv fn posix_basename(path: str) -> view str {
+    loop (i: u64 = path.len()) {
+        if i == 0 { break path[0..] }
+        let idx = i - 1
+        if path.byte(idx) == '/' { break path[i..] }
+        continue(idx)
+    }
+}
+
+priv fn is_daemon_socket_name(name: str) -> bool {
+    name.starts_with("daemon-") && name.ends_with(".sock")
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn parse_pid(text: str) -> Option<i32> {
+    let keys: [str; 4] = ["\"pid\":", "pid=", "pid:", "pid "]
+    for key in keys {
+        let found = find_pid_with_key(text, key)
+        if found is .Some(_) { return found }
+    }
+    .None
+}
+
+priv fn find_pid_with_key(text: str, key: str) -> Option<i32> {
+    let klen = key.len()
+    loop (pos: u64 = 0) {
+        let rest: view str = text[pos..]
+        let at = (try rest.find(key)).ok() ?? break .None
+        let after = pos + at + klen
+        let digits_start = skip_ws(text, after)
+        let digits_end = scan_digits_end(text, digits_start)
+        if digits_end > digits_start {
+            let slice: view str = text[digits_start..digits_end]
+            if (try std.num.parse_u64(slice.to_owned())).ok() is .Some(n) {
+                if n > 0 && n <= 2_147_483_647 {
+                    break .Some(n.to_i32())
+                }
+            }
+        }
+        continue(after)
+    }
+}
+
+priv fn skip_ws(s: str, from: u64) -> u64 {
+    for i in from..s.len() {
+        let b = s.byte(i)
+        if b != ' ' && b != '\t' { return i }
+    }
+    s.len()
+}
+
+priv fn scan_digits_end(s: str, from: u64) -> u64 {
+    for i in from..s.len() {
+        if !is_ascii_digit(s.byte(i)) { return i }
+    }
+    s.len()
+}
+
+priv fn parse_status_json(move raw: RunResult) -> DaemonStatus {
+    let running = raw.exit_code == 0
+    let pid: Option<i32> = match parse_pid(raw.stdout) {
+        .Some(p) => .Some(p),
+        .None => parse_pid(raw.stderr),
+    }
+    let trimmed = raw.stdout.trim()
+    if trimmed.starts_with("{") {
+        let json_bytes = std.bytes.of_str(trimmed)
+        let cursor = std.json.Cursor.new(json_bytes.view_of())
+        running = try {
+            let rc = cursor.field("running")?
+            rc.as_bool()?
+        } catch {
+            std.json.Bad { .. } => running,
+        }
+        pid = try {
+            let pc = cursor.field("pid")?
+            let n = pc.as_u64()?
+            if n > 0 && n <= 2_147_483_647 { .Some(n.to_i32()) } else { .None }
+        } catch {
+            std.json.Bad { .. } => pid,
+        }
+    }
+    DaemonStatus { running, pid, raw }
+}
+
+priv fn check_parity(label: str, want: RunResult, got: RunResult) -> Result<(), str> {
+    if want.exit_code != got.exit_code {
+        return .Err("[$label] exit code mismatch: --no-daemon=${want.exit_code} daemon=${got.exit_code}")
+    }
+    if want.stdout != got.stdout {
+        return .Err("[$label] stdout mismatch: want ${want.stdout.len()}B got ${got.stdout.len()}B")
+    }
+    if want.stderr != got.stderr {
+        return .Err("[$label] stderr mismatch: want ${want.stderr.len()}B got ${got.stderr.len()}B")
+    }
+    .Ok(())
+}
+
+priv fn env_key_of(entry: str) -> view str {
+    let eq = (try entry.find("=")).ok() ?? return entry[0..]
+    entry[0..eq]
+}
+
+priv fn is_scrubbed_var(key: view str) -> bool {
+    key == "BLAZE_STORE_DIR" || key == "BLAZE_STD" || key == "BLAZE_TIMES" ||
+        key == "BLAZE_COUNT_BOUNDS" || key == "BLAZE_NO_DAEMON" ||
+        key == "BLAZE_DAEMON_IDLE_S" || key == "BLAZE_JOBS" ||
+        key == "QUARZ_STORE_DIR" || key == "QUARZ_STD" || key == "QUARZ_TIMES" ||
+        key == "QUARZ_COUNT_BOUNDS" || key == "QUARZ_NO_DAEMON" ||
+        key == "QUARZ_DAEMON_IDLE_S" || key == "QUARZ_JOBS" ||
+        key == "HOME" || key == "XDG_RUNTIME_DIR"
+}
+
+priv fn build_clean_env(raw_entries: Vec<str>, home_dir: str, runtime_dir: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in raw_entries {
+        if !is_scrubbed_var(env_key_of(entry)) {
+            out.push(entry.clone())
+        }
+    }
+    out.push("HOME=$home_dir")
+    out.push("XDG_RUNTIME_DIR=$runtime_dir")
+    out
+}
+
+priv fn env_with_override(base: Vec<str>, key: str, value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in base {
+        if env_key_of(entry) != key {
+            out.push(entry.clone())
+        }
+    }
+    out.push("$key=$value")
+    out
+}
+
+priv fn collect_host_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let entries = std.sys.Env.vars_bytes()
+    for e in entries {
+        if (try e.key.to_str()).ok() is .Some(k) {
+            if (try e.value.to_str()).ok() is .Some(v) {
+                out.push("$k=$v")
+            }
+        }
+    }
+    out
+}
+
+priv fn socket_dir_path(env: Env) -> str {
+    std.path.join(env.runtime_dir, env.socket_subdir)
+}
+
+priv fn pick_runtime_path(work_dir: str, pid: u32) -> RuntimePick {
+    let candidate = std.path.join(work_dir, "run")
+    if candidate.len() <= sun_path_safe_max() {
+        RuntimePick { path: candidate, owned: false }
+    } else {
+        RuntimePick { path: "/tmp/qrzd-$pid", owned: true }
+    }
+}
+
+priv fn sleep_poll() needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: POLL_SLEEP_NS.to_i64() })
+}
+
+priv fn pid_alive(pid: i32) -> bool needs { std.sys.Process } {
+    if std.os.windows() || pid <= 0 { return false }
+    try {
+        std.sys.Process.kill(pid.to_u64(), 0)?
+        true
+    } catch {
+        std.os.Errno { code } => code != std.os.ESRCH,
+    }
+}
+
+priv fn send_sigkill(pid: i32) needs { std.sys.Process } fails { std.sys.IoError } {
+    if pid <= 0 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid pid $pid")
+    }
+    try {
+        std.sys.Process.kill(pid.to_u64(), SIGKILL)?
+    } catch {
+        std.os.Errno { code } => {
+            if code != std.os.ESRCH {
+                fail std.sys.io_of(code, "kill($pid, SIGKILL)")
+            }
+        },
+    }
+}
+
+priv fn wait_pid_gone(pid: i32, steps: u64) needs { std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    for _ in 0..steps {
+        if !pid_alive(pid) { return }
+        sleep_poll()
+    }
+    fail std.sys.io(std.sys.IoKind.TimedOut, "pid $pid still alive after ${steps * 50}ms")
+}
+
+priv fn run_bin(binary: str, env_vars: Vec<str>, cwd_path: str, args: Vec<str>) -> RunResult needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(binary)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.in_dir(mut cmd, cwd_path)
+    cmd.env = .Some(env_vars.clone())
+    let out = std.sys.Process.run_status(cmd)?
+    match out.status {
+        .Code { code } => RunResult { stdout: out.stdout, stderr: out.stderr, exit_code: code },
+        .Signal { number } => fail std.sys.io(std.sys.IoKind.Invalid, "child killed by signal $number"),
+        .Unknown => fail std.sys.io(std.sys.IoKind.Invalid, "child exited abnormally"),
+    }
+}
+
+priv fn probe_status(env: Env, env_vars: Vec<str>) -> DaemonStatus needs { std.sys.Process } fails { std.sys.IoError } {
+    let raw = run_bin(env.binary, env_vars, env.crate_dir, ["daemon", "status", "--json"])?
+    parse_status_json(move raw)
+}
+
+priv fn wait_until_running(env: Env, env_vars: Vec<str>, steps: u64) -> DaemonStatus needs { std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    loop (i: u64 = 0) {
+        let st = probe_status(env, env_vars)?
+        if st.running && st.pid is .Some(_) { break st }
+        if i + 1 >= steps {
+            fail std.sys.io(std.sys.IoKind.TimedOut, "daemon did not become running: ${st.raw.stdout} ${st.raw.stderr}")
+        }
+        sleep_poll()
+        continue(i + 1)
+    }
+}
+
+priv fn stop_best_effort(env: Env, env_vars: Vec<str>) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let st = match (try probe_status(env, env_vars)) {
+        .Ok(s) => s,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("quarz-daemon-test: cleanup probe failed: $e")
+            return
+        },
+    }
+    if !st.running && st.pid is .None { return }
+    if (try run_bin(env.binary, env_vars, env.crate_dir, ["daemon", "stop"])) is .Err(e) {
+        std.sys.Stdio.eprintln("quarz-daemon-test: cleanup stop failed: $e")
+    }
+    if st.pid is .Some(pid) {
+        if (try wait_pid_gone(pid, MAX_POLL_STEPS)) is .Err(e) {
+            std.sys.Stdio.eprintln("quarz-daemon-test: cleanup wait failed ($e), sending SIGKILL")
+            if (try send_sigkill(pid)) is .Err(se) {
+                std.sys.Stdio.eprintln("quarz-daemon-test: cleanup SIGKILL failed: $se")
+            }
+        }
+    }
+}
+
+priv fn stop_and_verify(env: Env, env_vars: Vec<str>) needs { std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let before = probe_status(env, env_vars)?
+    let stop_res = run_bin(env.binary, env_vars, env.crate_dir, ["daemon", "stop"])?
+    if stop_res.exit_code != 0 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "daemon stop exited ${stop_res.exit_code}: ${stop_res.stderr}")
+    }
+    if before.pid is .Some(pid) {
+        wait_pid_gone(pid, MAX_POLL_STEPS)?
+    }
+    let after = probe_status(env, env_vars)?
+    if after.running {
+        fail std.sys.io(std.sys.IoKind.Invalid, "daemon still running after stop")
+    }
+}
+
+priv fn count_sockets(sock_dir: str) -> SocketScan needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(sock_dir)? {
+        return SocketScan { count: 0, first_name: .None }
+    }
+    let entries = std.sys.Fs.list(sock_dir)?
+    if entries.len() > MAX_DIR_ENTRIES {
+        fail std.sys.io(std.sys.IoKind.Invalid, "too many socket entries in $sock_dir")
+    }
+    let count: u64 = 0
+    let first: Option<str> = .None
+    for entry in entries {
+        if is_daemon_socket_name(entry.name) {
+            if first is .None {
+                first = .Some(entry.name.clone())
+            }
+            count += 1
+        }
+    }
+    SocketScan { count, first_name: first }
+}
+
+priv fn assert_parity(label: str, want: RunResult, got: RunResult) fails { std.sys.IoError } {
+    match check_parity(label, want, got) {
+        .Ok(()) => {},
+        .Err(msg) => fail std.sys.io(std.sys.IoKind.Invalid, msg),
+    }
+}
+
+priv fn write_crate(dir_path: str, lib_src: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let src_dir = std.path.join(dir_path, "src")
+    std.sys.Fs.make_dir_all(src_dir)?
+    std.sys.write_text(std.path.join(dir_path, "project.bl"), VALID_PROJECT_BL)?
+    std.sys.write_text(std.path.join(src_dir, "lib.rs"), lib_src)?
+}
+
+priv fn path_depth(rel: str) -> u64 {
+    let d: u64 = 0
+    for i in 0..rel.len() {
+        if rel.byte(i) == '/' { d += 1 }
+    }
+    d
+}
+
+priv struct CopyWork {
+    src: str
+    rel: str
+}
+
+/// Iterative directory copy so `library` has real files (symlinks trigger `OutsideSourceRoot`).
+priv fn copy_dir_tree(src_root: str, dst_root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(src_root)? { return }
+    std.sys.Fs.make_dir_all(dst_root)?
+    let stack: Vec<CopyWork> = [CopyWork { src: src_root.clone(), rel: "" }]
+    let seen: u64 = 0
+    while (try stack.pop()).ok() is .Some(cur) {
+        if path_depth(cur.rel) > MAX_COPY_DEPTH {
+            fail std.sys.io(std.sys.IoKind.Invalid, "library tree too deep: ${cur.rel}")
+        }
+        let entries = std.sys.Fs.list(cur.src)?
+        for entry in move entries {
+            seen += 1
+            if seen > MAX_COPY_ENTRIES {
+                fail std.sys.io(std.sys.IoKind.Invalid, "too many library entries under $src_root")
+            }
+            let rel = if cur.rel.is_empty() { entry.name } else { "${cur.rel}/${entry.name}" }
+            let src_item = std.path.join(src_root, rel)
+            let dst_item = std.path.join(dst_root, rel)
+            match entry.kind {
+                .Dir => {
+                    std.sys.Fs.make_dir_all(dst_item)?
+                    stack.push(CopyWork { src: src_item, rel })
+                },
+                .File => {
+                    let _ = std.sys.Fs.copy_file(src_item, dst_item)?
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+priv fn seed_isolated_home(orig_home: str, home_subdir: str, isolated_home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if orig_home.is_empty() { return }
+    let dst_tool = std.path.join(isolated_home, home_subdir)
+    std.sys.Fs.make_dir_all(dst_tool)?
+    let src_tool = std.path.join(orig_home, home_subdir)
+    copy_dir_tree(std.path.join(src_tool, "library"), std.path.join(dst_tool, "library"))?
+    let src_zig = std.path.join(src_tool, "zig")
+    let dst_zig = std.path.join(dst_tool, "zig")
+    if std.sys.Fs.exists(src_zig)? {
+        std.sys.Fs.symlink(src_zig, dst_zig)?
+    }
+}
+
+priv fn run_lifecycle(env: Env) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let ev = env.base_env.clone()
+    let initial = probe_status(env, ev)?
+    if initial.running {
+        fail std.sys.io(std.sys.IoKind.Invalid, "daemon already running before lifecycle test")
+    }
+    let started = run_bin(env.binary, ev, env.crate_dir, ["daemon", "start"])?
+    if started.exit_code != 0 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "daemon start exited ${started.exit_code}: ${started.stderr}")
+    }
+    let st = wait_until_running(env, ev, 40)?
+    let pid = st.pid ?? fail std.sys.io(std.sys.IoKind.Invalid, "missing daemon pid")
+    if !pid_alive(pid) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "daemon pid $pid is not alive")
+    }
+    let scan = count_sockets(socket_dir_path(env))?
+    if scan.count != 1 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "expected 1 socket, found ${scan.count}")
+    }
+    stop_and_verify(env, ev)?
+    let second_stop = run_bin(env.binary, ev, env.crate_dir, ["daemon", "stop"])?
+    if second_stop.exit_code != 0 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "idempotent second stop failed")
+    }
+    std.sys.Stdio.write_out("  ok  lifecycle (start/status/stop, pid=$pid)\n")?
+}
+
+priv fn run_parity_and_warm_check(env: Env) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let ev = env.base_env.clone()
+    let _ = run_bin(env.binary, ev, env.crate_dir, ["check", "--no-daemon", env.crate_dir.clone()])?
+    let ref_ok = run_bin(env.binary, ev, env.crate_dir, ["check", "--no-daemon", env.crate_dir.clone()])?
+    let ref_bad = run_bin(env.binary, ev, env.bad_crate_dir, ["check", "--no-daemon", env.bad_crate_dir.clone()])?
+    if ref_bad.exit_code == 0 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "expected broken crate to fail")
+    }
+    let start_res = run_bin(env.binary, ev, env.crate_dir, ["daemon", "start"])?
+    if start_res.exit_code != 0 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "daemon start failed")
+    }
+    defer stop_best_effort(env, ev)
+    let _ = wait_until_running(env, ev, 40)?
+    assert_parity("check-valid-cold", ref_ok, run_bin(env.binary, ev, env.crate_dir, ["check", env.crate_dir.clone()])?)?
+    assert_parity("check-valid-warm", ref_ok, run_bin(env.binary, ev, env.crate_dir, ["check", env.crate_dir.clone()])?)?
+    assert_parity("check-broken-cold", ref_bad, run_bin(env.binary, ev, env.bad_crate_dir, ["check", env.bad_crate_dir.clone()])?)?
+    assert_parity("check-broken-warm", ref_bad, run_bin(env.binary, ev, env.bad_crate_dir, ["check", env.bad_crate_dir.clone()])?)?
+    stop_and_verify(env, ev)?
+    std.sys.Stdio.write_out("  ok  stdout/stderr/exit parity (valid + broken, cold + warm)\n")?
+}
+
+priv fn run_bypass_and_auto_connect(env: Env) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let ev = env.base_env.clone()
+    let sock_dir = socket_dir_path(env)
+    std.sys.Fs.remove_tree(sock_dir)?
+    let nd_res = run_bin(env.binary, ev, env.crate_dir, ["check", "--no-daemon", env.crate_dir.clone()])?
+    if probe_status(env, ev)?.running || count_sockets(sock_dir)?.count != 0 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "--no-daemon spawned daemon or socket")
+    }
+    let bypass_env = env_with_override(ev, "${env.env_prefix}_NO_DAEMON", "1")
+    let env_res = run_bin(env.binary, bypass_env, env.crate_dir, ["check", env.crate_dir.clone()])?
+    assert_parity("env-no-daemon", nd_res, env_res)?
+    if probe_status(env, ev)?.running || count_sockets(sock_dir)?.count != 0 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "${env.env_prefix}_NO_DAEMON=1 spawned daemon or socket")
+    }
+    let auto_res = run_bin(env.binary, ev, env.crate_dir, ["check", env.crate_dir.clone()])?
+    defer stop_best_effort(env, ev)
+    assert_parity("auto-connect", nd_res, auto_res)?
+    let after = wait_until_running(env, ev, 40)?
+    if after.pid is .None {
+        fail std.sys.io(std.sys.IoKind.Invalid, "missing pid after auto-connect")
+    }
+    stop_and_verify(env, ev)?
+    std.sys.Stdio.write_out("  ok  --no-daemon, ${env.env_prefix}_NO_DAEMON=1, and auto-connect\n")?
+}
+
+priv fn run_dirty_invalidation(env: Env) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let ev = env.base_env.clone()
+    let lib_rs = std.path.join(std.path.join(env.crate_dir, "src"), "lib.rs")
+    let extra_rs = std.path.join(std.path.join(env.crate_dir, "src"), "extra.rs")
+    let start_res = run_bin(env.binary, ev, env.crate_dir, ["daemon", "start"])?
+    if start_res.exit_code != 0 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "daemon start failed")
+    }
+    defer stop_best_effort(env, ev)
+    let _ = wait_until_running(env, ev, 40)?
+
+    let clean_ref = run_bin(env.binary, ev, env.crate_dir, ["check", "--no-daemon", env.crate_dir.clone()])?
+    assert_parity("dirty-baseline", clean_ref, run_bin(env.binary, ev, env.crate_dir, ["check", env.crate_dir.clone()])?)?
+
+    std.sys.write_text(lib_rs, BROKEN_LIB_RS)?
+    let edit_ref = run_bin(env.binary, ev, env.crate_dir, ["check", "--no-daemon", env.crate_dir.clone()])?
+    if edit_ref.exit_code == 0 { fail std.sys.io(std.sys.IoKind.Invalid, "expected broken edit error") }
+    assert_parity("dirty-edit-broken", edit_ref, run_bin(env.binary, ev, env.crate_dir, ["check", env.crate_dir.clone()])?)?
+
+    std.sys.write_text(lib_rs, MOD_LIB_RS)?
+    let miss_ref = run_bin(env.binary, ev, env.crate_dir, ["check", "--no-daemon", env.crate_dir.clone()])?
+    if miss_ref.exit_code == 0 { fail std.sys.io(std.sys.IoKind.Invalid, "expected missing module error") }
+    assert_parity("dirty-mod-missing", miss_ref, run_bin(env.binary, ev, env.crate_dir, ["check", env.crate_dir.clone()])?)?
+
+    std.sys.write_text(extra_rs, EXTRA_RS)?
+    let create_ref = run_bin(env.binary, ev, env.crate_dir, ["check", "--no-daemon", env.crate_dir.clone()])?
+    assert_parity("dirty-create-extra", create_ref, run_bin(env.binary, ev, env.crate_dir, ["check", env.crate_dir.clone()])?)?
+
+    std.sys.Fs.remove(extra_rs)?
+    let del_ref = run_bin(env.binary, ev, env.crate_dir, ["check", "--no-daemon", env.crate_dir.clone()])?
+    if del_ref.exit_code == 0 { fail std.sys.io(std.sys.IoKind.Invalid, "expected missing module after delete") }
+    assert_parity("dirty-delete-extra", del_ref, run_bin(env.binary, ev, env.crate_dir, ["check", env.crate_dir.clone()])?)?
+
+    std.sys.write_text(lib_rs, VALID_LIB_RS)?
+    stop_and_verify(env, ev)?
+    std.sys.Stdio.write_out("  ok  dirty invalidation (edit, create, delete)\n")?
+}
+
+priv fn run_stale_socket_recovery(env: Env) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let ev = env.base_env.clone()
+    let start_res = run_bin(env.binary, ev, env.crate_dir, ["daemon", "start"])?
+    if start_res.exit_code != 0 { fail std.sys.io(std.sys.IoKind.Invalid, "daemon start failed") }
+    defer stop_best_effort(env, ev)
+    let first = wait_until_running(env, ev, 40)?
+    let old_pid = first.pid ?? fail std.sys.io(std.sys.IoKind.Invalid, "missing old daemon pid")
+    send_sigkill(old_pid)?
+    wait_pid_gone(old_pid, MAX_POLL_STEPS)?
+    let ref_ok = run_bin(env.binary, ev, env.crate_dir, ["check", "--no-daemon", env.crate_dir.clone()])?
+    assert_parity("stale-socket-recovery", ref_ok, run_bin(env.binary, ev, env.crate_dir, ["check", env.crate_dir.clone()])?)?
+    let second = wait_until_running(env, ev, 40)?
+    let new_pid = second.pid ?? fail std.sys.io(std.sys.IoKind.Invalid, "missing new daemon pid")
+    if new_pid == old_pid { fail std.sys.io(std.sys.IoKind.Invalid, "daemon did not restart with new pid") }
+    stop_and_verify(env, ev)?
+    std.sys.Stdio.write_out("  ok  stale-socket recovery after SIGKILL ($old_pid -> $new_pid)\n")?
+}
+
+priv fn run_concurrent_auto_spawn(env: Env) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let ev = env.base_env.clone()
+    let sock_dir = socket_dir_path(env)
+    std.sys.Fs.remove_tree(sock_dir)?
+    let ref_ok = run_bin(env.binary, ev, env.crate_dir, ["check", "--no-daemon", env.crate_dir.clone()])?
+    defer stop_best_effort(env, ev)
+
+    let cmds: Vec<std.sys.Command> = []
+    for _ in 0..MAX_CONCURRENT {
+        let cmd = std.sys.command(env.binary)
+        std.sys.arg(mut cmd, "check")
+        std.sys.arg(mut cmd, env.crate_dir)
+        std.sys.in_dir(mut cmd, env.crate_dir)
+        cmd.env = .Some(ev.clone())
+        cmds.push(cmd)
+    }
+    let outputs = std.sys.run_batch(cmds, MAX_CONCURRENT)?
+    for out in move outputs {
+        let got = match out.status {
+            .Code { code } => RunResult { stdout: out.stdout, stderr: out.stderr, exit_code: code },
+            .Signal { number } => fail std.sys.io(std.sys.IoKind.Invalid, "concurrent child killed by signal $number"),
+            .Unknown => fail std.sys.io(std.sys.IoKind.Invalid, "concurrent child exited abnormally"),
+        }
+        assert_parity("concurrent-auto-spawn", ref_ok, got)?
+    }
+    let st = wait_until_running(env, ev, 40)?
+    let scan = count_sockets(sock_dir)?
+    if scan.count != 1 {
+        fail std.sys.io(std.sys.IoKind.Invalid, "expected 1 socket after $MAX_CONCURRENT spawns, found ${scan.count}")
+    }
+    stop_and_verify(env, ev)?
+    let pid_text = match st.pid { .Some(p) => "$p", .None => "-1" }
+    std.sys.Stdio.write_out("  ok  concurrent auto-spawn race ($MAX_CONCURRENT clients -> 1 daemon, pid=$pid_text)\n")?
+}
+
+priv fn run_idle_exit(env: Env) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let ev = env_with_override(env.base_env, "${env.env_prefix}_DAEMON_IDLE_S", "1")
+    let started = run_bin(env.binary, ev, env.crate_dir, ["daemon", "start"])?
+    if started.exit_code != 0 { fail std.sys.io(std.sys.IoKind.Invalid, "idle-exit daemon start failed") }
+    defer stop_best_effort(env, ev)
+    let st = wait_until_running(env, ev, 40)?
+    let pid = st.pid ?? fail std.sys.io(std.sys.IoKind.Invalid, "missing idle-exit pid")
+    wait_pid_gone(pid, MAX_POLL_STEPS)?
+    if probe_status(env, ev)?.running {
+        fail std.sys.io(std.sys.IoKind.Invalid, "daemon still running after idle timeout")
+    }
+    std.sys.Stdio.write_out("  ok  idle auto-exit (${env.env_prefix}_DAEMON_IDLE_S=1, pid=$pid)\n")?
+}
+
+priv fn run_isolated_store_dir(env: Env) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let ev = env_with_override(env.base_env, "${env.env_prefix}_STORE_DIR", env.store_dir)
+    let ref_ok = run_bin(env.binary, ev, env.crate_dir, ["check", "--no-daemon", env.crate_dir.clone()])?
+    let got = run_bin(env.binary, ev, env.crate_dir, ["check", env.crate_dir.clone()])?
+    assert_parity("isolated-store-dir", ref_ok, got)?
+    std.sys.Stdio.write_out("  ok  isolated ${env.env_prefix}_STORE_DIR check parity\n")?
+}
+
+priv fn parse_cli_args(args: Vec<str>) -> Result<DaemonConfig, str> {
+    let cfg = DaemonConfig {}
+    let prefix_set = false
+    let n = args.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            if cfg.binary.is_empty() || cfg.work_dir.is_empty() {
+                break .Err("usage: quarz-daemon-test [--prefix QUARZ|BLAZE] BINARY WORK_DIR")
+            }
+            if !prefix_set {
+                let p = detect_prefix(cfg.binary)
+                cfg.env_prefix = p.clone()
+                cfg.socket_subdir = if p == "QUARZ" { "quarz" } else { "blaze" }
+                cfg.home_subdir = if p == "QUARZ" { ".quarz" } else { ".blaze" }
+            }
+            break .Ok(cfg)
+        }
+        let a = args[i]
+        if a == "--prefix" {
+            if i + 1 >= n { break .Err("--prefix requires QUARZ or BLAZE") }
+            let p = args[i + 1]
+            if p != "QUARZ" && p != "BLAZE" { break .Err("--prefix must be QUARZ or BLAZE") }
+            cfg.env_prefix = p.clone()
+            cfg.socket_subdir = if p == "QUARZ" { "quarz" } else { "blaze" }
+            cfg.home_subdir = if p == "QUARZ" { ".quarz" } else { ".blaze" }
+            prefix_set = true
+            continue(i + 2)
+        } else if a == "-h" || a == "--help" {
+            break .Err("usage: quarz-daemon-test [--prefix QUARZ|BLAZE] BINARY WORK_DIR")
+        } else if a.starts_with("-") {
+            break .Err("unknown flag: $a")
+        } else if cfg.binary.is_empty() {
+            cfg.binary = a.clone()
+            continue(i + 1)
+        } else if cfg.work_dir.is_empty() {
+            cfg.work_dir = a.clone()
+            continue(i + 1)
+        } else {
+            break .Err("unexpected extra argument: $a")
+        }
+    }
+}
+
+priv fn run_all(move cfg: DaemonConfig) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let binary = std.sys.Fs.resolve(cfg.binary)?
+    std.sys.Fs.remove_tree(cfg.work_dir)?
+    std.sys.Fs.make_dir_all(cfg.work_dir)?
+    let work_dir = std.sys.Fs.resolve(cfg.work_dir)?
+    let home_dir = std.path.join(work_dir, "home")
+    let store_dir = std.path.join(work_dir, "store")
+    let crate_dir = std.path.join(work_dir, "crate")
+    let bad_crate_dir = std.path.join(work_dir, "bad_crate")
+    std.sys.Fs.make_dir_all(home_dir)?
+    std.sys.Fs.make_dir_all(store_dir)?
+    let orig_home = std.sys.Env.var("HOME") ?? ""
+    seed_isolated_home(orig_home, cfg.home_subdir, home_dir)?
+    write_crate(crate_dir, VALID_LIB_RS)?
+    write_crate(bad_crate_dir, BROKEN_LIB_RS)?
+
+    let rt = pick_runtime_path(work_dir, std.sys.Process.pid())
+    if rt.owned {
+        std.sys.Fs.remove_tree(rt.path)?
+    }
+    std.sys.Fs.create_dir_mode(rt.path, DIR_MODE_0700)?
+    let base_env = build_clean_env(collect_host_env(), home_dir, rt.path)
+    let env = Env {
+        binary,
+        env_prefix: cfg.env_prefix,
+        socket_subdir: cfg.socket_subdir,
+        home_subdir: cfg.home_subdir,
+        work_dir,
+        home_dir,
+        runtime_dir: rt.path,
+        store_dir,
+        crate_dir,
+        bad_crate_dir,
+        base_env,
+        owns_runtime_dir: rt.owned,
+    }
+    defer {
+        stop_best_effort(env, env.base_env)
+        if env.owns_runtime_dir {
+            if (try std.sys.Fs.remove_tree(env.runtime_dir)) is .Err(e) {
+                std.sys.Stdio.eprintln("quarz-daemon-test: failed to remove temp runtime dir: $e")
+            }
+        }
+    }
+    std.sys.Stdio.write_out("quarz-daemon-test: binary=${env.binary} runtime=${env.runtime_dir}\n")?
+    run_lifecycle(env)?
+    run_parity_and_warm_check(env)?
+    run_bypass_and_auto_connect(env)?
+    run_dirty_invalidation(env)?
+    run_stale_socket_recovery(env)?
+    run_concurrent_auto_spawn(env)?
+    run_idle_exit(env)?
+    run_isolated_store_dir(env)?
+    std.sys.Stdio.write_out("quarz-daemon-test: all 8 scenarios passed\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if std.os.windows() {
+        std.sys.Stdio.eprintln("quarz-daemon-test: Unix domain socket daemon is only supported on Linux/macOS")
+        return 0
+    }
+    let cfg = match parse_cli_args(std.os.args()) {
+        .Ok(c) => c,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return if msg.starts_with("usage:") { 0 } else { 2 }
+        },
+    }
+    try {
+        run_all(move cfg)?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("quarz-daemon-test: $path: $kind")
+            1
+        },
+    }
+}

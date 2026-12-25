@@ -1,0 +1,579 @@
+namespace quarz_lz4
+
+/// Error returned when compressing or decompressing an LZ4 block or `QRZC` frame.
+@derive(Copy, Eq, Show)
+pub enum Lz4Error {
+    BadMagic
+    BadVersion
+    BadFlags
+    TruncatedInput
+    TrailingBytes
+    BadOffset
+    OutputOverflow
+    InputTooLarge
+    ChecksumMismatch
+    BadRatio
+}
+
+/// Reusable scratch state for zero-allocation repeated LZ4 block compression.
+pub struct Compressor {
+    pub table: Vec<u32>
+}
+
+priv fn hash_bits() -> u64 { 14 }
+priv fn hash_size() -> u64 { 16384 }
+priv fn min_match() -> u64 { 4 }
+priv fn last_literals() -> u64 { 5 }
+priv fn mf_limit() -> u64 { 12 }
+priv fn max_offset() -> u64 { 65535 }
+priv fn header_bytes() -> u64 { 20 }
+priv fn max_block_bytes() -> u64 { 268435456 }
+priv fn flag_raw() -> u8 { 1 }
+priv fn frame_version() -> u8 { 1 }
+
+/// Allocates a reusable LZ4 compressor hash table (16,384 `u32` slots).
+pub fn new_compressor() -> Compressor {
+    Compressor { table: Vec.filled(hash_size(), 0) }
+}
+
+/// Clears the hash table between unrelated compressions (preserves allocation).
+pub fn reset_compressor(mut c: Compressor) {
+    let slots = c.table.items.slice_mut(0, hash_size())
+    for i in 0..hash_size() {
+        slots[i] = 0
+    }
+}
+
+priv fn read_u32_le(src: [u8], pos: u64) -> u32 {
+    std.bytes.load_u32_le(src, pos)
+}
+
+@overflow(wrap)
+priv fn hash4(v: u32) -> u64 {
+    let h: u32 = v * 2654435761
+    (h >> (32 - hash_bits().to_u32())).to_u64()
+}
+
+/// Fast 32-bit FNV-1a checksum used in `QRZC` frame headers (8-byte word load unrolled).
+@overflow(wrap)
+pub fn fnv1a_32(data: [u8]) -> u32 {
+    let h: u32 = 2166136261
+    let prime: u32 = 16777619
+    let n = data.len()
+    let i: u64 = 0
+    while n - i >= 8 {
+        let w = std.bytes.load_u64_le(data, i)
+        h = (h ^ (w & 0xFF).to_u32()) * prime
+        h = (h ^ ((w >> 8) & 0xFF).to_u32()) * prime
+        h = (h ^ ((w >> 16) & 0xFF).to_u32()) * prime
+        h = (h ^ ((w >> 24) & 0xFF).to_u32()) * prime
+        h = (h ^ ((w >> 32) & 0xFF).to_u32()) * prime
+        h = (h ^ ((w >> 40) & 0xFF).to_u32()) * prime
+        h = (h ^ ((w >> 48) & 0xFF).to_u32()) * prime
+        h = (h ^ ((w >> 56) & 0xFF).to_u32()) * prime
+        i += 8
+    }
+    while i < n {
+        h = (h ^ data[i].to_u32()) * prime
+        i += 1
+    }
+    h
+}
+
+priv fn push_u16_le_w(mut w: std.bytes.SpareWriter, v: u16) {
+    w.push((v & 0xFF).to_u8())
+    w.push(((v >> 8) & 0xFF).to_u8())
+}
+
+priv fn push_u32_le_w(mut w: std.bytes.SpareWriter, v: u32) {
+    w.push((v & 0xFF).to_u8())
+    w.push(((v >> 8) & 0xFF).to_u8())
+    w.push(((v >> 16) & 0xFF).to_u8())
+    w.push(((v >> 24) & 0xFF).to_u8())
+}
+
+priv fn push_len_ext_w(mut w: std.bytes.SpareWriter, extra_init: u64) {
+    let rem = extra_init
+    while rem >= 255 {
+        w.push(255)
+        rem -= 255
+    }
+    w.push(rem.to_u8())
+}
+
+priv fn count_match_len(src: [u8], ref_pos: u64, ip: u64, match_limit: u64) -> u64 {
+    let pos = ip + min_match()
+    let rpos = ref_pos + min_match()
+    if match_limit >= 32 {
+        let end32 = match_limit - 32
+        while pos <= end32 {
+            let d0 = std.bytes.load_u64_le(src, rpos) ^ std.bytes.load_u64_le(src, pos)
+            if d0 != 0 {
+                return (pos - ip) + (d0.trailing_zeros() >> 3)
+            }
+            let d1 = std.bytes.load_u64_le(src, rpos + 8) ^ std.bytes.load_u64_le(src, pos + 8)
+            if d1 != 0 {
+                return (pos + 8 - ip) + (d1.trailing_zeros() >> 3)
+            }
+            let d2 = std.bytes.load_u64_le(src, rpos + 16) ^ std.bytes.load_u64_le(src, pos + 16)
+            if d2 != 0 {
+                return (pos + 16 - ip) + (d2.trailing_zeros() >> 3)
+            }
+            let d3 = std.bytes.load_u64_le(src, rpos + 24) ^ std.bytes.load_u64_le(src, pos + 24)
+            if d3 != 0 {
+                return (pos + 24 - ip) + (d3.trailing_zeros() >> 3)
+            }
+            pos += 32
+            rpos += 32
+        }
+    }
+    if match_limit >= 8 {
+        let word_end = match_limit - 8
+        while pos <= word_end {
+            let diff = std.bytes.load_u64_le(src, rpos) ^ std.bytes.load_u64_le(src, pos)
+            if diff != 0 {
+                return (pos - ip) + (diff.trailing_zeros() >> 3)
+            }
+            pos += 8
+            rpos += 8
+        }
+    }
+    while pos < match_limit && src[rpos] == src[pos] {
+        pos += 1
+        rpos += 1
+    }
+    pos - ip
+}
+
+/// Compresses `src` into `dst` (clearing `dst` first) as a raw LZ4 block, reusing `c` and `dst`.
+pub fn compress_block_into(mut c: Compressor, src: [u8], mut dst: Vec<u8>) fails { Lz4Error } {
+    let n = src.len()
+    if n > max_block_bytes() {
+        fail .InputTooLarge
+    }
+    dst.clear()
+    if n == 0 {
+        return
+    }
+    let bound = n + n / 255 + 16
+    let _ = dst.write_spare_u8(bound) { w =>
+        if n < mf_limit() {
+            let tok: u8 = (n << 4).to_u8()
+            w.push(tok)
+            w.push_bytes(src[0..n])
+            return
+        }
+        let anchor: u64 = 0
+        let ip: u64 = 0
+        let limit = n - mf_limit()
+        let match_limit = n - last_literals()
+        let slots = c.table.items.slice_mut(0, hash_size())
+        let step_acc: u64 = 64
+        while ip <= limit {
+            let v = std.bytes.load_u32_le(src, ip)
+            let h = hash4(v)
+            let ref_plus_one = slots[h]
+            slots[h] = (ip + 1).to_u32()
+            let ref_pos: u64 = 0
+            if ref_plus_one == 0 {
+                ip += step_acc >> 6
+                step_acc += 1
+                continue
+            }
+            let cand = (ref_plus_one - 1).to_u64()
+            if ip <= cand || (ip - cand) > max_offset() || std.bytes.load_u32_le(src, cand) != v {
+                ip += step_acc >> 6
+                step_acc += 1
+                continue
+            }
+            ref_pos = cand
+            step_acc = 64
+            let m_len = count_match_len(src, ref_pos, ip, match_limit)
+            let lit_len = ip - anchor
+            let m_extra = m_len - min_match()
+            let lit_nib: u8 = if lit_len >= 15 { 15 } else { lit_len.to_u8() }
+            let m_nib: u8 = if m_extra >= 15 { 15 } else { m_extra.to_u8() }
+            let token: u8 = (lit_nib << 4) | m_nib
+            w.push(token)
+            if lit_len >= 15 {
+                push_len_ext_w(mut w, lit_len - 15)
+            }
+            if lit_len > 0 {
+                w.push_bytes(src[anchor..ip])
+            }
+            let offset: u16 = (ip - ref_pos).to_u16()
+            push_u16_le_w(mut w, offset)
+            if m_extra >= 15 {
+                push_len_ext_w(mut w, m_extra - 15)
+            }
+            ip += m_len
+            anchor = ip
+            if ip <= limit {
+                let h_prev = hash4(std.bytes.load_u32_le(src, ip - 2))
+                slots[h_prev] = (ip - 1).to_u32()
+            }
+        }
+        let tail = n - anchor
+        if tail >= 15 {
+            w.push(0xF0)
+            push_len_ext_w(mut w, tail - 15)
+        } else {
+            w.push((tail << 4).to_u8())
+        }
+        if tail > 0 {
+            w.push_bytes(src[anchor..n])
+        }
+    }
+}
+
+priv fn decode_block_spare(src: [u8], max_out: u64, mut w: std.bytes.SpareWriter) fails { Lz4Error } {
+    let n = src.len()
+    let ip: u64 = 0
+    while ip < n {
+        let token = src[ip]
+        ip += 1
+        let lit_len: u64 = (token >> 4).to_u64()
+        if lit_len == 15 {
+            while true {
+                if ip >= n {
+                    fail .TruncatedInput
+                }
+                let ext = src[ip]
+                ip += 1
+                let ext_u: u64 = ext.to_u64()
+                if lit_len > max_out || ext_u > (max_out - lit_len) {
+                    fail .OutputOverflow
+                }
+                lit_len += ext_u
+                if ext != 255 {
+                    break
+                }
+            }
+        }
+        if lit_len > (n - ip) {
+            fail .TruncatedInput
+        }
+        if lit_len > w.remaining() {
+            fail .OutputOverflow
+        }
+        if lit_len > 0 {
+            w.push_bytes(src[ip..(ip + lit_len)])
+            ip += lit_len
+        }
+        if ip >= n {
+            break
+        }
+        if (n - ip) < 2 {
+            fail .TruncatedInput
+        }
+        let off_lo: u64 = src[ip].to_u64()
+        let off_hi: u64 = src[ip + 1].to_u64()
+        ip += 2
+        let offset = off_lo | (off_hi << 8)
+        if offset == 0 || offset > w.total_len() {
+            fail .BadOffset
+        }
+        let m_len: u64 = (token & 0x0F).to_u64() + min_match()
+        if (token & 0x0F) == 15 {
+            while true {
+                if ip >= n {
+                    fail .TruncatedInput
+                }
+                let ext = src[ip]
+                ip += 1
+                let ext_u: u64 = ext.to_u64()
+                if m_len > max_out || ext_u > (max_out - m_len) {
+                    fail .OutputOverflow
+                }
+                m_len += ext_u
+                if ext != 255 {
+                    break
+                }
+            }
+        }
+        if m_len > w.remaining() {
+            fail .OutputOverflow
+        }
+        if offset == 1 {
+            let b = w.byte_at(w.total_len() - 1)
+            w.fill(b, m_len)
+        } else if offset >= 16 {
+            let rem = m_len
+            while rem >= 32 {
+                w.copy_within(offset, 32)
+                rem -= 32
+            }
+            if rem > 0 {
+                w.copy_within(offset, rem)
+            }
+        } else if offset >= 8 {
+            let rem = m_len
+            while rem >= 8 {
+                w.copy_within(offset, 8)
+                rem -= 8
+            }
+            if rem > 0 {
+                w.copy_within(offset, rem)
+            }
+        } else {
+            w.copy_within(offset, m_len)
+        }
+    }
+}
+
+/// Decompresses an LZ4 block `src` into `dst` (clearing `dst` first), enforcing `max_out`.
+pub fn decompress_block_into(src: [u8], max_out: u64, mut dst: Vec<u8>) fails { Lz4Error } {
+    dst.clear()
+    let n = src.len()
+    if n == 0 {
+        return
+    }
+    let _ = dst.write_spare_u8(max_out) { w =>
+        decode_block_spare(src, max_out, mut w)?
+    }
+}
+
+/// Encodes `src` into a `QRZC` frame (20B LE header + LZ4 block or raw bytes if incompressible).
+/// Header: magic `"QRZC"` (4B) | ver `1` (1B) | flags (1B, bit0=raw) | rsv `0` (2B) | raw_len (u32) | payload_len (u32) | fnv1a32 (u32).
+pub fn encode_frame_into(mut c: Compressor, src: [u8], mut scratch: Vec<u8>, mut out: Vec<u8>) fails { Lz4Error } {
+    let n = src.len()
+    if n > max_block_bytes() {
+        fail .InputTooLarge
+    }
+    compress_block_into(mut c, src, mut scratch)?
+    let use_raw = scratch.len() >= n
+    let flags: u8 = if use_raw { flag_raw() } else { 0 }
+    let payload_len: u64 = if use_raw { n } else { scratch.len() }
+    let csum = fnv1a_32(src)
+    out.clear()
+    let _ = out.write_spare_u8(header_bytes() + payload_len) { w =>
+        w.push('Q')
+        w.push('R')
+        w.push('Z')
+        w.push('C')
+        w.push(frame_version())
+        w.push(flags)
+        w.push(0)
+        w.push(0)
+        push_u32_le_w(mut w, n.to_u32())
+        push_u32_le_w(mut w, payload_len.to_u32())
+        push_u32_le_w(mut w, csum)
+        if use_raw {
+            w.push_bytes(src)
+        } else {
+            w.push_bytes(scratch.view_of())
+        }
+    }
+}
+
+/// Decodes and verifies a `QRZC` frame into `dst`, enforcing `max_out` and `max_ratio`.
+pub fn decode_frame_into(frame: [u8], max_out: u64, max_ratio: u64, mut dst: Vec<u8>) fails { Lz4Error } {
+    let f_len = frame.len()
+    if f_len < header_bytes() {
+        fail .TruncatedInput
+    }
+    if frame[0] != 'Q' || frame[1] != 'R' || frame[2] != 'Z' || frame[3] != 'C' {
+        fail .BadMagic
+    }
+    if frame[4] != frame_version() {
+        fail .BadVersion
+    }
+    let flags = frame[5]
+    if (flags & (~flag_raw())) != 0 || frame[6] != 0 || frame[7] != 0 {
+        fail .BadFlags
+    }
+    let raw_len: u64 = read_u32_le(frame, 8).to_u64()
+    let payload_len: u64 = read_u32_le(frame, 12).to_u64()
+    let expected_csum = read_u32_le(frame, 16)
+    if raw_len > max_out {
+        fail .OutputOverflow
+    }
+    if payload_len > (f_len - header_bytes()) {
+        fail .TruncatedInput
+    }
+    if payload_len != (f_len - header_bytes()) {
+        fail .TrailingBytes
+    }
+    if max_ratio > 0 && payload_len > 0 && raw_len > (payload_len * max_ratio) {
+        fail .BadRatio
+    }
+    let payload = frame[header_bytes()..f_len]
+    if (flags & flag_raw()) != 0 {
+        if payload_len != raw_len {
+            fail .BadFlags
+        }
+        dst.clear()
+        let _ = dst.write_spare_u8(payload_len) { w =>
+            w.push_bytes(payload)
+        }
+    } else {
+        decompress_block_into(payload, raw_len, mut dst)?
+        if dst.len() != raw_len {
+            fail .TruncatedInput
+        }
+    }
+    if fnv1a_32(dst.view_of()) != expected_csum {
+        fail .ChecksumMismatch
+    }
+}
+
+priv fn make_bench_corpus(size: u64) -> Vec<u8> {
+    let sample = "pub fn check_crate(db: &Database, id: CrateId) -> Report { let mut ok = 0; for b in bodies { ok += check_body(db, b); } Report { checked: ok } }\n"
+    let s_len = sample.len()
+    let out = Vec.with_capacity(size)
+    let i: u64 = 0
+    while i < size {
+        out.push(sample.byte(i % s_len))
+        i += 1
+    }
+    out
+}
+
+priv fn run_bench(size: u64, iters: u64) needs { std.sys.Clock, std.sys.Stdio } fails { Lz4Error, std.sys.IoError } {
+    let src = make_bench_corpus(size)
+    let comp = new_compressor()
+    let scratch: Vec<u8> = []
+    let framed: Vec<u8> = []
+    let restored: Vec<u8> = []
+    compress_block_into(mut comp, src.view_of(), mut scratch)?
+    let rt0 = std.sys.Clock.now()
+    for _ in 0..iters {
+        compress_block_into(mut comp, src.view_of(), mut scratch)?
+    }
+    let rt1 = std.sys.Clock.now()
+    for _ in 0..iters {
+        decompress_block_into(scratch.view_of(), size, mut restored)?
+    }
+    let rt2 = std.sys.Clock.now()
+    encode_frame_into(mut comp, src.view_of(), mut scratch, mut framed)?
+    let ratio_x100 = if framed.len() == 0 { 0 } else { (src.len() * 100) / framed.len() }
+    let t0 = std.sys.Clock.now()
+    for _ in 0..iters {
+        encode_frame_into(mut comp, src.view_of(), mut scratch, mut framed)?
+    }
+    let t1 = std.sys.Clock.now()
+    for _ in 0..iters {
+        decode_frame_into(framed.view_of(), size, 1024, mut restored)?
+    }
+    let t2 = std.sys.Clock.now()
+    let raw_enc_ns = if rt1 > rt0 { rt1 - rt0 } else { 1 }
+    let raw_dec_ns = if rt2 > rt1 { rt2 - rt1 } else { 1 }
+    let enc_ns = if t1 > t0 { t1 - t0 } else { 1 }
+    let dec_ns = if t2 > t1 { t2 - t1 } else { 1 }
+    let total_bytes = size * iters
+    // bytes / ns == GB/s; * 1000 gives ~MB/s (decimal).
+    let raw_enc_mbs = (total_bytes * 1000) / raw_enc_ns
+    let raw_dec_mbs = (total_bytes * 1000) / raw_dec_ns
+    let enc_mbs = (total_bytes * 1000) / enc_ns
+    let dec_mbs = (total_bytes * 1000) / dec_ns
+    let r_int = ratio_x100 / 100
+    let r_frac = ratio_x100 % 100
+    let frac_pad = if r_frac < 10 { "0" } else { "" }
+    let line = "size=$size iters=$iters frame=${framed.len()} ratio=${r_int}.${frac_pad}${r_frac}x raw_encode=${raw_enc_mbs} MB/s raw_decode=${raw_dec_mbs} MB/s encode=${enc_mbs} MB/s decode=${dec_mbs} MB/s\n"
+    std.sys.Stdio.write_out(line)?
+}
+
+priv fn write_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("usage:\n  quarz_lz4 compress <IN> <OUT>\n  quarz_lz4 decompress <IN> <OUT>\n  quarz_lz4 bench [SIZE_BYTES] [ITERS]\n")?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 || args[0] == "--help" || args[0] == "-h" {
+            write_usage()?
+            return 0
+        }
+        let cmd = args[0]
+        if cmd == "compress" {
+            if args.len() != 3 {
+                std.sys.Stdio.eprintln("error: compress requires <IN> <OUT>")
+                return 2
+            }
+            let src = std.sys.Fs.read(args[1])?
+            let comp = new_compressor()
+            let scratch: Vec<u8> = []
+            let framed: Vec<u8> = []
+            encode_frame_into(mut comp, src.view_of(), mut scratch, mut framed) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: compress failed: ${e}")
+                    return 2
+                }
+            }
+            std.sys.Fs.write(args[2], framed)?
+            return 0
+        }
+        if cmd == "decompress" {
+            if args.len() != 3 {
+                std.sys.Stdio.eprintln("error: decompress requires <IN> <OUT>")
+                return 2
+            }
+            let framed = std.sys.Fs.read(args[1])?
+            let dst: Vec<u8> = []
+            decode_frame_into(framed.view_of(), max_block_bytes(), 1024, mut dst) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: decompress failed: ${e}")
+                    return 2
+                }
+            }
+            std.sys.Fs.write(args[2], dst)?
+            return 0
+        }
+        if cmd == "bench" {
+            let size: u64 = if args.len() >= 2 { std.num.parse_u64(args[1])? } else { 262144 }
+            let iters: u64 = if args.len() >= 3 { std.num.parse_u64(args[2])? } else { 50 }
+            try {
+                run_bench(size, iters)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("error: bench failed: io error")
+                    return 2
+                }
+                Lz4Error.BadMagic => {
+                    std.sys.Stdio.eprintln("error: bench failed: BadMagic")
+                    return 2
+                }
+                Lz4Error.BadVersion => {
+                    std.sys.Stdio.eprintln("error: bench failed: BadVersion")
+                    return 2
+                }
+                Lz4Error.BadFlags => {
+                    std.sys.Stdio.eprintln("error: bench failed: BadFlags")
+                    return 2
+                }
+                Lz4Error.TruncatedInput => {
+                    std.sys.Stdio.eprintln("error: bench failed: TruncatedInput")
+                    return 2
+                }
+                Lz4Error.TrailingBytes => {
+                    std.sys.Stdio.eprintln("error: bench failed: TrailingBytes")
+                    return 2
+                }
+                Lz4Error.BadOffset => {
+                    std.sys.Stdio.eprintln("error: bench failed: BadOffset")
+                    return 2
+                }
+                Lz4Error.OutputOverflow => {
+                    std.sys.Stdio.eprintln("error: bench failed: OutputOverflow")
+                    return 2
+                }
+                Lz4Error.InputTooLarge => {
+                    std.sys.Stdio.eprintln("error: bench failed: InputTooLarge")
+                    return 2
+                }
+                Lz4Error.ChecksumMismatch => {
+                    std.sys.Stdio.eprintln("error: bench failed: ChecksumMismatch")
+                    return 2
+                }
+                Lz4Error.BadRatio => {
+                    std.sys.Stdio.eprintln("error: bench failed: BadRatio")
+                    return 2
+                }
+            }
+            return 0
+        }
+        std.sys.Stdio.eprintln("error: unknown subcommand '$cmd'")
+        write_usage()?
+        2
+    }
+}

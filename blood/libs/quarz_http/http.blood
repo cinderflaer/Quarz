@@ -1,0 +1,630 @@
+namespace quarz_http
+
+// Strict HTTP/1.1 request and response parser + builder (RFC 9112).
+
+priv fn scan_crlf(data: [u8], start: u64) -> u64 fails { HttpError } {
+    let n = data.len()
+    let i = start
+    while i < n {
+        let b = data[i]
+        if b == 13 {
+            if i + 1 >= n {
+                fail .Incomplete
+            }
+            if data[i + 1] != 10 {
+                fail .BareCr
+            }
+            return i
+        }
+        if b == 10 {
+            fail .BareLf
+        }
+        i += 1
+    }
+    fail .Incomplete
+}
+
+priv fn parse_version(raw: [u8]) -> Version fails { HttpError } {
+    if raw.len() != 8 {
+        fail .InvalidVersion
+    }
+    if raw[0] != 72 || raw[1] != 84 || raw[2] != 84 || raw[3] != 80 || raw[4] != 47 || raw[5] != 49 || raw[6] != 46 {
+        fail .InvalidVersion
+    }
+    if raw[7] == 49 {
+        return .Http11
+    }
+    if raw[7] == 48 {
+        return .Http10
+    }
+    fail .InvalidVersion
+}
+
+priv fn validate_method(raw: [u8]) -> () fails { HttpError } {
+    if raw.len() == 0 {
+        fail .InvalidMethod
+    }
+    for i in 0..raw.len() {
+        if !is_tchar(raw[i]) {
+            fail .InvalidMethod
+        }
+    }
+}
+
+priv fn validate_target(raw: [u8]) -> () fails { HttpError } {
+    if raw.len() == 0 {
+        fail .InvalidTarget
+    }
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b <= 32 || b == 127 {
+            fail .InvalidTarget
+        }
+    }
+}
+
+priv fn parse_status_code(raw: [u8]) -> u16 fails { HttpError } {
+    if raw.len() != 3 {
+        fail .InvalidStatusCode
+    }
+    let d0 = raw[0]
+    let d1 = raw[1]
+    let d2 = raw[2]
+    if d0 < 49 || d0 > 57 || d1 < 48 || d1 > 57 || d2 < 48 || d2 > 57 {
+        fail .InvalidStatusCode
+    }
+    ((d0 - 48).to_u64() * 100 + (d1 - 48).to_u64() * 10 + (d2 - 48).to_u64()).to_u16()
+}
+
+priv fn parse_content_length_single(raw: [u8]) -> u64 fails { HttpError } {
+    let trimmed = trim_ows(raw)
+    if trimmed.len() == 0 {
+        fail .InvalidContentLength
+    }
+    let val: u64 = 0
+    let max_div_10: u64 = std.u64.MAX / 10
+    for i in 0..trimmed.len() {
+        let b = trimmed[i]
+        if b < 48 || b > 57 {
+            fail .InvalidContentLength
+        }
+        let digit = (b - 48).to_u64()
+        if val > max_div_10 || (val == max_div_10 && digit > std.u64.MAX % 10) {
+            fail .InvalidContentLength
+        }
+        val = val * 10 + digit
+    }
+    val
+}
+
+priv fn parse_content_length_header(raw: [u8], existing: Option<u64>) -> u64 fails { HttpError } {
+    let n = raw.len()
+    let current = existing
+    let start: u64 = 0
+    while start <= n {
+        let comma = n
+        for i in start..n {
+            if raw[i] == 44 {
+                comma = i
+                break
+            }
+        }
+        let v = parse_content_length_single(raw[start..comma])?
+        match current {
+            .None => { current = .Some(v) }
+            .Some(prev) => {
+                if prev != v {
+                    fail .DuplicateMismatchedContentLength
+                }
+            }
+        }
+        if comma == n {
+            break
+        }
+        start = comma + 1
+    }
+    match current {
+        .Some(v) => v
+        .None => fail .InvalidContentLength
+    }
+}
+
+priv fn check_transfer_encoding(raw: [u8]) -> bool fails { HttpError } {
+    let n = raw.len()
+    let saw_chunked = false
+    let count: u64 = 0
+    let start: u64 = 0
+    while start <= n {
+        let comma = n
+        for i in start..n {
+            if raw[i] == 44 {
+                comma = i
+                break
+            }
+        }
+        let tok = trim_ows(raw[start..comma])
+        if tok.len() == 0 {
+            fail .InvalidTransferEncoding
+        }
+        count += 1
+        if eq_bytes_ignore_ascii_case(tok, "chunked") {
+            if saw_chunked {
+                fail .InvalidTransferEncoding
+            }
+            saw_chunked = true
+        } else if !eq_bytes_ignore_ascii_case(tok, "identity")
+            && !eq_bytes_ignore_ascii_case(tok, "gzip")
+            && !eq_bytes_ignore_ascii_case(tok, "deflate")
+            && !eq_bytes_ignore_ascii_case(tok, "compress") {
+            fail .InvalidTransferEncoding
+        } else if saw_chunked {
+            // Chunked must be the final transfer coding.
+            fail .InvalidTransferEncoding
+        }
+        if comma == n {
+            break
+        }
+        start = comma + 1
+    }
+    if count == 0 {
+        fail .InvalidTransferEncoding
+    }
+    saw_chunked
+}
+
+priv struct ParsedHeaders {
+    headers: Vec<Header>,
+    content_length: Option<u64>,
+    has_te: bool,
+    is_chunked: bool,
+    body_start: u64,
+}
+
+priv fn parse_headers_block(data: [u8], start: u64, limits: ParseLimits) -> ParsedHeaders fails { HttpError } {
+    let pos = start
+    let header_bytes: u64 = 0
+    let headers: Vec<Header> = []
+    let cl: Option<u64> = .None
+    let has_te = false
+    let is_chunked = false
+
+    while true {
+        let line_end = scan_crlf(data, pos)?
+        if line_end == pos {
+            pos += 2
+            break
+        }
+        let line_len = line_end - pos
+        header_bytes += line_len + 2
+        if header_bytes > limits.max_header_bytes {
+            fail .LimitExceeded { what: "headers_bytes" }
+        }
+        if headers.len() >= limits.max_headers {
+            fail .LimitExceeded { what: "headers_count" }
+        }
+
+        let line = data[pos..line_end]
+        if line[0] == 32 || line[0] == 9 {
+            fail .ObsFold
+        }
+
+        let colon = line_len
+        for i in 0..line_len {
+            let b = line[i]
+            if b == 58 {
+                colon = i
+                break
+            }
+            if b == 32 || b == 9 {
+                fail .SpaceBeforeColon
+            }
+            if !is_tchar(b) {
+                fail .InvalidHeaderName
+            }
+        }
+        if colon == 0 || colon == line_len {
+            fail .InvalidHeaderName
+        }
+
+        let name_bytes = line[0..colon]
+        let val_bytes = trim_ows(line[colon + 1..line_len])
+        for i in 0..val_bytes.len() {
+            let b = val_bytes[i]
+            if b == 13 {
+                fail .BareCr
+            }
+            if b == 10 {
+                fail .BareLf
+            }
+            if b < 9 || (b > 9 && b < 32) || b == 127 {
+                fail .InvalidHeaderValue
+            }
+        }
+
+        if eq_bytes_ignore_ascii_case(name_bytes, "content-length") {
+            let parsed_cl = parse_content_length_header(val_bytes, cl)?
+            cl = .Some(parsed_cl)
+        } else if eq_bytes_ignore_ascii_case(name_bytes, "transfer-encoding") {
+            has_te = true
+            is_chunked = check_transfer_encoding(val_bytes)?
+        }
+
+        headers.push(Header {
+            name: bytes_to_str(name_bytes)?,
+            value: bytes_to_str(val_bytes)?,
+        })
+        pos = line_end + 2
+    }
+
+    // Strict RFC 9112 §6.1 smuggling guard: reject any message with both CL and TE.
+    if has_te && cl.is_some() {
+        fail .ContentLengthTransferEncodingConflict
+    }
+
+    ParsedHeaders {
+        headers,
+        content_length: cl,
+        has_te,
+        is_chunked,
+        body_start: pos,
+    }
+}
+
+priv fn parse_body(data: [u8], ph: ParsedHeaders, no_body_allowed: bool, limits: ParseLimits) -> (Vec<u8>, Vec<Header>, u64) fails { HttpError } {
+    let n = data.len()
+    let pos = ph.body_start
+    let empty_trailers: Vec<Header> = []
+    if no_body_allowed {
+        let empty: Vec<u8> = []
+        return (empty, empty_trailers, pos)
+    }
+    if ph.is_chunked {
+        let res = decode_chunked_with_limits(data[pos..n], limits)?
+        return (res.body, res.trailers, pos + res.consumed)
+    }
+    match ph.content_length {
+        .Some(cl) => {
+            if cl > limits.max_body_bytes {
+                fail .LimitExceeded { what: "body" }
+            }
+            if n - pos < cl {
+                fail .Incomplete
+            }
+            let out = std.bytes.Bytes.with_capacity(cl)
+            if cl > 0 {
+                out.push_bytes(data[pos..pos + cl])
+            }
+            (std.bytes.Bytes.into_vec(move out), empty_trailers, pos + cl)
+        }
+        .None => {
+            let empty: Vec<u8> = []
+            (empty, empty_trailers, pos)
+        }
+    }
+}
+
+/// Parses a single HTTP/1.x request with default limits.
+pub fn parse_request(data: [u8]) -> Request fails { HttpError } {
+    parse_request_with_limits(data, default_limits())?
+}
+
+/// Parses a single HTTP/1.x request with explicit resource limits.
+pub fn parse_request_with_limits(data: [u8], limits: ParseLimits) -> Request fails { HttpError } {
+    let line_end = scan_crlf(data, 0)?
+    if line_end > limits.max_start_line_bytes {
+        fail .LimitExceeded { what: "start_line" }
+    }
+    let line = data[0..line_end]
+    let sp1 = line_end
+    for i in 0..line_end {
+        if line[i] == 32 {
+            sp1 = i
+            break
+        }
+    }
+    if sp1 == 0 || sp1 == line_end {
+        fail .InvalidRequestLine
+    }
+    let sp2 = line_end
+    for i in (sp1 + 1)..line_end {
+        if line[i] == 32 {
+            sp2 = i
+            break
+        }
+    }
+    if sp2 <= sp1 + 1 || sp2 == line_end {
+        fail .InvalidRequestLine
+    }
+    // Reject extra spaces in request-line (smuggling hardening).
+    for i in (sp2 + 1)..line_end {
+        if line[i] == 32 {
+            fail .InvalidRequestLine
+        }
+    }
+
+    let method_bytes = line[0..sp1]
+    let target_bytes = line[sp1 + 1..sp2]
+    let ver_bytes = line[sp2 + 1..line_end]
+    validate_method(method_bytes)?
+    validate_target(target_bytes)?
+    let version = parse_version(ver_bytes)?
+
+    let ph = parse_headers_block(data, line_end + 2, limits)?
+    let (body, trailers, consumed) = parse_body(data, ph, false, limits)?
+
+    Request {
+        method: bytes_to_str(method_bytes)?,
+        target: bytes_to_str(target_bytes)?,
+        version,
+        headers: ph.headers,
+        body,
+        trailers,
+        consumed,
+    }
+}
+
+/// Parses a single HTTP/1.x response with default limits.
+pub fn parse_response(data: [u8]) -> Response fails { HttpError } {
+    parse_response_with_limits(data, default_limits())?
+}
+
+/// Parses a single HTTP/1.x response with explicit resource limits.
+pub fn parse_response_with_limits(data: [u8], limits: ParseLimits) -> Response fails { HttpError } {
+    let line_end = scan_crlf(data, 0)?
+    if line_end > limits.max_start_line_bytes {
+        fail .LimitExceeded { what: "start_line" }
+    }
+    let line = data[0..line_end]
+    let sp1 = line_end
+    for i in 0..line_end {
+        if line[i] == 32 {
+            sp1 = i
+            break
+        }
+    }
+    if sp1 == line_end {
+        fail .InvalidStatusLine
+    }
+    let version = parse_version(line[0..sp1])?
+
+    let sp2 = line_end
+    for i in (sp1 + 1)..line_end {
+        if line[i] == 32 {
+            sp2 = i
+            break
+        }
+    }
+    let code_bytes = line[sp1 + 1..sp2]
+    let status = parse_status_code(code_bytes)?
+
+    let reason_bytes = if sp2 < line_end {
+        line[sp2 + 1..line_end]
+    } else {
+        line[line_end..line_end]
+    }
+    for i in 0..reason_bytes.len() {
+        let b = reason_bytes[i]
+        if b == 13 {
+            fail .BareCr
+        }
+        if b == 10 {
+            fail .BareLf
+        }
+        if b < 9 || (b > 9 && b < 32) || b == 127 {
+            fail .InvalidStatusLine
+        }
+    }
+
+    let ph = parse_headers_block(data, line_end + 2, limits)?
+    let no_body = (status >= 100 && status < 200) || status == 204 || status == 304
+    let (body, trailers, consumed) = parse_body(data, ph, no_body, limits)?
+
+    Response {
+        version,
+        status,
+        reason: bytes_to_str(reason_bytes)?,
+        headers: ph.headers,
+        body,
+        trailers,
+        consumed,
+    }
+}
+
+/// Finds the first header value matching `name` (ASCII case-insensitive).
+pub fn find_header(headers: [Header], name: str) -> Option<str> {
+    for i in 0..headers.len() {
+        if eq_ignore_ascii_case(headers[i].name, name) {
+            return .Some(headers[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Serializes an HTTP/1.x request. Adds `Content-Length` automatically if a non-empty
+/// body is present and neither `Content-Length` nor `Transfer-Encoding` is set.
+pub fn build_request(
+    method: str,
+    target: str,
+    version: Version,
+    headers: [Header],
+    body: [u8],
+) -> Vec<u8> fails { HttpError } {
+    validate_method(std.bytes.of_str(method).view_of())?
+    validate_target(std.bytes.of_str(target).view_of())?
+
+    let has_cl = false
+    let has_te = false
+    let is_chunked = false
+    let out = std.bytes.Bytes.with_capacity(128 + headers.len() * 32 + body.len())
+    out.push_str(method)
+    out.push_byte(32)
+    out.push_str(target)
+    out.push_byte(32)
+    out.push_str(version_str(version))
+    out.push_byte(13)
+    out.push_byte(10)
+
+    for i in 0..headers.len() {
+        let name = headers[i].name
+        let val = headers[i].value
+        let nb = std.bytes.of_str(name)
+        let vb = std.bytes.of_str(val)
+        if nb.len() == 0 {
+            fail .InvalidHeaderName
+        }
+        for j in 0..nb.len() {
+            if !is_tchar(nb[j]) {
+                fail .InvalidHeaderName
+            }
+        }
+        for j in 0..vb.len() {
+            let b = vb[j]
+            if b == 13 {
+                fail .BareCr
+            }
+            if b == 10 {
+                fail .BareLf
+            }
+            if b < 9 || (b > 9 && b < 32) || b == 127 {
+                fail .InvalidHeaderValue
+            }
+        }
+        if eq_ignore_ascii_case(name, "content-length") {
+            has_cl = true
+        } else if eq_ignore_ascii_case(name, "transfer-encoding") {
+            has_te = true
+            is_chunked = check_transfer_encoding(vb.view_of())?
+        }
+        out.push_str(name)
+        out.push_str(": ")
+        out.push_str(val)
+        out.push_byte(13)
+        out.push_byte(10)
+    }
+
+    if has_cl && has_te {
+        fail .ContentLengthTransferEncodingConflict
+    }
+    if !has_cl && !has_te && body.len() > 0 {
+        out.push_str("Content-Length: ")
+        out.push_u64(body.len())
+        out.push_byte(13)
+        out.push_byte(10)
+    }
+    out.push_byte(13)
+    out.push_byte(10)
+    if body.len() > 0 {
+        if is_chunked {
+            let enc = encode_chunked(body, 16_384)
+            out.push_bytes(enc.view_of())
+        } else {
+            out.push_bytes(body)
+        }
+    } else if is_chunked {
+        let empty: Vec<u8> = []
+        let enc = encode_chunked(empty.view_of(), 16_384)
+        out.push_bytes(enc.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Serializes an HTTP/1.x response. Adds `Content-Length` automatically if a non-empty
+/// body is present and neither `Content-Length` nor `Transfer-Encoding` is set.
+pub fn build_response(
+    version: Version,
+    status: u16,
+    reason: str,
+    headers: [Header],
+    body: [u8],
+) -> Vec<u8> fails { HttpError } {
+    if status < 100 || status > 999 {
+        fail .InvalidStatusCode
+    }
+    let rb = std.bytes.of_str(reason)
+    for i in 0..rb.len() {
+        let b = rb[i]
+        if b == 13 {
+            fail .BareCr
+        }
+        if b == 10 {
+            fail .BareLf
+        }
+        if b < 9 || (b > 9 && b < 32) || b == 127 {
+            fail .InvalidStatusLine
+        }
+    }
+
+    let has_cl = false
+    let has_te = false
+    let is_chunked = false
+    let out = std.bytes.Bytes.with_capacity(128 + headers.len() * 32 + body.len())
+    out.push_str(version_str(version))
+    out.push_byte(32)
+    out.push_u64(status.to_u64())
+    if reason.len() > 0 {
+        out.push_byte(32)
+        out.push_str(reason)
+    }
+    out.push_byte(13)
+    out.push_byte(10)
+
+    for i in 0..headers.len() {
+        let name = headers[i].name
+        let val = headers[i].value
+        let nb = std.bytes.of_str(name)
+        let vb = std.bytes.of_str(val)
+        if nb.len() == 0 {
+            fail .InvalidHeaderName
+        }
+        for j in 0..nb.len() {
+            if !is_tchar(nb[j]) {
+                fail .InvalidHeaderName
+            }
+        }
+        for j in 0..vb.len() {
+            let b = vb[j]
+            if b == 13 {
+                fail .BareCr
+            }
+            if b == 10 {
+                fail .BareLf
+            }
+            if b < 9 || (b > 9 && b < 32) || b == 127 {
+                fail .InvalidHeaderValue
+            }
+        }
+        if eq_ignore_ascii_case(name, "content-length") {
+            has_cl = true
+        } else if eq_ignore_ascii_case(name, "transfer-encoding") {
+            has_te = true
+            is_chunked = check_transfer_encoding(vb.view_of())?
+        }
+        out.push_str(name)
+        out.push_str(": ")
+        out.push_str(val)
+        out.push_byte(13)
+        out.push_byte(10)
+    }
+
+    if has_cl && has_te {
+        fail .ContentLengthTransferEncodingConflict
+    }
+    let no_body = (status >= 100 && status < 200) || status == 204 || status == 304
+    if !no_body && !has_cl && !has_te && body.len() > 0 {
+        out.push_str("Content-Length: ")
+        out.push_u64(body.len())
+        out.push_byte(13)
+        out.push_byte(10)
+    }
+    out.push_byte(13)
+    out.push_byte(10)
+    if !no_body {
+        if is_chunked {
+            let enc = encode_chunked(body, 16_384)
+            out.push_bytes(enc.view_of())
+        } else if body.len() > 0 {
+            out.push_bytes(body)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -1,0 +1,763 @@
+namespace quarz_rope
+
+// Flat-arena AVL-balanced piece-table rope for incremental editor and compiler
+// source splicing with O(log N) insert, delete, replace, byte_to_line, and
+// line_to_byte operations, plus UTF-8 boundary checking.
+
+pub const INVALID_U32: u32 = 0xffffffffu32
+pub const TAG_INTERNAL: u8 = 0u8
+pub const TAG_ORIG: u8 = 1u8
+pub const TAG_ADD: u8 = 2u8
+pub const MAX_LEAF_CHUNK: u64 = 2048
+
+// ---------------------------------------------------------------------------
+// Error & public helper types
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show)
+pub enum RopeError {
+    OutOfBounds { offset: u64, len: u64 }
+    InvalidRange { start: u64, end: u64, len: u64 }
+    InvalidLine { line: u64, total: u64 }
+    NotCharBoundary { offset: u64 }
+    InvalidUtf8 { offset: u64 }
+    BufferFull
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct LineCol {
+    pub line: u64
+    pub col: u64
+}
+
+// 20-byte compact flat-arena node:
+// - TAG_INTERNAL: a=left, b=right, bytes=subtree_bytes, lines=subtree_newlines
+// - TAG_ORIG/ADD: a=buf_start, b=buf_len, bytes=buf_len, lines=leaf_newlines
+@derive(Copy, std.Eq)
+priv struct RopeNode {
+    tag: u8
+    height: u8
+    a: u32
+    b: u32
+    bytes: u32
+    lines: u32
+}
+
+pub struct Rope {
+    priv orig: Vec<u8>
+    priv add: Vec<u8>
+    priv nodes: Vec<RopeNode>
+    priv root: u32
+}
+
+// ---------------------------------------------------------------------------
+// Buffer & newline helpers
+// ---------------------------------------------------------------------------
+
+priv fn count_newlines(data: [u8], start: u64, len: u64) -> u32 {
+    let end = start + len
+    let n: u32 = 0
+    for i in start..end {
+        if (data[i] == 10u8) {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn buf_slice(r: Rope, tag: u8, start: u32, len: u32) -> [u8] {
+    let s = start.to_u64()
+    let e = s + len.to_u64()
+    if (tag == TAG_ORIG) {
+        r.orig.view_of()[s..e]
+    } else {
+        r.add.view_of()[s..e]
+    }
+}
+
+priv fn node_height(r: Rope, id: u32) -> u8 {
+    if (id == INVALID_U32) { 0u8 } else { r.nodes[id.to_u64()].height }
+}
+
+priv fn node_bytes(r: Rope, id: u32) -> u32 {
+    if (id == INVALID_U32) { 0u32 } else { r.nodes[id.to_u64()].bytes }
+}
+
+priv fn node_lines(r: Rope, id: u32) -> u32 {
+    if (id == INVALID_U32) { 0u32 } else { r.nodes[id.to_u64()].lines }
+}
+
+priv fn alloc_node(mut r: Rope, node: RopeNode) -> u32 fails { RopeError } {
+    if (r.nodes.len() >= INVALID_U32.to_u64() - 1) {
+        fail RopeError.BufferFull
+    }
+    let id = r.nodes.len().to_u32()
+    r.nodes.push(node)
+    id
+}
+
+priv fn make_leaf(mut r: Rope, tag: u8, start: u32, len: u32, nl: u32) -> u32 fails { RopeError } {
+    if (len == 0u32) {
+        return INVALID_U32
+    }
+    alloc_node(mut r, RopeNode {
+        tag: tag
+        height: 1u8
+        a: start
+        b: len
+        bytes: len
+        lines: nl
+    })?
+}
+
+priv fn update_internal(mut r: Rope, id: u32) {
+    let n = r.nodes[id.to_u64()]
+    let hl = node_height(r, n.a)
+    let hr = node_height(r, n.b)
+    let h = if (hl > hr) { hl + 1u8 } else { hr + 1u8 }
+    let bytes = node_bytes(r, n.a) + node_bytes(r, n.b)
+    let lines = node_lines(r, n.a) + node_lines(r, n.b)
+    r.nodes[id.to_u64()] = RopeNode {
+        tag: TAG_INTERNAL
+        height: h
+        a: n.a
+        b: n.b
+        bytes: bytes
+        lines: lines
+    }
+}
+
+priv fn make_internal(mut r: Rope, left: u32, right: u32) -> u32 fails { RopeError } {
+    if (left == INVALID_U32) { return right }
+    if (right == INVALID_U32) { return left }
+    let hl = node_height(r, left)
+    let hr = node_height(r, right)
+    let h = if (hl > hr) { hl + 1u8 } else { hr + 1u8 }
+    let bytes = node_bytes(r, left) + node_bytes(r, right)
+    let lines = node_lines(r, left) + node_lines(r, right)
+    alloc_node(mut r, RopeNode {
+        tag: TAG_INTERNAL
+        height: h
+        a: left
+        b: right
+        bytes: bytes
+        lines: lines
+    })?
+}
+
+priv fn rotate_right(mut r: Rope, y: u32) -> u32 {
+    let x = r.nodes[y.to_u64()].a
+    let t2 = r.nodes[x.to_u64()].b
+    let yn = r.nodes[y.to_u64()]
+    r.nodes[y.to_u64()] = RopeNode {
+        tag: TAG_INTERNAL
+        height: yn.height
+        a: t2
+        b: yn.b
+        bytes: yn.bytes
+        lines: yn.lines
+    }
+    update_internal(mut r, y)
+    let xn = r.nodes[x.to_u64()]
+    r.nodes[x.to_u64()] = RopeNode {
+        tag: TAG_INTERNAL
+        height: xn.height
+        a: xn.a
+        b: y
+        bytes: xn.bytes
+        lines: xn.lines
+    }
+    update_internal(mut r, x)
+    x
+}
+
+priv fn rotate_left(mut r: Rope, x: u32) -> u32 {
+    let y = r.nodes[x.to_u64()].b
+    let t2 = r.nodes[y.to_u64()].a
+    let xn = r.nodes[x.to_u64()]
+    r.nodes[x.to_u64()] = RopeNode {
+        tag: TAG_INTERNAL
+        height: xn.height
+        a: xn.a
+        b: t2
+        bytes: xn.bytes
+        lines: xn.lines
+    }
+    update_internal(mut r, x)
+    let yn = r.nodes[y.to_u64()]
+    r.nodes[y.to_u64()] = RopeNode {
+        tag: TAG_INTERNAL
+        height: yn.height
+        a: x
+        b: yn.b
+        bytes: yn.bytes
+        lines: yn.lines
+    }
+    update_internal(mut r, y)
+    y
+}
+
+priv fn balance_factor(r: Rope, id: u32) -> i64 {
+    if (id == INVALID_U32 || r.nodes[id.to_u64()].tag != TAG_INTERNAL) {
+        return 0
+    }
+    let n = r.nodes[id.to_u64()]
+    node_height(r, n.a).to_i64() - node_height(r, n.b).to_i64()
+}
+
+priv fn rebalance(mut r: Rope, id: u32) -> u32 {
+    update_internal(mut r, id)
+    let bf = balance_factor(r, id)
+    if (bf > 1) {
+        let left = r.nodes[id.to_u64()].a
+        if (balance_factor(r, left) < 0) {
+            let nl = rotate_left(mut r, left)
+            let cur = r.nodes[id.to_u64()]
+            r.nodes[id.to_u64()] = RopeNode {
+                tag: TAG_INTERNAL
+                height: cur.height
+                a: nl
+                b: cur.b
+                bytes: cur.bytes
+                lines: cur.lines
+            }
+        }
+        return rotate_right(mut r, id)
+    }
+    if (bf < -1) {
+        let right = r.nodes[id.to_u64()].b
+        if (balance_factor(r, right) > 0) {
+            let nr = rotate_right(mut r, right)
+            let cur = r.nodes[id.to_u64()]
+            r.nodes[id.to_u64()] = RopeNode {
+                tag: TAG_INTERNAL
+                height: cur.height
+                a: cur.a
+                b: nr
+                bytes: cur.bytes
+                lines: cur.lines
+            }
+        }
+        return rotate_left(mut r, id)
+    }
+    id
+}
+
+priv fn join_nodes(mut r: Rope, left: u32, right: u32) -> u32 fails { RopeError } {
+    if (left == INVALID_U32) { return right }
+    if (right == INVALID_U32) { return left }
+
+    let ln = r.nodes[left.to_u64()]
+    let rn = r.nodes[right.to_u64()]
+    // Coalesce contiguous leaves in the same buffer
+    if (ln.tag != TAG_INTERNAL && ln.tag == rn.tag && ln.a + ln.b == rn.a
+        && (ln.b + rn.b).to_u64() <= MAX_LEAF_CHUNK) {
+        r.nodes[left.to_u64()] = RopeNode {
+            tag: ln.tag
+            height: 1u8
+            a: ln.a
+            b: ln.b + rn.b
+            bytes: ln.bytes + rn.bytes
+            lines: ln.lines + rn.lines
+        }
+        return left
+    }
+
+    let hl = ln.height.to_i64()
+    let hr = rn.height.to_i64()
+    if (hl > hr + 1 && ln.tag == TAG_INTERNAL) {
+        let new_r = join_nodes(mut r, ln.b, right)?
+        let cur = r.nodes[left.to_u64()]
+        r.nodes[left.to_u64()] = RopeNode {
+            tag: TAG_INTERNAL
+            height: cur.height
+            a: cur.a
+            b: new_r
+            bytes: cur.bytes
+            lines: cur.lines
+        }
+        return rebalance(mut r, left)
+    }
+    if (hr > hl + 1 && rn.tag == TAG_INTERNAL) {
+        let new_l = join_nodes(mut r, left, rn.a)?
+        let cur = r.nodes[right.to_u64()]
+        r.nodes[right.to_u64()] = RopeNode {
+            tag: TAG_INTERNAL
+            height: cur.height
+            a: new_l
+            b: cur.b
+            bytes: cur.bytes
+            lines: cur.lines
+        }
+        return rebalance(mut r, right)
+    }
+    make_internal(mut r, left, right)?
+}
+
+priv fn split_node(mut r: Rope, id: u32, offset: u32) -> (u32, u32) fails { RopeError } {
+    if (id == INVALID_U32) {
+        return (INVALID_U32, INVALID_U32)
+    }
+    if (offset == 0u32) {
+        return (INVALID_U32, id)
+    }
+    let n = r.nodes[id.to_u64()]
+    if (offset >= n.bytes) {
+        return (id, INVALID_U32)
+    }
+    if (n.tag != TAG_INTERNAL) {
+        let right_len = n.b - offset
+        let left_nl: u32 = 0
+        let right_nl: u32 = 0
+        if (offset <= right_len) {
+            let sl = if (n.tag == TAG_ORIG) { r.orig.view_of() } else { r.add.view_of() }
+            left_nl = count_newlines(sl, n.a.to_u64(), offset.to_u64())
+            right_nl = n.lines - left_nl
+        } else {
+            let sl = if (n.tag == TAG_ORIG) { r.orig.view_of() } else { r.add.view_of() }
+            right_nl = count_newlines(sl, (n.a + offset).to_u64(), right_len.to_u64())
+            left_nl = n.lines - right_nl
+        }
+        let l_id = make_leaf(mut r, n.tag, n.a, offset, left_nl)?
+        let r_id = make_leaf(mut r, n.tag, n.a + offset, right_len, right_nl)?
+        return (l_id, r_id)
+    }
+    let lb = node_bytes(r, n.a)
+    if (offset == lb) {
+        return (n.a, n.b)
+    }
+    if (offset < lb) {
+        let (ll, lr) = split_node(mut r, n.a, offset)?
+        let nr = join_nodes(mut r, lr, n.b)?
+        return (ll, nr)
+    }
+    let (rl, rr) = split_node(mut r, n.b, offset - lb)?
+    let nl = join_nodes(mut r, n.a, rl)?
+    (nl, rr)
+}
+
+priv fn build_chunked(mut r: Rope, tag: u8, start: u64, len: u64) -> u32 fails { RopeError } {
+    if (len == 0) {
+        return INVALID_U32
+    }
+    let root = INVALID_U32
+    let off = start
+    let rem = len
+    while (rem > 0) {
+        let take = if (rem > MAX_LEAF_CHUNK) { MAX_LEAF_CHUNK } else { rem }
+        let sl = if (tag == TAG_ORIG) { r.orig.view_of() } else { r.add.view_of() }
+        let nl = count_newlines(sl, off, take)
+        let leaf = make_leaf(mut r, tag, off.to_u32(), take.to_u32(), nl)?
+        root = join_nodes(mut r, root, leaf)?
+        off += take
+        rem -= take
+    }
+    root
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+pub fn Rope.new() -> Rope {
+    Rope {
+        orig: []
+        add: []
+        nodes: []
+        root: INVALID_U32
+    }
+}
+
+pub fn Rope.from_str(s: str) -> Rope fails { RopeError } {
+    let raw = std.bytes.of_str(s)
+    if (raw.len() >= INVALID_U32.to_u64()) {
+        fail RopeError.BufferFull
+    }
+    let total = raw.len()
+    let r = Rope {
+        orig: move raw
+        add: []
+        nodes: []
+        root: INVALID_U32
+    }
+    r.root = build_chunked(mut r, TAG_ORIG, 0, total)?
+    r
+}
+
+pub fn Rope.len_bytes(r: Rope) -> u64 {
+    node_bytes(r, r.root).to_u64()
+}
+
+pub fn Rope.len_lines(r: Rope) -> u64 {
+    node_lines(r, r.root).to_u64() + 1
+}
+
+pub fn Rope.is_empty(r: Rope) -> bool {
+    r.root == INVALID_U32
+}
+
+pub fn Rope.height(r: Rope) -> u32 {
+    node_height(r, r.root).to_u32()
+}
+
+pub fn Rope.node_count(r: Rope) -> u64 {
+    r.nodes.len()
+}
+
+pub fn Rope.byte_at(r: Rope, offset: u64) -> u8 fails { RopeError } {
+    let total = r.len_bytes()
+    if (offset >= total) {
+        fail RopeError.OutOfBounds { offset: offset, len: total }
+    }
+    let rem = offset.to_u32()
+    loop (cur: u32 = r.root) {
+        let n = r.nodes[cur.to_u64()]
+        if (n.tag != TAG_INTERNAL) {
+            let sl = buf_slice(r, n.tag, n.a, n.b)
+            break sl[rem.to_u64()]
+        }
+        let lb = node_bytes(r, n.a)
+        if (rem < lb) {
+            continue(n.a)
+        }
+        rem -= lb
+        continue(n.b)
+    }
+}
+
+priv fn check_char_boundary(r: Rope, offset: u64) fails { RopeError } {
+    let total = r.len_bytes()
+    if (offset == 0 || offset == total) {
+        return
+    }
+    if (offset > total) {
+        fail RopeError.OutOfBounds { offset: offset, len: total }
+    }
+    let b = r.byte_at(offset)?
+    if ((b & 0xc0u8) == 0x80u8) {
+        fail RopeError.NotCharBoundary { offset: offset }
+    }
+}
+
+pub fn Rope.insert(mut r: Rope, byte_off: u64, text: str) fails { RopeError } {
+    let total = r.len_bytes()
+    if (byte_off > total) {
+        fail RopeError.OutOfBounds { offset: byte_off, len: total }
+    }
+    check_char_boundary(r, byte_off)?
+    if (text.len() == 0) {
+        return
+    }
+    if (r.add.len() + text.len() >= INVALID_U32.to_u64()) {
+        fail RopeError.BufferFull
+    }
+    let add_start = r.add.len()
+    for i in 0u64..text.len() {
+        r.add.push(text.byte(i))
+    }
+    let mid = build_chunked(mut r, TAG_ADD, add_start, text.len())?
+    let (left, right) = split_node(mut r, r.root, byte_off.to_u32())?
+    let lm = join_nodes(mut r, left, mid)?
+    r.root = join_nodes(mut r, lm, right)?
+}
+
+pub fn Rope.delete(mut r: Rope, start: u64, end: u64) fails { RopeError } {
+    let total = r.len_bytes()
+    if (start > end || end > total) {
+        fail RopeError.InvalidRange { start: start, end: end, len: total }
+    }
+    if (start == end) {
+        return
+    }
+    check_char_boundary(r, start)?
+    check_char_boundary(r, end)?
+    let (left, rest) = split_node(mut r, r.root, start.to_u32())?
+    let (_, right) = split_node(mut r, rest, (end - start).to_u32())?
+    r.root = join_nodes(mut r, left, right)?
+}
+
+pub fn Rope.replace(mut r: Rope, start: u64, end: u64, text: str) fails { RopeError } {
+    r.delete(start, end)?
+    r.insert(start, text)?
+}
+
+pub fn Rope.byte_to_line(r: Rope, byte_off: u64) -> u64 fails { RopeError } {
+    let total = r.len_bytes()
+    if (byte_off > total) {
+        fail RopeError.OutOfBounds { offset: byte_off, len: total }
+    }
+    if (r.root == INVALID_U32 || byte_off == 0) {
+        return 0
+    }
+    let acc_lines: u64 = 0
+    let rem = byte_off.to_u32()
+    loop (cur: u32 = r.root) {
+        let n = r.nodes[cur.to_u64()]
+        if (n.tag != TAG_INTERNAL) {
+            let take = if (rem < n.b) { rem } else { n.b }
+            let sl = buf_slice(r, n.tag, n.a, take)
+            break acc_lines + count_newlines(sl, 0, take.to_u64()).to_u64()
+        }
+        let lb = node_bytes(r, n.a)
+        if (rem <= lb) {
+            continue(n.a)
+        }
+        acc_lines += node_lines(r, n.a).to_u64()
+        rem -= lb
+        continue(n.b)
+    }
+}
+
+pub fn Rope.line_to_byte(r: Rope, line: u64) -> u64 fails { RopeError } {
+    let total_lines = r.len_lines()
+    if (line >= total_lines) {
+        fail RopeError.InvalidLine { line: line, total: total_lines }
+    }
+    if (line == 0 || r.root == INVALID_U32) {
+        return 0
+    }
+    let acc_bytes: u64 = 0
+    let target_nl = line
+    loop (cur: u32 = r.root) {
+        let n = r.nodes[cur.to_u64()]
+        if (n.tag != TAG_INTERNAL) {
+            let sl = buf_slice(r, n.tag, n.a, n.b)
+            let seen: u64 = 0
+            let found_off = n.b.to_u64()
+            for i in 0u64..sl.len() {
+                if (sl[i] == 10u8) {
+                    seen += 1
+                    if (seen == target_nl) {
+                        found_off = i + 1
+                        break
+                    }
+                }
+            }
+            break acc_bytes + found_off
+        }
+        let ll = node_lines(r, n.a).to_u64()
+        if (target_nl <= ll) {
+            continue(n.a)
+        }
+        target_nl -= ll
+        acc_bytes += node_bytes(r, n.a).to_u64()
+        continue(n.b)
+    }
+}
+
+pub fn Rope.byte_to_line_col(r: Rope, byte_off: u64) -> LineCol fails { RopeError } {
+    let line = r.byte_to_line(byte_off)?
+    let line_start = r.line_to_byte(line)?
+    LineCol { line: line, col: byte_off - line_start }
+}
+
+priv fn collect_range(r: Rope, start: u64, end: u64, mut out: std.bytes.Bytes) {
+    if (r.root == INVALID_U32 || start >= end) {
+        return
+    }
+    let stack_id: Vec<u32> = []
+    let stack_base: Vec<u64> = []
+    stack_id.push(r.root)
+    stack_base.push(0)
+    while (stack_id.len() > 0) {
+        let top = stack_id.len() - 1
+        let id = stack_id[top]
+        let base = stack_base[top]
+        stack_id.truncate(top)
+        stack_base.truncate(top)
+        let n = r.nodes[id.to_u64()]
+        let node_end = base + n.bytes.to_u64()
+        if (node_end <= start || base >= end) {
+            continue
+        }
+        if (n.tag != TAG_INTERNAL) {
+            let lo = if (start > base) { start - base } else { 0 }
+            let hi = if (end < node_end) { end - base } else { n.bytes.to_u64() }
+            let sl = buf_slice(r, n.tag, n.a, n.b)
+            out.push_bytes(sl[lo..hi])
+        } else {
+            // Push right first so left is visited first
+            let lb = node_bytes(r, n.a).to_u64()
+            if (n.b != INVALID_U32) {
+                stack_id.push(n.b)
+                stack_base.push(base + lb)
+            }
+            if (n.a != INVALID_U32) {
+                stack_id.push(n.a)
+                stack_base.push(base)
+            }
+        }
+    }
+}
+
+pub fn Rope.slice_to_str(r: Rope, start: u64, end: u64) -> str fails { RopeError } {
+    let total = r.len_bytes()
+    if (start > end || end > total) {
+        fail RopeError.InvalidRange { start: start, end: end, len: total }
+    }
+    check_char_boundary(r, start)?
+    check_char_boundary(r, end)?
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    collect_range(r, start, end, mut out)
+    out.to_str() catch {
+        Malformed { at } => fail RopeError.InvalidUtf8 { offset: start + at }
+    }
+}
+
+pub fn Rope.to_str(r: Rope) -> str fails { RopeError } {
+    r.slice_to_str(0, r.len_bytes())?
+}
+
+pub fn Rope.line_text(r: Rope, line: u64) -> str fails { RopeError } {
+    let start = r.line_to_byte(line)?
+    let total_lines = r.len_lines()
+    let end = if (line + 1 < total_lines) {
+        let next = r.line_to_byte(line + 1)?
+        if (next > start) { next - 1 } else { start }
+    } else {
+        r.len_bytes()
+    }
+    r.slice_to_str(start, end)?
+}
+
+pub fn Rope.compact(mut r: Rope) fails { RopeError } {
+    let flat = std.bytes.Bytes.with_capacity(r.len_bytes())
+    collect_range(r, 0, r.len_bytes(), mut flat)
+    let raw = std.bytes.Bytes.into_vec(move flat)
+    let total = raw.len()
+    r.orig = move raw
+    r.add = []
+    r.nodes = []
+    r.root = build_chunked(mut r, TAG_ORIG, 0, total)?
+}
+
+// ---------------------------------------------------------------------------
+// Self-check & benchmark entrypoint
+// ---------------------------------------------------------------------------
+
+priv fn fmt_rate(count: u64, ns: u64) -> str {
+    let denom = if (ns == 0) { 1 } else { ns }
+    let out: str = ""
+    std.text.push_u64(mut out, count * 1000000000 / denom)
+    out
+}
+
+priv fn fmt_mbs(bytes: u64, ns: u64) -> str {
+    let denom = if (ns == 0) { 1 } else { ns }
+    let tenths = bytes * 10000 / denom
+    "${tenths / 10}.${tenths % 10}"
+}
+
+priv fn self_check() -> bool {
+    let ok = try {
+        let empty = Rope.new()
+        if (!empty.is_empty() || empty.len_lines() != 1) { return false }
+        let r = Rope.from_str("hello\nworld\nrust\n")?
+        r.insert(6, "quarz ")?
+        r.replace(0, 5, "hi")?
+        r.delete(r.len_bytes() - 1, r.len_bytes())?
+        let lc = r.byte_to_line_col(r.line_to_byte(1)? + 6)?
+        if (lc.line != 1 || lc.col != 6) { return false }
+        if (r.line_text(1)? != "quarz world") { return false }
+        if (r.byte_at(0)? != 104u8) { return false }
+        let _ = r.height()
+        let _ = r.node_count()
+        r.compact()?
+        if (r.to_str()? != "hi\nquarz world\nrust") { return false }
+        true
+    }
+    match (ok) {
+        .Ok(v) => v
+        .Err(_) => false
+    }
+}
+
+/// CLI entrypoint: self-check + incremental rope splice & line-index benchmark.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        if (!self_check()) {
+            std.sys.Stdio.eprintln("quarz_rope: self-check failed")
+            return 1
+        }
+        let seed_line = "fn compute_value(x: u64, y: u64) -> u64 { x + y * 3 }\n"
+        let seed: str = ""
+        for _ in 0u64..1000 {
+            seed.push(seed_line)
+        }
+        let r = Rope.from_str(seed) catch {
+            RopeError.OutOfBounds { .. }
+            | RopeError.InvalidRange { .. }
+            | RopeError.InvalidLine { .. }
+            | RopeError.NotCharBoundary { .. }
+            | RopeError.InvalidUtf8 { .. }
+            | RopeError.BufferFull => {
+                std.sys.Stdio.eprintln("quarz_rope: init failed")
+                return 1
+            }
+        }
+        let edits: u64 = 4000
+        let t0 = std.sys.Clock.now()
+        for i in 0u64..edits {
+            let line = (i * 7) % r.len_lines()
+            let pos = r.line_to_byte(line) catch {
+                RopeError.OutOfBounds { .. }
+                | RopeError.InvalidRange { .. }
+                | RopeError.InvalidLine { .. }
+                | RopeError.NotCharBoundary { .. }
+                | RopeError.InvalidUtf8 { .. }
+                | RopeError.BufferFull => return 1
+            }
+            r.insert(pos, "// edit\n") catch {
+                RopeError.OutOfBounds { .. }
+                | RopeError.InvalidRange { .. }
+                | RopeError.InvalidLine { .. }
+                | RopeError.NotCharBoundary { .. }
+                | RopeError.InvalidUtf8 { .. }
+                | RopeError.BufferFull => return 1
+            }
+        }
+        let edit_ns = std.sys.Clock.now() - t0
+
+        let queries: u64 = 20000
+        let sink: u64 = 0
+        let t1 = std.sys.Clock.now()
+        for i in 0u64..queries {
+            let line = (i * 13) % r.len_lines()
+            let off = r.line_to_byte(line) catch {
+                RopeError.OutOfBounds { .. }
+                | RopeError.InvalidRange { .. }
+                | RopeError.InvalidLine { .. }
+                | RopeError.NotCharBoundary { .. }
+                | RopeError.InvalidUtf8 { .. }
+                | RopeError.BufferFull => return 1
+            }
+            let back = r.byte_to_line(off) catch {
+                RopeError.OutOfBounds { .. }
+                | RopeError.InvalidRange { .. }
+                | RopeError.InvalidLine { .. }
+                | RopeError.NotCharBoundary { .. }
+                | RopeError.InvalidUtf8 { .. }
+                | RopeError.BufferFull => return 1
+            }
+            sink += back
+        }
+        let query_ns = std.sys.Clock.now() - t1
+
+        let t2 = std.sys.Clock.now()
+        let full = r.to_str() catch {
+            RopeError.OutOfBounds { .. }
+            | RopeError.InvalidRange { .. }
+            | RopeError.InvalidLine { .. }
+            | RopeError.NotCharBoundary { .. }
+            | RopeError.InvalidUtf8 { .. }
+            | RopeError.BufferFull => return 1
+        }
+        let dump_ns = std.sys.Clock.now() - t2
+
+        let report = "quarz_rope ok: bytes=${r.len_bytes()} lines=${r.len_lines()} height=${r.height()} nodes=${r.node_count()} sink=$sink\n  inserts: ${fmt_rate(edits, edit_ns)} ops/s (${edit_ns / 1000} us)\n  lineidx: ${fmt_rate(queries * 2, query_ns)} ops/s (${query_ns / 1000} us)\n  to_str:  ${fmt_mbs(full.len(), dump_ns)} MB/s (${full.len()} B, ${dump_ns / 1000} us)\n"
+        std.sys.Stdio.write_out(std.bytes.of_str(report).view_of()) catch {
+            std.sys.IoError { .. } => return 1
+        }
+        0
+    }
+}

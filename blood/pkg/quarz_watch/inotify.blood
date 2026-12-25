@@ -1,0 +1,609 @@
+namespace quarz_watch
+
+// Linux inotify(7) mask bits and flags.
+pub const IN_MODIFY: u32 = 2
+pub const IN_ATTRIB: u32 = 4
+pub const IN_CLOSE_WRITE: u32 = 8
+pub const IN_MOVED_FROM: u32 = 64
+pub const IN_MOVED_TO: u32 = 128
+pub const IN_CREATE: u32 = 256
+pub const IN_DELETE: u32 = 512
+pub const IN_DELETE_SELF: u32 = 1024
+pub const IN_MOVE_SELF: u32 = 2048
+pub const IN_Q_OVERFLOW: u32 = 16384
+pub const IN_IGNORED: u32 = 32768
+pub const IN_ISDIR: u32 = 1073741824
+
+pub const IN_NONBLOCK: i32 = 2048
+pub const IN_CLOEXEC: i32 = 524288
+pub const POLLIN: i16 = 1
+
+priv const ERRNO_EINTR: i32 = 4
+priv const ERRNO_EAGAIN: i32 = 11
+priv const INOTIFY_EVENT_HDR_LEN: u64 = 16
+priv const INOTIFY_READ_BUF_LEN: u64 = 65536
+
+pub const DEFAULT_WATCH_MASK: u32 = IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF
+
+@repr(C)
+@derive(Copy)
+pub struct PollFd {
+    pub fd: i32
+    pub events: i16
+    pub revents: i16
+}
+
+extern service InotifyLibc {
+    fn inotify_init1(flags: i32) -> i32 fails { std.os.Errno } = "inotify_init1"
+    fn inotify_add_watch(fd: i32, pathname: std.ffi.CStr, mask: u32) -> i32 fails { std.os.Errno } = "inotify_add_watch"
+    fn inotify_rm_watch(fd: i32, wd: i32) -> i32 fails { std.os.Errno } = "inotify_rm_watch"
+    fn read_bytes(fd: i32, @ptr mut buf: [u8], count: std.ffi.CSize) -> i64 fails { std.os.Errno } = "read"
+    fn close_fd(fd: i32) -> i32 fails { std.os.Errno } = "close"
+    fn poll_fds(mut fds: PollFd, nfds: u64, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+}
+
+/// Errors produced by the Linux `inotify` watcher.
+@derive(Copy, Eq, Show)
+pub enum InotifyError {
+    InitFailed
+    WatchFailed
+    ReadFailed
+    Closed
+    InvalidPath
+}
+
+/// Decoded `struct inotify_event` record.
+@derive(Eq, Show)
+pub struct RawInotifyEvent {
+    pub wd: i32
+    pub mask: u32
+    pub cookie: u32
+    pub name: str
+}
+
+/// Batch of non-blocking `inotify` events drained in one pass.
+pub struct InotifyBatch {
+    pub events: Vec<RawInotifyEvent>
+    pub dirty_dirs: Set<str>
+    pub dirty_files: Set<str>
+    pub overflow: bool
+}
+
+/// Non-blocking Linux `inotify` watcher with bidirectional `wd <-> dir` maps.
+pub struct InotifyWatcher {
+    pub fd: i32
+    pub wd_to_dir: Map<i32, str>
+    pub dir_to_wd: Map<str, i32>
+    pub overflowed: bool
+    pub mask: u32
+}
+
+/// Coalesces rapid dirty-file bursts within a configurable debounce window.
+pub struct Debouncer {
+    pub debounce_ms: u64
+    pub pending_dirs: Set<str>
+    pub pending_files: Set<str>
+    pub overflow: bool
+    pub first_event_ns: Option<u64>
+    pub last_event_ns: u64
+}
+
+/// Returns an empty `InotifyBatch`.
+pub fn empty_batch() -> InotifyBatch {
+    InotifyBatch {
+        events: [],
+        dirty_dirs: Set.new(),
+        dirty_files: Set.new(),
+        overflow: false,
+    }
+}
+
+priv fn normalize_dir_path(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 {
+        return ""
+    }
+    if end == path.len() {
+        return path.clone()
+    }
+    let out = ""
+    out.push(path[0..end])
+    out
+}
+
+priv fn parent_dir_path(path: str) -> Option<str> {
+    let norm = normalize_dir_path(path)
+    if norm.is_empty() || norm == "/" {
+        return .None
+    }
+    let i = norm.len()
+    while i > 0 {
+        i -= 1
+        if norm.byte(i) == '/' {
+            if i == 0 {
+                return .Some("/")
+            }
+            let out = ""
+            out.push(norm[0..i])
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+priv fn is_existing_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind == .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Resolves `path` to itself if it is an existing directory, otherwise walks upward
+/// to the nearest existing ancestor directory, stopping before `/`.
+pub fn resolve_existing_ancestor(path: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = normalize_dir_path(path)
+    if cur.is_empty() || cur == "/" {
+        return .None
+    }
+    loop {
+        if cur.is_empty() || cur == "/" {
+            return .None
+        }
+        if is_existing_dir(cur) {
+            return .Some(cur)
+        }
+        let .Some(next) = parent_dir_path(cur) else {
+            return .None
+        }
+        cur = next
+    }
+}
+
+/// Creates a new non-blocking `InotifyWatcher` with `DEFAULT_WATCH_MASK`.
+pub fn inotify_new() -> InotifyWatcher needs { InotifyLibc } fails { InotifyError } {
+    inotify_with_mask(DEFAULT_WATCH_MASK)?
+}
+
+/// Creates a new non-blocking `InotifyWatcher` with an explicit event mask.
+pub fn inotify_with_mask(mask: u32) -> InotifyWatcher needs { InotifyLibc } fails { InotifyError } {
+    let fd = InotifyLibc.inotify_init1(IN_NONBLOCK | IN_CLOEXEC) catch {
+        std.os.Errno { .. } => fail .InitFailed
+    }
+    if fd < 0 {
+        fail .InitFailed
+    }
+    InotifyWatcher {
+        fd: fd,
+        wd_to_dir: Map.new(),
+        dir_to_wd: Map.new(),
+        overflowed: false,
+        mask: mask,
+    }
+}
+
+/// Returns true if the underlying `inotify` file descriptor is open.
+pub fn watcher_is_open(w: InotifyWatcher) -> bool {
+    w.fd >= 0
+}
+
+/// Returns the number of currently armed kernel directory watches.
+pub fn watcher_count(w: InotifyWatcher) -> u64 {
+    w.wd_to_dir.len()
+}
+
+/// Removes all watches and closes the underlying `inotify` file descriptor.
+pub fn watcher_close(mut w: InotifyWatcher) needs { InotifyLibc } {
+    if w.fd < 0 {
+        return
+    }
+    let wds = w.wd_to_dir.keys_view()
+    for i in 0..wds.len() {
+        let wd = wds[i]
+        let _ = InotifyLibc.inotify_rm_watch(w.fd, wd) catch {
+            std.os.Errno { .. } => 0
+        }
+    }
+    let _ = InotifyLibc.close_fd(w.fd) catch {
+        std.os.Errno { .. } => 0
+    }
+    w.fd = -1
+    w.wd_to_dir = Map.new()
+    w.dir_to_wd = Map.new()
+}
+
+/// Arms an `inotify` watch on an existing directory (idempotent if already watched).
+pub fn watch_dir(mut w: InotifyWatcher, dir: str) -> i32 needs { InotifyLibc } fails { InotifyError } {
+    if w.fd < 0 {
+        fail .Closed
+    }
+    let norm = normalize_dir_path(dir)
+    if norm.is_empty() {
+        fail .InvalidPath
+    }
+    if w.dir_to_wd.lookup(norm) is .Some(existing) {
+        return existing
+    }
+    let wd: i32 = provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(norm) catch {
+            std.Malformed { .. } => fail .InvalidPath
+        }
+        InotifyLibc.inotify_add_watch(w.fd, cpath, w.mask) catch {
+            std.os.Errno { .. } => fail .WatchFailed
+        }
+    }
+    if wd < 0 {
+        fail .WatchFailed
+    }
+    if w.wd_to_dir.lookup(wd) is .Some(old_dir) {
+        if old_dir != norm {
+            let _ = w.dir_to_wd.remove(old_dir)
+        }
+    }
+    w.wd_to_dir.insert(wd, norm.clone())
+    w.dir_to_wd.insert(norm, wd)
+    wd
+}
+
+/// Removes an armed watch for `dir`, returning true if a watch was removed.
+pub fn unwatch_dir(mut w: InotifyWatcher, dir: str) -> bool needs { InotifyLibc } {
+    if w.fd < 0 {
+        return false
+    }
+    let norm = normalize_dir_path(dir)
+    if w.dir_to_wd.remove(norm) is .Some(wd) {
+        let _ = w.wd_to_dir.remove(wd)
+        let _ = InotifyLibc.inotify_rm_watch(w.fd, wd) catch {
+            std.os.Errno { .. } => 0
+        }
+        return true
+    }
+    false
+}
+
+/// Watches probe directories, resolving missing directories upward to their nearest
+/// existing ancestor (stopping before `/`) and deduplicating so thousands of missing
+/// probe paths only arm watches on the unique existing ancestors.
+/// Returns the number of newly armed kernel watches.
+pub fn watch_probe_dirs(mut w: InotifyWatcher, dirs: Vec<str>) -> u64 needs { InotifyLibc, std.sys.Fs } fails { InotifyError } {
+    if w.fd < 0 {
+        fail .Closed
+    }
+    let existing_cache: Set<str> = Set.new()
+    let missing_cache: Set<str> = Set.new()
+    let to_watch: Set<str> = Set.new()
+
+    for i in 0..dirs.len() {
+        let cur = normalize_dir_path(dirs[i])
+        while !cur.is_empty() && cur != "/" {
+            if existing_cache.contains(cur) {
+                let _ = to_watch.insert(cur.clone())
+                break
+            }
+            if !missing_cache.contains(cur) {
+                if is_existing_dir(cur) {
+                    let _ = existing_cache.insert(cur.clone())
+                    let _ = to_watch.insert(cur.clone())
+                    break
+                }
+                let _ = missing_cache.insert(cur.clone())
+            }
+            let .Some(next) = parent_dir_path(cur) else {
+                break
+            }
+            cur = next
+        }
+    }
+
+    let added: u64 = 0
+    let targets = to_watch.items_view()
+    for i in 0..targets.len() {
+        let t = targets[i]
+        if !w.dir_to_wd.contains(t) {
+            let _ = watch_dir(mut w, t)?
+            added += 1
+        }
+    }
+    added
+}
+
+@overflow(wrap)
+priv fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    let b0: u32 = buf[off].to_u32()
+    let b1: u32 = buf[off + 1].to_u32() << 8
+    let b2: u32 = buf[off + 2].to_u32() << 16
+    let b3: u32 = buf[off + 3].to_u32() << 24
+    b0 | b1 | b2 | b3
+}
+
+priv fn u32_to_i32_bits(v: u32) -> i32 {
+    if v >= 2147483648 {
+        let neg: i64 = v.to_i64() - 4294967296
+        neg.to_i32()
+    } else {
+        v.to_i32()
+    }
+}
+
+priv fn extract_cstr_name(buf: [u8], start: u64, max_len: u64) -> str {
+    let end = start
+    let limit = start + max_len
+    while end < limit && buf[end] != 0 {
+        end += 1
+    }
+    if end == start {
+        return ""
+    }
+    let slice = buf[start..end]
+    std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => {
+            let b = std.bytes.Bytes.with_capacity(end - start)
+            for i in start..end {
+                let c = buf[i]
+                if c < 128 {
+                    b.push_byte(c)
+                } else {
+                    b.push_byte('?')
+                }
+            }
+            b.to_str() catch { std.Malformed { .. } => "<invalid-utf8>" }
+        }
+    }
+}
+
+/// Parses raw `struct inotify_event` records from a kernel read buffer.
+pub fn parse_inotify_buffer(buf: [u8]) -> Vec<RawInotifyEvent> {
+    let out: Vec<RawInotifyEvent> = []
+    let off: u64 = 0
+    while off + INOTIFY_EVENT_HDR_LEN <= buf.len() {
+        let wd_raw = read_u32_le(buf, off)
+        let mask = read_u32_le(buf, off + 4)
+        let cookie = read_u32_le(buf, off + 8)
+        let name_len = read_u32_le(buf, off + 12).to_u64()
+        let next_off = off + INOTIFY_EVENT_HDR_LEN + name_len
+        if next_off > buf.len() {
+            break
+        }
+        let name = if name_len > 0 {
+            extract_cstr_name(buf, off + INOTIFY_EVENT_HDR_LEN, name_len)
+        } else {
+            ""
+        }
+        out.push(RawInotifyEvent {
+            wd: u32_to_i32_bits(wd_raw),
+            mask: mask,
+            cookie: cookie,
+            name: name,
+        })
+        off = next_off
+    }
+    out
+}
+
+/// Non-blocking drain of all queued kernel `inotify` events.
+/// Returns immediately with an empty batch on `EAGAIN`/`EWOULDBLOCK`.
+pub fn drain_events(mut w: InotifyWatcher) -> InotifyBatch needs { InotifyLibc } fails { InotifyError } {
+    if w.fd < 0 {
+        fail .Closed
+    }
+    let batch = empty_batch()
+    let buf = Vec.filled<u8>(INOTIFY_READ_BUF_LEN, 0)
+    let count = std.ffi.CSize.from_u64(INOTIFY_READ_BUF_LEN)
+    loop {
+        let n_res = InotifyLibc.read_bytes(w.fd, mut buf.items.slice_mut(0, INOTIFY_READ_BUF_LEN), count) catch {
+            std.os.Errno { code } => {
+                if code == ERRNO_EAGAIN {
+                    break
+                }
+                if code == ERRNO_EINTR {
+                    continue
+                }
+                fail .ReadFailed
+            }
+        }
+        if n_res <= 0 {
+            break
+        }
+        let n = n_res.to_u64()
+        let evs = parse_inotify_buffer(buf.view_of()[0..n])
+        for i in 0..evs.len() {
+            let ev = evs[i]
+            if (ev.mask & IN_Q_OVERFLOW) != 0 {
+                batch.overflow = true
+                w.overflowed = true
+            }
+            if w.wd_to_dir.lookup(ev.wd) is .Some(dir) {
+                let _ = batch.dirty_dirs.insert(dir.clone())
+                if !ev.name.is_empty() {
+                    let full = join_path(dir, ev.name)
+                    if (ev.mask & IN_ISDIR) != 0 {
+                        let _ = batch.dirty_dirs.insert(full.clone())
+                    }
+                    let _ = batch.dirty_files.insert(full)
+                }
+                if (ev.mask & IN_IGNORED) != 0 {
+                    let _ = w.wd_to_dir.remove(ev.wd)
+                    let _ = w.dir_to_wd.remove(dir)
+                }
+            }
+            batch.events.push(ev.clone())
+        }
+    }
+    batch
+}
+
+/// Waits up to `timeout_ms` milliseconds for `inotify_fd` to become readable.
+pub fn wait_events(w: InotifyWatcher, timeout_ms: i32) -> bool needs { InotifyLibc } fails { InotifyError } {
+    if w.fd < 0 {
+        fail .Closed
+    }
+    let pfd = PollFd { fd: w.fd, events: POLLIN, revents: 0 }
+    let ready = InotifyLibc.poll_fds(mut pfd, 1, timeout_ms) catch {
+        std.os.Errno { code } => {
+            if code == ERRNO_EINTR {
+                return false
+            }
+            fail .ReadFailed
+        }
+    }
+    ready > 0 && (pfd.revents & POLLIN) != 0
+}
+
+/// Creates a new `Debouncer` with the given quiet window in milliseconds.
+pub fn debouncer_new(debounce_ms: u64) -> Debouncer {
+    Debouncer {
+        debounce_ms: debounce_ms,
+        pending_dirs: Set.new(),
+        pending_files: Set.new(),
+        overflow: false,
+        first_event_ns: .None,
+        last_event_ns: 0,
+    }
+}
+
+/// Merges a drained `InotifyBatch` into the debouncer's pending set.
+pub fn debouncer_push(mut d: Debouncer, batch: InotifyBatch, now_ns: u64) {
+    if batch.dirty_dirs.len() == 0 && batch.dirty_files.len() == 0 && !batch.overflow {
+        return
+    }
+    let dirs = batch.dirty_dirs.items_view()
+    for i in 0..dirs.len() {
+        let _ = d.pending_dirs.insert(dirs[i].clone())
+    }
+    let files = batch.dirty_files.items_view()
+    for i in 0..files.len() {
+        let _ = d.pending_files.insert(files[i].clone())
+    }
+    if batch.overflow {
+        d.overflow = true
+    }
+    if d.first_event_ns.is_none() {
+        d.first_event_ns = .Some(now_ns)
+    }
+    d.last_event_ns = now_ns
+}
+
+/// Returns true when the debounce quiet window has elapsed (or an overflow occurred).
+pub fn debouncer_is_ready(d: Debouncer, now_ns: u64) -> bool {
+    if d.first_event_ns.is_none() {
+        return false
+    }
+    if d.overflow {
+        return true
+    }
+    let elapsed_ns = if now_ns >= d.last_event_ns { now_ns - d.last_event_ns } else { 0 }
+    elapsed_ns >= d.debounce_ms * 1000000
+}
+
+/// Flushes and resets the debouncer, returning the coalesced dirty paths.
+pub fn debouncer_flush(mut d: Debouncer) -> InotifyBatch {
+    let out = empty_batch()
+    out.dirty_dirs = d.pending_dirs
+    out.dirty_files = d.pending_files
+    out.overflow = d.overflow
+    d.pending_dirs = Set.new()
+    d.pending_files = Set.new()
+    d.overflow = false
+    d.first_event_ns = .None
+    d.last_event_ns = 0
+    out
+}
+
+priv fn format_inotify_error(err: InotifyError) -> str {
+    match err {
+        .InitFailed => "inotify_init1 failed"
+        .WatchFailed => "inotify_add_watch failed"
+        .ReadFailed => "inotify read/poll failed"
+        .Closed => "inotify watcher is closed"
+        .InvalidPath => "invalid watch path"
+    }
+}
+
+priv fn write_dirty_batch(batch: InotifyBatch) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if batch.overflow {
+        std.sys.Stdio.write_out("overflow\n")?
+    }
+    let files: Vec<str> = []
+    let fv = batch.dirty_files.items_view()
+    for i in 0..fv.len() {
+        files.push(fv[i].clone())
+    }
+    files.sort_by({ a, b => cmp_str(a, b) })
+    let out = ""
+    for i in 0..files.len() {
+        out.push("dirty ")
+        out.push(files[i])
+        out.push("\n")
+    }
+    if out.is_empty() && !batch.overflow {
+        let dirs: Vec<str> = []
+        let dv = batch.dirty_dirs.items_view()
+        for i in 0..dv.len() {
+            dirs.push(dv[i].clone())
+        }
+        dirs.sort_by({ a, b => cmp_str(a, b) })
+        for i in 0..dirs.len() {
+            out.push("dir ")
+            out.push(dirs[i])
+            out.push("\n")
+        }
+    }
+    if !out.is_empty() {
+        std.sys.Stdio.write_out(out)?
+    }
+}
+
+/// Runs the `watch <DIR> [--debounce-ms N] [--once]` CLI loop using Linux `inotify`.
+pub fn run_watch_cli(dir: str, debounce_ms: u64, once: bool) -> u8 needs { InotifyLibc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let w = inotify_new() catch {
+        err => {
+            let msg = format_inotify_error(err)
+            std.sys.Stdio.eprintln("error: $msg")
+            return 2
+        }
+    }
+    defer watcher_close(mut w)
+    let _ = watch_probe_dirs(mut w, [dir.clone()]) catch {
+        err => {
+            let msg = format_inotify_error(err)
+            std.sys.Stdio.eprintln("error: $msg for '$dir'")
+            return 2
+        }
+    }
+    let deb = debouncer_new(debounce_ms)
+    loop {
+        let timeout_ms: i32 = if deb.first_event_ns.is_some() {
+            let d = if debounce_ms > 2147483647 { 2147483647 } else { debounce_ms.to_i32() }
+            if d < 1 { 1 } else { d }
+        } else {
+            250
+        }
+        let _ = wait_events(w, timeout_ms) catch {
+            err => {
+                let msg = format_inotify_error(err)
+                std.sys.Stdio.eprintln("error: $msg")
+                return 2
+            }
+        }
+        let batch = drain_events(mut w) catch {
+            err => {
+                let msg = format_inotify_error(err)
+                std.sys.Stdio.eprintln("error: $msg")
+                return 2
+            }
+        }
+        let now_ns = std.sys.Clock.now()
+        debouncer_push(mut deb, batch, now_ns)
+        if debouncer_is_ready(deb, now_ns) {
+            let flushed = debouncer_flush(mut deb)
+            write_dirty_batch(flushed)?
+            if once {
+                return 0
+            }
+        }
+    }
+}

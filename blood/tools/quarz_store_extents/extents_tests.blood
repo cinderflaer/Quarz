@@ -1,0 +1,344 @@
+namespace quarz_store_extents
+
+priv fn make_filled(len: u64, byte: u8) -> Vec<u8> {
+    Vec.filled(len, byte)
+}
+
+priv fn make_pattern(len: u64, seed: u8) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        v.push(((i * 37 + seed.to_u64() * 17) & 0xFF).to_u8())
+    }
+    v
+}
+
+priv fn reseal_bundle(mut buf: Vec<u8>) {
+    let seal = hash_content(buf.view_of()[40..buf.len()])
+    let s = buf.items.slice_mut(8, 40)
+    for i in 0..32 {
+        s[i] = seal[i]
+    }
+}
+
+priv fn overwrite_u64_le(mut buf: Vec<u8>, off: u64, val: u64) {
+    let s = buf.items.slice_mut(off, off + 8)
+    s[0] = (val & 0xFF).to_u8()
+    s[1] = ((val >> 8) & 0xFF).to_u8()
+    s[2] = ((val >> 16) & 0xFF).to_u8()
+    s[3] = ((val >> 24) & 0xFF).to_u8()
+    s[4] = ((val >> 32) & 0xFF).to_u8()
+    s[5] = ((val >> 40) & 0xFF).to_u8()
+    s[6] = ((val >> 48) & 0xFF).to_u8()
+    s[7] = ((val >> 56) & 0xFF).to_u8()
+}
+
+priv fn read_row_u64(buf: [u8], off: u64) -> u64 {
+    buf[off].to_u64()
+        | (buf[off + 1].to_u64() << 8)
+        | (buf[off + 2].to_u64() << 16)
+        | (buf[off + 3].to_u64() << 24)
+        | (buf[off + 4].to_u64() << 32)
+        | (buf[off + 5].to_u64() << 40)
+        | (buf[off + 6].to_u64() << 48)
+        | (buf[off + 7].to_u64() << 56)
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn expect_err(res: Result<ExtentPack, ExtentError>, expected: ExtentError) {
+    match res {
+        .Ok(_) => assert false
+        .Err(actual) => assert actual == expected
+    }
+}
+
+test "empty bundle roundtrip" {
+    let entries: Vec<ExtentInput> = []
+    let bundle = pack_extents(entries, PackOptions.defaults()) catch { _ => assert false }
+    assert bundle.len() == HEADER_SIZE
+    let count = verify_extents(bundle.view_of()) catch { _ => assert false }
+    assert count == 0
+    let pack = open_extents(move bundle) catch { _ => assert false }
+    assert pack.rows.len() == 0
+    let absent = hash_content(std.bytes.of_str("missing").view_of())
+    assert lookup_bytes(pack, absent).is_none()
+}
+
+test "4 KiB small and 64 KiB large alignment preserved" {
+    let small = make_filled(1200, 42)
+    let large = make_filled(65536, 7)
+    let entries: Vec<ExtentInput> = [
+        ExtentInput { data: small.clone(), compress: false },
+        ExtentInput { data: large.clone(), compress: false },
+    ]
+    let bundle = pack_extents(entries, PackOptions.defaults()) catch { _ => assert false }
+    let pack = open_extents(move bundle) catch { _ => assert false }
+    assert pack.rows.len() == 2
+
+    for i in 0..pack.rows.len() {
+        let r = pack.rows[i]
+        assert r.flags == 0
+        if r.size < LARGE_ALIGNMENT {
+            assert (r.offset % MIN_ALIGNMENT) == 0
+        } else {
+            assert (r.offset % LARGE_ALIGNMENT) == 0
+        }
+    }
+
+    let id_small = hash_content(small.view_of())
+    let id_large = hash_content(large.view_of())
+    let .Some(got_small) = lookup_bytes(pack, id_small) else { assert false }
+    let .Some(got_large) = lookup_bytes(pack, id_large) else { assert false }
+    assert bytes_eq(got_small, small.view_of())
+    assert bytes_eq(got_large, large.view_of())
+}
+
+test "skip_compression bypasses LZ4 while default compresses zeros" {
+    let zeros = make_filled(65536, 0)
+    let entries_comp: Vec<ExtentInput> = [ExtentInput { data: zeros.clone(), compress: true }]
+
+    let packed_comp = pack_extents(entries_comp, PackOptions.defaults()) catch { _ => assert false }
+    let pack_comp = open_extents(move packed_comp) catch { _ => assert false }
+    assert pack_comp.rows[0].flags == FLAG_COMPRESSED
+    assert pack_comp.rows[0].stored < 512
+    assert pack_comp.rows[0].size == 65536
+    let .Some(got) = lookup_bytes(pack_comp, hash_content(zeros.view_of())) else { assert false }
+    assert bytes_eq(got, zeros.view_of())
+
+    let skip_opts = PackOptions { preferred_align: LARGE_ALIGNMENT, skip_compression: true }
+    let packed_raw = pack_extents(entries_comp, skip_opts) catch { _ => assert false }
+    let pack_raw = open_extents(move packed_raw) catch { _ => assert false }
+    assert pack_raw.rows[0].flags == 0
+    assert pack_raw.rows[0].stored == 65536
+    assert (pack_raw.rows[0].offset % LARGE_ALIGNMENT) == 0
+}
+
+test "anti-bomb ratio cap rejects tampered inflated size above 1024x" {
+    let zeros = make_filled(65536, 0)
+    let entries: Vec<ExtentInput> = [ExtentInput { data: zeros, compress: true }]
+    let bundle = pack_extents(entries, PackOptions.defaults()) catch { _ => assert false }
+
+    // Tamper size to stored * MAX_COMPRESSION_RATIO + 1 and re-seal.
+    let stored = read_row_u64(bundle.view_of(), HEADER_SIZE + 40)
+    let tampered = bundle.clone()
+    overwrite_u64_le(mut tampered, HEADER_SIZE + 48, stored * MAX_COMPRESSION_RATIO + 1)
+    reseal_bundle(mut tampered)
+    expect_err(try open_extents(move tampered), .BadRatio)
+
+    // Exact boundary (stored * MAX_COMPRESSION_RATIO) passes ratio check and fails LZ4 length check.
+    let boundary = bundle.clone()
+    overwrite_u64_le(mut boundary, HEADER_SIZE + 48, stored * MAX_COMPRESSION_RATIO)
+    reseal_bundle(mut boundary)
+    expect_err(try open_extents(move boundary), .CorruptLz4)
+
+    // Zero stored bytes on compressed entry is rejected as BadRatio.
+    let zero_stored = bundle.clone()
+    overwrite_u64_le(mut zero_stored, HEADER_SIZE + 40, 0)
+    reseal_bundle(mut zero_stored)
+    expect_err(try open_extents(move zero_stored), .BadRatio)
+}
+
+test "duplicate input IDs and invalid preferred alignments are rejected" {
+    let dup_a = std.bytes.of_str("identical payload bytes")
+    let dup_b = std.bytes.of_str("identical payload bytes")
+    let entries: Vec<ExtentInput> = [
+        ExtentInput { data: dup_a, compress: false },
+        ExtentInput { data: dup_b, compress: false },
+    ]
+    match try pack_extents(entries, PackOptions.defaults()) {
+        .Ok(_) => assert false
+        .Err(e) => assert e == .DuplicateInputId
+    }
+
+    let ok_entries: Vec<ExtentInput> = [ExtentInput { data: make_filled(64, 1), compress: false }]
+    match try pack_extents(ok_entries, PackOptions { preferred_align: 2048, skip_compression: false }) {
+        .Ok(_) => assert false
+        .Err(e) => assert e == .BadPreferredAlign
+    }
+    match try pack_extents(ok_entries, PackOptions { preferred_align: 6000, skip_compression: false }) {
+        .Ok(_) => assert false
+        .Err(e) => assert e == .BadPreferredAlign
+    }
+}
+
+test "binary search hits all sorted entries and misses absent IDs" {
+    let entries: Vec<ExtentInput> = []
+    let expected: Vec<Vec<u8>> = []
+    for i in 0..24 {
+        let p = make_pattern(32 + i * 19, i.to_u8())
+        expected.push(p.clone())
+        entries.push(ExtentInput { data: p, compress: (i % 3) == 0 })
+    }
+    let bundle = pack_extents(entries, PackOptions.defaults()) catch { _ => assert false }
+    let pack = open_extents(move bundle) catch { _ => assert false }
+    assert pack.rows.len() == 24
+
+    for i in 0..expected.len() {
+        let id = hash_content(expected[i].view_of())
+        let .Some(got) = lookup_bytes(pack, id) else { assert false }
+        assert bytes_eq(got, expected[i].view_of())
+    }
+    let low_id: [u8; 32] = [0; 32]
+    let high_id: [u8; 32] = [0xFF; 32]
+    let mid_id = hash_content(std.bytes.of_str("never packed").view_of())
+    assert lookup_bytes(pack, low_id).is_none()
+    assert lookup_bytes(pack, high_id).is_none()
+    assert lookup_bytes(pack, mid_id).is_none()
+}
+
+test "corrupt header, seal, flags, ordering, alignment, offset, and id are rejected" {
+    let e0 = make_pattern(128, 1)
+    let e1 = make_pattern(128, 2)
+    let entries: Vec<ExtentInput> = [
+        ExtentInput { data: e0, compress: false },
+        ExtentInput { data: e1, compress: false },
+    ]
+    let bundle = pack_extents(entries, PackOptions.defaults()) catch { _ => assert false }
+
+    // Truncated.
+    expect_err(try open_extents(move make_filled(20, 0)), .Truncated)
+
+    // Bad magic.
+    let bad_magic = bundle.clone()
+    let ms = bad_magic.items.slice_mut(0, 1)
+    ms[0] = 'X'
+    expect_err(try open_extents(move bad_magic), .BadMagic)
+
+    // Bad seal (bit flip in seal byte).
+    let bad_seal = bundle.clone()
+    let ss = bad_seal.items.slice_mut(10, 11)
+    ss[0] = ss[0] ^ 1
+    expect_err(try open_extents(move bad_seal), .BadSeal)
+
+    // Bad count exceeding file size (re-sealed).
+    let bad_count = bundle.clone()
+    overwrite_u64_le(mut bad_count, 40, 99999)
+    reseal_bundle(mut bad_count)
+    expect_err(try open_extents(move bad_count), .BadCount)
+
+    // Reserved flag bit set (bit 2 = 4, and combined LZ4+Zstd = 3).
+    let bad_flags = bundle.clone()
+    overwrite_u64_le(mut bad_flags, HEADER_SIZE + 56, 4)
+    reseal_bundle(mut bad_flags)
+    expect_err(try open_extents(move bad_flags), .BadFlags)
+
+    let combined_flags = bundle.clone()
+    overwrite_u64_le(mut combined_flags, HEADER_SIZE + 56, 3)
+    reseal_bundle(mut combined_flags)
+    expect_err(try open_extents(move combined_flags), .BadFlags)
+
+    // Swapped directory rows (unsorted).
+    let unsorted = bundle.clone()
+    let copy0: Vec<u8> = []
+    let copy1: Vec<u8> = []
+    {
+        let uv = unsorted.view_of()
+        let r0 = uv[HEADER_SIZE..HEADER_SIZE + ROW_SIZE]
+        let r1 = uv[HEADER_SIZE + ROW_SIZE..HEADER_SIZE + ROW_SIZE * 2]
+        for i in 0..ROW_SIZE { copy0.push(r0[i]) }
+        for i in 0..ROW_SIZE { copy1.push(r1[i]) }
+    }
+    let dst = unsorted.items.slice_mut(HEADER_SIZE, HEADER_SIZE + ROW_SIZE * 2)
+    for i in 0..ROW_SIZE {
+        dst[i] = copy1[i]
+        dst[ROW_SIZE + i] = copy0[i]
+    }
+    reseal_bundle(mut unsorted)
+    expect_err(try open_extents(move unsorted), .UnsortedOrDuplicateId)
+
+    // Unaligned uncompressed entry offset.
+    let unaligned = bundle.clone()
+    let orig_off = read_row_u64(unaligned.view_of(), HEADER_SIZE + 32)
+    overwrite_u64_le(mut unaligned, HEADER_SIZE + 32, orig_off + 1)
+    overwrite_u64_le(mut unaligned, HEADER_SIZE + 40, 127)
+    overwrite_u64_le(mut unaligned, HEADER_SIZE + 48, 127)
+    reseal_bundle(mut unaligned)
+    expect_err(try open_extents(move unaligned), .BadAlignment)
+
+    // Out-of-bounds stored length.
+    let bad_off = bundle.clone()
+    overwrite_u64_le(mut bad_off, HEADER_SIZE + 40, bad_off.len())
+    reseal_bundle(mut bad_off)
+    expect_err(try open_extents(move bad_off), .BadOffset)
+
+    // Tampered payload byte with valid re-seal -> IdMismatch.
+    let bad_id = bundle.clone()
+    let payload_off = read_row_u64(bad_id.view_of(), HEADER_SIZE + 32)
+    let ps = bad_id.items.slice_mut(payload_off, payload_off + 1)
+    ps[0] = ps[0] ^ 0xFF
+    reseal_bundle(mut bad_id)
+    expect_err(try open_extents(move bad_id), .IdMismatch)
+}
+
+test "hex ID roundtrip and invalid hex rejected" {
+    let id = hash_content(std.bytes.of_str("quarz extent id").view_of())
+    let hex = id_to_hex(id)
+    assert hex.len() == 64
+    let parsed = hex_to_id(hex) catch { _ => assert false }
+    for i in 0..32 {
+        assert parsed[i] == id[i]
+    }
+    match try hex_to_id("abcd") {
+        .Ok(_) => assert false
+        .Err(e) => assert e == .BadHexId
+    }
+    let bad_char = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+    match try hex_to_id(bad_char) {
+        .Ok(_) => assert false
+        .Err(e) => assert e == .BadHexId
+    }
+}
+
+test "lz4 block compress and decompress roundtrip plus corrupt offset rejection" {
+    let text = "aaaaabbbbbcccccdddddeeeeeaaaaabbbbbcccccdddddeeeeeaaaaabbbbbccccc"
+    let src = std.bytes.of_str(text)
+    let .Some(comp) = lz4_compress_block(src.view_of(), src.len()) else { assert false }
+    let out: Vec<u8> = []
+    lz4_decompress_into(comp.view_of(), src.len(), mut out) catch { _ => assert false }
+    assert bytes_eq(out.view_of(), src.view_of())
+
+    // Corrupt stream with zero match offset must fail cleanly.
+    let corrupt: Vec<u8> = [0x00, 0x00, 0x00]
+    let bad_out: Vec<u8> = []
+    match try lz4_decompress_into(corrupt.view_of(), 8, mut bad_out) {
+        .Ok(()) => assert false
+        .Err(e) => assert e == .CorruptLz4
+    }
+}
+
+test "zstd extent pack, verify, open, lookup, and corruption rejection" {
+    let zeros = make_filled(16384, 0)
+    let text = make_pattern(4096, 9)
+    let entries: Vec<ExtentInput> = [
+        ExtentInput { data: zeros.clone(), compress: true, codec: .Zstd },
+        ExtentInput { data: text.clone(), compress: true, codec: .Lz4 },
+    ]
+    let bundle = pack_extents(entries, PackOptions.defaults()) catch { _ => assert false }
+    let count = verify_extents(bundle.view_of()) catch { _ => assert false }
+    assert count == 2
+    let pack = open_extents(move bundle.clone()) catch { _ => assert false }
+
+    let z_id = hash_content(zeros.view_of())
+    let .Some(z_idx) = find_row_index(pack, z_id) else { assert false }
+    assert pack.rows[z_idx].flags == FLAG_COMPRESSED_ZSTD
+    assert pack.rows[z_idx].stored < 64
+    let .Some(got_z) = lookup_bytes(pack, z_id) else { assert false }
+    assert bytes_eq(got_z, zeros.view_of())
+
+    let .Some(got_t) = lookup_bytes(pack, hash_content(text.view_of())) else { assert false }
+    assert bytes_eq(got_t, text.view_of())
+
+    // Corrupt Zstd payload byte and re-seal -> CorruptZstd.
+    let tampered = bundle.clone()
+    let z_off = pack.rows[z_idx].offset
+    let ts = tampered.items.slice_mut(z_off, z_off + 1)
+    ts[0] = ts[0] ^ 0xFF
+    reseal_bundle(mut tampered)
+    expect_err(try open_extents(move tampered), .CorruptZstd)
+}

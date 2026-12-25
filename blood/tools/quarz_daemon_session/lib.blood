@@ -1,0 +1,1134 @@
+namespace quarz_daemon_session
+
+// Pure Blood port of `compiler/src/project/daemon_session.zig` plus dirty-path
+// matching semantics from `compiler/src/project/files.zig` (`Witness.DirtySnapshot`).
+//
+// Soundness invariant (watch-then-scan): callers must call `begin_watch` before
+// scanning or checking workspace files. `lookup_unchanged` returns a hit only when
+// the session is untainted, watch support is enabled, not degraded, has at least one
+// watched directory, drained cleanly with zero pending events and zero overflow, and
+// holds a cached `files_ok` reply. Any dirty event, overflow, degradation, or taint
+// clears the cached reply.
+
+pub const DEFAULT_MAX_WORKSPACES: u32 = 4
+pub const DEFAULT_MAX_SPLICES: u32 = 64
+pub const DEFAULT_MAX_REPLY_BYTES: u64 = 67_108_864
+pub const MAX_ANCESTOR_DEPTH: u32 = 64
+pub const DEFAULT_TICK_NS: u64 = 100_000_000
+priv const DEFAULT_BENCH_ITERS: u64 = 20_000
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Version {
+    pub major: u16
+    pub minor: u16
+    pub patch: u16
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProbeKind {
+    Dir
+    File
+    Missing
+    NotDir
+    Error
+}
+
+@derive(Copy, Eq, Show)
+pub enum SessionState {
+    Missing
+    Unwatched
+    Watching
+    Cached
+    Degraded
+    Tainted
+}
+
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub max_workspaces: u32 = DEFAULT_MAX_WORKSPACES
+    pub max_splices: u32 = DEFAULT_MAX_SPLICES
+    pub max_reply_bytes: u64 = DEFAULT_MAX_REPLY_BYTES
+    pub watch_supported: bool = true
+}
+
+@derive(Eq, Show)
+pub struct Key {
+    pub real_dir: str
+    pub target_digest: [u8; 32] = [0; 32]
+    pub rust_version: Option<Version> = .None
+    pub env_digest: [u8; 32] = [0; 32]
+    pub options_digest: [u8; 32] = [0; 32]
+}
+
+@derive(Eq, Show)
+pub struct CachedReply {
+    pub stdout: str
+    pub stderr: str
+    pub status: u8
+    pub unchecked_lints: bool
+    pub files_ok: bool
+}
+
+@derive(Eq, Show)
+pub struct WatchEvent {
+    pub dir: str
+    pub name: str
+}
+
+pub struct DirtySnapshot {
+    pub overflow: bool = false
+    pub watched_dirs: Set<str>
+    pub dirty_dirs: Set<str>
+    pub dirty_files: Set<str>
+    pub since_ns: Option<u64> = .None
+    pub tick_ns: u64 = DEFAULT_TICK_NS
+}
+
+@derive(Eq, Show)
+pub struct KnownFile {
+    pub file: str
+    pub ctime_ns: Option<u64> = .None
+    pub changed: bool = false
+}
+
+@derive(Eq, Show)
+pub struct DirtyMatchResult {
+    pub fast_path: bool
+    pub checked_indices: Vec<u64>
+}
+
+@derive(Copy, Eq, Show)
+pub struct FlowOkInfo {
+    pub crate_count: u64
+    pub digest: [u8; 32]
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReuseBaseInfo {
+    pub world_key: [u8; 32]
+    pub symbol_count: u64
+    pub generation: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub workspaces: u64
+    pub max_workspaces: u32
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+    pub tainted_resets: u64
+    pub reply_bytes: u64
+}
+
+priv struct Workspace {
+    key: Key
+    watch_gen: u64 = 0
+    watched_dirs: Set<str>
+    pending_events: Vec<WatchEvent>
+    overflowed: bool = false
+    degraded: bool = true
+    cached_reply: Option<CachedReply> = .None
+    flow_ok_info: Option<FlowOkInfo> = .None
+    reuse_base_info: Option<ReuseBaseInfo> = .None
+    arena_gen: u64 = 0
+    tainted: bool = false
+    splices: u32 = 0
+    lru_seq: u64 = 0
+}
+
+pub struct Registry {
+    priv opts: Options
+    priv slots: Vec<Option<Workspace>>
+    priv free_slots: Vec<u64>
+    priv index: Map<u64, Vec<u64>>
+    priv count: u64 = 0
+    priv next_lru: u64 = 1
+    priv hits: u64 = 0
+    priv misses: u64 = 0
+    priv evictions: u64 = 0
+    priv tainted_resets: u64 = 0
+    priv reply_bytes: u64 = 0
+}
+
+@overflow(wrap)
+priv fn wrap_inc_u64(x: u64) -> u64 {
+    x + 1
+}
+
+@overflow(wrap)
+priv fn hash_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 0x100000001b3
+}
+
+priv fn hash_u16(h: u64, v: u16) -> u64 {
+    let h1 = hash_byte(h, (v & 0xFF).to_u8())
+    hash_byte(h1, ((v >> 8) & 0xFF).to_u8())
+}
+
+priv fn hash_str(h: u64, s: str) -> u64 {
+    let n = s.len()
+    loop (i: u64 = 0, acc: u64 = h) {
+        if i >= n { break acc }
+        continue(i + 1, hash_byte(acc, s.byte(i)))
+    }
+}
+
+priv fn hash_digest(h: u64, d: [u8; 32]) -> u64 {
+    loop (i: u64 = 0, acc: u64 = h) {
+        if i >= 32 { break acc }
+        continue(i + 1, hash_byte(acc, d[i]))
+    }
+}
+
+priv fn clone_key(k: Key) -> Key {
+    Key {
+        real_dir: k.real_dir.clone(),
+        target_digest: k.target_digest,
+        rust_version: k.rust_version,
+        env_digest: k.env_digest,
+        options_digest: k.options_digest,
+    }
+}
+
+pub fn Key.make(real_dir: str) -> Key {
+    Key { real_dir: real_dir.clone() }
+}
+
+pub fn Key.eql(a: Key, b: Key) -> bool {
+    a.real_dir == b.real_dir &&
+        a.target_digest == b.target_digest &&
+        a.rust_version == b.rust_version &&
+        a.env_digest == b.env_digest &&
+        a.options_digest == b.options_digest
+}
+
+pub fn Key.hash(k: Key) -> u64 {
+    let h0: u64 = 0xcbf29ce484222325
+    let h1 = hash_str(h0, k.real_dir)
+    let h2 = hash_byte(h1, 0)
+    let h3 = hash_digest(h2, k.target_digest)
+    let h4 = match k.rust_version {
+        .Some(v) => {
+            let hv = hash_byte(h3, 1)
+            hash_u16(hash_u16(hash_u16(hv, v.major), v.minor), v.patch)
+        },
+        .None => hash_byte(h3, 0),
+    }
+    let h5 = hash_digest(h4, k.env_digest)
+    hash_digest(h5, k.options_digest)
+}
+
+priv fn clone_reply(r: CachedReply) -> CachedReply {
+    CachedReply {
+        stdout: r.stdout.clone(),
+        stderr: r.stderr.clone(),
+        status: r.status,
+        unchecked_lints: r.unchecked_lints,
+        files_ok: r.files_ok,
+    }
+}
+
+priv fn reply_byte_len(r: CachedReply) -> u64 {
+    r.stdout.len() + r.stderr.len()
+}
+
+priv fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { 0 }
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn clear_ws_reply(mut ws: Workspace, mut total_bytes: u64) -> u64 {
+    match std.mem.replace(mut ws.cached_reply, .None) {
+        .Some(old) => sat_sub_u64(total_bytes, reply_byte_len(old)),
+        .None => total_bytes,
+    }
+}
+
+priv fn clear_ws_upper(mut ws: Workspace, mut total_bytes: u64) -> u64 {
+    let updated = clear_ws_reply(mut ws, mut total_bytes)
+    ws.flow_ok_info = .None
+    ws.reuse_base_info = .None
+    ws.arena_gen = wrap_inc_u64(ws.arena_gen)
+    ws.splices = 0
+    updated
+}
+
+priv fn make_workspace(key: Key) -> Workspace {
+    Workspace {
+        key: clone_key(key),
+        watched_dirs: Set.new(),
+        pending_events: [],
+    }
+}
+
+priv fn clone_str_set(src: Set<str>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for item in src.items_view() {
+        let _ = out.insert(item.clone())
+    }
+    out
+}
+
+priv fn ws_state(ws: Workspace, watch_supported: bool) -> SessionState {
+    if ws.tainted {
+        return .Tainted
+    }
+    if !watch_supported || ws.degraded || ws.watched_dirs.len() == 0 {
+        if ws.watch_gen == 0 && ws.watched_dirs.len() == 0 && ws.degraded {
+            return .Unwatched
+        }
+        return .Degraded
+    }
+    if ws.cached_reply is .Some(r) && r.files_ok {
+        .Cached
+    } else {
+        .Watching
+    }
+}
+
+// POSIX dirname matching `std.fs.path.dirname`: returns `.None` for empty, "/", or single segment.
+pub fn path_dirname(path: str) -> Option<view str> {
+    let n = path.len()
+    if n == 0 || path == "/" {
+        return .None
+    }
+    let slash_byte: u8 = '/'
+    let end = loop (e: u64 = n) {
+        if e <= 1 { break e }
+        if path.byte(e - 1) == slash_byte {
+            continue(e - 1)
+        }
+        break e
+    }
+    if end == 1 && path.byte(0) == slash_byte {
+        return .None
+    }
+    let slash: Option<u64> = loop (i: u64 = end) {
+        if i == 0 { break .None }
+        if path.byte(i - 1) == slash_byte {
+            break .Some(i - 1)
+        }
+        continue(i - 1)
+    }
+    match slash {
+        .None => .None,
+        .Some(pos) => {
+            if pos == 0 {
+                let root: view str = path[0..1]
+                .Some(root)
+            } else {
+                let trimmed = loop (t: u64 = pos) {
+                    if t <= 1 { break t }
+                    if path.byte(t - 1) == slash_byte {
+                        continue(t - 1)
+                    }
+                    break t
+                }
+                let parent: view str = path[0..trimmed]
+                .Some(parent)
+            }
+        },
+    }
+}
+
+pub fn join_path(dir: str, name: str) -> str {
+    if dir.is_empty() || dir == "." {
+        return name.clone()
+    }
+    if name.is_empty() {
+        return dir.clone()
+    }
+    if name.starts_with("/") {
+        return name.clone()
+    }
+    let out = dir.clone()
+    if !out.ends_with("/") {
+        out.push("/")
+    }
+    out.push(name)
+    out
+}
+
+// Walks up from a missing probe directory to its nearest existing ancestor directory
+// (never falling all the way back to "/"). Non-missing errors return `dir_path` so
+// `begin_watch` surfaces genuine watch failures as `degraded`.
+pub fn resolve_existing_ancestor(dir_path: str, probe: str -> ProbeKind) -> Option<str> {
+    let cur = dir_path.clone()
+    loop (depth: u32 = 0) {
+        if depth >= MAX_ANCESTOR_DEPTH { break .None }
+        if cur.is_empty() || cur == "/" { break .None }
+        match probe(cur) {
+            .Dir => break .Some(cur),
+            .Error => break .Some(cur),
+            .File => {},
+            .Missing => {},
+            .NotDir => {},
+        }
+        let parent_view = match path_dirname(cur) {
+            .Some(p) => p,
+            .None => break .None,
+        }
+        if parent_view == cur { break .None }
+        let next: str = parent_view.to_owned()
+        cur = next
+        continue(depth + 1)
+    }
+}
+
+// Returns deduplicated parent directories referenced by `files` so a watcher can arm
+// watches before scanning ("watch-then-scan").
+pub fn unique_dirs(files: Vec<KnownFile>) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for f in files {
+        let dir_view = path_dirname(f.file) ?? "."
+        if !seen.contains(dir_view) {
+            let owned: str = dir_view.to_owned()
+            let _ = seen.insert(owned.clone())
+            out.push(move owned)
+        }
+    }
+    out
+}
+
+// Evaluates `files` against `snap` matching `Witness.compareWithDirty`:
+// returns `fast_path: true` with only dirty / sub-tick indices when `snap` is clean
+// of overflow and covers every parent directory; otherwise falls back to all indices.
+pub fn match_dirty(files: Vec<KnownFile>, snap: DirtySnapshot) -> DirtyMatchResult {
+    let n = files.len()
+    if snap.overflow {
+        let all: Vec<u64> = Vec.with_capacity(n)
+        for i in 0..n { all.push(i) }
+        return DirtyMatchResult { fast_path: false, checked_indices: all }
+    }
+    for f in files {
+        let dir_view = path_dirname(f.file) ?? "."
+        if !snap.watched_dirs.contains(dir_view) {
+            let all: Vec<u64> = Vec.with_capacity(n)
+            for i in 0..n { all.push(i) }
+            return DirtyMatchResult { fast_path: false, checked_indices: all }
+        }
+    }
+    let checked: Vec<u64> = []
+    for i in 0..n {
+        let f = files[i]
+        let dir_view = path_dirname(f.file) ?? "."
+        let sub_tick = match snap.since_ns {
+            .Some(since) => match f.ctime_ns {
+                .Some(ctime) => sat_add_u64(ctime, snap.tick_ns) >= since,
+                .None => false,
+            },
+            .None => false,
+        }
+        if snap.dirty_files.contains(f.file) || snap.dirty_dirs.contains(dir_view) || sub_tick {
+            checked.push(i)
+        }
+    }
+    DirtyMatchResult { fast_path: true, checked_indices: checked }
+}
+
+pub fn is_path_dirty(path: str, snap: DirtySnapshot) -> bool {
+    if snap.overflow {
+        return true
+    }
+    let dir_view = path_dirname(path) ?? "."
+    if !snap.watched_dirs.contains(dir_view) {
+        return true
+    }
+    snap.dirty_files.contains(path) || snap.dirty_dirs.contains(dir_view)
+}
+
+pub fn Registry.new(opts: Options) -> Registry {
+    assert opts.max_workspaces > 0
+    Registry {
+        opts: opts,
+        slots: [],
+        free_slots: [],
+        index: Map.new(),
+    }
+}
+
+pub fn Registry.stats(r: Registry) -> Stats {
+    Stats {
+        workspaces: r.count,
+        max_workspaces: r.opts.max_workspaces,
+        hits: r.hits,
+        misses: r.misses,
+        evictions: r.evictions,
+        tainted_resets: r.tainted_resets,
+        reply_bytes: r.reply_bytes,
+    }
+}
+
+priv fn find_slot(r: Registry, key: Key) -> Option<u64> {
+    let h = Key.hash(key)
+    let bucket_view = match r.index.get_view(h) {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    for i in 0..bucket_view.len() {
+        let slot = bucket_view[i]
+        if r.slots[slot] is .Some(ws) && Key.eql(ws.key, key) {
+            return .Some(slot)
+        }
+    }
+    .None
+}
+
+priv fn remove_index_entry(mut r: Registry, h: u64, slot: u64) {
+    let bucket = match r.index.remove(h) {
+        .Some(b) => b,
+        .None => return,
+    }
+    bucket.retain { s => s != slot }
+    if !bucket.is_empty() {
+        r.index.insert(h, move bucket)
+    }
+}
+
+priv fn insert_index_entry(mut r: Registry, h: u64, slot: u64) {
+    let bucket = r.index.remove(h) ?? Vec.new()
+    bucket.push(slot)
+    r.index.insert(h, move bucket)
+}
+
+priv fn take_slot(mut r: Registry, slot: u64) -> Workspace {
+    match std.mem.replace(mut r.slots[slot], .None) {
+        .Some(ws) => ws,
+        .None => {
+            assert false
+            make_workspace(Key.make(""))
+        },
+    }
+}
+
+priv fn touch_ws(mut r: Registry, mut ws: Workspace) {
+    ws.lru_seq = r.next_lru
+    r.next_lru = wrap_inc_u64(r.next_lru)
+}
+
+priv fn evict_lru(mut r: Registry) {
+    let victim_slot: Option<u64> = .None
+    let victim_seq: u64 = std.u64.MAX
+    let n = r.slots.len()
+    for i in 0..n {
+        if r.slots[i] is .Some(ws) {
+            if victim_slot is .None || ws.lru_seq < victim_seq {
+                victim_slot = .Some(i)
+                victim_seq = ws.lru_seq
+            }
+        }
+    }
+    let .Some(slot) = victim_slot else { return }
+    let ws = take_slot(mut r, slot)
+    let h = Key.hash(ws.key)
+    let bytes = ws.cached_reply
+    if bytes is .Some(old) {
+        r.reply_bytes = sat_sub_u64(r.reply_bytes, reply_byte_len(old))
+    }
+    remove_index_entry(mut r, h, slot)
+    r.free_slots.push(slot)
+    r.count = sat_sub_u64(r.count, 1)
+    r.evictions += 1
+}
+
+priv fn get_or_create_slot(mut r: Registry, key: Key) -> u64 {
+    if find_slot(r, key) is .Some(existing) {
+        let ws = take_slot(mut r, existing)
+        touch_ws(mut r, mut ws)
+        r.slots[existing] = .Some(move ws)
+        return existing
+    }
+    let max_ws = r.opts.max_workspaces.to_u64()
+    while r.count >= max_ws {
+        evict_lru(mut r)
+    }
+    let ws = make_workspace(key)
+    touch_ws(mut r, mut ws)
+    let slot = match (try r.free_slots.pop()).ok() {
+        .Some(recycled) => {
+            r.slots[recycled] = .Some(move ws)
+            recycled
+        },
+        .None => {
+            let idx = r.slots.len()
+            r.slots.push(.Some(move ws))
+            idx
+        },
+    }
+    insert_index_entry(mut r, Key.hash(key), slot)
+    r.count += 1
+    slot
+}
+
+pub fn Registry.session_state(r: Registry, key: Key) -> SessionState {
+    let .Some(slot) = find_slot(r, key) else { return .Missing }
+    match r.slots[slot] {
+        .Some(ws) => ws_state(ws, r.opts.watch_supported),
+        .None => .Missing,
+    }
+}
+
+pub fn Registry.has_active_watch(r: Registry, key: Key) -> bool {
+    let .Some(slot) = find_slot(r, key) else { return false }
+    if r.slots[slot] is .Some(ws) {
+        r.opts.watch_supported && !ws.tainted && !ws.degraded && ws.watched_dirs.len() > 0
+    } else {
+        false
+    }
+}
+
+pub fn Registry.is_degraded(r: Registry, key: Key) -> bool {
+    let .Some(slot) = find_slot(r, key) else { return true }
+    if r.slots[slot] is .Some(ws) {
+        !r.opts.watch_supported || ws.degraded || ws.watched_dirs.len() == 0
+    } else {
+        true
+    }
+}
+
+pub fn Registry.is_tainted(r: Registry, key: Key) -> bool {
+    let .Some(slot) = find_slot(r, key) else { return false }
+    if r.slots[slot] is .Some(ws) {
+        ws.tainted
+    } else {
+        false
+    }
+}
+
+pub fn Registry.are_dirs_covered(r: Registry, key: Key, needed: Vec<str>, probe: str -> ProbeKind) -> bool {
+    let .Some(slot) = find_slot(r, key) else { return false }
+    let .Some(ws) = r.slots[slot] else { return false }
+    if ws.tainted || ws.degraded || ws.watched_dirs.len() == 0 || needed.is_empty() {
+        return false
+    }
+    for dir_path in needed {
+        let .Some(target) = resolve_existing_ancestor(dir_path, probe) else {
+            return false
+        }
+        if !ws.watched_dirs.contains(target) {
+            return false
+        }
+    }
+    true
+}
+
+// Registers directory watches before the caller scans or checks workspace files.
+// Missing probe directories resolve to their nearest existing ancestor.
+// Returns the new watch generation counter.
+pub fn Registry.begin_watch(mut r: Registry, key: Key, dirs: Vec<str>, probe: str -> ProbeKind) -> u64 {
+    let slot = get_or_create_slot(mut r, key)
+    let ws = take_slot(mut r, slot)
+    if ws.tainted {
+        r.reply_bytes = clear_ws_upper(mut ws, mut r.reply_bytes)
+        ws.tainted = false
+    } else {
+        r.reply_bytes = clear_ws_reply(mut ws, mut r.reply_bytes)
+    }
+    ws.watch_gen = wrap_inc_u64(ws.watch_gen)
+    ws.watched_dirs = Set.new()
+    ws.pending_events = []
+    ws.overflowed = false
+
+    if !r.opts.watch_supported || dirs.is_empty() {
+        ws.degraded = true
+        let gen = ws.watch_gen
+        r.slots[slot] = .Some(move ws)
+        return gen
+    }
+
+    let degraded = false
+    for dir_path in dirs {
+        match resolve_existing_ancestor(dir_path, probe) {
+            .None => {
+                degraded = true
+            },
+            .Some(target) => {
+                if !ws.watched_dirs.contains(target) {
+                    match probe(target) {
+                        .Dir => {
+                            let _ = ws.watched_dirs.insert(move target)
+                        },
+                        .Error => {
+                            degraded = true
+                        },
+                        .File => {
+                            degraded = true
+                        },
+                        .Missing => {
+                            degraded = true
+                        },
+                        .NotDir => {
+                            degraded = true
+                        },
+                    }
+                }
+            },
+        }
+    }
+    ws.degraded = degraded || ws.watched_dirs.len() == 0
+    let gen = ws.watch_gen
+    r.slots[slot] = .Some(move ws)
+    gen
+}
+
+// Records a filesystem watch event on a workspace (simulates `inotify` delivery).
+pub fn Registry.push_watch_event(mut r: Registry, key: Key, ev: WatchEvent) {
+    let .Some(slot) = find_slot(r, key) else { return }
+    let ws = take_slot(mut r, slot)
+    ws.pending_events.push(WatchEvent { dir: ev.dir.clone(), name: ev.name.clone() })
+    r.slots[slot] = .Some(move ws)
+}
+
+// Marks the workspace watcher as overflowed until the next `begin_watch`.
+pub fn Registry.mark_overflow(mut r: Registry, key: Key) {
+    let .Some(slot) = find_slot(r, key) else { return }
+    let ws = take_slot(mut r, slot)
+    ws.overflowed = true
+    r.slots[slot] = .Some(move ws)
+}
+
+// Marks the workspace watcher as degraded until the next `begin_watch`.
+pub fn Registry.mark_degraded(mut r: Registry, key: Key) {
+    let .Some(slot) = find_slot(r, key) else { return }
+    let ws = take_slot(mut r, slot)
+    ws.degraded = true
+    r.slots[slot] = .Some(move ws)
+}
+
+// Caches a finished command reply if untainted and within `max_reply_bytes`.
+// Returns `true` when the reply was cached, `false` when skipped/dropped.
+pub fn Registry.store_reply(
+    mut r: Registry,
+    key: Key,
+    stdout: str,
+    stderr: str,
+    status: u8,
+    unchecked_lints: bool,
+) -> bool {
+    let slot = get_or_create_slot(mut r, key)
+    let ws = take_slot(mut r, slot)
+    if ws.tainted {
+        r.reply_bytes = clear_ws_reply(mut ws, mut r.reply_bytes)
+        r.slots[slot] = .Some(move ws)
+        return false
+    }
+    let out_len = stdout.len()
+    let err_len = stderr.len()
+    let max_b = r.opts.max_reply_bytes
+    if out_len > max_b || err_len > max_b - out_len {
+        r.reply_bytes = clear_ws_reply(mut ws, mut r.reply_bytes)
+        r.slots[slot] = .Some(move ws)
+        return false
+    }
+    let total = out_len + err_len
+    r.reply_bytes = clear_ws_reply(mut ws, mut r.reply_bytes)
+    let files_ok = r.opts.watch_supported && !ws.degraded && ws.watched_dirs.len() > 0
+    ws.cached_reply = .Some(CachedReply {
+        stdout: stdout.clone(),
+        stderr: stderr.clone(),
+        status: status,
+        unchecked_lints: unchecked_lints,
+        files_ok: files_ok,
+    })
+    r.reply_bytes = sat_add_u64(r.reply_bytes, total)
+    r.slots[slot] = .Some(move ws)
+    true
+}
+
+// Returns a cached reply only when the workspace is untainted, has a `files_ok` reply,
+// and drains cleanly with zero pending events, zero overflow, and no degradation.
+pub fn Registry.lookup_unchanged(mut r: Registry, key: Key) -> Option<CachedReply> {
+    let .Some(slot) = find_slot(r, key) else {
+        r.misses += 1
+        return .None
+    }
+    let ws = take_slot(mut r, slot)
+    touch_ws(mut r, mut ws)
+    if !r.opts.watch_supported || ws.tainted || ws.degraded || ws.watched_dirs.len() == 0 {
+        r.reply_bytes = clear_ws_reply(mut ws, mut r.reply_bytes)
+        r.misses += 1
+        r.slots[slot] = .Some(move ws)
+        return .None
+    }
+    if ws.overflowed || !ws.pending_events.is_empty() {
+        ws.pending_events = []
+        r.reply_bytes = clear_ws_reply(mut ws, mut r.reply_bytes)
+        r.misses += 1
+        r.slots[slot] = .Some(move ws)
+        return .None
+    }
+    match ws.cached_reply {
+        .Some(reply) => {
+            if !reply.files_ok {
+                r.misses += 1
+                r.slots[slot] = .Some(move ws)
+                .None
+            } else {
+                let copy = clone_reply(reply)
+                r.hits += 1
+                r.slots[slot] = .Some(move ws)
+                .Some(copy)
+            }
+        },
+        .None => {
+            r.misses += 1
+            r.slots[slot] = .Some(move ws)
+            .None
+        },
+    }
+}
+
+// Drains pending watch events into a `DirtySnapshot`. Returns `.None` if workspace is missing.
+pub fn Registry.drain_dirty(mut r: Registry, key: Key) -> Option<DirtySnapshot> {
+    let .Some(slot) = find_slot(r, key) else { return .None }
+    let ws = take_slot(mut r, slot)
+    touch_ws(mut r, mut ws)
+
+    let dirty_dirs: Set<str> = Set.new()
+    let dirty_files: Set<str> = Set.new()
+    let had_events = !ws.pending_events.is_empty()
+    let events = std.mem.replace(mut ws.pending_events, [])
+    for ev in move events {
+        if !ev.name.is_empty() {
+            let full = join_path(ev.dir, ev.name)
+            let _ = dirty_files.insert(move full)
+        }
+        let _ = dirty_dirs.insert(ev.dir.clone())
+    }
+    if ws.overflowed || ws.degraded || had_events {
+        r.reply_bytes = clear_ws_reply(mut ws, mut r.reply_bytes)
+    }
+    let overflow = !r.opts.watch_supported || ws.degraded || ws.overflowed || ws.watched_dirs.len() == 0
+    let watched_copy = clone_str_set(ws.watched_dirs)
+    r.slots[slot] = .Some(move ws)
+    .Some(DirtySnapshot {
+        overflow: overflow,
+        watched_dirs: watched_copy,
+        dirty_dirs: dirty_dirs,
+        dirty_files: dirty_files,
+    })
+}
+
+pub fn Registry.attach_flow_ok(mut r: Registry, key: Key, info: FlowOkInfo) {
+    let slot = get_or_create_slot(mut r, key)
+    let ws = take_slot(mut r, slot)
+    ws.flow_ok_info = .Some(info)
+    r.slots[slot] = .Some(move ws)
+}
+
+pub fn Registry.flow_ok(mut r: Registry, key: Key) -> Option<FlowOkInfo> {
+    let .Some(slot) = find_slot(r, key) else { return .None }
+    let ws = take_slot(mut r, slot)
+    if ws.tainted {
+        r.slots[slot] = .Some(move ws)
+        return .None
+    }
+    touch_ws(mut r, mut ws)
+    let out = ws.flow_ok_info
+    r.slots[slot] = .Some(move ws)
+    out
+}
+
+pub fn Registry.reset_reuse_arena(mut r: Registry, key: Key) -> u64 {
+    let slot = get_or_create_slot(mut r, key)
+    let ws = take_slot(mut r, slot)
+    ws.reuse_base_info = .None
+    ws.arena_gen = wrap_inc_u64(ws.arena_gen)
+    let gen = ws.arena_gen
+    r.slots[slot] = .Some(move ws)
+    gen
+}
+
+pub fn Registry.set_reuse_base(mut r: Registry, key: Key, info: ReuseBaseInfo) {
+    let slot = get_or_create_slot(mut r, key)
+    let ws = take_slot(mut r, slot)
+    ws.reuse_base_info = .Some(info)
+    r.slots[slot] = .Some(move ws)
+}
+
+pub fn Registry.reuse_base(mut r: Registry, key: Key) -> Option<ReuseBaseInfo> {
+    let .Some(slot) = find_slot(r, key) else { return .None }
+    let ws = take_slot(mut r, slot)
+    if ws.tainted {
+        r.slots[slot] = .Some(move ws)
+        return .None
+    }
+    touch_ws(mut r, mut ws)
+    let out = ws.reuse_base_info
+    r.slots[slot] = .Some(move ws)
+    out
+}
+
+// Records a body splice. Returns `false` and marks the workspace tainted once
+// `max_splices` is reached so the caller rebuilds only the upper session state.
+pub fn Registry.record_splice(mut r: Registry, key: Key) -> bool {
+    let .Some(slot) = find_slot(r, key) else { return false }
+    let ws = take_slot(mut r, slot)
+    touch_ws(mut r, mut ws)
+    if ws.splices >= r.opts.max_splices {
+        ws.tainted = true
+        r.reply_bytes = clear_ws_upper(mut ws, mut r.reply_bytes)
+        r.tainted_resets += 1
+        r.slots[slot] = .Some(move ws)
+        return false
+    }
+    ws.splices += 1
+    r.slots[slot] = .Some(move ws)
+    true
+}
+
+// Marks the workspace tainted and clears cached reply, flow_ok summary, and reuse base.
+pub fn Registry.mark_tainted(mut r: Registry, key: Key) {
+    let .Some(slot) = find_slot(r, key) else { return }
+    let ws = take_slot(mut r, slot)
+    ws.tainted = true
+    r.reply_bytes = clear_ws_upper(mut ws, mut r.reply_bytes)
+    r.tainted_resets += 1
+    r.slots[slot] = .Some(move ws)
+}
+
+pub fn Registry.invalidate(mut r: Registry, key: Key) -> bool {
+    let .Some(slot) = find_slot(r, key) else { return false }
+    let ws = take_slot(mut r, slot)
+    let h = Key.hash(ws.key)
+    if ws.cached_reply is .Some(old) {
+        r.reply_bytes = sat_sub_u64(r.reply_bytes, reply_byte_len(old))
+    }
+    remove_index_entry(mut r, h, slot)
+    r.free_slots.push(slot)
+    r.count = sat_sub_u64(r.count, 1)
+    true
+}
+
+pub fn Registry.evict_all(mut r: Registry) {
+    let n = r.slots.len()
+    for i in 0..n {
+        if r.slots[i] is .Some(_) {
+            let _ = take_slot(mut r, i)
+            r.free_slots.push(i)
+        }
+    }
+    r.index = Map.new()
+    r.count = 0
+    r.reply_bytes = 0
+}
+
+priv fn smoke_probe(p: str) -> ProbeKind {
+    if p == "/ws/a" || p == "/ws/b" || p == "/ws/c" || p == "/ws/d" || p == "/ws/e" {
+        .Dir
+    } else {
+        .Missing
+    }
+}
+
+priv fn parse_bench_iters(args: Vec<str>) -> u64 {
+    let n = args.len()
+    loop (i: u64 = 0) {
+        if i >= n { break DEFAULT_BENCH_ITERS }
+        let a = args[i]
+        if a == "--bench" {
+            if i + 1 < n {
+                break (try std.num.parse_u64(args[i + 1])).ok() ?? DEFAULT_BENCH_ITERS
+            }
+            break DEFAULT_BENCH_ITERS
+        }
+        if !a.starts_with("-") {
+            break (try std.num.parse_u64(a)).ok() ?? DEFAULT_BENCH_ITERS
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn exercise_api_smoke() -> u64 {
+    let reg = Registry.new(Options { max_workspaces: 4, max_splices: 2, max_reply_bytes: 1024 })
+    let k = Key.make("/ws/a")
+    let dirs: Vec<str> = ["/ws/a/missing/sub"]
+    let gen = reg.begin_watch(k, dirs, smoke_probe)
+    let _ = reg.store_reply(k, "ok\n", "", 0, false)
+    let covered = reg.are_dirs_covered(k, dirs, smoke_probe)
+    let active = reg.has_active_watch(k)
+    let degraded = reg.is_degraded(k)
+    let tainted = reg.is_tainted(k)
+    let st = reg.session_state(k)
+    let digest: [u8; 32] = [0x42; 32]
+    reg.attach_flow_ok(k, FlowOkInfo { crate_count: 3, digest: digest })
+    let fo = reg.flow_ok(k)
+    let agen = reg.reset_reuse_arena(k)
+    reg.set_reuse_base(k, ReuseBaseInfo { world_key: digest, symbol_count: 10, generation: agen })
+    let rb = reg.reuse_base(k)
+    let _ = reg.record_splice(k)
+    let hit = reg.lookup_unchanged(k)
+    reg.push_watch_event(k, WatchEvent { dir: "/ws/a", name: "lib.rs" })
+    let snap = reg.drain_dirty(k)
+    let files: Vec<KnownFile> = [KnownFile { file: "/ws/a/lib.rs" }, KnownFile { file: "/ws/a/other.rs" }]
+    let udirs = unique_dirs(files)
+    let dirty_hits = match snap {
+        .Some(s) => {
+            let m = match_dirty(files, s)
+            let pd = is_path_dirty("/ws/a/lib.rs", s)
+            m.checked_indices.len() + (if pd { 1 } else { 0 })
+        },
+        .None => 0,
+    }
+    reg.mark_overflow(k)
+    reg.mark_degraded(k)
+    reg.mark_tainted(k)
+    let _ = reg.invalidate(k)
+    reg.evict_all()
+    let stats = reg.stats()
+    let state_tag: u64 = if st == .Cached { 1 } else { 0 }
+    let fo_tag: u64 = if fo is .Some(f) { f.crate_count } else { 0 }
+    let rb_tag: u64 = if rb is .Some(b) { b.symbol_count } else { 0 }
+    let hit_tag: u64 = if hit is .Some(h) { h.stdout.len() } else { 0 }
+    let us = UpperSession.new()
+    let ufs: Map<str, str> = Map.new()
+    ufs.insert("/smoke/a.rs", "pub fn ping() -> i32 {\n    return 1;\n}\n")
+    let uspecs: Vec<CrateSpec> = [CrateSpec { name: "a", root_dir: "/smoke", files: ["/smoke/a.rs"], deps: [] }]
+    let ucold = us.check_cold(uspecs) { p => ufs.get_cloned(p) }
+    let uwarm = if us.is_warm() { us.crate_count() + us.file_count() + us.reverse_deps_of("a").len() } else { 0 }
+    us.mark_overflow()
+    us.mark_tainted()
+    let u_tag: u64 = ucold.crates_checked + uwarm + (if us.get_file_unit("/smoke/a.rs") is .Some(_) { 1 } else { 0 })
+    gen + state_tag + fo_tag + rb_tag + hit_tag + udirs.len() + dirty_hits + stats.tainted_resets + u_tag +
+        (if covered && active && !degraded && !tainted { 1 } else { 0 })
+}
+
+priv fn run_bench(iters: u64) -> str needs { std.sys.Clock } {
+    let smoke_sink = exercise_api_smoke()
+    let reg = Registry.new(Options { max_workspaces: 4, max_splices: 64, max_reply_bytes: 4096 })
+    let keys = [
+        Key.make("/ws/a"),
+        Key.make("/ws/b"),
+        Key.make("/ws/c"),
+        Key.make("/ws/d"),
+    ]
+    let d0: Vec<str> = ["/ws/a"]
+    let d1: Vec<str> = ["/ws/b"]
+    let d2: Vec<str> = ["/ws/c"]
+    let d3: Vec<str> = ["/ws/d"]
+    let _ = reg.begin_watch(keys[0], d0, smoke_probe)
+    let _ = reg.store_reply(keys[0], "ok\n", "", 0, false)
+    let _ = reg.begin_watch(keys[1], d1, smoke_probe)
+    let _ = reg.store_reply(keys[1], "ok\n", "", 0, false)
+    let _ = reg.begin_watch(keys[2], d2, smoke_probe)
+    let _ = reg.store_reply(keys[2], "ok\n", "", 0, false)
+    let _ = reg.begin_watch(keys[3], d3, smoke_probe)
+    let _ = reg.store_reply(keys[3], "ok\n", "", 0, false)
+
+    let t0 = std.sys.Clock.now()
+    let sink: u64 = smoke_sink
+    for i in 0..iters {
+        let idx = i & 3
+        if reg.lookup_unchanged(keys[idx]) is .Some(r) {
+            sink += r.stdout.len()
+        }
+    }
+    let t1 = std.sys.Clock.now()
+    let elapsed_ns = if t1 > t0 { t1 - t0 } else { 1 }
+    let ops_per_sec = (iters * 1_000_000_000) / elapsed_ns
+    let stats = reg.stats()
+    "quarz-daemon-session bench: iters=$iters elapsed_ns=$elapsed_ns ops_per_s=$ops_per_sec hits=${stats.hits} sink=$sink\n"
+}
+
+priv fn run_upper_bench(iters: u64) -> str needs { std.sys.Clock } {
+    let crate_count: u64 = 12
+    let specs: Vec<CrateSpec> = Vec.with_capacity(crate_count)
+    let fs: Map<str, str> = Map.new()
+    for ci in 0..crate_count {
+        let cname = "c$ci"
+        let root = "/bench/$cname"
+        let f0 = "$root/lib.rs"
+        let f1 = "$root/util.rs"
+        let deps: Vec<str> = if ci == 0 {
+            []
+        } else {
+            let prev = ci - 1
+            ["c$prev"]
+        }
+        let body0 = if ci == 0 {
+            "pub fn f0(x: i32) -> i32 {\n    return x + 1;\n}\n"
+        } else {
+            let prev = ci - 1
+            "use c$prev::f$prev;\npub fn f$ci(x: i32) -> i32 {\n    return f$prev(x) + 1;\n}\n"
+        }
+        let body1 = "pub fn h$ci(a: i32, b: i32) -> i32 {\n    return a + b;\n}\n"
+        fs.insert(f0.clone(), body0)
+        fs.insert(f1.clone(), body1)
+        specs.push(CrateSpec {
+            name: cname,
+            root_dir: root,
+            files: [f0, f1],
+            deps: deps,
+        })
+    }
+
+    let n_iters = if iters > 200 { 200 } else if iters == 0 { 1 } else { iters }
+    let sess = UpperSession.with_max_splices(1_000_000)
+
+    let t_cold0 = std.sys.Clock.now()
+    let cold_out = sess.check_cold(specs) { p => fs.get_cloned(p) }
+    let t_cold1 = std.sys.Clock.now()
+    let cold_ns = if t_cold1 > t_cold0 { t_cold1 - t_cold0 } else { 1 }
+
+    let t_warm0 = std.sys.Clock.now()
+    let warm_sink: u64 = 0
+    for _ in 0..n_iters {
+        let w = sess.check_incremental([]) { p => fs.get_cloned(p) }
+        warm_sink += w.stdout.len()
+    }
+    let t_warm1 = std.sys.Clock.now()
+    let warm_ns = (if t_warm1 > t_warm0 { t_warm1 - t_warm0 } else { 1 }) / n_iters
+
+    let t_splice0 = std.sys.Clock.now()
+    let splice_sink: u64 = 0
+    for i in 0..n_iters {
+        let delta = i & 7
+        fs.insert(
+            "/bench/c0/lib.rs",
+            "pub fn f0(x: i32) -> i32 {\n    let d = $delta;\n    return x + d;\n}\n",
+        )
+        let sp = sess.check_incremental(["/bench/c0/lib.rs"]) { p => fs.get_cloned(p) }
+        splice_sink += sp.files_parsed + sp.files_checked
+    }
+    let t_splice1 = std.sys.Clock.now()
+    let splice_ns = (if t_splice1 > t_splice0 { t_splice1 - t_splice0 } else { 1 }) / n_iters
+
+    let t_sig0 = std.sys.Clock.now()
+    let sig_sink: u64 = 0
+    for i in 0..n_iters {
+        let even = (i & 1) == 0
+        if even {
+            fs.insert(
+                "/bench/c10/util.rs",
+                "pub fn h10(a: i32, b: i32, c: i32) -> i32 {\n    return a + b + c;\n}\n",
+            )
+        } else {
+            fs.insert(
+                "/bench/c10/util.rs",
+                "pub fn h10(a: i32, b: i32) -> i32 {\n    return a + b;\n}\n",
+            )
+        }
+        let sg = sess.check_incremental(["/bench/c10/util.rs"]) { p => fs.get_cloned(p) }
+        sig_sink += sg.crates_checked
+    }
+    let t_sig1 = std.sys.Clock.now()
+    let sig_ns = (if t_sig1 > t_sig0 { t_sig1 - t_sig0 } else { 1 }) / n_iters
+
+    "quarz-daemon-session upper-bench: crates=$crate_count iters=$n_iters cold_ns=$cold_ns warm_ns=$warm_ns splice_ns=$splice_ns sig_ns=$sig_ns cold_exit=${cold_out.exit_code} sink=${warm_sink + splice_sink + sig_sink}\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let iters = parse_bench_iters(args)
+    let is_upper = args.len() > 0 && (args[0] == "bench" || args[0] == "upper-bench")
+    let line = if is_upper { run_upper_bench(iters) } else { run_bench(iters) }
+    if (try std.sys.Stdio.write_out(line)).is_err() {
+        return 1
+    }
+    0
+}

@@ -1,0 +1,254 @@
+namespace quarz_store_journal
+
+// Comprehensive tests for QRZJW001/QRZJF001 WAL journal:
+// positive round-trips, dual head slot power-cut recovery, torn-tail salvage,
+// CRC-32C / xxHash64 / magic / LSN / chain corruption detection, and compaction.
+
+priv fn to_bytes_vec(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn assert_err_kind(res: Result<JournalStats, JournalError>, want: ErrorKind) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.kind == want,
+    }
+}
+
+priv fn assert_eq_bytes(got: [u8], want: str) {
+    let w = std.bytes.of_str(want)
+    assert got.len() == w.len()
+    for i in 0..w.len() {
+        assert got[i] == w[i]
+    }
+}
+
+test "empty journal verifies cleanly" {
+    let j = new_journal()
+    assert j.buf.len() == FRAMES_START
+    let st = verify_journal(j.buf.view_of())?
+    assert st.frames == 0
+    assert st.raw_frames == 0
+    assert st.ops_applied == 0
+    assert st.committed_end == FRAMES_START
+    assert st.tail_bytes == 0
+    assert st.next_lsn == 1
+    assert st.chain_hash == 0
+    assert st.damaged_head_slots == 0
+}
+
+test "put delete batch raw round-trip and strict open" {
+    let j = new_journal()
+    let l1 = append_put(mut j, to_bytes_vec("alpha").view_of(), to_bytes_vec("1").view_of())?
+    let l2 = append_put(mut j, to_bytes_vec("beta").view_of(), to_bytes_vec("2").view_of())?
+    let l3 = append_delete(mut j, to_bytes_vec("alpha").view_of())?
+    let ops: Vec<BatchOp> = []
+    ops.push(BatchOp { is_delete: false, key: to_bytes_vec("gamma"), value: to_bytes_vec("3") })
+    ops.push(BatchOp { is_delete: false, key: to_bytes_vec("beta"), value: to_bytes_vec("22") })
+    let l4 = append_batch(mut j, ops)?
+    let l5 = append_raw(mut j, to_bytes_vec("checkpoint").view_of())?
+
+    assert l1 == 1 && l2 == 2 && l3 == 3 && l4 == 4 && l5 == 5
+
+    let reopened = open_strict(j.buf.view_of())?
+    assert reopened.frames == 5
+    assert reopened.raw_frames == 1
+    assert reopened.next_lsn == 6
+
+    let live = replay_live(reopened.buf.view_of())?
+    assert live.len() == 2
+    assert_eq_bytes(live[0].key.view_of(), "beta")
+    assert_eq_bytes(live[0].value.view_of(), "22")
+    assert_eq_bytes(live[1].key.view_of(), "gamma")
+    assert_eq_bytes(live[1].value.view_of(), "3")
+}
+
+test "dual head slot survives single torn slot" {
+    let j = new_journal()
+    let _ = append_put(mut j, to_bytes_vec("k1").view_of(), to_bytes_vec("v1").view_of())?
+    let _ = append_put(mut j, to_bytes_vec("k2").view_of(), to_bytes_vec("v2").view_of())?
+
+    // Corrupt slot 1 (the newer governing slot) -> falls back cleanly to slot 0 (1 frame? wait:
+    // commit 1 wrote slot 0, commit 2 wrote slot 1; corrupting slot 1 leaves slot 0 intact!).
+    let torn = std.bytes.Bytes.with_capacity(j.buf.len())
+    torn.push_bytes(j.buf.view_of())
+    let s1 = torn.slice_mut(SLOT_STRIDE, SLOT_STRIDE + 8)
+    s1[0] = 0xFFu8
+
+    let rec = recover_journal(torn.view_of())?
+    assert rec.damaged_head_slots == 1
+    assert rec.recovered_frames == 1
+    assert rec.truncated_bytes > 0
+
+    let live = replay_live(rec.journal.buf.view_of())?
+    assert live.len() == 1
+    assert_eq_bytes(live[0].key.view_of(), "k1")
+    assert_eq_bytes(live[0].value.view_of(), "v1")
+
+    // Next commit after recovery succeeds and verifies cleanly with 0 damaged slots.
+    let _ = append_put(mut rec.journal, to_bytes_vec("k3").view_of(), to_bytes_vec("v3").view_of())?
+    let st = verify_journal(rec.journal.buf.view_of())?
+    assert st.frames == 2
+    assert st.damaged_head_slots == 0
+}
+
+test "both head slots damaged fails CorruptHead" {
+    let j = new_journal()
+    let _ = append_put(mut j, to_bytes_vec("k").view_of(), to_bytes_vec("v").view_of())?
+    let _ = append_put(mut j, to_bytes_vec("k2").view_of(), to_bytes_vec("v2").view_of())?
+
+    let s0 = j.buf.slice_mut(0, 4)
+    s0[0] = 0xAAu8
+    let s1 = j.buf.slice_mut(SLOT_STRIDE, SLOT_STRIDE + 4)
+    s1[0] = 0xBBu8
+
+    assert_err_kind(try verify_journal(j.buf.view_of()), .CorruptHead)
+}
+
+test "uncommitted trailing bytes truncated by recover" {
+    let j = new_journal()
+    let _ = append_put(mut j, to_bytes_vec("a").view_of(), to_bytes_vec("1").view_of())?
+    let clean_len = j.buf.len()
+    j.buf.push_bytes(to_bytes_vec("partial-torn-write").view_of())
+
+    let st = verify_journal(j.buf.view_of())?
+    assert st.tail_bytes == 18
+
+    let rec = recover_journal(j.buf.view_of())?
+    assert rec.truncated_bytes == 18
+    assert rec.journal.buf.len() == clean_len
+
+    let st2 = verify_journal(rec.journal.buf.view_of())?
+    assert st2.tail_bytes == 0
+    assert st2.frames == 1
+}
+
+test "sequential salvage stops at first corrupted frame" {
+    let j = new_journal()
+    let _ = append_put(mut j, to_bytes_vec("a").view_of(), to_bytes_vec("1").view_of())?
+    let _ = append_put(mut j, to_bytes_vec("b").view_of(), to_bytes_vec("2").view_of())?
+    let after_two = j.buf.len()
+    let _ = append_put(mut j, to_bytes_vec("c").view_of(), to_bytes_vec("3").view_of())?
+
+    // Flip a payload byte in frame 3.
+    let tail_slice = j.buf.slice_mut(after_two + FRAME_HEADER_SIZE, after_two + FRAME_HEADER_SIZE + 1)
+    tail_slice[0] = tail_slice[0] ^ 0x01u8
+
+    let salvaged = salvage_frames(j.buf.view_of())?
+    assert salvaged.recovered_frames == 2
+    assert salvaged.truncated_bytes == j.buf.len() - after_two
+
+    let live = replay_live(salvaged.journal.buf.view_of())?
+    assert live.len() == 2
+    assert_eq_bytes(live[0].key.view_of(), "a")
+    assert_eq_bytes(live[1].key.view_of(), "b")
+}
+
+test "corruption detection covers magic crc hash and truncation" {
+    let j = new_journal()
+    let _ = append_put(mut j, to_bytes_vec("hello").view_of(), to_bytes_vec("world").view_of())?
+
+    // 1. Shorter than dual head slots
+    assert_err_kind(try verify_journal(j.buf.view_of()[0..100]), .Truncated)
+
+    // 2. Payload bit flip -> CrcMismatch
+    let b_crc = std.bytes.Bytes.with_capacity(j.buf.len())
+    b_crc.push_bytes(j.buf.view_of())
+    let p0 = b_crc.slice_mut(FRAMES_START + FRAME_HEADER_SIZE, FRAMES_START + FRAME_HEADER_SIZE + 1)
+    p0[0] = p0[0] ^ 0x40u8
+    assert_err_kind(try verify_journal(b_crc.view_of()), .CrcMismatch)
+
+    // 3. Bad frame magic -> BadMagic
+    let b_mag = std.bytes.Bytes.with_capacity(j.buf.len())
+    b_mag.push_bytes(j.buf.view_of())
+    let m0 = b_mag.slice_mut(FRAMES_START, FRAMES_START + 1)
+    m0[0] = 'X'
+    assert_err_kind(try verify_journal(b_mag.view_of()), .BadMagic)
+
+    // 4. Truncated committed frame -> Truncated
+    assert_err_kind(try verify_journal(j.buf.view_of()[0..j.buf.len() - 1]), .Truncated)
+
+    // 5. Reserved header bit flipped -> BadFlags
+    let b_flg = std.bytes.Bytes.with_capacity(j.buf.len())
+    b_flg.push_bytes(j.buf.view_of())
+    let r0 = b_flg.slice_mut(FRAMES_START + 36, FRAMES_START + 37)
+    r0[0] = 1u8
+    assert_err_kind(try verify_journal(b_flg.view_of()), .BadFlags)
+
+    // 6. Frame hash tampered -> HashMismatch
+    let b_h = std.bytes.Bytes.with_capacity(j.buf.len())
+    b_h.push_bytes(j.buf.view_of())
+    let h0 = b_h.slice_mut(FRAMES_START + 40, FRAMES_START + 41)
+    h0[0] = h0[0] ^ 0x01u8
+    assert_err_kind(try verify_journal(b_h.view_of()), .HashMismatch)
+
+    // 7. LSN tampered -> BrokenChain
+    let b_lsn = std.bytes.Bytes.with_capacity(j.buf.len())
+    b_lsn.push_bytes(j.buf.view_of())
+    let l0 = b_lsn.slice_mut(FRAMES_START + 8, FRAMES_START + 9)
+    l0[0] = 9u8
+    assert_err_kind(try verify_journal(b_lsn.view_of()), .BrokenChain)
+
+    // 8. prev_chain tampered -> BrokenChain
+    let b_ch = std.bytes.Bytes.with_capacity(j.buf.len())
+    b_ch.push_bytes(j.buf.view_of())
+    let c0 = b_ch.slice_mut(FRAMES_START + 16, FRAMES_START + 17)
+    c0[0] = 7u8
+    assert_err_kind(try verify_journal(b_ch.view_of()), .BrokenChain)
+}
+
+test "compaction coalesces overwrites tombstones raw frames and tail" {
+    let j = new_journal()
+    for i in 0..20 {
+        let val = "val-$i"
+        let _ = append_put(mut j, to_bytes_vec("hot").view_of(), to_bytes_vec(val).view_of())?
+    }
+    let _ = append_put(mut j, to_bytes_vec("gone").view_of(), to_bytes_vec("temp").view_of())?
+    let _ = append_delete(mut j, to_bytes_vec("gone").view_of())?
+    let _ = append_raw(mut j, to_bytes_vec("meta-blob").view_of())?
+    let _ = append_put(mut j, to_bytes_vec("aaa").view_of(), to_bytes_vec("first").view_of())?
+    j.buf.push_bytes(to_bytes_vec("stale-tail").view_of())
+
+    let res = compact_journal(j.buf.view_of())?
+    assert res.live_keys == 2
+    assert res.raw_frames_kept == 1
+    assert res.dead_ops >= 20
+    assert res.truncated_tail_bytes == 10
+    assert res.after_bytes < res.before_bytes
+
+    let st = verify_journal(res.journal.buf.view_of())?
+    assert st.frames == 2
+    assert st.raw_frames == 1
+    assert st.tail_bytes == 0
+
+    let live = replay_live(res.journal.buf.view_of())?
+    assert live.len() == 2
+    assert_eq_bytes(live[0].key.view_of(), "aaa")
+    assert_eq_bytes(live[0].value.view_of(), "first")
+    assert_eq_bytes(live[1].key.view_of(), "hot")
+    assert_eq_bytes(live[1].value.view_of(), "val-19")
+}
+
+test "compact all-deleted journal produces empty 8192-byte log" {
+    let j = new_journal()
+    let _ = append_put(mut j, to_bytes_vec("x").view_of(), to_bytes_vec("1").view_of())?
+    let _ = append_delete(mut j, to_bytes_vec("x").view_of())?
+    let res = compact_journal(j.buf.view_of())?
+    assert res.live_keys == 0
+    assert res.after_bytes == FRAMES_START
+    let st = verify_journal(res.journal.buf.view_of())?
+    assert st.frames == 0
+    assert st.committed_end == FRAMES_START
+}
+
+test "rejects empty key empty raw and delete with value" {
+    let j = new_journal()
+    let empty: [u8; 0] = []
+    assert (try append_raw(mut j, empty)).is_err()
+    assert (try append_put(mut j, empty, to_bytes_vec("v").view_of())).is_err()
+    assert (try append_delete(mut j, empty)).is_err()
+    let bad_ops: Vec<BatchOp> = []
+    bad_ops.push(BatchOp { is_delete: true, key: to_bytes_vec("k"), value: to_bytes_vec("oops") })
+    assert (try append_batch(mut j, bad_ops)).is_err()
+    assert j.frames == 0
+}

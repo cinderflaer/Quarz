@@ -1,0 +1,862 @@
+namespace quarz_lsp_core
+
+// Pure Blood LSP 3.17 framing, incremental UTF-16/UTF-8 edit sync, lifecycle state
+// machine, cancellation tracking, document symbols, hover, and diagnostics publisher.
+
+priv const MAX_CONTENT_LENGTH: u64 = 16_777_216
+priv const MAX_HEADER_BYTES: u64 = 4_096
+priv const MAX_DOCUMENTS: u64 = 4_096
+priv const MAX_CANCELLED: u64 = 4_096
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn starts_with_icase(slice: [u8], prefix: str) -> bool {
+    if slice.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if ascii_lower_byte(slice[i]) != ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trim_ascii_ws(slice: [u8]) -> [u8] {
+    let start = loop (i: u64 = 0) {
+        if i >= slice.len() { break i }
+        let b = slice[i]
+        if b == ' ' || b == '\t' || b == '\r' { continue(i + 1) }
+        break i
+    }
+    let end = loop (i: u64 = slice.len()) {
+        if i <= start { break start }
+        let b = slice[i - 1]
+        if b == ' ' || b == '\t' || b == '\r' { continue(i - 1) }
+        break i
+    }
+    slice[start..end]
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    let limit = if buf.len() > MAX_HEADER_BYTES { MAX_HEADER_BYTES } else { buf.len() }
+    if limit < 4 { return .None }
+    for i in 0..(limit - 3) {
+        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_content_length(header_bytes: [u8]) -> Result<u64, str> {
+    let found: Option<u64> = .None
+    let n = header_bytes.len()
+    loop (pos: u64 = 0) {
+        if pos >= n { break }
+        let line_end = loop (j: u64 = pos) {
+            if j >= n { break n }
+            if header_bytes[j] == '\n' { break j }
+            continue(j + 1)
+        }
+        let line = trim_ascii_ws(header_bytes[pos..line_end])
+        if starts_with_icase(line, "content-length:") {
+            let val_bytes = trim_ascii_ws(line[15..line.len()])
+            let val_str = try {
+                std.text.from_utf8_slice(val_bytes)?
+            } catch {
+                std.Malformed { .. } => return .Err("non-UTF-8 Content-Length header"),
+            }
+            let parsed = try {
+                std.num.parse_u64(val_str)?
+            } catch {
+                std.Malformed { .. } => return .Err("invalid Content-Length value: $val_str"),
+                std.Overflow {} => return .Err("Content-Length overflow: $val_str"),
+            }
+            if parsed > MAX_CONTENT_LENGTH {
+                return .Err("Content-Length $parsed exceeds cap $MAX_CONTENT_LENGTH")
+            }
+            found = .Some(parsed)
+        }
+        let next = if line_end < n { line_end + 1 } else { n }
+        continue(next)
+    }
+    match found {
+        .Some(len) => .Ok(len),
+        .None => .Err("missing Content-Length header"),
+    }
+}
+
+/// Encodes one JSON-RPC payload with an LSP `Content-Length` frame header.
+pub fn encode_message(body: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 32)
+    out.push_str("Content-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\n\r\n")
+    out.push_str(body)
+    out
+}
+
+/// Parses one complete LSP frame from the front of `buf`.
+pub fn parse_frame(buf: [u8]) -> FrameParse {
+    let hdr_end = match find_header_end(buf) {
+        .Some(idx) => idx,
+        .None => {
+            if buf.len() >= MAX_HEADER_BYTES {
+                return .Invalid { reason: "LSP header exceeds max bytes ($MAX_HEADER_BYTES)" }
+            }
+            return .NeedMore
+        },
+    }
+    let content_len = match parse_content_length(buf[0..hdr_end]) {
+        .Ok(n) => n,
+        .Err(reason) => return .Invalid { reason },
+    }
+    let body_start = hdr_end + 4
+    let avail = buf.len() - body_start
+    if avail < content_len { return .NeedMore }
+    let body_bytes = buf[body_start..body_start + content_len]
+    let body = try {
+        std.text.from_utf8_slice(body_bytes)?
+    } catch {
+        std.Malformed { .. } => return .Invalid { reason: "LSP body is not valid UTF-8" },
+    }
+    .Complete { body, consumed: body_start + content_len }
+}
+
+priv fn utf16_units_for_lead_byte(lead: u8) -> u64 {
+    if lead < 0x80 {
+        1
+    } else if lead >= 0xF0 {
+        2
+    } else {
+        1
+    }
+}
+
+priv fn utf8_seq_len(lead: u8) -> u64 {
+    if lead < 0x80 {
+        1
+    } else if lead < 0xE0 {
+        2
+    } else if lead < 0xF0 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Converts a 0-based LSP UTF-16 `(line, character)` position into a UTF-8 byte offset.
+pub fn utf16_pos_to_byte(text: str, pos: Position) -> Result<u64, str> {
+    let n = text.len()
+    loop (i: u64 = 0, line: u64 = 0, col: u64 = 0) {
+        if line == pos.line && col == pos.character {
+            break .Ok(i)
+        }
+        if i >= n {
+            if line == pos.line {
+                break .Err("character ${pos.character} out of range on line ${pos.line}")
+            }
+            break .Err("line ${pos.line} out of range")
+        }
+        let b = text.byte(i)
+        if b == '\n' {
+            if line == pos.line {
+                // Clamp past end-of-line only fails on strict mismatch; return newline byte if character matches.
+                break .Err("character ${pos.character} past end of line ${pos.line}")
+            }
+            continue(i + 1, line + 1, 0)
+        }
+        if b == '\r' && i + 1 < n && text.byte(i + 1) == '\n' {
+            if line == pos.line {
+                break .Err("character ${pos.character} past end of line ${pos.line}")
+            }
+            continue(i + 2, line + 1, 0)
+        }
+        let step = utf8_seq_len(b)
+        let units = utf16_units_for_lead_byte(b)
+        if i + step > n {
+            break .Err("truncated UTF-8 sequence at byte $i")
+        }
+        if line == pos.line && col + units > pos.character {
+            break .Err("position splits UTF-16 surrogate pair at line ${pos.line}:${pos.character}")
+        }
+        continue(i + step, line, col + units)
+    }
+}
+
+/// Converts a UTF-8 byte offset into a 0-based LSP UTF-16 `(line, character)` position.
+pub fn byte_to_utf16_pos(text: str, target: u64) -> Position {
+    let limit = if target > text.len() { text.len() } else { target }
+    loop (i: u64 = 0, line: u64 = 0, col: u64 = 0) {
+        if i >= limit { break Position { line, character: col } }
+        let b = text.byte(i)
+        if b == '\n' {
+            continue(i + 1, line + 1, 0)
+        }
+        if b == '\r' && i + 1 < text.len() && text.byte(i + 1) == '\n' {
+            if i + 2 <= limit {
+                continue(i + 2, line + 1, 0)
+            }
+            break Position { line, character: col }
+        }
+        let step = utf8_seq_len(b)
+        let units = utf16_units_for_lead_byte(b)
+        if i + step > limit { break Position { line, character: col } }
+        continue(i + step, line, col + units)
+    }
+}
+
+/// Applies one LSP content change (full replace if `range` is `.None`, else incremental).
+pub fn apply_edit(text: str, range: Option<Range>, new_text: str) -> Result<str, str> {
+    let r = match range {
+        .Some(rg) => rg,
+        .None => return .Ok(new_text.clone()),
+    }
+    let start_b = match utf16_pos_to_byte(text, r.start) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let end_b = match utf16_pos_to_byte(text, r.end) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if end_b < start_b {
+        return .Err("edit range end precedes start")
+    }
+    let head: view str = text[0..start_b]
+    let tail: view str = text[end_b..text.len()]
+    let b = std.bytes.Bytes.with_capacity(head.len() + new_text.len() + tail.len())
+    b.push_str(head.to_owned())
+    b.push_str(new_text)
+    b.push_str(tail.to_owned())
+    .Ok((try b.to_str()).ok() ?? "")
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+/// Returns the identifier token under `pos` and its LSP UTF-16 range, if any.
+pub fn word_at_position(text: str, pos: Position) -> Option<(str, Range)> {
+    let n = text.len()
+    if n == 0 { return .None }
+    let byte_off = match utf16_pos_to_byte(text, pos) {
+        .Ok(b) => b,
+        .Err(_) => return .None,
+    }
+    let anchor = if byte_off < n && is_ident_char(text.byte(byte_off)) {
+        byte_off
+    } else if byte_off > 0 && is_ident_char(text.byte(byte_off - 1)) {
+        byte_off - 1
+    } else {
+        return .None
+    }
+    let start = loop (i: u64 = anchor) {
+        if i == 0 { break 0 }
+        if !is_ident_char(text.byte(i - 1)) { break i }
+        continue(i - 1)
+    }
+    let end = loop (i: u64 = anchor) {
+        if i >= n { break n }
+        if !is_ident_char(text.byte(i)) { break i }
+        continue(i + 1)
+    }
+    if end <= start { return .None }
+    let word = text[start..end].clone()
+    let rg = Range {
+        start: byte_to_utf16_pos(text, start),
+        end: byte_to_utf16_pos(text, end),
+    }
+    .Some((word, rg))
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn hex_digit(v: u8) -> u8 {
+    if v < 10 { '0' + v } else { 'A' + (v - 10) }
+}
+
+priv fn is_uri_unreserved_or_slash(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '-' || b == '_' || b == '.' || b == '~' || b == ':'
+}
+
+/// Converts a `file://` URI into a filesystem path (percent-decoding `%XX`).
+pub fn uri_to_path(uri: str) -> str {
+    let raw: view str = if uri.starts_with("file://") {
+        uri[7..]
+    } else {
+        uri[0..]
+    }
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = raw.byte(i)
+        if b == '%' && i + 2 < n {
+            if hex_val(raw.byte(i + 1)) is .Some(hi) && hex_val(raw.byte(i + 2)) is .Some(lo) {
+                out.push_byte((hi * 16) + lo)
+                continue(i + 3)
+            }
+        }
+        out.push_byte(b)
+        continue(i + 1)
+    }
+    (try out.to_str()).ok() ?? raw.to_owned()
+}
+
+/// Converts a filesystem path into a `file://` URI (percent-encoding reserved bytes).
+pub fn path_to_uri(path: str) -> str {
+    let n = path.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16)
+    out.push_str("file://")
+    if n > 0 && path.byte(0) != '/' {
+        out.push_byte('/')
+    }
+    for i in 0..n {
+        let b = path.byte(i)
+        if is_uri_unreserved_or_slash(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit(b / 16))
+            out.push_byte(hex_digit(b % 16))
+        }
+    }
+    (try out.to_str()).ok() ?? "file://$path"
+}
+
+priv fn skip_ws_and_pub(line: view str) -> view str {
+    let s: view str = line.trim_view()
+    let after_pub: view str = if s.starts_with("pub(crate) ") {
+        s[11..]
+    } else if s.starts_with("pub(super) ") {
+        s[11..]
+    } else if s.starts_with("pub ") {
+        s[4..]
+    } else if s.starts_with("priv ") {
+        s[5..]
+    } else {
+        s[0..]
+    }
+    let after_async: view str = if after_pub.starts_with("async ") {
+        after_pub[6..]
+    } else if after_pub.starts_with("unsafe ") {
+        after_pub[7..]
+    } else if after_pub.starts_with("const fn ") {
+        after_pub[6..]
+    } else {
+        after_pub[0..]
+    }
+    after_async
+}
+
+priv fn scan_ident(s: view str) -> view str {
+    let n = s.len()
+    if n == 0 || !is_ident_start(s.byte(0)) { return s[0..0] }
+    let end = for i in 1..n {
+        if !is_ident_char(s.byte(i)) { break i }
+    } else {
+        n
+    }
+    s[0..end]
+}
+
+priv fn extract_symbol_on_line(line_text: str, line_no: u64) -> Option<DocSymbol> {
+    let trimmed = skip_ws_and_pub(line_text[0..])
+    let kw_kind: Option<(str, SymbolKind)> = if trimmed.starts_with("fn ") {
+        .Some(("fn ", .Function))
+    } else if trimmed.starts_with("struct ") {
+        .Some(("struct ", .Struct))
+    } else if trimmed.starts_with("enum ") {
+        .Some(("enum ", .Enum))
+    } else if trimmed.starts_with("trait ") {
+        .Some(("trait ", .Trait))
+    } else if trimmed.starts_with("mod ") {
+        .Some(("mod ", .Module))
+    } else if trimmed.starts_with("const ") {
+        .Some(("const ", .Constant))
+    } else if trimmed.starts_with("type ") {
+        .Some(("type ", .TypeAlias))
+    } else if trimmed.starts_with("impl ") {
+        .Some(("impl ", .Impl))
+    } else {
+        .None
+    }
+    let (kw, kind) = match kw_kind {
+        .Some(pair) => pair,
+        .None => return .None,
+    }
+    let after_kw: view str = trimmed[kw.len()..]
+    let ident = scan_ident(after_kw)
+    if ident.is_empty() { return .None }
+    let range = Range {
+        start: Position { line: line_no, character: 0 },
+        end: Position { line: line_no, character: line_text.len() },
+    }
+    .Some(DocSymbol {
+        name: ident.to_owned(),
+        kind,
+        range,
+        selection_range: range,
+        detail: trimmed.trim_view().to_owned(),
+        container: "",
+    })
+}
+
+/// Extracts top-level/line-oriented item symbols for outline and hover queries.
+pub fn extract_document_symbols(text: str) -> Vec<DocSymbol> {
+    let out: Vec<DocSymbol> = []
+    let line_no: u64 = 0
+    for line in text.lines() {
+        if extract_symbol_on_line(line, line_no) is .Some(sym) {
+            out.push(sym)
+        }
+        line_no += 1
+    }
+    out
+}
+
+pub fn symbol_kind_code(k: SymbolKind) -> u64 {
+    match k {
+        .Module => 2,
+        .Struct => 23,
+        .Enum => 10,
+        .Trait => 11,
+        .Function => 12,
+        .Method => 6,
+        .Field => 8,
+        .Variant => 22,
+        .Constant => 14,
+        .Static => 13,
+        .TypeAlias => 26,
+        .Impl => 19,
+        .Macro => 15,
+    }
+}
+
+pub fn severity_code(s: DiagSeverity) -> u64 {
+    match s {
+        .Error => 1,
+        .Warning => 2,
+        .Information => 3,
+        .Hint => 4,
+    }
+}
+
+pub fn push_range_json(mut b: std.bytes.Bytes, r: Range) {
+    b.push_str("{\"start\":{\"line\":")
+    b.push_u64(r.start.line)
+    b.push_str(",\"character\":")
+    b.push_u64(r.start.character)
+    b.push_str("},\"end\":{\"line\":")
+    b.push_u64(r.end.line)
+    b.push_str(",\"character\":")
+    b.push_u64(r.end.character)
+    b.push_str("}}")
+}
+
+pub fn push_location_json(mut b: std.bytes.Bytes, loc: Location) {
+    b.push_str("{\"uri\":")
+    std.json.push_str(mut b, loc.uri)
+    b.push_str(",\"range\":")
+    push_range_json(mut b, loc.range)
+    b.push_byte('}')
+}
+
+pub fn build_initialize_response(id_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"capabilities\":{\"textDocumentSync\":2,\"hoverProvider\":true,\"documentSymbolProvider\":true},\"serverInfo\":{\"name\":\"quarz-lsp\",\"version\":\"0.1.0\"}}}"
+}
+
+pub fn build_null_response(id_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":null}"
+}
+
+pub fn build_error_response(id_json: str, code: i64, message: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(128)
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_str(id_json)
+    b.push_str(",\"error\":{\"code\":")
+    b.push_i64(code)
+    b.push_str(",\"message\":")
+    std.json.push_str(mut b, message)
+    b.push_str("}}")
+    (try b.to_str()).ok() ?? "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"encode failed\"}}"
+}
+
+pub fn build_document_symbols_response(id_json: str, symbols: Vec<DocSymbol>) -> str {
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_str(id_json)
+    b.push_str(",\"result\":[")
+    for i in 0..symbols.len() {
+        if i > 0 { b.push_byte(',') }
+        let s = symbols[i]
+        b.push_str("{\"name\":")
+        std.json.push_str(mut b, s.name)
+        b.push_str(",\"kind\":")
+        b.push_u64(symbol_kind_code(s.kind))
+        b.push_str(",\"range\":")
+        push_range_json(mut b, s.range)
+        b.push_str(",\"selectionRange\":")
+        push_range_json(mut b, s.selection_range)
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    (try b.to_str()).ok() ?? build_null_response(id_json)
+}
+
+pub fn build_hover_response(id_json: str, contents: str, range: Option<Range>) -> str {
+    let b = std.bytes.Bytes.with_capacity(192)
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_str(id_json)
+    b.push_str(",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":")
+    std.json.push_str(mut b, contents)
+    b.push_byte('}')
+    if range is .Some(r) {
+        b.push_str(",\"range\":")
+        push_range_json(mut b, r)
+    }
+    b.push_str("}}")
+    (try b.to_str()).ok() ?? build_null_response(id_json)
+}
+
+pub fn build_diagnostics_notification(uri: str, version: Option<i64>, diags: Vec<LspDiagnostic>) -> str {
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
+    std.json.push_str(mut b, uri)
+    if version is .Some(v) {
+        b.push_str(",\"version\":")
+        b.push_i64(v)
+    }
+    b.push_str(",\"diagnostics\":[")
+    for i in 0..diags.len() {
+        if i > 0 { b.push_byte(',') }
+        let d = diags[i]
+        b.push_str("{\"range\":")
+        push_range_json(mut b, d.range)
+        b.push_str(",\"severity\":")
+        b.push_u64(severity_code(d.severity))
+        if !d.code.is_empty() {
+            b.push_str(",\"code\":")
+            std.json.push_str(mut b, d.code)
+        }
+        b.push_str(",\"source\":\"quarz\",\"message\":")
+        std.json.push_str(mut b, d.message)
+        b.push_byte('}')
+    }
+    b.push_str("]}}")
+    (try b.to_str()).ok() ?? ""
+}
+
+pub fn mark_cancelled(mut server: LspServer, id_key: str) {
+    if server.cancelled.len() < MAX_CANCELLED {
+        let _ = server.cancelled.insert(id_key.clone())
+    }
+}
+
+pub fn consume_cancelled(mut server: LspServer, id_key: str) -> bool {
+    server.cancelled.remove(id_key)
+}
+
+pub fn handle_did_open(mut server: LspServer, uri: str, language_id: str, version: i64, text: str) -> Result<(), str> {
+    if !server.docs.contains(uri) && server.docs.len() >= MAX_DOCUMENTS {
+        return .Err("document table full ($MAX_DOCUMENTS)")
+    }
+    server.docs.insert(uri.clone(), Document { uri: uri.clone(), language_id: language_id.clone(), version, text: text.clone() })
+    .Ok(())
+}
+
+pub fn handle_did_change(mut server: LspServer, uri: str, version: i64, range: Option<Range>, new_text: str) -> Result<(), str> {
+    let existing = match server.docs.get_view(uri) {
+        .Some(doc) => doc.text.clone(),
+        .None => return .Err("unknown document: $uri"),
+    }
+    let updated = match apply_edit(existing, range, new_text) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let lang = match server.docs.get_view(uri) {
+        .Some(doc) => doc.language_id.clone(),
+        .None => "",
+    }
+    server.docs.insert(uri.clone(), Document { uri: uri.clone(), language_id: lang, version, text: updated })
+    .Ok(())
+}
+
+pub fn handle_did_save(mut server: LspServer, uri: str, text: Option<str>) -> Result<(), str> {
+    let lang = match server.docs.get_view(uri) {
+        .Some(doc) => doc.language_id.clone(),
+        .None => return .Err("unknown document: $uri"),
+    }
+    let ver = match server.docs.get_view(uri) {
+        .Some(doc) => doc.version,
+        .None => 0,
+    }
+    let next_text = match text {
+        .Some(t) => t.clone(),
+        .None => match server.docs.get_view(uri) {
+            .Some(doc) => doc.text.clone(),
+            .None => "",
+        },
+    }
+    server.docs.insert(uri.clone(), Document { uri: uri.clone(), language_id: lang, version: ver, text: next_text })
+    .Ok(())
+}
+
+pub fn handle_did_close(mut server: LspServer, uri: str) -> bool {
+    server.docs.remove(uri) is .Some(_)
+}
+
+pub fn json_field_str(cursor: std.json.Cursor, key: str) -> Option<str> {
+    try {
+        .Some(cursor.field(key)?.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn json_id_raw(cursor: std.json.Cursor) -> str {
+    try {
+        let id_c = cursor.field("id")?
+        try {
+            let n = id_c.as_u64()?
+            "$n"
+        } catch {
+            std.json.Bad { .. } => {
+                let s = id_c.as_str()?
+                let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+                std.json.push_str(mut b, s)
+                (try b.to_str()).ok() ?? "null"
+            },
+        }
+    } catch {
+        std.json.Bad { .. } => "null",
+    }
+}
+
+pub fn dispatch_message(mut server: LspServer, json: str) -> DispatchOutcome {
+    server.requests_seen += 1
+    let jb = std.bytes.of_str(json)
+    let cursor = std.json.Cursor.new(jb.view_of())
+    let method = json_field_str(cursor, "method") ?? ""
+    let id_json = json_id_raw(cursor)
+
+    if method == "initialize" {
+        if server.state != .Uninitialized {
+            return DispatchOutcome {
+                response: .Some(build_error_response(id_json, -32600, "already initialized")),
+                exit_now: false,
+            }
+        }
+        server.state = .Initialized
+        return DispatchOutcome { response: .Some(build_initialize_response(id_json)), exit_now: false }
+    }
+    if method == "initialized" {
+        return DispatchOutcome { response: .None, exit_now: false }
+    }
+    if method == "shutdown" {
+        server.state = .ShuttingDown
+        return DispatchOutcome { response: .Some(build_null_response(id_json)), exit_now: false }
+    }
+    if method == "exit" {
+        let clean = server.state == .ShuttingDown
+        server.state = .Exited
+        server.exit_code = if clean { 0 } else { 1 }
+        return DispatchOutcome { response: .None, exit_now: true }
+    }
+    if method == "$/cancelRequest" {
+        let cancel_id: Option<str> = try {
+            let params = cursor.field("params")?
+            .Some(json_id_raw(params))
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if cancel_id is .Some(cid) && !cid.is_empty() && cid != "null" {
+            mark_cancelled(mut server, cid)
+        }
+        return DispatchOutcome { response: .None, exit_now: false }
+    }
+    if server.state != .Initialized {
+        let resp: Option<str> = if id_json != "null" {
+            .Some(build_error_response(id_json, -32002, "server not initialized"))
+        } else {
+            .None
+        }
+        return DispatchOutcome { response: resp, exit_now: false }
+    }
+    if id_json != "null" && consume_cancelled(mut server, id_json) {
+        return DispatchOutcome {
+            response: .Some(build_error_response(id_json, -32800, "request cancelled")),
+            exit_now: false,
+        }
+    }
+    if method == "textDocument/documentSymbol" {
+        let uri: Option<str> = try {
+            let params = cursor.field("params")?
+            let td = params.field("textDocument")?
+            .Some(td.field("uri")?.as_str()?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let symbols = match uri {
+            .Some(u) => match server.docs.get_view(u) {
+                .Some(doc) => extract_document_symbols(doc.text),
+                .None => [],
+            },
+            .None => [],
+        }
+        return DispatchOutcome {
+            response: .Some(build_document_symbols_response(id_json, symbols)),
+            exit_now: false,
+        }
+    }
+    if method == "textDocument/hover" {
+        return DispatchOutcome { response: .Some(build_null_response(id_json)), exit_now: false }
+    }
+    if method == "textDocument/didClose" {
+        let uri: Option<str> = try {
+            let params = cursor.field("params")?
+            let td = params.field("textDocument")?
+            .Some(td.field("uri")?.as_str()?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if uri is .Some(u) {
+            let _ = handle_did_close(mut server, u)
+        }
+        return DispatchOutcome { response: .None, exit_now: false }
+    }
+    if id_json != "null" {
+        DispatchOutcome {
+            response: .Some(build_error_response(id_json, -32601, "method not found: $method")),
+            exit_now: false,
+        }
+    } else {
+        DispatchOutcome { response: .None, exit_now: false }
+    }
+}
+
+priv fn run_bench(iters: u64) -> str needs { std.sys.Clock } {
+    let sample = "pub fn compute(x: u64) -> u64 { x + 1 }\npub struct Node { id: u32 }\nfn helper() {}\n"
+    let frame = encode_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.rs\"}}}")
+    let frame_view = frame.view_of()
+    let t0 = std.sys.Clock.now()
+    let sink: u64 = 0
+    let rg = Range { start: Position { line: 0, character: 36 }, end: Position { line: 0, character: 37 } }
+    for _ in 0..iters {
+        if parse_frame(frame_view) is .Complete { consumed, .. } {
+            sink += consumed
+        }
+        if apply_edit(sample, .Some(rg), "2") is .Ok(edited) {
+            sink += extract_document_symbols(edited).len()
+        }
+    }
+    let t1 = std.sys.Clock.now()
+    let elapsed_ns = if t1 >= t0 { t1 - t0 } else { 1 }
+    let elapsed_ms = elapsed_ns / 1_000_000
+    let ops_s = (iters * 1_000_000_000) / elapsed_ns
+    "quarz-lsp-core bench: iters=$iters elapsed_ms=$elapsed_ms rate=${ops_s}ops/s sink=$sink\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 0 || args[0] == "-h" || args[0] == "--help" {
+        try {
+            std.sys.Stdio.write_out("usage: quarz-lsp-core <serve|check FILE|bench [ITERS]>\n")?
+            return if args.len() == 0 { 2 } else { 0 }
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("quarz-lsp-core: $path: $kind")
+                return 1
+            },
+        }
+    }
+    let cmd = args[0]
+    try {
+        if cmd == "bench" {
+            let iters: u64 = if args.len() >= 2 {
+                (try std.num.parse_u64(args[1])).ok() ?? 20_000
+            } else {
+                20_000
+            }
+            std.sys.Stdio.write_out(run_bench(iters))?
+            return 0
+        }
+        if cmd == "check" {
+            if args.len() < 2 {
+                std.sys.Stdio.eprintln("usage: quarz-lsp-core check FILE")
+                return 2
+            }
+            let text = try {
+                std.sys.Fs.read_text(args[1])?
+            } catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("quarz-lsp-core: invalid UTF-8 in ${args[1]}")
+                    return 2
+                },
+                _ => ?,
+            }
+            let syms = extract_document_symbols(text)
+            let resp = build_document_symbols_response("1", syms)
+            std.sys.Stdio.write_out("$resp\n")?
+            return 0
+        }
+        if cmd == "serve" {
+            let server = LspServer {}
+            let rx = std.bytes.Bytes.with_capacity(4096)
+            loop {
+                let got = std.sys.Stdio.read_in(mut rx)?
+                if got == 0 { break server.exit_code }
+                loop {
+                    let parsed = parse_frame(rx.view_of())
+                    match parsed {
+                        .NeedMore => break,
+                        .Invalid { reason } => {
+                            let err = build_error_response("null", -32700, reason)
+                            let frame = encode_message(err)
+                            std.sys.Stdio.write_out(frame.view_of())?
+                            return 1
+                        },
+                        .Complete { body, consumed } => {
+                            let rest_len = rx.len() - consumed
+                            let next = std.bytes.Bytes.with_capacity(rest_len)
+                            if rest_len > 0 {
+                                next.push_bytes(rx.view_of()[consumed..rx.len()])
+                            }
+                            rx = next
+                            let outcome = dispatch_message(mut server, body)
+                            if outcome.response is .Some(resp) {
+                                let frame = encode_message(resp)
+                                std.sys.Stdio.write_out(frame.view_of())?
+                            }
+                            if outcome.exit_now { return server.exit_code }
+                        },
+                    }
+                }
+            }
+        } else {
+            std.sys.Stdio.eprintln("unknown command: $cmd")
+            2
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("quarz-lsp-core: $path: $kind")
+            1
+        },
+    }
+}

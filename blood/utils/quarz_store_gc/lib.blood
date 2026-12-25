@@ -1,0 +1,475 @@
+namespace quarz_store_gc
+
+// Pure Blood store garbage collector & cache manager for `.quarz`/`.blaze` stores.
+//
+// Features:
+// 1. Store discovery via `--store`, `QUARZ_STORE_DIR`, `BLAZE_STORE_DIR`, or `$HOME/.quarz/store`
+//    (falling back to `$HOME/.blaze/store` when present).
+// 2. Overflow-safe case-insensitive `parse_bytes` supporting B, K/Ki/KiB, M/Mi/MiB, G/Gi/GiB, T/Ti/TiB.
+// 3. Symlink-safe bounded iterative tree walk (`MAX_ENTRIES`, `MAX_DEPTH`).
+// 4. Deterministic eviction planning by age (`--max-age-days`) and LRU size cap (`--max-size`).
+// 5. Strict path confinement: refuses deleting any path outside the canonical store root.
+// 6. Supports `--dry-run` and structured `--json` reporting.
+
+priv const MAX_ENTRIES: u64 = 200_000
+priv const MAX_DEPTH: u64 = 32
+priv const NS_PER_DAY: i64 = 86_400_000_000_000
+
+priv const KIB: u64 = 1_024
+priv const MIB: u64 = 1_048_576
+priv const GIB: u64 = 1_073_741_824
+priv const TIB: u64 = 1_099_511_627_776
+
+@derive(Copy, Eq, Show)
+pub enum EvictReason {
+    Age
+    SizeCap
+}
+
+pub struct StoreEntry {
+    pub rel: str
+    pub abs: str
+    pub size: u64
+    pub modified_ns: i64
+}
+
+pub struct EvictItem {
+    pub rel: str
+    pub abs: str
+    pub size: u64
+    pub modified_ns: i64
+    pub reason: EvictReason
+}
+
+pub struct ScanStats {
+    pub entries: Vec<StoreEntry> = []
+    pub total_bytes: u64 = 0
+    pub symlinks_skipped: u64 = 0
+    pub dirs_visited: u64 = 0
+}
+
+pub struct GcPlan {
+    pub store_root: str
+    pub total_bytes: u64
+    pub entry_count: u64
+    pub symlinks_skipped: u64
+    pub reclaimed_bytes: u64
+    pub evicted: Vec<EvictItem>
+    pub kept_bytes: u64
+    pub kept_count: u64
+}
+
+pub struct GcConfig {
+    pub store_override: str = ""
+    pub max_bytes: Option<u64> = .None
+    pub max_age_days: Option<u64> = .None
+    pub dry_run: bool = false
+    pub json: bool = false
+}
+
+priv struct WalkWork {
+    abs: str
+    rel: str
+    depth: u64
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn eq_ascii_icase(a: view str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses a trimmed byte count with optional unit (`B`, `K`/`Ki`/`KiB`, `M`/`Mi`/`MiB`,
+/// `G`/`Gi`/`GiB`, `T`/`Ti`/`TiB`), case-insensitive, refusing empty inputs, negatives,
+/// unknown suffixes, and `u64` overflow.
+priv fn parse_bytes(raw: str) -> Result<u64, str> {
+    let s = raw.trim()
+    if s.is_empty() { return .Err("empty byte size") }
+    let n = s.len()
+    let split = for i in 0..n {
+        if !is_ascii_digit(s.byte(i)) { break i }
+    } else {
+        n
+    }
+    if split == 0 { return .Err("byte size must start with digits: $s") }
+    let num_view: view str = s[0..split]
+    let unit_view: view str = s[split..n]
+    let unit_trimmed = unit_view.trim()
+    let num = try {
+        std.num.parse_u64(num_view.to_owned())?
+    } catch {
+        std.Malformed {} => return .Err("invalid integer in size: $s"),
+        std.Overflow {} => return .Err("byte size integer overflows u64: $s"),
+    }
+    let mult: u64 = if unit_trimmed.is_empty() || eq_ascii_icase(unit_trimmed[0..], "b") {
+        1
+    } else if eq_ascii_icase(unit_trimmed[0..], "k") || eq_ascii_icase(unit_trimmed[0..], "ki") || eq_ascii_icase(unit_trimmed[0..], "kib") {
+        KIB
+    } else if eq_ascii_icase(unit_trimmed[0..], "m") || eq_ascii_icase(unit_trimmed[0..], "mi") || eq_ascii_icase(unit_trimmed[0..], "mib") {
+        MIB
+    } else if eq_ascii_icase(unit_trimmed[0..], "g") || eq_ascii_icase(unit_trimmed[0..], "gi") || eq_ascii_icase(unit_trimmed[0..], "gib") {
+        GIB
+    } else if eq_ascii_icase(unit_trimmed[0..], "t") || eq_ascii_icase(unit_trimmed[0..], "ti") || eq_ascii_icase(unit_trimmed[0..], "tib") {
+        TIB
+    } else {
+        return .Err("unknown byte unit: $unit_trimmed")
+    }
+    if num > std.u64.MAX / mult {
+        return .Err("byte size overflows u64: $s")
+    }
+    .Ok(num * mult)
+}
+
+/// Resolves the store root from an explicit override or environment variables.
+/// Rejects whitespace-only explicit overrides so callers never accidentally target `/`.
+priv fn resolve_store_root(
+    explicit_flag: str,
+    quarz_env: Option<str>,
+    blaze_env: Option<str>,
+    home_env: Option<str>,
+    blaze_exists: bool,
+) -> Result<str, str> {
+    if !explicit_flag.is_empty() {
+        let t = explicit_flag.trim()
+        if t.is_empty() { return .Err("empty --store path") }
+        return .Ok(t)
+    }
+    if quarz_env is .Some(v) {
+        let t = v.trim()
+        if t.is_empty() { return .Err("QUARZ_STORE_DIR is set but empty") }
+        return .Ok(t)
+    }
+    if blaze_env is .Some(v) {
+        let t = v.trim()
+        if t.is_empty() { return .Err("BLAZE_STORE_DIR is set but empty") }
+        return .Ok(t)
+    }
+    match home_env {
+        .Some(h) => {
+            let ht = h.trim()
+            if ht.is_empty() { return .Err("HOME is empty and no store override was provided") }
+            if blaze_exists {
+                .Ok(std.path.join(std.path.join(ht, ".blaze"), "store"))
+            } else {
+                .Ok(std.path.join(std.path.join(ht, ".quarz"), "store"))
+            }
+        },
+        .None => .Err("HOME is unset and no store override was provided"),
+    }
+}
+
+priv fn discover_store_root(cfg_override: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let q_env = std.sys.Env.var("QUARZ_STORE_DIR")
+    let b_env = std.sys.Env.var("BLAZE_STORE_DIR")
+    let h_env = std.sys.Env.var("HOME")
+    let blaze_exists = match h_env {
+        .Some(h) => {
+            let q_store = std.path.join(std.path.join(h.trim(), ".quarz"), "store")
+            let b_store = std.path.join(std.path.join(h.trim(), ".blaze"), "store")
+            let q_ok = (try std.sys.Fs.exists(q_store)) is .Ok(true)
+            let b_ok = (try std.sys.Fs.exists(b_store)) is .Ok(true)
+            !q_ok && b_ok
+        },
+        .None => false,
+    }
+    resolve_store_root(cfg_override, q_env, b_env, h_env, blaze_exists)
+}
+
+/// Checks that `candidate` lies strictly beneath `canonical_root` with no `..` escape.
+priv fn is_strictly_inside_store(canonical_root: str, candidate: str) -> bool {
+    let root = std.path.normalize(canonical_root)
+    let cand = std.path.normalize(candidate)
+    if root.is_empty() || cand.is_empty() { return false }
+    if cand == root { return false }
+    if cand.contains("/../") || cand.ends_with("/..") { return false }
+    if root == "/" {
+        cand.starts_with("/") && cand.len() > 1
+    } else {
+        let prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+        cand.starts_with(prefix)
+    }
+}
+
+priv fn entry_order(a: StoreEntry, b: StoreEntry) -> Ordering {
+    if a.modified_ns < b.modified_ns {
+        .Less
+    } else if a.modified_ns > b.modified_ns {
+        .Greater
+    } else if a.rel < b.rel {
+        .Less
+    } else if a.rel > b.rel {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Builds a deterministic eviction plan: oldest-first by modification timestamp,
+/// breaking ties by relative path. Age-expired entries are evicted first, then
+/// remaining entries until total size fits within `max_bytes`.
+priv fn plan_gc(
+    store_root: str,
+    move entries: Vec<StoreEntry>,
+    symlinks_skipped: u64,
+    max_bytes: Option<u64>,
+    max_age_days: Option<u64>,
+    now_ns: i64,
+) -> GcPlan {
+    let total_bytes: u64 = 0
+    for e in entries {
+        total_bytes += e.size
+    }
+    let entry_count = entries.len()
+    entries.sort_by(entry_order)
+
+    let cutoff_ns: Option<i64> = match max_age_days {
+        .Some(days) => {
+            let max_days_i64: u64 = (std.i64.MAX / NS_PER_DAY).to_u64()
+            let clamped = if days > max_days_i64 { max_days_i64 } else { days }
+            let span_ns = clamped.to_i64() * NS_PER_DAY
+            if now_ns > span_ns { .Some(now_ns - span_ns) } else { .Some(0) }
+        },
+        .None => .None,
+    }
+
+    let evicted: Vec<EvictItem> = []
+    let reclaimed: u64 = 0
+    for e in move entries {
+        let remaining = total_bytes - reclaimed
+        let age_expired = match cutoff_ns {
+            .Some(cut) => e.modified_ns < cut,
+            .None => false,
+        }
+        let over_cap = match max_bytes {
+            .Some(cap) => remaining > cap,
+            .None => false,
+        }
+        if age_expired {
+            reclaimed += e.size
+            evicted.push(EvictItem {
+                rel: e.rel,
+                abs: e.abs,
+                size: e.size,
+                modified_ns: e.modified_ns,
+                reason: .Age,
+            })
+        } else if over_cap {
+            reclaimed += e.size
+            evicted.push(EvictItem {
+                rel: e.rel,
+                abs: e.abs,
+                size: e.size,
+                modified_ns: e.modified_ns,
+                reason: .SizeCap,
+            })
+        }
+    }
+    let kept_bytes = total_bytes - reclaimed
+    let kept_count = entry_count - evicted.len()
+    GcPlan {
+        store_root: store_root.clone(),
+        total_bytes,
+        entry_count,
+        symlinks_skipped,
+        reclaimed_bytes: reclaimed,
+        evicted,
+        kept_bytes,
+        kept_count,
+    }
+}
+
+priv fn scan_store(store_root: str) -> ScanStats needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stats = ScanStats {}
+    if !std.sys.Fs.exists(store_root)? {
+        return stats
+    }
+    let stack: Vec<WalkWork> = [WalkWork { abs: store_root.clone(), rel: "", depth: 0 }]
+    let seen: u64 = 0
+    while (try stack.pop()).ok() is .Some(cur) {
+        if cur.depth > MAX_DEPTH {
+            fail std.sys.io(std.sys.IoKind.Invalid, "store tree exceeds max depth ($MAX_DEPTH): ${cur.rel}")
+        }
+        stats.dirs_visited += 1
+        let list = std.sys.Fs.list(cur.abs)?
+        for entry in move list {
+            seen += 1
+            if seen > MAX_ENTRIES {
+                fail std.sys.io(std.sys.IoKind.Invalid, "store exceeds max entries ($MAX_ENTRIES)")
+            }
+            let rel = if cur.rel.is_empty() { entry.name } else { "${cur.rel}/${entry.name}" }
+            let abs = std.path.join(store_root, rel)
+            match entry.kind {
+                .Symlink => stats.symlinks_skipped += 1,
+                .Dir => stack.push(WalkWork { abs, rel, depth: cur.depth + 1 }),
+                .File => {
+                    let st = std.sys.Fs.stat(abs)?
+                    if st.kind is .Symlink {
+                        stats.symlinks_skipped += 1
+                    } else if st.kind is .File {
+                        stats.total_bytes += st.len
+                        stats.entries.push(StoreEntry {
+                            rel,
+                            abs,
+                            size: st.len,
+                            modified_ns: st.modified.ns,
+                        })
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    stats
+}
+
+priv fn execute_gc(plan: GcPlan, dry_run: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dry_run { return 0 }
+    let root = std.sys.Fs.resolve(plan.store_root)?
+    let deleted: u64 = 0
+    for item in plan.evicted {
+        let resolved = std.sys.Fs.resolve(item.abs)?
+        if !is_strictly_inside_store(root, resolved) {
+            fail std.sys.io(std.sys.IoKind.Invalid, "refusing to delete path outside store root: ${item.abs}")
+        }
+        let st = std.sys.Fs.stat(resolved)?
+        if st.kind is .Symlink {
+            fail std.sys.io(std.sys.IoKind.Invalid, "refusing to follow symlink during gc: ${item.abs}")
+        }
+        if st.kind is .File {
+            std.sys.Fs.remove(resolved)?
+            deleted += 1
+        }
+    }
+    deleted
+}
+
+priv fn format_json(plan: GcPlan, dry_run: bool, deleted_count: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_str("{\"store_root\":")
+    std.json.push_str(mut b, plan.store_root)
+    b.push_str(",\"dry_run\":")
+    b.push_str(if dry_run { "true" } else { "false" })
+    b.push_str(",\"total_bytes\":")
+    b.push_u64(plan.total_bytes)
+    b.push_str(",\"entry_count\":")
+    b.push_u64(plan.entry_count)
+    b.push_str(",\"symlinks_skipped\":")
+    b.push_u64(plan.symlinks_skipped)
+    b.push_str(",\"evict_count\":")
+    b.push_u64(plan.evicted.len())
+    b.push_str(",\"deleted_count\":")
+    b.push_u64(deleted_count)
+    b.push_str(",\"reclaimed_bytes\":")
+    b.push_u64(plan.reclaimed_bytes)
+    b.push_str(",\"kept_bytes\":")
+    b.push_u64(plan.kept_bytes)
+    b.push_str(",\"kept_count\":")
+    b.push_u64(plan.kept_count)
+    b.push_str(",\"evicted\":[")
+    for i in 0..plan.evicted.len() {
+        if i > 0 { b.push_byte(',') }
+        let item = plan.evicted[i]
+        b.push_str("{\"path\":")
+        std.json.push_str(mut b, item.rel)
+        b.push_str(",\"size\":")
+        b.push_u64(item.size)
+        b.push_str(",\"reason\":\"")
+        b.push_str(match item.reason { .Age => "age", .SizeCap => "size_cap" })
+        b.push_str("\"}")
+    }
+    b.push_str("]}\n")
+    (try b.to_str()).ok() ?? "{}\n"
+}
+
+priv fn format_human(plan: GcPlan, dry_run: bool, deleted_count: u64) -> str {
+    let mode = if dry_run { "dry-run" } else { "applied" }
+    "quarz-store-gc ($mode): root=${plan.store_root} entries=${plan.entry_count} total=${plan.total_bytes}B evict=${plan.evicted.len()} deleted=$deleted_count reclaimed=${plan.reclaimed_bytes}B kept=${plan.kept_bytes}B symlinks_skipped=${plan.symlinks_skipped}\n"
+}
+
+priv fn parse_cli_args(args: Vec<str>) -> Result<GcConfig, str> {
+    let cfg = GcConfig {}
+    let n = args.len()
+    loop (i: u64 = 0) {
+        if i >= n { break .Ok(cfg) }
+        let a = args[i]
+        if a == "--store" {
+            if i + 1 >= n { break .Err("--store requires a directory path") }
+            cfg.store_override = args[i + 1].clone()
+            continue(i + 2)
+        } else if a == "--max-size" {
+            if i + 1 >= n { break .Err("--max-size requires a byte size (e.g. 4GiB)") }
+            let cap = match parse_bytes(args[i + 1]) {
+                .Ok(v) => v,
+                .Err(msg) => break .Err(msg),
+            }
+            cfg.max_bytes = .Some(cap)
+            continue(i + 2)
+        } else if a == "--max-age-days" {
+            if i + 1 >= n { break .Err("--max-age-days requires a non-negative integer") }
+            let days = (try std.num.parse_u64(args[i + 1])).ok() ?? break .Err("invalid --max-age-days value")
+            cfg.max_age_days = .Some(days)
+            continue(i + 2)
+        } else if a == "--dry-run" {
+            cfg.dry_run = true
+            continue(i + 1)
+        } else if a == "--json" {
+            cfg.json = true
+            continue(i + 1)
+        } else if a == "-h" || a == "--help" {
+            break .Err("usage: quarz-store-gc [--store DIR] [--max-size SIZE] [--max-age-days N] [--dry-run] [--json]")
+        } else {
+            break .Err("unknown argument: $a")
+        }
+    }
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cfg = match parse_cli_args(args) {
+        .Ok(c) => c,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return if msg.starts_with("usage:") { 0 } else { 2 }
+        },
+    }
+    let root = match discover_store_root(cfg.store_override) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("quarz-store-gc: $msg")
+            return 2
+        },
+    }
+    try {
+        let stats = scan_store(root)?
+        let now_ns = std.sys.Clock.wall().ns
+        let plan = plan_gc(root, move stats.entries, stats.symlinks_skipped, cfg.max_bytes, cfg.max_age_days, now_ns)
+        let deleted = execute_gc(plan, cfg.dry_run)?
+        let output = if cfg.json {
+            format_json(plan, cfg.dry_run, deleted)
+        } else {
+            format_human(plan, cfg.dry_run, deleted)
+        }
+        std.sys.Stdio.write_out(output)?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("quarz-store-gc: $path: $kind")
+            1
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    run_cli(std.os.args())
+}

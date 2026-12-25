@@ -1,0 +1,565 @@
+namespace quarz_bundle
+
+// Deterministic portable bundle binary format (little-endian):
+//   Header (32 bytes):
+//     [0..4]   magic        = "QRZB" (81, 82, 90, 66)
+//     [4..6]   version      = 1u16
+//     [6..8]   flags        = 0u16
+//     [8..16]  entry_count  = u64 LE
+//     [16..24] table_offset = u64 LE
+//     [24..32] checksum     = u64 LE (xxHash64 over bytes [32..EOF])
+//   Data region: [32..table_offset] (canonically sorted entry payloads)
+//   Table region: [table_offset..EOF] (name_len:u32, name, offset:u64, len:u64, mode:u32)
+pub const HEADER_SIZE: u64 = 32
+pub const FORMAT_VERSION: u16 = 1u16
+pub const MAX_ENTRIES: u64 = 65536
+pub const MAX_BUNDLE_BYTES: u64 = 268435456
+pub const MAX_PATH_BYTES: u64 = 1024
+pub const MAX_WALK_DEPTH: u64 = 32
+
+priv const XXH_PRIME1: u64 = 11400714785074694791u64
+priv const XXH_PRIME2: u64 = 14029467366897019727u64
+priv const XXH_PRIME3: u64 = 1609587929392839161u64
+priv const XXH_PRIME4: u64 = 9650029242287828579u64
+priv const XXH_PRIME5: u64 = 2870177450012600261u64
+
+/// Failure raised by bundle encoding, validation, or extraction.
+pub struct BundleError {
+    pub reason: str
+}
+
+/// One in-memory entry to pack into or unpacked from a bundle.
+pub struct BundleEntry {
+    pub path: str
+    pub data: Vec<u8>
+    pub mode: u32 = 420u32
+}
+
+/// Directory-table metadata for a bundle entry.
+pub struct BundleMeta {
+    pub path: str
+    pub offset: u64
+    pub len: u64
+    pub mode: u32
+}
+
+// ---------------------------------------------------------------------------
+// Fast self-contained xxHash64 + LE helpers
+// ---------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn rotl64(x: u64, r: u64) -> u64 {
+    (x << r) | (x >> (64u64 - r))
+}
+
+@inline
+priv fn read_u16_le(data: [u8], off: u64) -> u16 {
+    data[off].to_u16() | (data[off + 1].to_u16() << 8)
+}
+
+@inline
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1].to_u32() << 8)
+        | (data[off + 2].to_u32() << 16)
+        | (data[off + 3].to_u32() << 24)
+}
+
+@inline
+priv fn read_u64_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64()
+        | (data[off + 1].to_u64() << 8)
+        | (data[off + 2].to_u64() << 16)
+        | (data[off + 3].to_u64() << 24)
+        | (data[off + 4].to_u64() << 32)
+        | (data[off + 5].to_u64() << 40)
+        | (data[off + 6].to_u64() << 48)
+        | (data[off + 7].to_u64() << 56)
+}
+
+@inline
+@overflow(wrap)
+priv fn xxh_round(acc: u64, input: u64) -> u64 {
+    rotl64(acc + input * XXH_PRIME2, 31) * XXH_PRIME1
+}
+
+@inline
+@overflow(wrap)
+priv fn xxh_merge_round(acc: u64, val: u64) -> u64 {
+    (acc ^ xxh_round(0u64, val)) * XXH_PRIME1 + XXH_PRIME4
+}
+
+@inline
+@overflow(wrap)
+priv fn xxh_avalanche(h0: u64) -> u64 {
+    let h = (h0 ^ (h0 >> 33)) * XXH_PRIME2
+    h = (h ^ (h >> 29)) * XXH_PRIME3
+    h ^ (h >> 32)
+}
+
+@overflow(wrap)
+priv fn xxh64(data: [u8]) -> u64 {
+    let len = data.len()
+    let off: u64 = 0
+    let h: u64 = if (len >= 32) {
+        let v1 = XXH_PRIME1 + XXH_PRIME2
+        let v2 = XXH_PRIME2
+        let v3: u64 = 0
+        let v4: u64 = 0u64 - XXH_PRIME1
+        while (off + 32 <= len) {
+            v1 = xxh_round(v1, read_u64_le(data, off))
+            v2 = xxh_round(v2, read_u64_le(data, off + 8))
+            v3 = xxh_round(v3, read_u64_le(data, off + 16))
+            v4 = xxh_round(v4, read_u64_le(data, off + 24))
+            off = off + 32
+        }
+        let acc = rotl64(v1, 1) + rotl64(v2, 7) + rotl64(v3, 12) + rotl64(v4, 18)
+        acc = xxh_merge_round(acc, v1)
+        acc = xxh_merge_round(acc, v2)
+        acc = xxh_merge_round(acc, v3)
+        xxh_merge_round(acc, v4)
+    } else {
+        XXH_PRIME5
+    }
+    h = h + len
+    while (off + 8 <= len) {
+        let k1 = xxh_round(0u64, read_u64_le(data, off))
+        h = rotl64(h ^ k1, 27) * XXH_PRIME1 + XXH_PRIME4
+        off = off + 8
+    }
+    while (off + 4 <= len) {
+        let k1 = read_u32_le(data, off).to_u64() * XXH_PRIME1
+        h = rotl64(h ^ k1, 23) * XXH_PRIME2 + XXH_PRIME3
+        off = off + 4
+    }
+    while (off < len) {
+        let k1 = data[off].to_u64() * XXH_PRIME5
+        h = rotl64(h ^ k1, 11) * XXH_PRIME1
+        off = off + 1
+    }
+    xxh_avalanche(h)
+}
+
+// ---------------------------------------------------------------------------
+// Path validation & canonical ordering
+// ---------------------------------------------------------------------------
+
+/// Strictly validates a safe POSIX relative bundle entry path.
+/// Rejects empty, absolute, backslash, NUL, control bytes, drive letters, `.`, `..`, and `//`.
+pub fn validate_entry_path(p: str) -> () fails { BundleError } {
+    if (p.is_empty() || p.len() > MAX_PATH_BYTES) {
+        fail BundleError { reason: "entry path empty or exceeds MAX_PATH_BYTES" }
+    }
+    if (p.byte(0) == 47u8 || p.byte(p.len() - 1) == 47u8) {
+        fail BundleError { reason: "entry path must not start or end with '/'" }
+    }
+    if (p.len() >= 2 && p.byte(1) == 58u8) {
+        let d = p.byte(0)
+        if ((d >= 65u8 && d <= 90u8) || (d >= 97u8 && d <= 122u8)) {
+            fail BundleError { reason: "entry path must not contain drive prefix" }
+        }
+    }
+    for i in 0..p.len() {
+        let ch = p.byte(i)
+        if (ch == 0u8 || ch < 32u8 || ch == 92u8) {
+            fail BundleError { reason: "entry path contains forbidden control char or backslash" }
+        }
+    }
+    let segs = p.split("/")
+    for i in 0..segs.len() {
+        let seg = segs[i]
+        if (seg.is_empty() || seg == "." || seg == "..") {
+            fail BundleError { reason: "entry path contains empty, '.', or '..' segment" }
+        }
+    }
+}
+
+priv fn str_cmp(a: str, b: str) -> Ordering {
+    let min_len = std.num.min(a.len(), b.len())
+    for i in 0..min_len {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if (ca < cb) { return Ordering.Less }
+        if (ca > cb) { return Ordering.Greater }
+    }
+    if (a.len() < b.len()) { return Ordering.Less }
+    if (a.len() > b.len()) { return Ordering.Greater }
+    Ordering.Equal
+}
+
+// ---------------------------------------------------------------------------
+// Bundle encoder / decoder / verifier
+// ---------------------------------------------------------------------------
+
+/// Deterministically encodes `entries` into a verified `QRZB` archive buffer.
+pub fn encode_bundle(entries: [BundleEntry]) -> Vec<u8> fails { BundleError } {
+    if (entries.len() > MAX_ENTRIES) {
+        fail BundleError { reason: "too many bundle entries" }
+    }
+    let order: Vec<u64> = []
+    for i in 0..entries.len() {
+        validate_entry_path(entries[i].path)?
+        order.push(i)
+    }
+    order.sort_by { ia, ib => str_cmp(entries[ia].path, entries[ib].path) }
+
+    // Reject duplicate paths (adjacent after canonical sort).
+    for i in 1..order.len() {
+        if (entries[order[i - 1]].path == entries[order[i]].path) {
+            fail BundleError { reason: "duplicate bundle entry path" }
+        }
+    }
+
+    let body = std.bytes.Bytes.new()
+    let data_bytes: u64 = 0
+    for i in 0..order.len() {
+        let idx = order[i]
+        let d = entries[idx].data.view_of()
+        if (d.len() > MAX_BUNDLE_BYTES || data_bytes > MAX_BUNDLE_BYTES - d.len()) {
+            fail BundleError { reason: "bundle exceeds MAX_BUNDLE_BYTES" }
+        }
+        data_bytes = data_bytes + d.len()
+        body.push_bytes(d)
+    }
+    let table_offset = HEADER_SIZE + data_bytes
+    let cur_offset: u64 = HEADER_SIZE
+    for i in 0..order.len() {
+        let idx = order[i]
+        let p = entries[idx].path
+        let dlen = entries[idx].data.len()
+        body.push_u32_le(p.len().to_u32())
+        body.push_str(p)
+        body.push_u64_le(cur_offset)
+        body.push_u64_le(dlen)
+        body.push_u32_le(entries[idx].mode)
+        cur_offset = cur_offset + dlen
+    }
+
+    let body_view = body.view_of()
+    let checksum = xxh64(body_view)
+    let out = std.bytes.Bytes.with_capacity(HEADER_SIZE + body_view.len())
+    out.push_byte(81u8) // 'Q'
+    out.push_byte(82u8) // 'R'
+    out.push_byte(90u8) // 'Z'
+    out.push_byte(66u8) // 'B'
+    out.push_u16_le(FORMAT_VERSION)
+    out.push_u16_le(0u16)
+    out.push_u64_le(order.len())
+    out.push_u64_le(table_offset)
+    out.push_u64_le(checksum)
+    out.push_bytes(body_view)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_and_verify_table(archive: [u8]) -> Vec<BundleMeta> fails { BundleError } {
+    if (archive.len() < HEADER_SIZE) {
+        fail BundleError { reason: "truncated QRZB header" }
+    }
+    if (archive.len() > MAX_BUNDLE_BYTES + HEADER_SIZE) {
+        fail BundleError { reason: "bundle exceeds MAX_BUNDLE_BYTES" }
+    }
+    if (archive[0] != 81u8 || archive[1] != 82u8 || archive[2] != 90u8 || archive[3] != 66u8) {
+        fail BundleError { reason: "invalid QRZB magic" }
+    }
+    let version = read_u16_le(archive, 4)
+    if (version != FORMAT_VERSION) {
+        fail BundleError { reason: "unsupported QRZB version" }
+    }
+    let flags = read_u16_le(archive, 6)
+    if (flags != 0u16) {
+        fail BundleError { reason: "unsupported QRZB flags" }
+    }
+    let count = read_u64_le(archive, 8)
+    let table_offset = read_u64_le(archive, 16)
+    let want_sum = read_u64_le(archive, 24)
+    if (count > MAX_ENTRIES) {
+        fail BundleError { reason: "entry_count exceeds MAX_ENTRIES" }
+    }
+    if (table_offset < HEADER_SIZE || table_offset > archive.len()) {
+        fail BundleError { reason: "invalid table_offset" }
+    }
+    let got_sum = xxh64(archive[HEADER_SIZE..archive.len()])
+    if (got_sum != want_sum) {
+        fail BundleError { reason: "bundle checksum mismatch" }
+    }
+
+    let metas: Vec<BundleMeta> = []
+    let seen = Set.new<str>()
+    let pos = table_offset
+    let expected_data_off = HEADER_SIZE
+    for _i in 0..count {
+        if (pos + 4 > archive.len()) {
+            fail BundleError { reason: "truncated entry name length" }
+        }
+        let nlen = read_u32_le(archive, pos).to_u64()
+        pos = pos + 4
+        if (nlen == 0 || nlen > MAX_PATH_BYTES || pos + nlen + 20 > archive.len()) {
+            fail BundleError { reason: "corrupt entry table record" }
+        }
+        let name = std.text.from_utf8_slice(archive[pos..(pos + nlen)]) catch {
+            Malformed { .. } => fail BundleError { reason: "entry path is not valid UTF-8" }
+        }
+        pos = pos + nlen
+        validate_entry_path(name)?
+        if (!seen.insert(name.clone())) {
+            fail BundleError { reason: "duplicate entry path in bundle" }
+        }
+        let off = read_u64_le(archive, pos)
+        let dlen = read_u64_le(archive, pos + 8)
+        let mode = read_u32_le(archive, pos + 16)
+        pos = pos + 20
+        if (off != expected_data_off || dlen > table_offset - off) {
+            fail BundleError { reason: "invalid entry data range" }
+        }
+        expected_data_off = off + dlen
+        metas.push(BundleMeta {
+            path: name
+            offset: off
+            len: dlen
+            mode: mode
+        })
+    }
+    if (pos != archive.len() || expected_data_off != table_offset) {
+        fail BundleError { reason: "bundle contains trailing or unindexed bytes" }
+    }
+    metas
+}
+
+/// Verifies integrity, bounds, paths, and uniqueness of `archive`, returning entry count.
+pub fn verify_bundle(archive: [u8]) -> u64 fails { BundleError } {
+    let metas = parse_and_verify_table(archive)?
+    metas.len()
+}
+
+/// Returns validated directory-table metadata for every entry in `archive`.
+pub fn list_bundle(archive: [u8]) -> Vec<BundleMeta> fails { BundleError } {
+    parse_and_verify_table(archive)?
+}
+
+/// Verifies and decodes all entries in `archive`.
+pub fn decode_bundle(archive: [u8]) -> Vec<BundleEntry> fails { BundleError } {
+    let metas = parse_and_verify_table(archive)?
+    let out: Vec<BundleEntry> = []
+    for i in 0..metas.len() {
+        let m = metas[i]
+        let slice = archive[m.offset..(m.offset + m.len)]
+        let data = Vec.with_capacity<u8>(m.len)
+        for j in 0..slice.len() {
+            data.push(slice[j])
+        }
+        out.push(BundleEntry {
+            path: m.path.clone()
+            data: data
+            mode: m.mode
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Directory pack / unpack (skips symlinks safely, atomic writes)
+// ---------------------------------------------------------------------------
+
+priv struct WalkItem {
+    abs_path: str
+    rel_path: str
+    depth: u64
+}
+
+/// Walks `dir_path` (skipping symlinks) and encodes a deterministic bundle.
+pub fn pack_dir(dir_path: str) -> Vec<u8> needs { std.sys.Fs } fails { BundleError, std.sys.IoError } {
+    let stack: Vec<WalkItem> = [WalkItem { abs_path: dir_path.clone(), rel_path: "", depth: 0 }]
+    let entries: Vec<BundleEntry> = []
+    while (!stack.is_empty()) {
+        let item = stack.pop() catch { NotFound { .. } => break }
+        let items = std.sys.Fs.list(item.abs_path)?
+        for i in 0..items.len() {
+            let e = items[i]
+            let abs_child = std.path.join(item.abs_path, e.name)
+            let rel_child = if (item.rel_path.is_empty()) {
+                e.name.clone()
+            } else {
+                "${item.rel_path}/${e.name}"
+            }
+            match e.kind {
+                std.sys.FileKind.Dir => {
+                    if (item.depth >= MAX_WALK_DEPTH) {
+                        fail BundleError { reason: "directory nesting exceeds MAX_WALK_DEPTH" }
+                    }
+                    stack.push(WalkItem { abs_path: abs_child, rel_path: rel_child, depth: item.depth + 1 })
+                }
+                std.sys.FileKind.File => {
+                    let data = std.sys.Fs.read(abs_child)?
+                    entries.push(BundleEntry {
+                        path: rel_child
+                        data: data
+                        mode: 420u32
+                    })
+                }
+                _ => ()
+            }
+        }
+    }
+    encode_bundle(entries.view_of())?
+}
+
+/// Verifies `archive` before writing and extracts all entries atomically under `out_dir`.
+pub fn unpack_to_dir(archive: [u8], out_dir: str) -> u64 needs { std.sys.Fs } fails { BundleError, std.sys.IoError } {
+    let entries = decode_bundle(archive)?
+    std.sys.Fs.make_dir_all(out_dir)?
+    let root_fallback = out_dir.clone()
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let dst = std.path.join(out_dir, e.path)
+        let parent = std.path.parent(dst) catch { NotFound { .. } => root_fallback }
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.write_atomic(dst, e.data.view_of())?
+    }
+    entries.len()
+}
+
+// ---------------------------------------------------------------------------
+// CLI & benchmark
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn make_bench_entries(count: u64, size_kb: u64) -> Vec<BundleEntry> {
+    let sz = size_kb * 1024
+    let out: Vec<BundleEntry> = []
+    for i in 0..count {
+        let data = Vec.with_capacity<u8>(sz)
+        let x: u64 = 0x9e37_79b9_7f4a_7c15u64 ^ (i + 1)
+        for j in 0..sz {
+            x = x * 6364136223846793005u64 + 1442695040888963407u64
+            data.push(((x >> 33) ^ j).to_u8())
+        }
+        out.push(BundleEntry {
+            path: "crate/src/mod_${i}.rs"
+            data: data
+            mode: 420u32
+        })
+    }
+    out
+}
+
+priv fn fmt_mbs(bytes: u64, ns: u64) -> str {
+    if (ns == 0) { return "inf" }
+    let whole = (bytes * 1000) / ns
+    let tenth = (((bytes * 1000) % ns) * 10) / ns
+    "$whole.$tenth"
+}
+
+priv fn run_bench(count: u64, size_kb: u64) -> str needs { std.sys.Clock } fails { BundleError } {
+    let entries = make_bench_entries(count, size_kb)
+    let raw_bytes = count * size_kb * 1024
+
+    let t0 = std.sys.Clock.now()
+    let archive = encode_bundle(entries.view_of())?
+    let pack_ns = std.sys.Clock.now() - t0
+
+    let t1 = std.sys.Clock.now()
+    let n_ver = verify_bundle(archive.view_of())?
+    let ver_ns = std.sys.Clock.now() - t1
+
+    let t2 = std.sys.Clock.now()
+    let decoded = decode_bundle(archive.view_of())?
+    let unpack_ns = std.sys.Clock.now() - t2
+
+    let mb = raw_bytes / 1048576
+    "quarz-bundle bench ($count files x ${size_kb} KiB = $mb MiB, bundle=${archive.len()} B, verified=$n_ver, decoded=${decoded.len()})\n  pack:   ${fmt_mbs(raw_bytes, pack_ns)} MB/s (${pack_ns / 1000000} ms)\n  verify: ${fmt_mbs(archive.len(), ver_ns)} MB/s (${ver_ns / 1000000} ms)\n  unpack: ${fmt_mbs(raw_bytes, unpack_ns)} MB/s (${unpack_ns / 1000000} ms)\n"
+}
+
+priv fn usage() -> str {
+    "usage:\n  quarz-bundle pack DIR OUT.qrzb\n  quarz-bundle unpack BUNDLE.qrzb OUT_DIR\n  quarz-bundle list BUNDLE.qrzb\n  quarz-bundle verify BUNDLE.qrzb\n  quarz-bundle bench [FILES] [SIZE_KB]\n"
+}
+
+/// CLI entrypoint for `quarz-bundle`.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if (args.len() == 0 || args[0] == "--help" || args[0] == "-h") {
+            std.sys.Stdio.write_out(std.bytes.of_str(usage()).view_of()) catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        let cmd = args[0]
+        if (cmd == "bench") {
+            let count: u64 = if (args.len() >= 2) {
+                std.num.parse_u64(args[1]) catch {
+                    Malformed { .. } => { std.sys.Stdio.eprintln("quarz-bundle: invalid FILES"); return 2 }
+                    std.Overflow { .. } => { std.sys.Stdio.eprintln("quarz-bundle: FILES overflow"); return 2 }
+                }
+            } else {
+                64
+            }
+            let size_kb: u64 = if (args.len() >= 3) {
+                std.num.parse_u64(args[2]) catch {
+                    Malformed { .. } => { std.sys.Stdio.eprintln("quarz-bundle: invalid SIZE_KB"); return 2 }
+                    std.Overflow { .. } => { std.sys.Stdio.eprintln("quarz-bundle: SIZE_KB overflow"); return 2 }
+                }
+            } else {
+                64
+            }
+            if (count == 0 || size_kb == 0 || count > 4096 || size_kb > 4096) {
+                std.sys.Stdio.eprintln("quarz-bundle: FILES and SIZE_KB must be 1..4096")
+                return 2
+            }
+            let out = run_bench(count, size_kb) catch {
+                BundleError { reason } => { std.sys.Stdio.eprintln("quarz-bundle: $reason"); return 1 }
+            }
+            std.sys.Stdio.write_out(std.bytes.of_str(out).view_of()) catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        if (cmd == "pack") {
+            if (args.len() < 3) { std.sys.Stdio.eprintln(usage()); return 2 }
+            let archive = pack_dir(args[1]) catch {
+                BundleError { reason } => { std.sys.Stdio.eprintln("quarz-bundle: $reason"); return 1 }
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("quarz-bundle: I/O error packing ${args[1]}"); return 1 }
+            }
+            std.sys.Fs.write_atomic(args[2], archive.view_of()) catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("quarz-bundle: failed writing ${args[2]}"); return 1 }
+            }
+            return 0
+        }
+        if (cmd == "unpack") {
+            if (args.len() < 3) { std.sys.Stdio.eprintln(usage()); return 2 }
+            let archive = std.sys.Fs.read(args[1]) catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("quarz-bundle: failed reading ${args[1]}"); return 1 }
+            }
+            let n = unpack_to_dir(archive.view_of(), args[2]) catch {
+                BundleError { reason } => { std.sys.Stdio.eprintln("quarz-bundle: $reason"); return 1 }
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("quarz-bundle: I/O error unpacking to ${args[2]}"); return 1 }
+            }
+            std.sys.Stdio.write_out(std.bytes.of_str("unpacked $n entries\n").view_of()) catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        if (cmd == "list") {
+            if (args.len() < 2) { std.sys.Stdio.eprintln(usage()); return 2 }
+            let archive = std.sys.Fs.read(args[1]) catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("quarz-bundle: failed reading ${args[1]}"); return 1 }
+            }
+            let metas = list_bundle(archive.view_of()) catch {
+                BundleError { reason } => { std.sys.Stdio.eprintln("quarz-bundle: $reason"); return 1 }
+            }
+            let out = ""
+            for i in 0..metas.len() {
+                out.push("${metas[i].len}\t${metas[i].path}\n")
+            }
+            std.sys.Stdio.write_out(std.bytes.of_str(out).view_of()) catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        if (cmd == "verify") {
+            if (args.len() < 2) { std.sys.Stdio.eprintln(usage()); return 2 }
+            let archive = std.sys.Fs.read(args[1]) catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("quarz-bundle: failed reading ${args[1]}"); return 1 }
+            }
+            let n = verify_bundle(archive.view_of()) catch {
+                BundleError { reason } => { std.sys.Stdio.eprintln("quarz-bundle: $reason"); return 1 }
+            }
+            std.sys.Stdio.write_out(std.bytes.of_str("ok $n entries\n").view_of()) catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        std.sys.Stdio.eprintln(usage())
+        2
+    }
+}

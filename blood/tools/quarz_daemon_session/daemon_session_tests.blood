@@ -1,0 +1,331 @@
+namespace quarz_daemon_session
+
+priv fn tree_probe(p: str) -> ProbeKind {
+    if p == "/work" || p == "/work/w1" || p == "/work/w2" || p == "/work/w3" || p == "/work/app" {
+        .Dir
+    } else if p == "/work/file.rs" {
+        .File
+    } else if p == "/work/bad" {
+        .Error
+    } else {
+        .Missing
+    }
+}
+
+priv fn only_root_probe(p: str) -> ProbeKind {
+    if p == "/" { .Dir } else { .Missing }
+}
+
+priv fn error_probe(_p: str) -> ProbeKind {
+    .Error
+}
+
+test "caches unchanged reply and invalidates on edit, create, and delete events" {
+    let reg = Registry.new(Options {})
+    let key = Key.make("/work/app")
+
+    assert reg.lookup_unchanged(key) is .None
+    assert reg.session_state(key) == .Missing
+
+    let gen1 = reg.begin_watch(key, ["/work/app"], tree_probe)
+    assert gen1 == 1
+    assert reg.has_active_watch(key)
+    assert !reg.is_degraded(key)
+    assert reg.session_state(key) == .Watching
+    assert reg.lookup_unchanged(key) is .None
+
+    assert reg.store_reply(key, "ok\n", "", 0, false)
+    assert reg.session_state(key) == .Cached
+    let .Some(hit) = reg.lookup_unchanged(key) else {
+        assert false
+        return
+    }
+    assert hit.stdout == "ok\n"
+    assert hit.stderr == ""
+    assert hit.status == 0
+    assert !hit.unchecked_lints
+    assert hit.files_ok
+
+    // Edit event invalidates and clears stale reply across repeated lookups.
+    reg.push_watch_event(key, WatchEvent { dir: "/work/app", name: "lib.rs" })
+    assert reg.lookup_unchanged(key) is .None
+    assert reg.lookup_unchanged(key) is .None
+    assert reg.session_state(key) == .Watching
+
+    // Re-arm and verify non-zero status and unchecked_lints propagate.
+    let gen2 = reg.begin_watch(key, ["/work/app"], tree_probe)
+    assert gen2 == 2
+    assert reg.store_reply(key, "ok2\n", "warn\n", 2, true)
+    let .Some(hit2) = reg.lookup_unchanged(key) else {
+        assert false
+        return
+    }
+    assert hit2.stdout == "ok2\n"
+    assert hit2.stderr == "warn\n"
+    assert hit2.status == 2
+    assert hit2.unchecked_lints
+
+    // Dir-only event also invalidates.
+    reg.push_watch_event(key, WatchEvent { dir: "/work/app", name: "" })
+    assert reg.lookup_unchanged(key) is .None
+
+    let stats = reg.stats()
+    assert stats.hits == 2
+    assert stats.misses == 5
+}
+
+test "enforces LRU eviction, key isolation, and max_reply_bytes cap" {
+    let reg = Registry.new(Options { max_workspaces: 2, max_reply_bytes: 8 })
+    let k1 = Key.make("/work/w1")
+    let k2 = Key.make("/work/w2")
+    let k3 = Key.make("/work/w3")
+
+    let _ = reg.begin_watch(k1, ["/work/w1"], tree_probe)
+    assert reg.store_reply(k1, "1234", "5678", 0, false)
+    assert reg.stats().reply_bytes == 8
+
+    // Oversized reply is rejected and drops the previous cached reply.
+    assert !reg.store_reply(k1, "12345", "6789", 0, false)
+    assert reg.stats().reply_bytes == 0
+    assert reg.lookup_unchanged(k1) is .None
+
+    assert reg.store_reply(k1, "ok", "", 0, false)
+    let _ = reg.begin_watch(k2, ["/work/w2"], tree_probe)
+    assert reg.store_reply(k2, "ok", "", 0, false)
+
+    // Touch k1 so k2 is the LRU victim when k3 arrives.
+    assert reg.lookup_unchanged(k1) is .Some(_)
+    let _ = reg.begin_watch(k3, ["/work/w3"], tree_probe)
+    assert reg.store_reply(k3, "ok", "", 0, false)
+
+    assert reg.stats().workspaces == 2
+    assert reg.stats().evictions == 1
+    assert reg.lookup_unchanged(k1) is .Some(_)
+    assert reg.lookup_unchanged(k3) is .Some(_)
+    assert reg.lookup_unchanged(k2) is .None
+
+    // Distinct env_digest produces a distinct key even for same real_dir.
+    let k1_alt = Key { real_dir: "/work/w1", env_digest: [9; 32] }
+    assert !Key.eql(k1, k1_alt)
+    assert Key.hash(k1) != Key.hash(k1_alt)
+    assert reg.session_state(k1_alt) == .Missing
+
+    reg.evict_all()
+    assert reg.stats().workspaces == 0
+    assert reg.stats().reply_bytes == 0
+}
+
+test "overflow, degraded, watch_supported=false, and tainted state machine" {
+    let reg = Registry.new(Options { max_splices: 2 })
+    let key = Key.make("/work/app")
+    let digest: [u8; 32] = [0x42; 32]
+
+    let _ = reg.begin_watch(key, ["/work/app"], tree_probe)
+    assert reg.store_reply(key, "cached", "", 0, false)
+    reg.attach_flow_ok(key, FlowOkInfo { crate_count: 5, digest: digest })
+    let agen = reg.reset_reuse_arena(key)
+    reg.set_reuse_base(key, ReuseBaseInfo { world_key: digest, symbol_count: 17, generation: agen })
+    assert reg.flow_ok(key) is .Some(f) && f.crate_count == 5
+    assert reg.reuse_base(key) is .Some(b) && b.symbol_count == 17
+
+    // Overflow forces miss and drops reply.
+    reg.mark_overflow(key)
+    assert reg.lookup_unchanged(key) is .None
+    assert reg.stats().reply_bytes == 0
+
+    // Re-arm and verify drain_dirty captures overflow accurately.
+    let _ = reg.begin_watch(key, ["/work/app"], tree_probe)
+    assert reg.store_reply(key, "cached", "", 0, false)
+    reg.mark_overflow(key)
+    let .Some(snap_ovf) = reg.drain_dirty(key) else {
+        assert false
+        return
+    }
+    assert snap_ovf.overflow
+
+    // Re-arm and verify degraded forces miss.
+    let _ = reg.begin_watch(key, ["/work/app"], tree_probe)
+    assert reg.store_reply(key, "cached", "", 0, false)
+    reg.mark_degraded(key)
+    assert reg.is_degraded(key)
+    assert reg.session_state(key) == .Degraded
+    assert reg.lookup_unchanged(key) is .None
+
+    // Re-arm, test drain_dirty captures file + dir.
+    let _ = reg.begin_watch(key, ["/work/app"], tree_probe)
+    assert reg.store_reply(key, "cached", "", 0, false)
+    reg.push_watch_event(key, WatchEvent { dir: "/work/app", name: "main.rs" })
+    let .Some(snap) = reg.drain_dirty(key) else {
+        assert false
+        return
+    }
+    assert !snap.overflow
+    assert snap.dirty_files.contains("/work/app/main.rs")
+    assert snap.dirty_dirs.contains("/work/app")
+    assert reg.lookup_unchanged(key) is .None
+
+    // Splice limit triggers taint reset and clears reply, flow_ok, and reuse_base.
+    assert reg.store_reply(key, "cached", "", 0, false)
+    assert reg.record_splice(key)
+    assert reg.record_splice(key)
+    assert !reg.record_splice(key)
+    assert reg.is_tainted(key)
+    assert reg.session_state(key) == .Tainted
+    assert reg.flow_ok(key) is .None
+    assert reg.reuse_base(key) is .None
+    assert !reg.store_reply(key, "nope", "", 0, false)
+    assert reg.stats().tainted_resets == 1
+    assert reg.stats().reply_bytes == 0
+
+    // Next begin_watch clears tainted state.
+    let _ = reg.begin_watch(key, ["/work/app"], tree_probe)
+    assert !reg.is_tainted(key)
+    assert reg.has_active_watch(key)
+
+    // Unsupported watch mode degrades cleanly and never hits cache.
+    let no_watch = Registry.new(Options { watch_supported: false })
+    let _ = no_watch.begin_watch(key, ["/work/app"], tree_probe)
+    assert no_watch.is_degraded(key)
+    assert !no_watch.has_active_watch(key)
+    assert no_watch.store_reply(key, "ok", "", 0, false)
+    assert no_watch.lookup_unchanged(key) is .None
+}
+
+test "resolves missing probe dirs to existing ancestor and never falls back to root" {
+    assert path_dirname("/work/app/src") == .Some("/work/app")
+    assert path_dirname("/work") == .Some("/")
+    assert path_dirname("/") is .None
+    assert path_dirname("") is .None
+    assert path_dirname("single") is .None
+    assert join_path("/work/app", "lib.rs") == "/work/app/lib.rs"
+    assert join_path("/work/app/", "lib.rs") == "/work/app/lib.rs"
+    assert join_path(".", "lib.rs") == "lib.rs"
+
+    // Missing nested sub resolves to /work/app.
+    assert resolve_existing_ancestor("/work/app/opt/nested", tree_probe) == .Some("/work/app")
+    // Regular file walks up to its parent directory.
+    assert resolve_existing_ancestor("/work/file.rs", tree_probe) == .Some("/work")
+    // Never falls all the way back to "/".
+    assert resolve_existing_ancestor("/missing/a/b", only_root_probe) is .None
+    // Non-missing stat errors return the dir path so begin_watch degrades cleanly.
+    assert resolve_existing_ancestor("/work/bad", error_probe) == .Some("/work/bad")
+
+    let reg = Registry.new(Options {})
+    let key = Key.make("/work/app")
+    let missing_sub: Vec<str> = ["/work/app/opt/nested"]
+    let _ = reg.begin_watch(key, missing_sub, tree_probe)
+    assert reg.has_active_watch(key)
+    assert !reg.is_degraded(key)
+    assert reg.are_dirs_covered(key, missing_sub, tree_probe)
+    assert !reg.are_dirs_covered(key, ["/work/w1"], tree_probe)
+
+    // Watch error surfaces as degraded.
+    let bad_key = Key.make("/work/bad")
+    let _ = reg.begin_watch(bad_key, ["/work/bad"], error_probe)
+    assert reg.is_degraded(bad_key)
+    assert !reg.has_active_watch(bad_key)
+}
+
+test "dirty-path matching covers fast path, sub-tick fence, unwatched dir, and overflow fallback" {
+    let files: Vec<KnownFile> = [
+        KnownFile { file: "/work/app/a.rs", ctime_ns: .Some(1_000_000_000) },
+        KnownFile { file: "/work/app/b.rs", ctime_ns: .Some(100_000_000) },
+        KnownFile { file: "/work/app/sub/c.rs", ctime_ns: .Some(100_000_000) },
+    ]
+    let dirs = unique_dirs(files)
+    assert dirs.len() == 2
+    assert dirs[0] == "/work/app"
+    assert dirs[1] == "/work/app/sub"
+
+    // Clean covered snapshot uses fast path and marks only sub-tick entry.
+    let watched: Set<str> = Set.new()
+    let _ = watched.insert("/work/app")
+    let _ = watched.insert("/work/app/sub")
+    let ddirs: Set<str> = Set.new()
+    let dfiles: Set<str> = Set.new()
+    let snap = DirtySnapshot {
+        overflow: false,
+        watched_dirs: watched,
+        dirty_dirs: ddirs,
+        dirty_files: dfiles,
+        since_ns: .Some(1_050_000_000),
+        tick_ns: 100_000_000,
+    }
+    let r1 = match_dirty(files, snap)
+    assert r1.fast_path
+    assert r1.checked_indices.len() == 1
+    assert r1.checked_indices[0] == 0
+
+    // Dirty file + dirty dir mark exact entries.
+    let watched2: Set<str> = Set.new()
+    let _ = watched2.insert("/work/app")
+    let _ = watched2.insert("/work/app/sub")
+    let dfiles2: Set<str> = Set.new()
+    let _ = dfiles2.insert("/work/app/b.rs")
+    let ddirs2: Set<str> = Set.new()
+    let _ = ddirs2.insert("/work/app/sub")
+    let snap2 = DirtySnapshot {
+        overflow: false,
+        watched_dirs: watched2,
+        dirty_dirs: ddirs2,
+        dirty_files: dfiles2,
+        since_ns: .None,
+        tick_ns: DEFAULT_TICK_NS,
+    }
+    let r2 = match_dirty(files, snap2)
+    assert r2.fast_path
+    assert r2.checked_indices.len() == 2
+    assert r2.checked_indices[0] == 1
+    assert r2.checked_indices[1] == 2
+    assert !is_path_dirty("/work/app/a.rs", snap2)
+    assert is_path_dirty("/work/app/b.rs", snap2)
+    assert is_path_dirty("/work/app/sub/c.rs", snap2)
+
+    // Missing watched dir falls back to full scan.
+    let partial: Set<str> = Set.new()
+    let _ = partial.insert("/work/app")
+    let snap3 = DirtySnapshot {
+        overflow: false,
+        watched_dirs: partial,
+        dirty_dirs: Set.new(),
+        dirty_files: Set.new(),
+    }
+    let r3 = match_dirty(files, snap3)
+    assert !r3.fast_path
+    assert r3.checked_indices.len() == 3
+
+    // Overflow falls back to full scan.
+    let watched4: Set<str> = Set.new()
+    let _ = watched4.insert("/work/app")
+    let _ = watched4.insert("/work/app/sub")
+    let snap4 = DirtySnapshot {
+        overflow: true,
+        watched_dirs: watched4,
+        dirty_dirs: Set.new(),
+        dirty_files: Set.new(),
+    }
+    let r4 = match_dirty(files, snap4)
+    assert !r4.fast_path
+    assert r4.checked_indices.len() == 3
+    assert is_path_dirty("/work/app/a.rs", snap4)
+}
+
+test "invalidate removes target without disturbing siblings and bench smoke runs" {
+    let reg = Registry.new(Options {})
+    let k1 = Key.make("/work/w1")
+    let k2 = Key.make("/work/w2")
+    let _ = reg.begin_watch(k1, ["/work/w1"], tree_probe)
+    assert reg.store_reply(k1, "one", "", 0, false)
+    let _ = reg.begin_watch(k2, ["/work/w2"], tree_probe)
+    assert reg.store_reply(k2, "two", "", 0, false)
+
+    assert reg.invalidate(k1)
+    assert !reg.invalidate(k1)
+    assert reg.session_state(k1) == .Missing
+    assert reg.stats().workspaces == 1
+    assert reg.stats().reply_bytes == 3
+    assert reg.lookup_unchanged(k2) is .Some(r) && r.stdout == "two"
+
+    // Verify smoke path exercises all pub functions cleanly.
+    assert exercise_api_smoke() > 0
+}

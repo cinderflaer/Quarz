@@ -1,0 +1,462 @@
+namespace quarz_elf_link
+
+// Pure-Blood ELF64 static linker: merges multiple ET_REL objects, resolves
+// global/weak/local symbols, applies x86-64 relocations, and emits a
+// standalone ET_EXEC Linux x86-64 binary with PT_LOAD segments.
+
+pub const DEFAULT_BASE_ADDR: u64 = 0x400000
+pub const PAGE_SIZE: u64 = 0x1000
+
+@derive(Eq)
+pub struct LinkOptions {
+    pub entry: str
+    pub base_addr: u64
+}
+
+pub fn default_options() -> LinkOptions {
+    LinkOptions {
+        entry: "_start",
+        base_addr: DEFAULT_BASE_ADDR,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum SecClass {
+    Ignore
+    Text
+    Rodata
+    Data
+    Bss
+}
+
+@derive(Copy, Eq)
+priv struct PlacedSection {
+    pub class: SecClass
+    pub file_off: u64
+    pub vaddr: u64
+    pub size: u64
+}
+
+@derive(Copy, Eq)
+priv struct PhdrSpec {
+    pub flags: u32
+    pub file_off: u64
+    pub vaddr: u64
+    pub filesz: u64
+    pub memsz: u64
+}
+
+priv fn align_up(val: u64, align: u64) -> u64 fails { LinkError } {
+    if align <= 1 {
+        return val
+    }
+    if (align & (align - 1)) != 0 {
+        fail .BadAlignment
+    }
+    let mask = align - 1
+    if val > std.u64.MAX - mask {
+        fail .Overflow
+    }
+    (val + mask) & (mask ^ std.u64.MAX)
+}
+
+priv fn classify_section(sec: ElfSection) -> SecClass {
+    if (sec.sh_flags & SHF_ALLOC) == 0 {
+        return .Ignore
+    }
+    if sec.sh_type == SHT_NOBITS {
+        return .Bss
+    }
+    if sec.sh_type != SHT_PROGBITS {
+        return .Ignore
+    }
+    if (sec.sh_flags & SHF_EXECINSTR) != 0 {
+        return .Text
+    }
+    if (sec.sh_flags & SHF_WRITE) != 0 {
+        return .Data
+    }
+    if sec.name == ".text" || sec.name.starts_with(".text.") {
+        return .Text
+    }
+    if sec.name == ".data" || sec.name.starts_with(".data.") {
+        return .Data
+    }
+    if sec.name == ".bss" || sec.name.starts_with(".bss.") {
+        return .Bss
+    }
+    .Rodata
+}
+
+priv fn check_i32_range(v: i64) -> bool {
+    v >= -2147483648 && v <= 2147483647
+}
+
+priv fn check_u32_range(v: i64) -> bool {
+    v >= 0 && v <= 4294967295
+}
+
+priv fn i64_from_u64(v: u64) -> i64 {
+    v.to_i64()
+}
+
+priv fn u64_from_i64(v: i64) -> u64 {
+    v.to_u64()
+}
+
+priv fn u32_from_i64(v: i64) -> u32 {
+    v.to_i32().to_u32()
+}
+
+priv fn push_zeros(mut out: Vec<u8>, count: u64) {
+    for _ in 0..count {
+        out.push(0)
+    }
+}
+
+priv fn emit_ehdr_and_phdrs(mut out: Vec<u8>, entry_vaddr: u64, phdrs: [PhdrSpec]) fails { LinkError } {
+    // e_ident: \x7fELF, ELFCLASS64, ELFDATA2LSB, EV_CURRENT, ABI=0
+    out[0] = 0x7F
+    out[1] = 0x45
+    out[2] = 0x4C
+    out[3] = 0x46
+    out[4] = ELF_CLASS_64
+    out[5] = ELF_DATA_2LSB
+    out[6] = ELF_VERSION_CURRENT
+    out[7] = 0
+
+    write_u16_le_at(mut out, 16, ET_EXEC)?
+    write_u16_le_at(mut out, 18, EM_X86_64)?
+    write_u32_le_at(mut out, 20, ELF_VERSION_CURRENT.to_u32())?
+    write_u64_le_at(mut out, 24, entry_vaddr)?
+    write_u64_le_at(mut out, 32, EHDR_SIZE)?
+    write_u64_le_at(mut out, 40, 0)?
+    write_u32_le_at(mut out, 48, 0)?
+    write_u16_le_at(mut out, 52, EHDR_SIZE.to_u16())?
+    write_u16_le_at(mut out, 54, PHDR_SIZE.to_u16())?
+    write_u16_le_at(mut out, 56, phdrs.len().to_u16())?
+    write_u16_le_at(mut out, 58, 0)?
+    write_u16_le_at(mut out, 60, 0)?
+    write_u16_le_at(mut out, 62, 0)?
+
+    let pcount = phdrs.len()
+    for i in 0..pcount {
+        let ph = phdrs[i]
+        let off = EHDR_SIZE + i * PHDR_SIZE
+        write_u32_le_at(mut out, off, PT_LOAD)?
+        write_u32_le_at(mut out, off + 4, ph.flags)?
+        write_u64_le_at(mut out, off + 8, ph.file_off)?
+        write_u64_le_at(mut out, off + 16, ph.vaddr)?
+        write_u64_le_at(mut out, off + 24, ph.vaddr)?
+        write_u64_le_at(mut out, off + 32, ph.filesz)?
+        write_u64_le_at(mut out, off + 40, ph.memsz)?
+        write_u64_le_at(mut out, off + 48, PAGE_SIZE)?
+    }
+}
+
+pub fn link_objects(objects: [ElfObject], opts: LinkOptions) -> Vec<u8> fails { LinkError } {
+    let n_obj = objects.len()
+    if n_obj == 0 {
+        fail .MissingEntry
+    }
+
+    // Pass 1: compute relative offsets inside each segment bucket
+    let placed_all: Vec<Vec<PlacedSection>> = Vec.with_capacity(n_obj)
+    let text_size: u64 = 0
+    let rodata_size: u64 = 0
+    let data_size: u64 = 0
+    let bss_size: u64 = 0
+    let bss_max_align: u64 = 1
+
+    for oi in 0..n_obj {
+        let secs = objects[oi].sections.view_of()
+        let n_sec = secs.len()
+        let p_vec: Vec<PlacedSection> = Vec.with_capacity(n_sec)
+        for si in 0..n_sec {
+            let sec = secs[si]
+            let cls = classify_section(sec)
+            let al = if sec.sh_addralign == 0 { 1 } else { sec.sh_addralign }
+            match cls {
+                .Ignore => {
+                    p_vec.push(PlacedSection { class: .Ignore, file_off: 0, vaddr: 0, size: 0 })
+                },
+                .Text => {
+                    let off = align_up(text_size, al)?
+                    text_size = off + sec.sh_size
+                    p_vec.push(PlacedSection { class: .Text, file_off: off, vaddr: off, size: sec.sh_size })
+                },
+                .Rodata => {
+                    let off = align_up(rodata_size, al)?
+                    rodata_size = off + sec.sh_size
+                    p_vec.push(PlacedSection { class: .Rodata, file_off: off, vaddr: off, size: sec.sh_size })
+                },
+                .Data => {
+                    let off = align_up(data_size, al)?
+                    data_size = off + sec.sh_size
+                    p_vec.push(PlacedSection { class: .Data, file_off: off, vaddr: off, size: sec.sh_size })
+                },
+                .Bss => {
+                    if al > bss_max_align {
+                        bss_max_align = al
+                    }
+                    let off = align_up(bss_size, al)?
+                    bss_size = off + sec.sh_size
+                    p_vec.push(PlacedSection { class: .Bss, file_off: off, vaddr: off, size: sec.sh_size })
+                },
+            }
+        }
+        placed_all.push(move p_vec)
+    }
+
+    // Assign page-aligned file offsets and virtual addresses (W^X segments)
+    let cursor: u64 = PAGE_SIZE
+    let text_file_off = cursor
+    let text_vaddr = opts.base_addr + text_file_off
+    cursor = align_up(text_file_off + text_size, PAGE_SIZE)?
+
+    let rodata_file_off = cursor
+    let rodata_vaddr = opts.base_addr + rodata_file_off
+    if rodata_size > 0 {
+        cursor = align_up(rodata_file_off + rodata_size, PAGE_SIZE)?
+    }
+
+    let data_file_off = cursor
+    let data_vaddr = opts.base_addr + data_file_off
+    let bss_rel_off = align_up(data_size, bss_max_align)?
+    let bss_vaddr = data_vaddr + bss_rel_off
+    let data_memsz = if bss_size > 0 { bss_rel_off + bss_size } else { data_size }
+
+    let total_file_size = if data_size > 0 {
+        data_file_off + data_size
+    } else if rodata_size > 0 {
+        rodata_file_off + rodata_size
+    } else {
+        text_file_off + text_size
+    }
+
+    // Build PHDRs (3 clean W^X segments when present)
+    let phdrs: Vec<PhdrSpec> = []
+    phdrs.push(PhdrSpec {
+        flags: PF_R | PF_X,
+        file_off: text_file_off,
+        vaddr: text_vaddr,
+        filesz: text_size,
+        memsz: text_size,
+    })
+    if rodata_size > 0 {
+        phdrs.push(PhdrSpec {
+            flags: PF_R,
+            file_off: rodata_file_off,
+            vaddr: rodata_vaddr,
+            filesz: rodata_size,
+            memsz: rodata_size,
+        })
+    }
+    if data_memsz > 0 {
+        phdrs.push(PhdrSpec {
+            flags: PF_R | PF_W,
+            file_off: data_file_off,
+            vaddr: data_vaddr,
+            filesz: data_size,
+            memsz: data_memsz,
+        })
+    }
+
+    // Fix up absolute file_off and vaddr for every placed section
+    for oi in 0..n_obj {
+        let n_sec = placed_all[oi].len()
+        for si in 0..n_sec {
+            let p = placed_all[oi][si]
+            match p.class {
+                .Ignore => {},
+                .Text => {
+                    placed_all[oi][si].file_off = text_file_off + p.file_off
+                    placed_all[oi][si].vaddr = text_vaddr + p.vaddr
+                },
+                .Rodata => {
+                    placed_all[oi][si].file_off = rodata_file_off + p.file_off
+                    placed_all[oi][si].vaddr = rodata_vaddr + p.vaddr
+                },
+                .Data => {
+                    placed_all[oi][si].file_off = data_file_off + p.file_off
+                    placed_all[oi][si].vaddr = data_vaddr + p.vaddr
+                },
+                .Bss => {
+                    placed_all[oi][si].file_off = 0
+                    placed_all[oi][si].vaddr = bss_vaddr + p.vaddr
+                },
+            }
+        }
+    }
+
+    // Pass 2: collect global and weak symbols
+    let globals: Map<str, u64> = Map.new()
+    let weaks: Map<str, u64> = Map.new()
+
+    for oi in 0..n_obj {
+        let syms = objects[oi].symbols.view_of()
+        let n_sym = syms.len()
+        let n_sec = placed_all[oi].len()
+        for si in 0..n_sym {
+            let sym = syms[si]
+            if sym.shndx == SHN_UNDEF {
+                continue
+            }
+            if sym.bind != STB_GLOBAL && sym.bind != STB_WEAK {
+                continue
+            }
+            let addr: u64 = if sym.shndx == SHN_ABS {
+                sym.value
+            } else {
+                let sidx = sym.shndx.to_u64()
+                if sidx >= n_sec {
+                    fail .BadIndex
+                }
+                placed_all[oi][sidx].vaddr + sym.value
+            }
+            if sym.bind == STB_GLOBAL {
+                if globals.contains(sym.name) {
+                    fail .DuplicateSymbol
+                }
+                globals.insert(sym.name.clone(), addr)
+            } else if !weaks.contains(sym.name) {
+                weaks.insert(sym.name.clone(), addr)
+            }
+        }
+    }
+
+    // Pass 3: resolve entry point
+    let entry_vaddr: u64 = match globals.lookup(opts.entry) {
+        .Some(a) => a,
+        .None => match weaks.lookup(opts.entry) {
+            .Some(a) => a,
+            .None => fail .MissingEntry,
+        },
+    }
+
+    // Build output buffer and copy section payloads
+    let out: Vec<u8> = Vec.filled(total_file_size, 0)
+    for oi in 0..n_obj {
+        let secs = objects[oi].sections.view_of()
+        let n_sec = secs.len()
+        for si in 0..n_sec {
+            let p = placed_all[oi][si]
+            match p.class {
+                .Ignore => {},
+                .Bss => {},
+                _ => {
+                    let sdata = secs[si].data.view_of()
+                    let slen = sdata.len()
+                    for b in 0..slen {
+                        out[p.file_off + b] = sdata[b]
+                    }
+                },
+            }
+        }
+    }
+
+    // Pass 4: apply relocations
+    for oi in 0..n_obj {
+        let relas = objects[oi].relas.view_of()
+        let syms = objects[oi].symbols.view_of()
+        let n_sec = placed_all[oi].len()
+        let n_sym = syms.len()
+        let n_rela_sec = relas.len()
+
+        for ri in 0..n_rela_sec {
+            let rsec = relas[ri]
+            let target_idx = rsec.target_shndx.to_u64()
+            if target_idx >= n_sec {
+                fail .BadIndex
+            }
+            let target = placed_all[oi][target_idx]
+            match target.class {
+                .Ignore => continue,
+                .Bss => continue,
+                _ => {},
+            }
+            let entries = rsec.entries.view_of()
+            let n_ent = entries.len()
+            for ei in 0..n_ent {
+                let rel = entries[ei]
+                if rel.rtype == R_X86_64_NONE {
+                    continue
+                }
+                let sidx = rel.sym_idx.to_u64()
+                if sidx >= n_sym {
+                    fail .BadIndex
+                }
+                let sym = syms[sidx]
+                let s_addr: u64 = if sym.bind == STB_LOCAL {
+                    if sym.shndx == SHN_ABS {
+                        sym.value
+                    } else if sym.shndx == SHN_UNDEF {
+                        fail .UndefinedSymbol
+                    } else {
+                        let sh = sym.shndx.to_u64()
+                        if sh >= n_sec {
+                            fail .BadIndex
+                        }
+                        placed_all[oi][sh].vaddr + sym.value
+                    }
+                } else {
+                    match globals.lookup(sym.name) {
+                        .Some(a) => a,
+                        .None => match weaks.lookup(sym.name) {
+                            .Some(a) => a,
+                            .None => fail .UndefinedSymbol,
+                        },
+                    }
+                }
+
+                let patch_file_off = target.file_off + rel.offset
+                let p_addr = target.vaddr + rel.offset
+                let s_i = i64_from_u64(s_addr)
+                let p_i = i64_from_u64(p_addr)
+                let a_i = rel.addend
+
+                if rel.rtype == R_X86_64_64 {
+                    let val = u64_from_i64(s_i + a_i)
+                    write_u64_le_at(mut out, patch_file_off, val)?
+                } else if rel.rtype == R_X86_64_PC32 || rel.rtype == R_X86_64_PLT32 {
+                    let val = s_i + a_i - p_i
+                    if !check_i32_range(val) {
+                        fail .RelocOverflow
+                    }
+                    write_u32_le_at(mut out, patch_file_off, u32_from_i64(val))?
+                } else if rel.rtype == R_X86_64_32 {
+                    let val = s_i + a_i
+                    if !check_u32_range(val) {
+                        fail .RelocOverflow
+                    }
+                    write_u32_le_at(mut out, patch_file_off, u32_from_i64(val))?
+                } else if rel.rtype == R_X86_64_32S {
+                    let val = s_i + a_i
+                    if !check_i32_range(val) {
+                        fail .RelocOverflow
+                    }
+                    write_u32_le_at(mut out, patch_file_off, u32_from_i64(val))?
+                } else if rel.rtype == R_X86_64_PC64 {
+                    let val = u64_from_i64(s_i + a_i - p_i)
+                    write_u64_le_at(mut out, patch_file_off, val)?
+                } else {
+                    fail .UnsupportedReloc
+                }
+            }
+        }
+    }
+
+    // Pass 5: write ELF64 header and program headers
+    emit_ehdr_and_phdrs(mut out, entry_vaddr, phdrs.view_of())?
+    out
+}
+
+pub fn link_bytes(obj_bytes: [Vec<u8>], opts: LinkOptions) -> Vec<u8> fails { LinkError } {
+    let n = obj_bytes.len()
+    let objs: Vec<ElfObject> = Vec.with_capacity(n)
+    for i in 0..n {
+        let obj = parse_object(obj_bytes[i].view_of())?
+        objs.push(move obj)
+    }
+    link_objects(objs.view_of(), opts)?
+}

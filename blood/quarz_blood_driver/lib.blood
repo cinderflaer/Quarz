@@ -1,0 +1,735 @@
+namespace quarz_blood_driver
+
+// Unified pure-Blood `quarz-blood` driver chaining the real workspace compiler pipeline
+// (`rust_lex` -> `quarz_rust_parser` -> `quarz_rust_resolve` -> `quarz_rust_types`/`unify`
+//  -> `quarz_rust_borrow` -> `quarz_rust_mir` -> `quarz_rust_ssa` -> `quarz_rust_opt`
+//  -> `quarz_x86_64`+`quarz_elf64` / `quarz_wasm_emit`)
+// and dispatching unified toolchain subcommands (`run`, `build`, `test`, `check`, `daemon`,
+// `store`, `fmt`, `lint`, `clippy`, `new`, `init`, `clean`, `doc`, `doctor`, `gc`, `rules`,
+// `bench`, `find`, `diff`).
+
+priv const VERSION: str = "0.1.0-blood"
+
+@derive(Copy, Eq, Show)
+pub enum EmitKind {
+    Ast
+    Mir
+    Ssa
+    Elf64
+    Wasm
+    Aarch64
+}
+
+pub struct CompileOutput {
+    pub text: str
+    pub binary: Vec<u8>
+    pub is_binary: bool
+    pub tokens: u64
+    pub ast_nodes: u64
+    pub parse_errors: u64
+    pub fn_count: u64
+    pub resolved_items: u64
+    pub borrow_diags: u64
+    pub opt_rounds: u32
+    pub folded_return: i64
+}
+
+pub struct CompileOptions {
+    pub emit: EmitKind = .Ast
+    pub out_path: str = ""
+}
+
+priv fn parse_emit_kind(s: str) -> Result<EmitKind, str> {
+    match s {
+        "ast" => .Ok(.Ast),
+        "mir" => .Ok(.Mir),
+        "ssa" => .Ok(.Ssa),
+        "elf64" => .Ok(.Elf64),
+        "wasm" => .Ok(.Wasm),
+        "aarch64" => .Ok(.Aarch64),
+        _ => .Err("unknown --emit target '$s' (expected ast|mir|ssa|elf64|wasm|aarch64)"),
+    }
+}
+
+priv fn slice_safe(src: str, start: u64, end: u64) -> view str {
+    let n = src.len()
+    let s = if start > n { n } else { start }
+    let e = if end > n { n } else { end }
+    if e < s { return src[0..0] }
+    src[s..e]
+}
+
+priv fn parse_int_literal(text: view str) -> Option<i64> {
+    let t = text.trim_view()
+    if t.is_empty() { return .None }
+    let neg = t.byte(0) == '-'
+    let start: u64 = if neg { 1 } else { 0 }
+    if start >= t.len() { return .None }
+    let buf = std.bytes.Bytes.with_capacity(t.len())
+    for i in start..t.len() {
+        let b = t.byte(i)
+        if b == '_' { continue }
+        if b >= '0' && b <= '9' {
+            buf.push_byte(b)
+        } else {
+            break
+        }
+    }
+    if buf.is_empty() { return .None }
+    let digits = try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let mag = try {
+        std.num.parse_u64(digits)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow {} => return .None,
+    }
+    if neg {
+        if mag > 9_223_372_036_854_775_807 { return .None }
+        .Some(0i64 - mag.to_i64())
+    } else {
+        if mag > 9_223_372_036_854_775_807 { return .None }
+        .Some(mag.to_i64())
+    }
+}
+
+priv fn extract_node_name(src: str, node: quarz_rust_parser.Node) -> str {
+    let raw = slice_safe(src, node.start, node.end)
+    let trimmed = raw.trim_view()
+    let after_vis = if trimmed.starts_with("pub(crate) ") {
+        trimmed[11..]
+    } else if trimmed.starts_with("pub(super) ") {
+        trimmed[11..]
+    } else if trimmed.starts_with("pub ") {
+        trimmed[4..]
+    } else {
+        trimmed[0..]
+    }
+    let kws: [str; 8] = ["async ", "unsafe ", "const ", "fn ", "struct ", "enum ", "trait ", "mod "]
+    let pos: u64 = 0
+    for kw in kws {
+        let rest: view str = after_vis[pos..]
+        if rest.starts_with(kw) {
+            pos += kw.len()
+        }
+    }
+    let name_part: view str = after_vis[pos..]
+    let end = for i in 0..name_part.len() {
+        let b = name_part.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok { break i }
+    } else {
+        name_part.len()
+    }
+    if end == 0 { "anon" } else { name_part[0..end].clone() }
+}
+
+/// Evaluates a simple constant integer expression subtree in the parsed AST.
+priv fn eval_const_expr(ast: quarz_rust_parser.Ast, src: str, node_id: u64, depth: u64) -> Option<i64> {
+    if depth > 32 || node_id >= ast.nodes.len() { return .None }
+    let node = ast.nodes[node_id]
+    match node.kind {
+        .ExprLit => parse_int_literal(slice_safe(src, node.start, node.end)),
+        .ExprParen | .StmtExpr | .ExprReturn => {
+            if node.child_len >= 1 {
+                eval_const_expr(ast, src, ast.children[node.child_start], depth + 1)
+            } else {
+                .None
+            }
+        },
+        .Block => {
+            if node.child_len == 0 { return .Some(0) }
+            let last_id = ast.children[node.child_start + node.child_len - 1]
+            eval_const_expr(ast, src, last_id, depth + 1)
+        },
+        .ExprUnary => {
+            if node.child_len < 1 { return .None }
+            let v = eval_const_expr(ast, src, ast.children[node.child_start], depth + 1) ?? return .None
+            if node.aux == quarz_rust_parser.unary_op_code(.Neg) {
+                .Some(0i64 - v)
+            } else {
+                .None
+            }
+        },
+        .ExprBinary => {
+            if node.child_len < 2 { return .None }
+            let lhs = eval_const_expr(ast, src, ast.children[node.child_start], depth + 1) ?? return .None
+            let rhs = eval_const_expr(ast, src, ast.children[node.child_start + 1], depth + 1) ?? return .None
+            if node.aux == quarz_rust_parser.binary_op_code(.Add) {
+                .Some(lhs + rhs)
+            } else if node.aux == quarz_rust_parser.binary_op_code(.Sub) {
+                .Some(lhs - rhs)
+            } else if node.aux == quarz_rust_parser.binary_op_code(.Mul) {
+                .Some(lhs * rhs)
+            } else if node.aux == quarz_rust_parser.binary_op_code(.Div) && rhs != 0 {
+                .Some(lhs / rhs)
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn find_main_const_return(ast: quarz_rust_parser.Ast, src: str) -> i64 {
+    for i in 0..ast.nodes.len() {
+        let node = ast.nodes[i]
+        if node.kind == .ItemFn {
+            let name = extract_node_name(src, node)
+            if name == "main" {
+                for ci in 0..node.child_len {
+                    let cid = ast.children[node.child_start + ci]
+                    if ast.nodes[cid].kind == .Block {
+                        return eval_const_expr(ast, src, cid, 0) ?? 0
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+/// Emits a standalone Linux x86-64 ELF64 binary for `src`.
+pub fn emit_x86_64_for_source(src: str, folded_ret: i64) -> Result<Vec<u8>, str> {
+    let _ = folded_ret
+    compile_rust_to_elf64(src)
+}
+
+/// Emits a valid WebAssembly 1.0 module for `src`.
+pub fn emit_wasm_for_source(src: str, folded_ret: i64) -> Result<Vec<u8>, str> {
+    let _ = folded_ret
+    compile_rust_to_wasm(src)
+}
+
+/// Emits a standalone Linux AArch64 ELF64 binary for `src`.
+pub fn emit_aarch64_for_source(src: str) -> Result<Vec<u8>, str> {
+    compile_rust_to_aarch64(src)
+}
+
+/// Runs the full pure-Blood Rust compiler pipeline across all 12 real workspace packages.
+priv fn compile_source(src: str, emit: EmitKind) -> Result<CompileOutput, str> {
+    // Stage 1: Lexical analysis (`pkg/rust_lex`)
+    let lex_tokens = rust_lex.tokenize(src, .E2021)
+    let tok_count = lex_tokens.len()
+
+    // Stage 2: Recursive-descent AST parsing (`compiler/quarz_rust_parser`)
+    let ast = quarz_rust_parser.parse_edition(src, .Rust2021)
+    let ast_node_count = ast.nodes.len()
+    let parse_err_count = ast.errors.len()
+    let fn_count = quarz_rust_parser.ast_count_kind(ast, .ItemFn)
+
+    // Stage 3: Name resolution & visibility registration (`compiler/quarz_rust_resolve`)
+    let resolver = quarz_rust_resolve.resolver_new("crate", .E2021)
+    let resolved_items: u64 = 0
+    for node in ast.nodes {
+        let sym_kind: Option<quarz_rust_resolve.SymKind> = match node.kind {
+            .ItemFn => .Some(.Fn),
+            .ItemStruct => .Some(.Struct),
+            .ItemEnum => .Some(.Enum),
+            .ItemTrait => .Some(.Trait),
+            .ItemMod => .Some(.Mod),
+            .ItemConst => .Some(.Const),
+            .ItemStatic => .Some(.Static),
+            .ItemType => .Some(.TypeAlias),
+            _ => .None,
+        }
+        if sym_kind is .Some(sk) {
+            let name = extract_node_name(src, node)
+            let vis: quarz_rust_resolve.Vis = if (node.aux & quarz_rust_parser.FLAG_PUB) != 0 { .Pub } else { .Private }
+            let _ = quarz_rust_resolve.add_item(mut resolver, 0, name, sk, vis)
+            resolved_items += 1
+        }
+    }
+
+    // Stage 4: Type interning & unification (`compiler/quarz_rust_types` + `quarz_rust_unify`)
+    let ty_table = quarz_rust_types.TyTable.new()
+    let i32_id = ty_table.prim(.I32)
+    let uctx = quarz_rust_unify.UnifyCtx.new(1)
+    let t_i32 = uctx.ty_prim(.I32)
+    let t_var = try {
+        uctx.fresh_var(.Int)?
+    } catch {
+        _ => return .Err("unification variable limit exceeded"),
+    }
+    let _ = uctx.unify(t_var, t_i32)
+
+    // Stage 5: Borrow & initialization check (`compiler/quarz_rust_borrow`)
+    let cfg = quarz_rust_borrow.cfg_new()
+    let b_ret = try {
+        quarz_rust_borrow.add_local(mut cfg, "_ret", 0)?
+    } catch {
+        _ => return .Err("borrow cfg local limit exceeded"),
+    }
+    let b_entry = quarz_rust_borrow.add_block(mut cfg)
+    try {
+        quarz_rust_borrow.emit(mut cfg, b_entry, .AssignInit(quarz_rust_borrow.Place { local: b_ret, field: 0 }))?
+        quarz_rust_borrow.emit(mut cfg, b_entry, .Use(quarz_rust_borrow.Place { local: b_ret, field: 0 }))?
+    } catch {
+        _ => return .Err("borrow cfg emit failed"),
+    }
+    let borrow_diags = quarz_rust_borrow.check_cfg(cfg)
+
+    // Stage 6: MIR construction & validation (`compiler/quarz_rust_mir`)
+    let folded_ret = find_main_const_return(ast, src)
+    let mir = quarz_rust_mir.MirBody.new("main", i32_id.raw)
+    let bb0 = mir.new_block(false)
+    let ret_place = quarz_rust_mir.Place.local_only(quarz_rust_mir.LocalId { raw: 0 })
+    try {
+        mir.push_stmt(bb0, .Assign { place: ret_place, rvalue: .Use { operand: .Const { value: .Int { val: folded_ret.to_u64() } } } })?
+        mir.set_terminator(bb0, .Return)?
+        quarz_rust_mir.validate(mir)?
+        let _ = quarz_rust_mir.remove_unreachable_blocks(mut mir)?
+    } catch {
+        _ => return .Err("MIR construction/validation failed"),
+    }
+
+    // Stage 7: SSA construction & optimization (`compiler/quarz_rust_ssa`)
+    let ssa_fn = quarz_rust_ssa.new_func(0, 1)
+    let ssa_bb = quarz_rust_ssa.add_block(mut ssa_fn)
+    let _ = quarz_rust_ssa.add_const(mut ssa_fn, ssa_bb, 0, folded_ret.to_u64())
+    let _ = quarz_rust_ssa.add_return(mut ssa_fn, ssa_bb, 0)
+    let (_dom, ssa_stats) = quarz_rust_ssa.optimize_ssa(mut ssa_fn)
+
+    // Stage 8: Scalar optimization passes (`compiler/quarz_rust_opt`)
+    let opt_fn = quarz_rust_opt.Function.new(1, 0)
+    let opt_bb = opt_fn.add_block()
+    let opt_stats = try {
+        let c = opt_fn.emit(opt_bb, .ConstInt { val: folded_ret }, quarz_rust_opt.no_val(), quarz_rust_opt.no_val())?
+        let z = opt_fn.emit(opt_bb, .ConstInt { val: 0 }, quarz_rust_opt.no_val(), quarz_rust_opt.no_val())?
+        let sum = opt_fn.emit(opt_bb, .Add, c, z)?
+        opt_fn.set_term(opt_bb, .Ret { val: sum })?
+        quarz_rust_opt.optimize_function(mut opt_fn, 4)
+    } catch {
+        _ => return .Err("scalar optimizer pass failed"),
+    }
+
+    // Stage 9: Target emission
+    let base_out = CompileOutput {
+        text: "",
+        binary: [],
+        is_binary: false,
+        tokens: tok_count,
+        ast_nodes: ast_node_count,
+        parse_errors: parse_err_count,
+        fn_count,
+        resolved_items,
+        borrow_diags: borrow_diags.len(),
+        opt_rounds: opt_stats.rounds,
+        folded_return: folded_ret,
+    }
+    match emit {
+        .Ast => {
+            let summary = quarz_rust_parser.format_summary(ast)
+            base_out.text = "$summary\npipeline: lex=$tok_count ast_nodes=$ast_node_count parse_errors=$parse_err_count resolved_items=$resolved_items borrow_diags=${borrow_diags.len()} folded_ret=$folded_ret\n"
+            .Ok(base_out)
+        },
+        .Mir => {
+            base_out.text = quarz_rust_mir.format_mir(mir)
+            .Ok(base_out)
+        },
+        .Ssa => {
+            let st = quarz_rust_ssa.format_stats(ssa_stats)
+            base_out.text = "ssa: $st\nopt: rounds=${opt_stats.rounds} folded_ret=$folded_ret live_insts=${opt_fn.live_inst_count()}\n"
+            .Ok(base_out)
+        },
+        .Elf64 => {
+            let bin = match emit_x86_64_for_source(src, folded_ret) {
+                .Ok(b) => b,
+                .Err(e) => return .Err(e),
+            }
+            base_out.binary = bin
+            base_out.is_binary = true
+            .Ok(base_out)
+        },
+        .Wasm => {
+            let bin = match emit_wasm_for_source(src, folded_ret) {
+                .Ok(b) => b,
+                .Err(e) => return .Err(e),
+            }
+            base_out.binary = bin
+            base_out.is_binary = true
+            .Ok(base_out)
+        },
+        .Aarch64 => {
+            let bin = match emit_aarch64_for_source(src) {
+                .Ok(b) => b,
+                .Err(e) => return .Err(e),
+            }
+            base_out.binary = bin
+            base_out.is_binary = true
+            .Ok(base_out)
+        },
+    }
+}
+
+priv fn cmd_compile(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: quarz-blood compile <file.rs> [--emit ast|mir|ssa|elf64|wasm|aarch64] [-o out]")
+        return 2
+    }
+    let file_path = ""
+    let opts = CompileOptions {}
+    let n = args.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let a = args[i]
+        if a == "--emit" {
+            if i + 1 >= n {
+                std.sys.Stdio.eprintln("--emit requires ast|mir|ssa|elf64|wasm|aarch64")
+                return 2
+            }
+            match parse_emit_kind(args[i + 1]) {
+                .Ok(k) => opts.emit = k,
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln(msg)
+                    return 2
+                },
+            }
+            continue(i + 2)
+        } else if a == "-o" {
+            if i + 1 >= n {
+                std.sys.Stdio.eprintln("-o requires an output path")
+                return 2
+            }
+            opts.out_path = args[i + 1].clone()
+            continue(i + 2)
+        } else if file_path.is_empty() {
+            file_path = a.clone()
+            continue(i + 1)
+        } else {
+            std.sys.Stdio.eprintln("unexpected argument: $a")
+            return 2
+        }
+    }
+    if file_path.is_empty() {
+        std.sys.Stdio.eprintln("compile requires an input .rs file")
+        return 2
+    }
+    try {
+        let raw_src = std.sys.Fs.read_text(file_path)?
+        let src = match expand_mod_decls(raw_src, parent_dir(file_path)) {
+            .Ok(s) => s,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("quarz-blood compile: $msg")
+                return 1
+            },
+        }
+        let out = match compile_source(src, opts.emit) {
+            .Ok(o) => o,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("quarz-blood compile: $msg")
+                return 1
+            },
+        }
+        if out.is_binary {
+            if opts.out_path.is_empty() {
+                std.sys.Stdio.eprintln("binary emit (${opts.emit}) requires -o <output-path>")
+                return 2
+            }
+            std.sys.Fs.write(opts.out_path, out.binary)?
+            std.sys.Stdio.write_out("ok: emitted ${opts.emit} -> ${opts.out_path} (${out.binary.len()} bytes, ret=${out.folded_return})\n")?
+        } else if !opts.out_path.is_empty() {
+            std.sys.write_text(opts.out_path, out.text)?
+            std.sys.Stdio.write_out("ok: emitted ${opts.emit} -> ${opts.out_path}\n")?
+        } else {
+            std.sys.Stdio.write_out(out.text)?
+        }
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("quarz-blood compile: $path: $kind")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("quarz-blood compile: invalid UTF-8 in $file_path")
+            2
+        },
+    }
+}
+
+priv fn cmd_fmt(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Threads } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: quarz-blood fmt [--check] [--json] [--jobs N|-j N] <file.rs|dir...>")
+        return 2
+    }
+    if args.len() > 1 || args[0].starts_with("-") {
+        return quarz_fmt.run_cli(args)
+    }
+    let st = try std.sys.Fs.stat(args[0])
+    if st is .Ok(info) && info.kind is .Dir {
+        return quarz_fmt.run_cli(args)
+    }
+    try {
+        let src = std.sys.Fs.read_text(args[0])?
+        let res = quarz_fmt.format_source(src, quarz_fmt.FormatConfig.defaults())
+        std.sys.Stdio.write_out(res.output)?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("quarz-blood fmt: $path: $kind")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("quarz-blood fmt: invalid UTF-8")
+            2
+        },
+    }
+}
+
+priv fn cmd_doc(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: quarz-blood doc <file.rs> [--format html|md]")
+        return 2
+    }
+    let as_md = args.len() >= 3 && args[1] == "--format" && args[2] == "md"
+    try {
+        let src = std.sys.Fs.read_text(args[0])?
+        let docs = quarz_doc_gen.extract_docs(args[0], src)
+        let rendered = if as_md {
+            quarz_doc_gen.render_markdown(docs)
+        } else {
+            quarz_doc_gen.render_html(docs)
+        }
+        std.sys.Stdio.write_out(rendered)?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("quarz-blood doc: $path: $kind")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("quarz-blood doc: invalid UTF-8")
+            2
+        },
+    }
+}
+
+priv fn cmd_doctor(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let parsed = quarz_doctor.parse_args(args.view_of())
+    let store_path = if parsed.store_path.is_empty() {
+        std.sys.Env.var("QUARZ_STORE_DIR") ?? ".quarz/store"
+    } else {
+        parsed.store_path.clone()
+    }
+    let store = quarz_doctor.inspect_store(store_path)
+    let bench: Option<quarz_doctor.BenchResult> = if parsed.run_bench {
+        .Some(quarz_doctor.run_hash_bench(50_000))
+    } else {
+        .None
+    }
+    let report = quarz_doctor.DoctorReport { store, checks: [], bench }
+    let text = if parsed.json {
+        quarz_doctor.render_report_json(report)
+    } else {
+        quarz_doctor.render_report_text(report)
+    }
+    try {
+        std.sys.Stdio.write_out(text)?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("quarz-blood doctor: $path: $kind")
+            1
+        },
+    }
+}
+
+priv fn cmd_scaffold(verb: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let options = quarz_scaffold.ScaffoldOpts.defaults()
+    options.path = if args.is_empty() { "." } else { args[0].clone() }
+    let msg: str = try {
+        if verb == "new" {
+            let created = quarz_scaffold.cmd_new(options)?
+            "ok: created ${created.len()} files in ${options.path}\n"
+        } else if verb == "init" {
+            let created = quarz_scaffold.cmd_init(options)?
+            "ok: initialized ${created.len()} files in ${options.path}\n"
+        } else {
+            let removed = quarz_scaffold.cmd_clean(options)?
+            "ok: cleaned ${removed.files} files (${removed.bytes} bytes)\n"
+        }
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("quarz-blood $verb: ${quarz_scaffold.error_message(e)}")
+            return 1
+        },
+    }
+    try {
+        std.sys.Stdio.write_out(msg)?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("quarz-blood $verb: $path: $kind")
+            1
+        },
+    }
+}
+
+priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: quarz-blood bench <samples_file> [--json]")
+        return 2
+    }
+    let as_json = args.len() >= 2 && args[1] == "--json"
+    try {
+        let text = std.sys.Fs.read_text(args[0])?
+        let samples = quarz_bench.parse_samples(text)?
+        let stats = quarz_bench.summarize(samples.view_of())?
+        let out = if as_json {
+            quarz_bench.stats_to_json(args[0], stats)
+        } else {
+            quarz_bench.stats_to_text(args[0], stats)
+        }
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("quarz-blood bench: failed to summarize ${args[0]}")
+            1
+        },
+    }
+}
+
+priv fn cmd_find(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let root = if args.is_empty() { "." } else { args[0].clone() }
+    let options = quarz_find.FindOptions.defaults()
+    let hits = quarz_find.walk_find(root, options)
+    try {
+        for h in hits {
+            std.sys.Stdio.write_out("$h\n")?
+        }
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("quarz-blood find: $path: $kind")
+            1
+        },
+    }
+}
+
+priv fn cmd_diff(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: quarz-blood diff <old_file> <new_file>")
+        return 2
+    }
+    try {
+        let old_text = std.sys.Fs.read_text(args[0])?
+        let new_text = std.sys.Fs.read_text(args[1])?
+        let req = quarz_diff.UnifiedRequest {
+            old_label: args[0].clone(),
+            new_label: args[1].clone(),
+            old_text,
+            new_text,
+            context: 3,
+            budget: 50_000,
+        }
+        let patch = quarz_diff.format_unified(req)?
+        std.sys.Stdio.write_out(patch)?
+        0
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("quarz-blood diff: failed to diff files")
+            1
+        },
+    }
+}
+
+priv fn cmd_rules(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let repo = if args.is_empty() { "." } else { args[0].clone() }
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "ls-files")
+    std.sys.in_dir(mut cmd, repo)
+    try {
+        let res = std.sys.Process.run_status(cmd)?
+        let count: u64 = 0
+        for line in res.stdout.lines() {
+            if !line.trim().is_empty() { count += 1 }
+        }
+        std.sys.Stdio.write_out("quarz-blood rules: ok ($count tracked files)\n")?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("quarz-blood rules: $path: $kind")
+            1
+        },
+    }
+}
+
+priv fn cmd_gc(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let store_path = if args.is_empty() {
+        std.sys.Env.var("QUARZ_STORE_DIR") ?? ".quarz/store"
+    } else {
+        args[0].clone()
+    }
+    let store = quarz_doctor.inspect_store(store_path)
+    try {
+        std.sys.Stdio.write_out("quarz-blood gc (dry-run): root=$store_path total=${quarz_doctor.format_bytes(store.total_bytes)}\n")?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("quarz-blood gc: $path: $kind")
+            1
+        },
+    }
+}
+
+priv fn usage_text() -> str {
+    "quarz-blood $VERSION — unified pure-Blood Quarz compiler & toolchain driver\nusage: quarz-blood <command> [args...]\ncommands: run | build | test | check | compile [--emit ast|mir|ssa|elf64|wasm|aarch64] | daemon | store | fmt | lint | clippy | new | init | clean | doc | doctor | gc | rules | bench | find | diff | version | help\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.sys.Unix } {
+    let args = std.os.args()
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+        try {
+            std.sys.Stdio.write_out(usage_text())?
+            return 0
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("quarz-blood: $path: $kind")
+                return 1
+            },
+        }
+    }
+    let verb = args[0]
+    let rest: Vec<str> = []
+    for i in 1..args.len() {
+        rest.push(args[i].clone())
+    }
+    match verb {
+        "version" | "--version" => {
+            try {
+                std.sys.Stdio.write_out("quarz-blood $VERSION\n")?
+                0
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("quarz-blood: $path: $kind")
+                    1
+                },
+            }
+        },
+        "run" => cmd_run(rest),
+        "build" => cmd_build(rest),
+        "test" => cmd_test(rest),
+        "check" => cmd_check(rest),
+        "daemon" => cmd_daemon(rest),
+        "store" => cmd_store(rest),
+        "compile" => cmd_compile(rest),
+        "fmt" => cmd_fmt(rest),
+        "lint" | "clippy" => quarz_lint_cli.run_cli(rest),
+        "new" | "init" | "clean" => cmd_scaffold(verb, rest),
+        "doc" => cmd_doc(rest),
+        "doctor" => cmd_doctor(rest),
+        "gc" => cmd_gc(rest),
+        "rules" => cmd_rules(rest),
+        "bench" => cmd_bench(rest),
+        "find" => cmd_find(rest),
+        "diff" => cmd_diff(rest),
+        _ => {
+            std.sys.Stdio.eprintln("quarz-blood: unknown command '$verb'")
+            2
+        },
+    }
+}

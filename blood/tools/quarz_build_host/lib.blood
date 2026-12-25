@@ -1,0 +1,1026 @@
+namespace quarz_build_host
+
+// Pure-Blood Cargo build host:
+// 1. Deterministic `cargo metadata --format-version 1` JSON generator.
+// 2. Safe tracked read-only `build.rs` host with strict sandbox policy,
+//    BLAKE3 asset hashing, and `cargo:` / `cargo::` directive parsing.
+// 3. Native `harness = false` target runner and descriptor layer.
+
+// ---------------------------------------------------------------------------
+// Shared JSON & sorting helpers
+// ---------------------------------------------------------------------------
+
+priv fn str_cmp(a: str, b: str) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a.byte(i) < b.byte(i) { return .Less }
+        if a.byte(i) > b.byte(i) { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv fn push_unique(mut xs: Vec<str>, val: str) {
+    for i in 0..xs.len() {
+        if xs[i] == val { return }
+    }
+    xs.push(val.clone())
+}
+
+priv fn push_json_str(mut out: str, s: str) {
+    out.push("\"")
+    let hex: view str = "0123456789abcdef"
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else if b < 0x20 {
+            let hi = (b >> 4).to_u64()
+            let lo = (b & 0x0f).to_u64()
+            let hi_s: view str = hex[hi..hi + 1]
+            let lo_s: view str = hex[lo..lo + 1]
+            out.push("\\u00$hi_s$lo_s")
+        } else if b < 0x80 {
+            let cs: view str = s[i..i + 1]
+            out.push(cs)
+        } else if b >= 0xc0 {
+            let ch_len: u64 = if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else { 2 }
+            if i + ch_len <= s.len() {
+                let cs: view str = s[i..i + ch_len]
+                out.push(cs)
+            }
+        }
+    }
+    out.push("\"")
+}
+
+priv fn push_json_str_array(mut out: str, xs: Vec<str>) {
+    out.push("[")
+    for i in 0..xs.len() {
+        if i > 0 { out.push(",") }
+        push_json_str(mut out, xs[i])
+    }
+    out.push("]")
+}
+
+priv fn push_json_opt_str(mut out: str, opt: Option<str>) {
+    if opt is .Some(s) {
+        if s.is_empty() {
+            out.push("null")
+        } else {
+            push_json_str(mut out, s)
+        }
+    } else {
+        out.push("null")
+    }
+}
+
+priv fn trim_ascii(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end {
+        let b = s.byte(start)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            start += 1
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b = s.byte(end - 1)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    let v: view str = s[start..end]
+    "$v"
+}
+
+// ---------------------------------------------------------------------------
+// 1. Deterministic `cargo metadata --format-version 1` JSON generator
+// ---------------------------------------------------------------------------
+
+pub struct MetadataDep {
+    pub name: str
+    pub pkg_id: str
+    pub req: str
+    pub kind: str
+    pub optional: bool
+    pub uses_default_features: bool
+    pub features: Vec<str>
+}
+
+pub struct MetadataTarget {
+    pub name: str
+    pub kinds: Vec<str>
+    pub crate_types: Vec<str>
+    pub src_path: str
+    pub edition: str
+    pub required_features: Vec<str>
+    pub is_test: bool
+    pub doctest: bool
+    pub bench: bool
+    pub doc: bool
+    pub harness: bool
+}
+
+pub struct MetadataPackage {
+    pub name: str
+    pub version: str
+    pub id: str
+    pub license: str
+    pub description: str
+    pub repository: str
+    pub homepage: str
+    pub documentation: str
+    pub rust_version: str
+    pub manifest_path: str
+    pub edition: str
+    pub authors: Vec<str>
+    pub dependencies: Vec<MetadataDep>
+    pub targets: Vec<MetadataTarget>
+}
+
+pub struct ResolveDep {
+    pub name: str
+    pub pkg: str
+    pub kind: str
+}
+
+pub struct ResolveNode {
+    pub id: str
+    pub dependencies: Vec<str>
+    pub deps: Vec<ResolveDep>
+    pub features: Vec<str>
+}
+
+pub struct MetadataResolve {
+    pub nodes: Vec<ResolveNode>
+    pub root: Option<str>
+}
+
+pub struct CargoMetadata {
+    pub packages: Vec<MetadataPackage>
+    pub workspace_members: Vec<str>
+    pub workspace_default_members: Vec<str>
+    pub resolve: MetadataResolve
+    pub target_directory: str
+    pub version: u64
+    pub workspace_root: str
+}
+
+priv struct PkgLoc {
+    name: str
+    version: str
+    rel_path: str
+    ws_root: str
+}
+
+priv fn pkg_id_for(loc: PkgLoc) -> str {
+    if loc.rel_path == "." {
+        "path+file://${loc.ws_root}#${loc.name}@${loc.version}"
+    } else {
+        let dir = std.path.join(loc.ws_root, loc.rel_path)
+        "path+file://$dir#${loc.name}@${loc.version}"
+    }
+}
+
+priv fn target_kind_str(kind: quarz_pkg_targets.TargetKind) -> str {
+    match kind {
+        .Build => "custom-build"
+        .Lib => "lib"
+        .ProcMacro => "proc-macro"
+        .Bin => "bin"
+        .Test => "test"
+        .Bench => "bench"
+        .Example => "example"
+    }
+}
+
+priv fn edition_str(ed: quarz_pkg_targets.Edition) -> str {
+    match ed {
+        .Rust2015 => "2015"
+        .Rust2018 => "2018"
+        .Rust2021 => "2021"
+        .Rust2024 => "2024"
+    }
+}
+
+priv fn dep_section_kind_str(sec: quarz_pkg_workspace.DepSection) -> str {
+    match sec {
+        .Normal => ""
+        .Dev => "dev"
+        .Build => "build"
+    }
+}
+
+priv fn convert_target(t: quarz_pkg_targets.Target, pkg_dir: str, pkg_edition: str) -> MetadataTarget {
+    let kind_s = target_kind_str(t.kind)
+    let crate_types: Vec<str> = []
+    if t.crate_types.len() > 0 {
+        for i in 0..t.crate_types.len() { crate_types.push(t.crate_types[i].clone()) }
+    } else {
+        crate_types.push(kind_s.clone())
+    }
+    let ed_s = match t.edition {
+        .Some(e) => edition_str(e)
+        .None => pkg_edition.clone()
+    }
+    let req_f: Vec<str> = []
+    for i in 0..t.required_features.len() { req_f.push(t.required_features[i].clone()) }
+    let uses_h = quarz_pkg_targets.uses_harness(t)
+    MetadataTarget {
+        name: t.name.clone(),
+        kinds: [kind_s],
+        crate_types,
+        src_path: std.path.join(pkg_dir, t.path),
+        edition: ed_s,
+        required_features: req_f,
+        is_test: t.test_mode != .None,
+        doctest: t.kind == .Lib && t.doc,
+        bench: t.bench_mode,
+        doc: t.doc,
+        harness: uses_h,
+    }
+}
+
+/// Builds a deterministic Cargo metadata v1 structure from a resolved workspace and discovered targets.
+pub fn build_metadata(
+    ws: quarz_pkg_workspace.ResolvedWorkspace,
+    targets_by_member: Map<str, Vec<quarz_pkg_targets.Target>>,
+    workspace_root: str,
+    target_directory: str,
+) -> CargoMetadata {
+    let ws_root_view: view str = workspace_root[0..workspace_root.len()]
+    // Index member names -> package IDs for resolve edges.
+    let member_ids: Map<str, str> = Map.new()
+    for i in 0..ws.members.len() {
+        let m = ws.members[i]
+        let ver = if m.version.is_empty() { "0.0.0" } else { m.version.clone() }
+        member_ids.insert(m.name.clone(), pkg_id_for(PkgLoc { name: m.name.clone(), version: ver, rel_path: m.rel_path.clone(), ws_root: "$ws_root_view" }))
+    }
+
+    let packages: Vec<MetadataPackage> = []
+    let ws_members: Vec<str> = []
+    let ws_defaults: Vec<str> = []
+    let resolve_nodes: Vec<ResolveNode> = []
+    let root_id: Option<str> = .None
+
+    for i in 0..ws.members.len() {
+        let m = ws.members[i]
+        let ver = if m.version.is_empty() { "0.0.0" } else { m.version.clone() }
+        let ed = if m.edition.is_empty() { "2021" } else { m.edition.clone() }
+        let pkg_dir = if m.rel_path == "." { "$ws_root_view" } else { std.path.join(workspace_root, m.rel_path) }
+        let manifest_path = std.path.join(pkg_dir, "Cargo.toml")
+        let id = pkg_id_for(PkgLoc { name: m.name.clone(), version: ver.clone(), rel_path: m.rel_path.clone(), ws_root: "$ws_root_view" })
+
+        ws_members.push(id.clone())
+        if m.is_default {
+            ws_defaults.push(id.clone())
+        }
+        if m.is_root {
+            root_id = .Some(id.clone())
+        }
+
+        let meta_deps: Vec<MetadataDep> = []
+        let node_dep_ids: Vec<str> = []
+        let node_deps: Vec<ResolveDep> = []
+        for d_i in 0..m.deps.len() {
+            let d = m.deps[d_i]
+            let kind_s = dep_section_kind_str(d.section)
+            let target_id = member_ids.lookup(d.name) ?? "registry+https://github.com/rust-lang/crates.io-index#${d.name}@${if d.version.is_empty() { "0.0.0" } else { d.version }}"
+            let feats: Vec<str> = []
+            for f_i in 0..d.features.len() { feats.push(d.features[f_i].clone()) }
+            feats.sort()
+        let req_s = if d.version.is_empty() { "*" } else { d.version.clone() }
+            meta_deps.push(MetadataDep {
+                name: d.name.clone(),
+                pkg_id: target_id.clone(),
+                req: req_s,
+                kind: kind_s.clone(),
+                optional: d.optional,
+                uses_default_features: d.default_features,
+                features: feats,
+            })
+            push_unique(mut node_dep_ids, target_id)
+            node_deps.push(ResolveDep {
+                name: d.name.replace("-", "_"),
+                pkg: target_id,
+                kind: kind_s,
+            })
+        }
+        meta_deps.sort_by({ a, b =>
+            let nc = str_cmp(a.name, b.name)
+            if nc != .Equal { nc } else { str_cmp(a.kind, b.kind) }
+        })
+        node_dep_ids.sort()
+        node_deps.sort_by({ a, b =>
+            let nc = str_cmp(a.name, b.name)
+            if nc != .Equal { nc } else { str_cmp(a.kind, b.kind) }
+        })
+
+        let meta_targets: Vec<MetadataTarget> = []
+        if targets_by_member.get_view(m.rel_path) is .Some(tlist) {
+            for t_i in 0..tlist.len() {
+                meta_targets.push(convert_target(tlist[t_i], pkg_dir, ed))
+            }
+        }
+        meta_targets.sort_by({ a, b =>
+            let kc = str_cmp(a.kinds[0], b.kinds[0])
+            if kc != .Equal { kc } else { str_cmp(a.name, b.name) }
+        })
+
+        let authors: Vec<str> = []
+        for a_i in 0..m.authors.len() { authors.push(m.authors[a_i].clone()) }
+
+        packages.push(MetadataPackage {
+            name: m.name.clone(),
+            version: ver.clone(),
+            id: id.clone(),
+            license: m.license.clone(),
+            description: m.description.clone(),
+            repository: m.repository.clone(),
+            homepage: m.homepage.clone(),
+            documentation: m.documentation.clone(),
+            rust_version: m.rust_version.clone(),
+            manifest_path,
+            edition: ed.clone(),
+            authors,
+            dependencies: meta_deps,
+            targets: meta_targets,
+        })
+        resolve_nodes.push(ResolveNode {
+            id,
+            dependencies: node_dep_ids,
+            deps: node_deps,
+            features: [],
+        })
+    }
+
+    packages.sort_by({ a, b => str_cmp(a.id, b.id) })
+    ws_members.sort()
+    ws_defaults.sort()
+    resolve_nodes.sort_by({ a, b => str_cmp(a.id, b.id) })
+
+    CargoMetadata {
+        packages,
+        workspace_members: ws_members,
+        workspace_default_members: ws_defaults,
+        resolve: MetadataResolve { nodes: resolve_nodes, root: root_id },
+        target_directory: target_directory.clone(),
+        version: 1,
+        workspace_root: workspace_root.clone(),
+    }
+}
+
+/// Renders a `CargoMetadata` struct into deterministic `cargo metadata --format-version 1` JSON.
+pub fn render_metadata_json(meta: CargoMetadata) -> str {
+    let out = "{\"packages\":["
+    for i in 0..meta.packages.len() {
+        if i > 0 { out.push(",") }
+        let p = meta.packages[i]
+        out.push("{\"name\":")
+        push_json_str(mut out, p.name)
+        out.push(",\"version\":")
+        push_json_str(mut out, p.version)
+        out.push(",\"id\":")
+        push_json_str(mut out, p.id)
+        out.push(",\"license\":")
+        push_json_opt_str(mut out, if p.license.is_empty() { .None } else { .Some(p.license) })
+        out.push(",\"description\":")
+        push_json_opt_str(mut out, if p.description.is_empty() { .None } else { .Some(p.description) })
+        out.push(",\"repository\":")
+        push_json_opt_str(mut out, if p.repository.is_empty() { .None } else { .Some(p.repository) })
+        out.push(",\"homepage\":")
+        push_json_opt_str(mut out, if p.homepage.is_empty() { .None } else { .Some(p.homepage) })
+        out.push(",\"documentation\":")
+        push_json_opt_str(mut out, if p.documentation.is_empty() { .None } else { .Some(p.documentation) })
+        out.push(",\"rust_version\":")
+        push_json_opt_str(mut out, if p.rust_version.is_empty() { .None } else { .Some(p.rust_version) })
+        out.push(",\"dependencies\":[")
+        for d_i in 0..p.dependencies.len() {
+            if d_i > 0 { out.push(",") }
+            let d = p.dependencies[d_i]
+            out.push("{\"name\":")
+            push_json_str(mut out, d.name)
+            out.push(",\"req\":")
+            push_json_str(mut out, d.req)
+            out.push(",\"kind\":")
+            push_json_opt_str(mut out, if d.kind.is_empty() { .None } else { .Some(d.kind) })
+            out.push(",\"optional\":${if d.optional { "true" } else { "false" }}")
+            out.push(",\"uses_default_features\":${if d.uses_default_features { "true" } else { "false" }}")
+            out.push(",\"features\":")
+            push_json_str_array(mut out, d.features)
+            out.push("}")
+        }
+        out.push("],\"targets\":[")
+        for t_i in 0..p.targets.len() {
+            if t_i > 0 { out.push(",") }
+            let t = p.targets[t_i]
+            out.push("{\"kind\":")
+            push_json_str_array(mut out, t.kinds)
+            out.push(",\"crate_types\":")
+            push_json_str_array(mut out, t.crate_types)
+            out.push(",\"name\":")
+            push_json_str(mut out, t.name)
+            out.push(",\"src_path\":")
+            push_json_str(mut out, t.src_path)
+            out.push(",\"edition\":")
+            push_json_str(mut out, t.edition)
+            out.push(",\"required-features\":")
+            push_json_str_array(mut out, t.required_features)
+            out.push(",\"test\":${if t.is_test { "true" } else { "false" }}")
+            out.push(",\"doctest\":${if t.doctest { "true" } else { "false" }}")
+            out.push(",\"bench\":${if t.bench { "true" } else { "false" }}")
+            out.push(",\"doc\":${if t.doc { "true" } else { "false" }}")
+            out.push(",\"harness\":${if t.harness { "true" } else { "false" }}}")
+        }
+        out.push("],\"features\":{},\"manifest_path\":")
+        push_json_str(mut out, p.manifest_path)
+        out.push(",\"metadata\":null,\"publish\":null,\"authors\":")
+        push_json_str_array(mut out, p.authors)
+        out.push(",\"categories\":[],\"keywords\":[],\"edition\":")
+        push_json_str(mut out, p.edition)
+        out.push("}")
+    }
+    out.push("],\"workspace_members\":")
+    push_json_str_array(mut out, meta.workspace_members)
+    out.push(",\"workspace_default_members\":")
+    push_json_str_array(mut out, meta.workspace_default_members)
+    out.push(",\"resolve\":{\"nodes\":[")
+    for n_i in 0..meta.resolve.nodes.len() {
+        if n_i > 0 { out.push(",") }
+        let n = meta.resolve.nodes[n_i]
+        out.push("{\"id\":")
+        push_json_str(mut out, n.id)
+        out.push(",\"dependencies\":")
+        push_json_str_array(mut out, n.dependencies)
+        out.push(",\"deps\":[")
+        for rd_i in 0..n.deps.len() {
+            if rd_i > 0 { out.push(",") }
+            let rd = n.deps[rd_i]
+            out.push("{\"name\":")
+            push_json_str(mut out, rd.name)
+            out.push(",\"pkg\":")
+            push_json_str(mut out, rd.pkg)
+            out.push(",\"dep_kinds\":[{\"kind\":")
+            push_json_opt_str(mut out, if rd.kind.is_empty() { .None } else { .Some(rd.kind) })
+            out.push(",\"target\":null}]}")
+        }
+        out.push("],\"features\":")
+        push_json_str_array(mut out, n.features)
+        out.push("}")
+    }
+    out.push("],\"root\":")
+    push_json_opt_str(mut out, meta.resolve.root)
+    out.push("},\"target_directory\":")
+    push_json_str(mut out, meta.target_directory)
+    out.push(",\"version\":${meta.version},\"workspace_root\":")
+    push_json_str(mut out, meta.workspace_root)
+    out.push(",\"metadata\":null}\n")
+    out
+}
+
+/// Loads a workspace from disk, discovers each member's Cargo targets, and builds v1 metadata.
+pub fn metadata_from_fs(root_dir: str, target_dir: str) -> Result<CargoMetadata, str> needs { std.sys.Fs } {
+    let ws = match quarz_pkg_workspace.load_workspace_fs(root_dir) {
+        .Ok(w) => w,
+        .Err(e) => return .Err("${e.code}: ${e.message}"),
+    }
+    let targets_map: Map<str, Vec<quarz_pkg_targets.Target>> = Map.new()
+    let root_view: view str = root_dir[0..root_dir.len()]
+    for i in 0..ws.members.len() {
+        let rel = ws.members[i].rel_path
+        let pkg_dir = if rel == "." { "$root_view" } else { std.path.join(root_dir, rel) }
+        let ts = quarz_pkg_targets.discover_from_dir(pkg_dir) catch {
+            quarz_pkg_targets.TargetError { message, .. } => return .Err("targets($rel): $message"),
+            std.sys.IoError { .. } => return .Err("targets($rel): I/O error"),
+            std.Malformed { .. } => return .Err("targets($rel): invalid UTF-8"),
+        }
+        targets_map.insert(rel.clone(), ts)
+    }
+    .Ok(build_metadata(ws, targets_map, root_dir, target_dir))
+}
+
+// ---------------------------------------------------------------------------
+// 2. Safe tracked read-only `build.rs` host
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum PolicyDecision {
+    Allowed
+    BlockedHidden
+    BlockedEnv
+    BlockedGit
+    BlockedTraversal
+    BlockedAbsolute
+    BlockedInvalidPath
+}
+
+pub struct SandboxPolicy {
+    pub workspace_root: str
+    pub block_hidden: bool = true
+    pub block_env: bool = true
+    pub block_git: bool = true
+}
+
+pub struct TrackedAsset {
+    pub path: str
+    pub blake3_hex: str
+    pub size: u64
+}
+
+pub struct BlockedRead {
+    pub path: str
+    pub decision: PolicyDecision
+}
+
+pub struct EnvPair {
+    pub key: str
+    pub value: str
+}
+
+pub struct BuildOutput {
+    pub tracked_assets: Vec<TrackedAsset>
+    pub rerun_if_changed: Vec<str>
+    pub rerun_if_env_changed: Vec<str>
+    pub rustc_cfgs: Vec<str>
+    pub rustc_envs: Vec<EnvPair>
+    pub link_libs: Vec<str>
+    pub link_search: Vec<str>
+    pub warnings: Vec<str>
+    pub blocked_reads: Vec<BlockedRead>
+}
+
+pub fn default_sandbox(workspace_root: str) -> SandboxPolicy {
+    SandboxPolicy { workspace_root: workspace_root.clone() }
+}
+
+priv fn is_env_segment(seg: str) -> bool {
+    seg == ".env" || seg.starts_with(".env.") || seg.starts_with(".env-")
+}
+
+/// Validates a `build.rs` read path against strict read-only workspace sandbox rules.
+/// Blocks `.env*`, `.git/*`, hidden dot-files/dirs, `..` traversal escapes, absolute paths
+/// outside `workspace_root`, NUL bytes, and backslashes.
+pub fn validate_read_path(policy: SandboxPolicy, raw_path: str) -> Result<str, PolicyDecision> {
+    if raw_path.is_empty() {
+        return .Err(.BlockedInvalidPath)
+    }
+    for i in 0..raw_path.len() {
+        let b = raw_path.byte(i)
+        if b == 0 || b == '\\' {
+            return .Err(.BlockedInvalidPath)
+        }
+    }
+    let rel_raw: str = if raw_path.starts_with("/") {
+        let root = policy.workspace_root
+        if !root.is_empty() && raw_path.starts_with(root) {
+            if raw_path.len() == root.len() {
+                return .Err(.BlockedInvalidPath)
+            }
+            if raw_path.byte(root.len()) == '/' {
+                let tail: view str = raw_path[root.len() + 1..raw_path.len()]
+                "$tail"
+            } else {
+                return .Err(.BlockedAbsolute)
+            }
+        } else {
+            return .Err(.BlockedAbsolute)
+        }
+    } else {
+        raw_path.clone()
+    }
+
+    let parts = rel_raw.split("/")
+    let stack: Vec<str> = []
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if stack.len() == 0 {
+                return .Err(.BlockedTraversal)
+            }
+            stack.truncate(stack.len() - 1)
+            continue
+        }
+        if policy.block_env && is_env_segment(seg) {
+            return .Err(.BlockedEnv)
+        }
+        if policy.block_git && seg == ".git" {
+            return .Err(.BlockedGit)
+        }
+        if policy.block_hidden && seg.starts_with(".") {
+            return .Err(.BlockedHidden)
+        }
+        stack.push(seg.clone())
+    }
+    if stack.len() == 0 {
+        return .Err(.BlockedInvalidPath)
+    }
+    .Ok(std.text.join(stack, "/"))
+}
+
+/// Computes the deterministic lowercase hex BLAKE3 digest of `data`.
+pub fn hash_bytes_blake3(data: [u8]) -> str {
+    let digest = quarz_blake3.hash(data)
+    quarz_blake3.to_hex(digest.view_of())
+}
+
+priv fn empty_build_output() -> BuildOutput {
+    BuildOutput {
+        tracked_assets: [],
+        rerun_if_changed: [],
+        rerun_if_env_changed: [],
+        rustc_cfgs: [],
+        rustc_envs: [],
+        link_libs: [],
+        link_search: [],
+        warnings: [],
+        blocked_reads: [],
+    }
+}
+
+priv fn apply_directive_line(mut out: BuildOutput, raw_line: str) {
+    let line = trim_ascii(raw_line)
+    let body: str = if line.starts_with("cargo::") {
+        let v: view str = line[7..line.len()]
+        "$v"
+    } else if line.starts_with("cargo:") {
+        let v: view str = line[6..line.len()]
+        "$v"
+    } else {
+        return
+    }
+    let eq_opt = try body.find("=")
+    if eq_opt is .Err(_) { return }
+    let eq = eq_opt.unwrap_or(0)
+    let key_v: view str = body[0..eq]
+    let val_v: view str = body[eq + 1..body.len()]
+    let key = "$key_v"
+    let val = "$val_v"
+    if key == "rerun-if-changed" {
+        push_unique(mut out.rerun_if_changed, val)
+    } else if key == "rerun-if-env-changed" {
+        push_unique(mut out.rerun_if_env_changed, val)
+    } else if key == "rustc-cfg" {
+        push_unique(mut out.rustc_cfgs, val)
+    } else if key == "rustc-env" {
+        let sub_opt = try val.find("=")
+        if sub_opt is .Ok(sub_eq) {
+            let ek: view str = val[0..sub_eq]
+            let ev: view str = val[sub_eq + 1..val.len()]
+            out.rustc_envs.push(EnvPair { key: "$ek", value: "$ev" })
+        }
+    } else if key == "rustc-link-lib" {
+        push_unique(mut out.link_libs, val)
+    } else if key == "rustc-link-search" {
+        push_unique(mut out.link_search, val)
+    } else if key == "warning" {
+        out.warnings.push(val)
+    }
+}
+
+/// Parses `cargo:` and `cargo::` build-script directive lines from stdout.
+pub fn parse_build_directives(stdout: str) -> BuildOutput {
+    let out = empty_build_output()
+    let lines = stdout.lines()
+    for i in 0..lines.len() {
+        apply_directive_line(mut out, lines[i])
+    }
+    out
+}
+
+priv fn finalize_build_output(mut out: BuildOutput) {
+    out.tracked_assets.sort_by({ a, b => str_cmp(a.path, b.path) })
+    out.rerun_if_changed.sort()
+    out.rerun_if_env_changed.sort()
+    out.rustc_cfgs.sort()
+    out.link_libs.sort()
+    out.link_search.sort()
+    out.blocked_reads.sort_by({ a, b => str_cmp(a.path, b.path) })
+}
+
+/// Evaluates `build.rs` reads against an in-memory file map under `policy`,
+/// BLAKE3-hashing every allowed asset and merging parsed directives.
+priv fn eval_build_reads_mem(
+    policy: SandboxPolicy,
+    files: Map<str, Vec<u8>>,
+    requested_paths: Vec<str>,
+    directive_stdout: str,
+) -> BuildOutput {
+    let out = parse_build_directives(directive_stdout)
+    for i in 0..requested_paths.len() {
+        let req = requested_paths[i]
+        match validate_read_path(policy, req) {
+            .Err(dec) => out.blocked_reads.push(BlockedRead { path: req.clone(), decision: dec }),
+            .Ok(norm) => {
+                if files.get_view(norm) is .Some(data) {
+                    let digest = hash_bytes_blake3(data.view_of())
+                    out.tracked_assets.push(TrackedAsset {
+                        path: norm.clone(),
+                        blake3_hex: digest,
+                        size: data.len(),
+                    })
+                    push_unique(mut out.rerun_if_changed, norm)
+                }
+            },
+        }
+    }
+    finalize_build_output(mut out)
+    out
+}
+
+/// Evaluates `build.rs` read-only workspace reads on disk under `policy`,
+/// BLAKE3-hashing every allowed asset and merging parsed directives.
+pub fn eval_build_reads_fs(
+    policy: SandboxPolicy,
+    requested_paths: Vec<str>,
+    directive_stdout: str,
+) -> BuildOutput needs { std.sys.Fs } {
+    let out = parse_build_directives(directive_stdout)
+    for i in 0..requested_paths.len() {
+        let req = requested_paths[i]
+        match validate_read_path(policy, req) {
+            .Err(dec) => out.blocked_reads.push(BlockedRead { path: req.clone(), decision: dec }),
+            .Ok(norm) => {
+                let full_path = std.path.join(policy.workspace_root, norm)
+                if (try std.sys.Fs.read(full_path)) is .Ok(data) {
+                    let digest = hash_bytes_blake3(data.view_of())
+                    out.tracked_assets.push(TrackedAsset {
+                        path: norm.clone(),
+                        blake3_hex: digest,
+                        size: data.len(),
+                    })
+                    push_unique(mut out.rerun_if_changed, norm)
+                }
+            },
+        }
+    }
+    finalize_build_output(mut out)
+    out
+}
+
+/// Renders captured `build.rs` directives in deterministic canonical `cargo:` form.
+pub fn render_build_directives(out: BuildOutput) -> str {
+    let text = ""
+    for i in 0..out.rerun_if_changed.len() {
+        text.push("cargo:rerun-if-changed=${out.rerun_if_changed[i]}\n")
+    }
+    for i in 0..out.rerun_if_env_changed.len() {
+        text.push("cargo:rerun-if-env-changed=${out.rerun_if_env_changed[i]}\n")
+    }
+    for i in 0..out.rustc_cfgs.len() {
+        text.push("cargo:rustc-cfg=${out.rustc_cfgs[i]}\n")
+    }
+    for i in 0..out.rustc_envs.len() {
+        let e = out.rustc_envs[i]
+        text.push("cargo:rustc-env=${e.key}=${e.value}\n")
+    }
+    for i in 0..out.link_libs.len() {
+        text.push("cargo:rustc-link-lib=${out.link_libs[i]}\n")
+    }
+    for i in 0..out.link_search.len() {
+        text.push("cargo:rustc-link-search=${out.link_search[i]}\n")
+    }
+    for i in 0..out.warnings.len() {
+        text.push("cargo:warning=${out.warnings[i]}\n")
+    }
+    text
+}
+
+// ---------------------------------------------------------------------------
+// 3. Native `harness = false` target runner/descriptor
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum HarnessKind {
+    LibTest
+    CustomBinary
+    None
+}
+
+pub struct TestTargetDescriptor {
+    pub name: str
+    pub kind: quarz_pkg_targets.TargetKind
+    pub path: str
+    pub harness: HarnessKind
+    pub required_features: Vec<str>
+}
+
+pub struct TestRunResult {
+    pub name: str
+    pub harness: HarnessKind
+    pub exit_code: u8
+    pub passed: bool
+    pub stdout: str
+    pub stderr: str
+}
+
+/// Converts a discovered Cargo `Target` into a harness-aware test/bench descriptor.
+pub fn describe_target(t: quarz_pkg_targets.Target) -> TestTargetDescriptor {
+    let harness = match t.test_mode {
+        .Harness => HarnessKind.LibTest
+        .Own => HarnessKind.CustomBinary
+        .None => HarnessKind.None
+    }
+    let req: Vec<str> = []
+    for i in 0..t.required_features.len() { req.push(t.required_features[i].clone()) }
+    TestTargetDescriptor {
+        name: t.name.clone(),
+        kind: t.kind,
+        path: t.path.clone(),
+        harness,
+        required_features: req,
+    }
+}
+
+/// Returns descriptors for all runnable test and benchmark targets.
+pub fn describe_runnable_targets(targets: Vec<quarz_pkg_targets.Target>) -> Vec<TestTargetDescriptor> {
+    let out: Vec<TestTargetDescriptor> = []
+    for i in 0..targets.len() {
+        let t = targets[i]
+        if (t.kind == .Test || t.kind == .Bench) && t.test_mode != .None {
+            out.push(describe_target(t))
+        }
+    }
+    out
+}
+
+priv fn exit_to_u8(e: std.sys.Exit) -> u8 {
+    match e {
+        .Code { code } => code
+        .Signal { number } => if number < 128 { 128 + number } else { 255 }
+        .Unknown => 1
+    }
+}
+
+/// Executes a `harness = false` custom test/bench binary and captures its exit code and output.
+pub fn run_custom_binary(
+    desc: TestTargetDescriptor,
+    exe_path: str,
+    extra_args: Vec<str>,
+) -> TestRunResult needs { std.sys.Process } {
+    if desc.harness != .CustomBinary {
+        return TestRunResult {
+            name: desc.name.clone(),
+            harness: desc.harness,
+            exit_code: 2,
+            passed: false,
+            stdout: "",
+            stderr: "refusing to run target '${desc.name}' with harness=${desc.harness} as custom binary",
+        }
+    }
+    let cmd = std.sys.command(exe_path)
+    for i in 0..extra_args.len() {
+        cmd.args.push(extra_args[i].clone())
+    }
+    let o = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            return TestRunResult {
+                name: desc.name.clone(),
+                harness: desc.harness,
+                exit_code: exit_to_u8(output.status),
+                passed: false,
+                stdout: output.stdout,
+                stderr: output.stderr,
+            }
+        }
+        std.sys.IoError { .. } => {
+            return TestRunResult {
+                name: desc.name.clone(),
+                harness: desc.harness,
+                exit_code: 127,
+                passed: false,
+                stdout: "",
+                stderr: "failed to spawn custom binary '$exe_path'",
+            }
+        }
+    }
+    let code = exit_to_u8(o.status)
+    TestRunResult {
+        name: desc.name.clone(),
+        harness: desc.harness,
+        exit_code: code,
+        passed: code == 0,
+        stdout: o.stdout,
+        stderr: o.stderr,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. CLI entrypoint
+// ---------------------------------------------------------------------------
+
+priv fn usage() -> str {
+    "usage:\n  quarz-build-host metadata [--root DIR] [--target-dir DIR]\n  quarz-build-host describe-targets [DIR]\n  quarz-build-host build-reads [--root DIR] PATH...\n  quarz-build-host build-directives\n"
+}
+
+priv fn write_stdout(s: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s).view_of()) catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 0 || args[0] == "-h" || args[0] == "--help" {
+        return write_stdout(usage())
+    }
+    let cmd = args[0]
+    if cmd == "metadata" {
+        let root = "."
+        let tdir = "target"
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--root" && i + 1 < args.len() {
+                root = args[i + 1].clone()
+                i += 2
+            } else if args[i] == "--target-dir" && i + 1 < args.len() {
+                tdir = args[i + 1].clone()
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        let meta = match metadata_from_fs(root, tdir) {
+            .Ok(m) => m,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("quarz-build-host: $msg")
+                return 1
+            },
+        }
+        return write_stdout(render_metadata_json(meta))
+    }
+    if cmd == "describe-targets" {
+        let dir = if args.len() >= 2 { args[1] } else { "." }
+        let targets = quarz_pkg_targets.discover_from_dir(dir) catch {
+            quarz_pkg_targets.TargetError { message, .. } => {
+                std.sys.Stdio.eprintln("quarz-build-host: $message")
+                return 1
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("quarz-build-host: I/O error")
+                return 1
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("quarz-build-host: invalid UTF-8")
+                return 1
+            },
+        }
+        let descs = describe_runnable_targets(targets)
+        let out = ""
+        for i in 0..descs.len() {
+            let d = descs[i]
+            out.push("${d.kind}\t${d.name}\t${d.harness}\t${d.path}\n")
+        }
+        return write_stdout(out)
+    }
+    if cmd == "build-reads" {
+        let root = "."
+        let paths: Vec<str> = []
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--root" && i + 1 < args.len() {
+                root = args[i + 1].clone()
+                i += 2
+            } else {
+                paths.push(args[i].clone())
+                i += 1
+            }
+        }
+        let policy = default_sandbox(root)
+        let bout = eval_build_reads_fs(policy, paths, "")
+        let out = render_build_directives(bout)
+        for bi in 0..bout.blocked_reads.len() {
+            let br = bout.blocked_reads[bi]
+            out.push("blocked:${br.path}:${br.decision}\n")
+        }
+        return write_stdout(out)
+    }
+    if cmd == "build-directives" {
+        let data = std.sys.Stdio.read_all_bytes(16_777_216) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        let text = data.to_str() catch {
+            std.Malformed { .. } => return 1,
+        }
+        let parsed = parse_build_directives(text)
+        finalize_build_output(mut parsed)
+        return write_stdout(render_build_directives(parsed))
+    }
+    std.sys.Stdio.eprintln(usage())
+    2
+}

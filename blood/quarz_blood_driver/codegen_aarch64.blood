@@ -1,0 +1,1821 @@
+namespace quarz_blood_driver
+
+// Pure-Blood Rust-to-AArch64 (ARMv8-A) Linux ELF64 compiler.
+// Validates syntax with `quarz_rust_parser.parse_edition(src, .Rust2021)` and emits
+// a standalone `EM_AARCH64` `ET_EXEC` binary using `quarz_aarch64` + `quarz_elf64`.
+//
+// ABI & Runtime Conventions (AAPCS64 + Linux aarch64):
+// - Arguments passed in x0..x7; return value in x0.
+// - Frame pointer x29, link register x30; sp kept 16-byte aligned at all times.
+// - x28 holds the global bump-allocator heap pointer (initialized to HEAP_VADDR in _start).
+// - `_start` calls `main` and exits via Linux aarch64 `sys_exit(93)` (`svc #0`).
+// - `print_i64` / `println_i64` emit Linux aarch64 `sys_write(64)` (`svc #0`).
+
+pub const A64_BASE_VADDR: u64 = 0x400000
+pub const A64_TEXT_OFF: u64 = 0x1000
+pub const A64_TEXT_VADDR: u64 = 0x401000
+pub const A64_HEAP_VADDR: u64 = 0x410000
+pub const A64_HEAP_SIZE: u64 = 0x10000
+pub const A64_FRAME_BYTES: u32 = 512
+
+pub const SYS_WRITE_AARCH64: u64 = 64
+pub const SYS_EXIT_AARCH64: u64 = 93
+
+priv struct A64StructField {
+    name: str
+    offset: u32
+}
+
+priv struct A64StructDef {
+    name: str
+    fields: Vec<A64StructField>
+    byte_size: u32
+}
+
+priv struct A64EnumVariant {
+    name: str
+    tag: i64
+    has_payload: bool
+}
+
+priv struct A64EnumDef {
+    name: str
+    variants: Vec<A64EnumVariant>
+}
+
+priv struct A64FuncDef {
+    name: str
+    label: u64
+    param_count: u32
+    has_ret: bool
+    ret_ty: str
+}
+
+priv struct A64ConstDef {
+    name: str
+    val: i64
+}
+
+priv struct A64Local {
+    name: str
+    slot: u32
+    ty_name: str
+}
+
+@derive(Copy)
+priv struct A64LoopTarget {
+    break_lbl: u64
+    cont_lbl: u64
+}
+
+priv struct A64Compiler {
+    src: str
+    toks: Vec<quarz_rust_parser.Token>
+    pos: u64
+    structs: Vec<A64StructDef>
+    enums: Vec<A64EnumDef>
+    consts: Vec<A64ConstDef>
+    funcs: Vec<A64FuncDef>
+    locals: Vec<A64Local>
+    next_slot: u32
+    loops: Vec<A64LoopTarget>
+    epilogue_lbl: u64
+    cur_impl_ty: str
+    max_slot: u32
+}
+
+priv fn a64_cur(c: A64Compiler) -> quarz_rust_parser.Token {
+    let n = c.toks.len()
+    if c.pos < n { c.toks[c.pos] } else { c.toks[n - 1] }
+}
+
+priv fn a64_kind(c: A64Compiler) -> quarz_rust_parser.TokenKind {
+    a64_cur(c).kind
+}
+
+priv fn a64_peek(c: A64Compiler, off: u64) -> quarz_rust_parser.TokenKind {
+    let idx = c.pos + off
+    if idx < c.toks.len() { c.toks[idx].kind } else { .Eof }
+}
+
+priv fn a64_pos_kind(c: A64Compiler, p: u64) -> quarz_rust_parser.TokenKind {
+    if p < c.toks.len() { c.toks[p].kind } else { .Eof }
+}
+
+priv fn a64_pos_text(c: A64Compiler, p: u64) -> view str {
+    if p < c.toks.len() {
+        slice_safe(c.src, c.toks[p].start, c.toks[p].end)
+    } else {
+        ""
+    }
+}
+
+priv fn a64_bump(mut c: A64Compiler) -> quarz_rust_parser.Token {
+    let t = a64_cur(c)
+    if c.pos + 1 < c.toks.len() {
+        c.pos += 1
+    }
+    t
+}
+
+priv fn a64_eat(mut c: A64Compiler, k: quarz_rust_parser.TokenKind) -> bool {
+    if a64_kind(c) == k {
+        let _ = a64_bump(mut c)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn a64_expect(mut c: A64Compiler, k: quarz_rust_parser.TokenKind, msg: str) -> Result<(), str> {
+    if a64_kind(c) == k {
+        let _ = a64_bump(mut c)
+        .Ok(())
+    } else {
+        .Err(msg.clone())
+    }
+}
+
+priv fn a64_text(c: A64Compiler, tok: quarz_rust_parser.Token) -> view str {
+    slice_safe(c.src, tok.start, tok.end)
+}
+
+priv fn a64_cur_text(c: A64Compiler) -> view str {
+    a64_text(c, a64_cur(c))
+}
+
+priv fn a64_err(msg: str) -> Result<(), str> {
+    .Err(msg.clone())
+}
+
+priv fn a64_skip_balanced(mut c: A64Compiler, open: quarz_rust_parser.TokenKind, close: quarz_rust_parser.TokenKind) {
+    let depth: u32 = 0
+    while a64_kind(c) != .Eof {
+        let k = a64_kind(c)
+        let _ = a64_bump(mut c)
+        if k == open {
+            depth += 1
+        } else if k == close {
+            if depth <= 1 { return }
+            depth -= 1
+        }
+    }
+}
+
+priv fn a64_skip_type(mut c: A64Compiler) {
+    let angle: u32 = 0
+    while a64_kind(c) != .Eof {
+        let k = a64_kind(c)
+        if k == .Lt {
+            angle += 1
+            let _ = a64_bump(mut c)
+        } else if k == .Gt {
+            if angle == 0 { return }
+            angle -= 1
+            let _ = a64_bump(mut c)
+        } else if k == .Shr {
+            if angle == 0 { return }
+            if angle >= 2 { angle -= 2 } else { angle = 0 }
+            let _ = a64_bump(mut c)
+        } else if k == .LBracket {
+            a64_skip_balanced(mut c, .LBracket, .RBracket)
+        } else if k == .LParen {
+            a64_skip_balanced(mut c, .LParen, .RParen)
+        } else if angle == 0 && (k == .Comma || k == .Eq || k == .Semi || k == .RParen || k == .LBrace || k == .RBrace || k == .Arrow) {
+            return
+        } else {
+            let _ = a64_bump(mut c)
+        }
+    }
+}
+
+priv fn a64_resolve_ty(c: A64Compiler, name: str) -> str {
+    if name == "Self" && !c.cur_impl_ty.is_empty() {
+        c.cur_impl_ty.clone()
+    } else {
+        name
+    }
+}
+
+priv fn a64_read_simple_type_name(mut c: A64Compiler) -> str {
+    let ty_name = ""
+    if a64_kind(c) == .Amp {
+        let _ = a64_bump(mut c)
+        let _ = a64_eat(mut c, .KwMut)
+    }
+    if a64_kind(c) == .Ident {
+        ty_name = a64_cur_text(c).to_owned()
+    } else if a64_kind(c) == .KwSelfUpper {
+        ty_name = a64_resolve_ty(c, "Self")
+    }
+    a64_skip_type(mut c)
+    ty_name
+}
+
+priv fn a64_find_struct(c: A64Compiler, name: view str) -> Option<u64> {
+    for i in 0..c.structs.len() {
+        if c.structs[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn a64_find_field_offset(c: A64Compiler, ty_name: str, field_name: view str) -> Result<u32, str> {
+    if !ty_name.is_empty() {
+        if a64_find_struct(c, ty_name) is .Some(si) {
+            let sd = c.structs[si]
+            for j in 0..sd.fields.len() {
+                if sd.fields[j].name == field_name {
+                    return .Ok(sd.fields[j].offset)
+                }
+            }
+            return .Err("unknown field on struct")
+        }
+    }
+    for i in 0..c.structs.len() {
+        let sd = c.structs[i]
+        for j in 0..sd.fields.len() {
+            if sd.fields[j].name == field_name {
+                return .Ok(sd.fields[j].offset)
+            }
+        }
+    }
+    .Err("unknown struct field '$field_name'")
+}
+
+priv fn a64_find_enum(c: A64Compiler, name: view str) -> Option<u64> {
+    for i in 0..c.enums.len() {
+        if c.enums[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn a64_find_enum_variant(c: A64Compiler, enum_name: view str, var_name: view str) -> Option<(i64, bool)> {
+    if a64_find_enum(c, enum_name) is .Some(ei) {
+        let ed = c.enums[ei]
+        for j in 0..ed.variants.len() {
+            if ed.variants[j].name == var_name {
+                return .Some((ed.variants[j].tag, ed.variants[j].has_payload))
+            }
+        }
+    }
+    .None
+}
+
+priv fn a64_find_func(c: A64Compiler, name: view str) -> Option<A64FuncDef> {
+    for i in 0..c.funcs.len() {
+        if c.funcs[i].name == name {
+            return .Some(c.funcs[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn a64_find_method(c: A64Compiler, ty_name: view str, method_name: view str) -> Option<A64FuncDef> {
+    if !ty_name.is_empty() {
+        let mangled = "$ty_name::$method_name"
+        if a64_find_func(c, mangled) is .Some(f) {
+            return .Some(f)
+        }
+    }
+    let suffix = "::$method_name"
+    for i in 0..c.funcs.len() {
+        if c.funcs[i].name.ends_with(suffix) {
+            return .Some(c.funcs[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn a64_find_const(c: A64Compiler, name: view str) -> Option<i64> {
+    let i = c.consts.len()
+    while i > 0 {
+        i -= 1
+        if c.consts[i].name == name {
+            return .Some(c.consts[i].val)
+        }
+    }
+    .None
+}
+
+priv fn a64_find_local(c: A64Compiler, name: view str) -> Option<A64Local> {
+    let i = c.locals.len()
+    while i > 0 {
+        i -= 1
+        if c.locals[i].name == name {
+            return .Some(c.locals[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn a64_alloc_slot(mut c: A64Compiler, name: str, ty_name: str) -> Result<u32, str> {
+    let slot = c.next_slot
+    if slot >= 64 {
+        return .Err("too many local variables in function (max 64)")
+    }
+    c.next_slot += 1
+    if c.next_slot > c.max_slot {
+        c.max_slot = c.next_slot
+    }
+    c.locals.push(A64Local { name: name.clone(), slot: slot, ty_name: ty_name.clone() })
+    .Ok(slot)
+}
+
+priv fn a64_alloc_temp(mut c: A64Compiler) -> Result<u32, str> {
+    a64_alloc_slot(mut c, "", "")
+}
+
+// ---------- Low-level AArch64 emit helpers ----------
+
+@overflow(wrap)
+priv fn i64_bits_to_u64(v: i64) -> u64 {
+    if v < 0 {
+        if v == std.i64.MIN {
+            1 << 63
+        } else {
+            0 - (0 - v).to_u64()
+        }
+    } else {
+        v.to_u64()
+    }
+}
+
+priv fn a64_enc_err(_e: quarz_aarch64.EncErr) -> str {
+    "aarch64 encoding error"
+}
+
+priv fn a64_push(mut a: quarz_aarch64.Asm, reg: u8) -> Result<(), str> {
+    try {
+        quarz_aarch64.emit_sub_imm(mut a, .W64, quarz_aarch64.SP, quarz_aarch64.SP, 16, false)?
+        quarz_aarch64.emit_str(mut a, .W64, reg, quarz_aarch64.SP, 0)?
+    } catch {
+        e => return .Err(a64_enc_err(e)),
+    }
+    .Ok(())
+}
+
+priv fn a64_pop(mut a: quarz_aarch64.Asm, reg: u8) -> Result<(), str> {
+    try {
+        quarz_aarch64.emit_ldr(mut a, .W64, reg, quarz_aarch64.SP, 0)?
+        quarz_aarch64.emit_add_imm(mut a, .W64, quarz_aarch64.SP, quarz_aarch64.SP, 16, false)?
+    } catch {
+        e => return .Err(a64_enc_err(e)),
+    }
+    .Ok(())
+}
+
+priv fn a64_load_local(mut a: quarz_aarch64.Asm, dst: u8, slot: u32) -> Result<(), str> {
+    let off = (slot.to_i64() + 1) * 8
+    try {
+        if off <= 256 {
+            quarz_aarch64.emit_ldur(mut a, .W64, dst, quarz_aarch64.FP, 0 - off)?
+        } else {
+            quarz_aarch64.emit_sub_imm(mut a, .W64, 10, quarz_aarch64.FP, off.to_u32(), false)?
+            quarz_aarch64.emit_ldr(mut a, .W64, dst, 10, 0)?
+        }
+    } catch {
+        e => return .Err(a64_enc_err(e)),
+    }
+    .Ok(())
+}
+
+priv fn a64_store_local(mut a: quarz_aarch64.Asm, src: u8, slot: u32) -> Result<(), str> {
+    let off = (slot.to_i64() + 1) * 8
+    try {
+        if off <= 256 {
+            quarz_aarch64.emit_stur(mut a, .W64, src, quarz_aarch64.FP, 0 - off)?
+        } else {
+            quarz_aarch64.emit_sub_imm(mut a, .W64, 10, quarz_aarch64.FP, off.to_u32(), false)?
+            quarz_aarch64.emit_str(mut a, .W64, src, 10, 0)?
+        }
+    } catch {
+        e => return .Err(a64_enc_err(e)),
+    }
+    .Ok(())
+}
+
+priv fn a64_mov_i64(mut a: quarz_aarch64.Asm, dst: u8, val: i64) -> Result<(), str> {
+    try {
+        quarz_aarch64.emit_mov_imm64(mut a, dst, i64_bits_to_u64(val))?
+    } catch {
+        e => return .Err(a64_enc_err(e)),
+    }
+    .Ok(())
+}
+
+priv fn a64_bump_alloc(mut a: quarz_aarch64.Asm, dst: u8, byte_size: u32) -> Result<(), str> {
+    let aligned: u32 = if byte_size == 0 { 8 } else { ((byte_size + 7) / 8) * 8 }
+    try {
+        quarz_aarch64.emit_mov_reg(mut a, .W64, dst, 28)?
+        quarz_aarch64.emit_add_imm(mut a, .W64, 28, 28, aligned, false)?
+    } catch {
+        e => return .Err(a64_enc_err(e)),
+    }
+    .Ok(())
+}
+
+priv fn a64_emit_sys_write_i64(mut a: quarz_aarch64.Asm) -> Result<(), str> {
+    // Expects value in x0; writes raw 8-byte buffer from [sp] to fd=1 via sys_write(64).
+    a64_push(mut a, 0)?
+    try {
+        quarz_aarch64.emit_mov_sp(mut a, 1, quarz_aarch64.SP)?
+        quarz_aarch64.emit_movz(mut a, .W64, 0, 1, 0)?
+        quarz_aarch64.emit_movz(mut a, .W64, 2, 8, 0)?
+        quarz_aarch64.emit_movz(mut a, .W64, 8, SYS_WRITE_AARCH64.to_u16(), 0)?
+    } catch {
+        e => return .Err(a64_enc_err(e)),
+    }
+    quarz_aarch64.emit_svc(mut a, 0)
+    a64_pop(mut a, 0)?
+    .Ok(())
+}
+
+// ---------- Constant expression evaluator ----------
+
+priv fn a64_eval_const_primary(c: A64Compiler, p: u64) -> Option<(i64, u64)> {
+    let k = a64_pos_kind(c, p)
+    if k == .IntLit {
+        let v = match parse_rust_int(a64_pos_text(c, p)) {
+            .Ok(n) => n,
+            .Err(_) => return .None,
+        }
+        return .Some((v, p + 1))
+    }
+    if k == .KwTrue { return .Some((1, p + 1)) }
+    if k == .KwFalse { return .Some((0, p + 1)) }
+    if k == .Minus {
+        let (v, np) = a64_eval_const_primary(c, p + 1)?
+        return .Some((0i64 - v, np))
+    }
+    if k == .Bang {
+        let (v, np) = a64_eval_const_primary(c, p + 1)?
+        return .Some((if v == 0 { 1 } else { 0 }, np))
+    }
+    if k == .LParen {
+        let (v, np) = a64_eval_const_bin(c, p + 1, 1)?
+        if a64_pos_kind(c, np) != .RParen { return .None }
+        return .Some((v, np + 1))
+    }
+    if k == .Ident {
+        let nm = a64_pos_text(c, p)
+        let nk = a64_pos_kind(c, p + 1)
+        if nk == .ColonColon || nk == .LParen || nk == .LBrace || nk == .Bang || nk == .Dot || nk == .LBracket {
+            return .None
+        }
+        if a64_find_const(c, nm) is .Some(cv) {
+            return .Some((cv, p + 1))
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn a64_eval_const_bin(c: A64Compiler, p: u64, min_prec: u32) -> Option<(i64, u64)> {
+    let (lhs, np) = a64_eval_const_primary(c, p)?
+    while a64_pos_kind(c, np) == .KwAs {
+        if a64_pos_kind(c, np + 1) != .Ident { return .None }
+        np += 2
+    }
+    let nk = a64_pos_kind(c, np)
+    if nk == .Dot || nk == .LBracket || nk == .LParen {
+        return .None
+    }
+    loop {
+        let op = a64_pos_kind(c, np)
+        let prec = wc_bin_prec(op)
+        if prec < min_prec || prec == 0 { break }
+        let (rhs, nnp) = a64_eval_const_bin(c, np + 1, prec + 1)?
+        let res: i64 = match op {
+            .Plus => lhs + rhs,
+            .Minus => lhs - rhs,
+            .Star => lhs * rhs,
+            .Slash => { if rhs == 0 { return .None }; lhs / rhs },
+            .Percent => { if rhs == 0 { return .None }; lhs % rhs },
+            .Amp => lhs & rhs,
+            .Pipe => lhs | rhs,
+            .Caret => lhs ^ rhs,
+            .Shl => lhs << (rhs & 63),
+            .Shr => lhs >> (rhs & 63),
+            .EqEq => if lhs == rhs { 1 } else { 0 },
+            .BangEq => if lhs != rhs { 1 } else { 0 },
+            .Lt => if lhs < rhs { 1 } else { 0 },
+            .LtEq => if lhs <= rhs { 1 } else { 0 },
+            .Gt => if lhs > rhs { 1 } else { 0 },
+            .GtEq => if lhs >= rhs { 1 } else { 0 },
+            .AndAnd => if lhs != 0 && rhs != 0 { 1 } else { 0 },
+            .OrOr => if lhs != 0 || rhs != 0 { 1 } else { 0 },
+            _ => return .None,
+        }
+        lhs = res
+        np = nnp
+    }
+    .Some((lhs, np))
+}
+
+// ---------- Pass 1: Collect structs, enums, consts, impl methods, functions ----------
+
+priv fn a64_collect_fn_sig(mut c: A64Compiler, mut a: quarz_aarch64.Asm, name_prefix: str) -> Result<(), str> {
+    if a64_kind(c) != .Ident { return a64_err("expected function name") }
+    let raw_name = a64_text(c, a64_bump(mut c)).to_owned()
+    let full_name = if name_prefix.is_empty() { raw_name } else { "$name_prefix::$raw_name" }
+    if a64_kind(c) == .Lt {
+        a64_skip_balanced(mut c, .Lt, .Gt)
+    }
+    a64_expect(mut c, .LParen, "expected '(' after fn name")?
+    let pcount: u32 = 0
+    while a64_kind(c) != .RParen && a64_kind(c) != .Eof {
+        let _ = a64_eat(mut c, .Amp)
+        let _ = a64_eat(mut c, .KwMut)
+        if a64_kind(c) == .Ident || a64_kind(c) == .KwSelfLower {
+            let _ = a64_bump(mut c)
+        }
+        if a64_eat(mut c, .Colon) {
+            a64_skip_type(mut c)
+        }
+        pcount += 1
+        if !a64_eat(mut c, .Comma) { break }
+    }
+    a64_expect(mut c, .RParen, "expected ')' after params")?
+    let has_ret = false
+    let ret_ty = ""
+    if a64_eat(mut c, .Arrow) {
+        if a64_kind(c) == .LParen && a64_peek(c, 1) == .RParen {
+            let _ = a64_bump(mut c)
+            let _ = a64_bump(mut c)
+        } else {
+            has_ret = true
+            let raw_ret = a64_read_simple_type_name(mut c)
+            if raw_ret == "Self" && !name_prefix.is_empty() {
+                ret_ty = name_prefix.clone()
+            } else {
+                ret_ty = raw_ret
+            }
+        }
+    }
+    let lbl = quarz_aarch64.create_label(mut a)
+    c.funcs.push(A64FuncDef { name: full_name, label: lbl, param_count: pcount, has_ret: has_ret, ret_ty: ret_ty })
+    if a64_kind(c) == .LBrace {
+        a64_skip_balanced(mut c, .LBrace, .RBrace)
+    } else {
+        let _ = a64_eat(mut c, .Semi)
+    }
+    .Ok(())
+}
+
+priv fn a64_collect_items(mut c: A64Compiler, mut a: quarz_aarch64.Asm) -> Result<(), str> {
+    c.pos = 0
+    while a64_kind(c) != .Eof {
+        while a64_kind(c) == .Pound {
+            let _ = a64_bump(mut c)
+            if a64_kind(c) == .LBracket { a64_skip_balanced(mut c, .LBracket, .RBracket) }
+        }
+        let _ = a64_eat(mut c, .KwPub)
+        if a64_kind(c) == .LParen { a64_skip_balanced(mut c, .LParen, .RParen) }
+        if a64_eat(mut c, .KwStruct) {
+            if a64_kind(c) != .Ident { return a64_err("expected struct name") }
+            let sname_str = a64_text(c, a64_bump(mut c)).to_owned()
+            let fields: Vec<A64StructField> = []
+            let off: u32 = 0
+            if a64_eat(mut c, .LBrace) {
+                while a64_kind(c) != .RBrace && a64_kind(c) != .Eof {
+                    let _ = a64_eat(mut c, .KwPub)
+                    if a64_kind(c) == .Ident {
+                        let fname = a64_text(c, a64_bump(mut c)).to_owned()
+                        let _ = a64_eat(mut c, .Colon)
+                        a64_skip_type(mut c)
+                        fields.push(A64StructField { name: fname, offset: off })
+                        off += 8
+                    } else {
+                        let _ = a64_bump(mut c)
+                    }
+                    let _ = a64_eat(mut c, .Comma)
+                }
+                let _ = a64_eat(mut c, .RBrace)
+            } else {
+                while a64_kind(c) != .Semi && a64_kind(c) != .Eof { let _ = a64_bump(mut c) }
+                let _ = a64_eat(mut c, .Semi)
+            }
+            c.structs.push(A64StructDef { name: sname_str, fields: move fields, byte_size: off })
+        } else if a64_eat(mut c, .KwEnum) {
+            if a64_kind(c) != .Ident { return a64_err("expected enum name") }
+            let ename_str = a64_text(c, a64_bump(mut c)).to_owned()
+            let variants: Vec<A64EnumVariant> = []
+            let next_tag: i64 = 0
+            if a64_eat(mut c, .LBrace) {
+                while a64_kind(c) != .RBrace && a64_kind(c) != .Eof {
+                    while a64_kind(c) == .Pound {
+                        let _ = a64_bump(mut c)
+                        if a64_kind(c) == .LBracket { a64_skip_balanced(mut c, .LBracket, .RBracket) }
+                    }
+                    if a64_kind(c) != .Ident { let _ = a64_bump(mut c); continue }
+                    let vname_str = a64_text(c, a64_bump(mut c)).to_owned()
+                    let has_payload = false
+                    if a64_kind(c) == .LParen {
+                        has_payload = true
+                        a64_skip_balanced(mut c, .LParen, .RParen)
+                    } else if a64_kind(c) == .LBrace {
+                        has_payload = true
+                        a64_skip_balanced(mut c, .LBrace, .RBrace)
+                    }
+                    let tag = next_tag
+                    if a64_eat(mut c, .Eq) {
+                        if a64_eval_const_bin(c, c.pos, 1) is .Some((cv, np)) {
+                            tag = cv
+                            c.pos = np
+                        }
+                    }
+                    next_tag = tag + 1
+                    variants.push(A64EnumVariant { name: vname_str, tag: tag, has_payload: has_payload })
+                    let _ = a64_eat(mut c, .Comma)
+                }
+                let _ = a64_eat(mut c, .RBrace)
+            }
+            c.enums.push(A64EnumDef { name: ename_str, variants: move variants })
+        } else if a64_eat(mut c, .KwImpl) {
+            if a64_kind(c) == .Lt { a64_skip_balanced(mut c, .Lt, .Gt) }
+            if a64_kind(c) != .Ident { return a64_err("expected type name after impl") }
+            let impl_ty = a64_text(c, a64_bump(mut c)).to_owned()
+            if a64_kind(c) == .Lt { a64_skip_balanced(mut c, .Lt, .Gt) }
+            if a64_eat(mut c, .KwFor) {
+                if a64_kind(c) == .Ident {
+                    impl_ty = a64_text(c, a64_bump(mut c)).to_owned()
+                    if a64_kind(c) == .Lt { a64_skip_balanced(mut c, .Lt, .Gt) }
+                }
+            }
+            if a64_eat(mut c, .LBrace) {
+                while a64_kind(c) != .RBrace && a64_kind(c) != .Eof {
+                    while a64_kind(c) == .Pound {
+                        let _ = a64_bump(mut c)
+                        if a64_kind(c) == .LBracket { a64_skip_balanced(mut c, .LBracket, .RBracket) }
+                    }
+                    let _ = a64_eat(mut c, .KwPub)
+                    if a64_eat(mut c, .KwFn) {
+                        a64_collect_fn_sig(mut c, mut a, impl_ty)?
+                    } else if a64_eat(mut c, .KwConst) {
+                        if a64_kind(c) == .Ident {
+                            let cname = a64_text(c, a64_bump(mut c)).to_owned()
+                            if a64_eat(mut c, .Colon) { a64_skip_type(mut c) }
+                            if a64_eat(mut c, .Eq) {
+                                if a64_eval_const_bin(c, c.pos, 1) is .Some((cv, np)) {
+                                    c.consts.push(A64ConstDef { name: "$impl_ty::$cname", val: cv })
+                                    c.pos = np
+                                }
+                            }
+                        }
+                        while a64_kind(c) != .Semi && a64_kind(c) != .Eof { let _ = a64_bump(mut c) }
+                        let _ = a64_eat(mut c, .Semi)
+                    } else if a64_kind(c) == .LBrace {
+                        a64_skip_balanced(mut c, .LBrace, .RBrace)
+                    } else {
+                        let _ = a64_bump(mut c)
+                    }
+                }
+                let _ = a64_eat(mut c, .RBrace)
+            }
+        } else if a64_eat(mut c, .KwConst) {
+            if a64_kind(c) == .Ident {
+                let cname_str = a64_text(c, a64_bump(mut c)).to_owned()
+                if a64_eat(mut c, .Colon) { a64_skip_type(mut c) }
+                if a64_eat(mut c, .Eq) {
+                    if a64_eval_const_bin(c, c.pos, 1) is .Some((cv, np)) {
+                        c.consts.push(A64ConstDef { name: cname_str, val: cv })
+                        c.pos = np
+                    }
+                }
+            }
+            while a64_kind(c) != .Semi && a64_kind(c) != .Eof { let _ = a64_bump(mut c) }
+            let _ = a64_eat(mut c, .Semi)
+        } else if a64_eat(mut c, .KwFn) {
+            a64_collect_fn_sig(mut c, mut a, "")?
+        } else if a64_kind(c) == .LBrace {
+            a64_skip_balanced(mut c, .LBrace, .RBrace)
+        } else {
+            let _ = a64_bump(mut c)
+        }
+    }
+    .Ok(())
+}
+
+// ---------- Codegen: Expressions, Statements, Control Flow ----------
+
+priv fn a64_emit_call(mut c: A64Compiler, mut a: quarz_aarch64.Asm, fd: A64FuncDef, has_receiver: bool) -> Result<str, str> {
+    let argc: u32 = if has_receiver { 1 } else { 0 }
+    while a64_kind(c) != .RParen && a64_kind(c) != .Eof {
+        a64_emit_expr(mut c, mut a, 1)?
+        argc += 1
+        if !a64_eat(mut c, .Comma) { break }
+    }
+    a64_expect(mut c, .RParen, "expected ')' after call args")?
+    if argc > 8 {
+        return .Err("more than 8 call arguments unsupported in aarch64 backend")
+    }
+    let i = argc
+    while i > 0 {
+        i -= 1
+        a64_pop(mut a, i.to_u8())?
+    }
+    quarz_aarch64.emit_bl_label(mut a, fd.label) catch { e => return .Err(a64_enc_err(e)) }
+    a64_push(mut a, 0)?
+    .Ok(fd.ret_ty.clone())
+}
+
+priv fn a64_emit_if(mut c: A64Compiler, mut a: quarz_aarch64.Asm, need_val: bool) -> Result<(), str> {
+    a64_emit_expr(mut c, mut a, 1)?
+    a64_pop(mut a, 0)?
+    let l_else = quarz_aarch64.create_label(mut a)
+    let l_end = quarz_aarch64.create_label(mut a)
+    quarz_aarch64.emit_cbz_label(mut a, .W64, 0, l_else) catch { e => return .Err(a64_enc_err(e)) }
+    a64_emit_block(mut c, mut a, need_val)?
+    quarz_aarch64.emit_b_label(mut a, l_end) catch { e => return .Err(a64_enc_err(e)) }
+    quarz_aarch64.bind_label(mut a, l_else) catch { e => return .Err(a64_enc_err(e)) }
+    if a64_eat(mut c, .KwElse) {
+        if a64_eat(mut c, .KwIf) {
+            a64_emit_if(mut c, mut a, need_val)?
+        } else {
+            a64_emit_block(mut c, mut a, need_val)?
+        }
+    } else if need_val {
+        a64_mov_i64(mut a, 0, 0)?
+        a64_push(mut a, 0)?
+    }
+    quarz_aarch64.bind_label(mut a, l_end) catch { e => return .Err(a64_enc_err(e)) }
+    .Ok(())
+}
+
+priv fn a64_emit_match(mut c: A64Compiler, mut a: quarz_aarch64.Asm, need_val: bool) -> Result<(), str> {
+    a64_emit_expr(mut c, mut a, 1)?
+    let scrut = a64_alloc_temp(mut c)?
+    a64_pop(mut a, 0)?
+    a64_store_local(mut a, 0, scrut)?
+    a64_expect(mut c, .LBrace, "expected '{' in match")?
+    let l_end = quarz_aarch64.create_label(mut a)
+    let has_default = false
+
+    while a64_kind(c) != .RBrace && a64_kind(c) != .Eof {
+        let is_wild = false
+        let pat_vals: Vec<i64> = []
+        let enum_tags: Vec<i64> = []
+        let payload_binder = ""
+
+        loop {
+            if a64_cur_text(c) == "_" {
+                let _ = a64_bump(mut c)
+                is_wild = true
+            } else if a64_eat(mut c, .Minus) {
+                if a64_kind(c) == .IntLit {
+                    let v = parse_rust_int(a64_text(c, a64_bump(mut c)))?
+                    pat_vals.push(0i64 - v)
+                } else {
+                    return .Err("expected integer pattern after '-'")
+                }
+            } else if a64_kind(c) == .IntLit {
+                pat_vals.push(parse_rust_int(a64_text(c, a64_bump(mut c)))?)
+            } else if a64_eat(mut c, .KwTrue) {
+                pat_vals.push(1)
+            } else if a64_eat(mut c, .KwFalse) {
+                pat_vals.push(0)
+            } else if (a64_kind(c) == .Ident || a64_kind(c) == .KwSelfUpper) && a64_peek(c, 1) == .ColonColon {
+                let raw_en = a64_text(c, a64_bump(mut c)).to_owned()
+                let en = a64_resolve_ty(c, raw_en)
+                let _ = a64_bump(mut c) // '::'
+                if a64_kind(c) != .Ident { return .Err("expected variant name after '::'") }
+                let vn = a64_text(c, a64_bump(mut c)).to_owned()
+                match a64_find_enum_variant(c, en, vn) {
+                    .Some((tag, _)) => {
+                        enum_tags.push(tag)
+                        if a64_eat(mut c, .LParen) {
+                            if a64_kind(c) == .Ident {
+                                let bn = a64_text(c, a64_bump(mut c))
+                                if bn != "_" { payload_binder = bn.to_owned() }
+                            } else if a64_cur_text(c) == "_" {
+                                let _ = a64_bump(mut c)
+                            }
+                            let _ = a64_eat(mut c, .RParen)
+                        }
+                    }
+                    .None => {
+                        let mangled = "$en::$vn"
+                        if a64_find_const(c, mangled) is .Some(cv) {
+                            pat_vals.push(cv)
+                        } else {
+                            return .Err("unknown enum variant '$mangled'")
+                        }
+                    }
+                }
+            } else if a64_kind(c) == .Ident {
+                let nm = a64_cur_text(c)
+                if a64_find_const(c, nm) is .Some(cv) {
+                    let _ = a64_bump(mut c)
+                    pat_vals.push(cv)
+                } else {
+                    let _ = a64_bump(mut c)
+                    is_wild = true
+                }
+            } else {
+                return .Err("unsupported match pattern")
+            }
+            if !a64_eat(mut c, .Pipe) { break }
+        }
+        a64_expect(mut c, .FatArrow, "expected '=>' in match arm")?
+
+        if is_wild {
+            has_default = true
+            if a64_kind(c) == .LBrace {
+                a64_emit_block(mut c, mut a, need_val)?
+            } else {
+                a64_emit_expr(mut c, mut a, 1)?
+                if !need_val { a64_pop(mut a, 9)? }
+            }
+            quarz_aarch64.emit_b_label(mut a, l_end) catch { e => return .Err(a64_enc_err(e)) }
+            let _ = a64_eat(mut c, .Comma)
+            break
+        }
+
+        let l_hit = quarz_aarch64.create_label(mut a)
+        let l_next = quarz_aarch64.create_label(mut a)
+        for pi in 0..pat_vals.len() {
+            a64_load_local(mut a, 0, scrut)?
+            a64_mov_i64(mut a, 1, pat_vals[pi])?
+            quarz_aarch64.emit_cmp_reg(mut a, .W64, 0, 1) catch { e => return .Err(a64_enc_err(e)) }
+            quarz_aarch64.emit_bcond_label(mut a, .Eq, l_hit) catch { e => return .Err(a64_enc_err(e)) }
+        }
+        for ti in 0..enum_tags.len() {
+            a64_load_local(mut a, 0, scrut)?
+            quarz_aarch64.emit_ldr(mut a, .W64, 0, 0, 0) catch { e => return .Err(a64_enc_err(e)) }
+            a64_mov_i64(mut a, 1, enum_tags[ti])?
+            quarz_aarch64.emit_cmp_reg(mut a, .W64, 0, 1) catch { e => return .Err(a64_enc_err(e)) }
+            quarz_aarch64.emit_bcond_label(mut a, .Eq, l_hit) catch { e => return .Err(a64_enc_err(e)) }
+        }
+        quarz_aarch64.emit_b_label(mut a, l_next) catch { e => return .Err(a64_enc_err(e)) }
+        quarz_aarch64.bind_label(mut a, l_hit) catch { e => return .Err(a64_enc_err(e)) }
+
+        let saved_arm_locals = c.locals.len()
+        if !payload_binder.is_empty() {
+            let b_slot = a64_alloc_slot(mut c, payload_binder, "")?
+            a64_load_local(mut a, 0, scrut)?
+            quarz_aarch64.emit_ldr(mut a, .W64, 0, 0, 8) catch { e => return .Err(a64_enc_err(e)) }
+            a64_store_local(mut a, 0, b_slot)?
+        }
+        if a64_kind(c) == .LBrace {
+            a64_emit_block(mut c, mut a, need_val)?
+        } else {
+            a64_emit_expr(mut c, mut a, 1)?
+            if !need_val { a64_pop(mut a, 9)? }
+        }
+        while c.locals.len() > saved_arm_locals {
+            let _ = c.locals.pop() catch { NotFound {} => return .Err("local stack underflow") }
+        }
+        quarz_aarch64.emit_b_label(mut a, l_end) catch { e => return .Err(a64_enc_err(e)) }
+        quarz_aarch64.bind_label(mut a, l_next) catch { e => return .Err(a64_enc_err(e)) }
+        let _ = a64_eat(mut c, .Comma)
+    }
+
+    if !has_default && need_val {
+        a64_mov_i64(mut a, 0, 0)?
+        a64_push(mut a, 0)?
+    }
+    quarz_aarch64.bind_label(mut a, l_end) catch { e => return .Err(a64_enc_err(e)) }
+    while a64_kind(c) != .RBrace && a64_kind(c) != .Eof {
+        if a64_kind(c) == .LBrace { a64_skip_balanced(mut c, .LBrace, .RBrace) } else { let _ = a64_bump(mut c) }
+    }
+    a64_expect(mut c, .RBrace, "expected '}' closing match")?
+    .Ok(())
+}
+
+priv fn a64_emit_while(mut c: A64Compiler, mut a: quarz_aarch64.Asm) -> Result<(), str> {
+    let l_cond = quarz_aarch64.create_label(mut a)
+    let l_end = quarz_aarch64.create_label(mut a)
+    c.loops.push(A64LoopTarget { break_lbl: l_end, cont_lbl: l_cond })
+    quarz_aarch64.bind_label(mut a, l_cond) catch { e => return .Err(a64_enc_err(e)) }
+    a64_emit_expr(mut c, mut a, 1)?
+    a64_pop(mut a, 0)?
+    quarz_aarch64.emit_cbz_label(mut a, .W64, 0, l_end) catch { e => return .Err(a64_enc_err(e)) }
+    a64_emit_block(mut c, mut a, false)?
+    quarz_aarch64.emit_b_label(mut a, l_cond) catch { e => return .Err(a64_enc_err(e)) }
+    quarz_aarch64.bind_label(mut a, l_end) catch { e => return .Err(a64_enc_err(e)) }
+    let _ = c.loops.pop() catch { _ => return .Err("loop stack underflow") }
+    .Ok(())
+}
+
+priv fn a64_emit_loop(mut c: A64Compiler, mut a: quarz_aarch64.Asm) -> Result<(), str> {
+    let l_top = quarz_aarch64.create_label(mut a)
+    let l_end = quarz_aarch64.create_label(mut a)
+    c.loops.push(A64LoopTarget { break_lbl: l_end, cont_lbl: l_top })
+    quarz_aarch64.bind_label(mut a, l_top) catch { e => return .Err(a64_enc_err(e)) }
+    a64_emit_block(mut c, mut a, false)?
+    quarz_aarch64.emit_b_label(mut a, l_top) catch { e => return .Err(a64_enc_err(e)) }
+    quarz_aarch64.bind_label(mut a, l_end) catch { e => return .Err(a64_enc_err(e)) }
+    let _ = c.loops.pop() catch { _ => return .Err("loop stack underflow") }
+    .Ok(())
+}
+
+priv fn a64_emit_for(mut c: A64Compiler, mut a: quarz_aarch64.Asm) -> Result<(), str> {
+    let saved_locals = c.locals.len()
+    let var_name = ""
+    if a64_cur_text(c) == "_" {
+        let _ = a64_bump(mut c)
+    } else if a64_kind(c) == .Ident {
+        var_name = a64_text(c, a64_bump(mut c)).to_owned()
+    } else {
+        return .Err("expected loop variable name in for loop")
+    }
+    a64_expect(mut c, .KwIn, "expected 'in' in for loop")?
+    let i_slot = a64_alloc_slot(mut c, var_name, "")?
+    a64_emit_expr(mut c, mut a, 1)?
+    a64_pop(mut a, 0)?
+    a64_store_local(mut a, 0, i_slot)?
+
+    let inclusive = false
+    if a64_eat(mut c, .DotDotEq) {
+        inclusive = true
+    } else if a64_eat(mut c, .DotDot) {
+        inclusive = false
+    } else {
+        return .Err("expected '..' or '..=' in for loop")
+    }
+    let end_slot = a64_alloc_temp(mut c)?
+    a64_emit_expr(mut c, mut a, 1)?
+    a64_pop(mut a, 0)?
+    a64_store_local(mut a, 0, end_slot)?
+
+    let l_cond = quarz_aarch64.create_label(mut a)
+    let l_cont = quarz_aarch64.create_label(mut a)
+    let l_end = quarz_aarch64.create_label(mut a)
+    c.loops.push(A64LoopTarget { break_lbl: l_end, cont_lbl: l_cont })
+
+    quarz_aarch64.bind_label(mut a, l_cond) catch { e => return .Err(a64_enc_err(e)) }
+    a64_load_local(mut a, 0, i_slot)?
+    a64_load_local(mut a, 1, end_slot)?
+    quarz_aarch64.emit_cmp_reg(mut a, .W64, 0, 1) catch { e => return .Err(a64_enc_err(e)) }
+    let exit_cond: quarz_aarch64.Cond = if inclusive { .Gt } else { .Ge }
+    quarz_aarch64.emit_bcond_label(mut a, exit_cond, l_end) catch { e => return .Err(a64_enc_err(e)) }
+
+    a64_emit_block(mut c, mut a, false)?
+
+    quarz_aarch64.bind_label(mut a, l_cont) catch { e => return .Err(a64_enc_err(e)) }
+    a64_load_local(mut a, 0, i_slot)?
+    quarz_aarch64.emit_add_imm(mut a, .W64, 0, 0, 1, false) catch { e => return .Err(a64_enc_err(e)) }
+    a64_store_local(mut a, 0, i_slot)?
+    quarz_aarch64.emit_b_label(mut a, l_cond) catch { e => return .Err(a64_enc_err(e)) }
+    quarz_aarch64.bind_label(mut a, l_end) catch { e => return .Err(a64_enc_err(e)) }
+
+    let _ = c.loops.pop() catch { _ => return .Err("loop stack underflow") }
+    while c.locals.len() > saved_locals {
+        let _ = c.locals.pop() catch { NotFound {} => return .Err("local stack underflow") }
+    }
+    .Ok(())
+}
+
+priv fn a64_emit_primary(mut c: A64Compiler, mut a: quarz_aarch64.Asm) -> Result<str, str> {
+    let k = a64_kind(c)
+    if k == .IntLit {
+        let v = parse_rust_int(a64_text(c, a64_bump(mut c)))?
+        a64_mov_i64(mut a, 0, v)?
+        a64_push(mut a, 0)?
+        return .Ok("")
+    }
+    if a64_eat(mut c, .KwTrue) {
+        a64_mov_i64(mut a, 0, 1)?
+        a64_push(mut a, 0)?
+        return .Ok("")
+    }
+    if a64_eat(mut c, .KwFalse) {
+        a64_mov_i64(mut a, 0, 0)?
+        a64_push(mut a, 0)?
+        return .Ok("")
+    }
+    if a64_eat(mut c, .LParen) {
+        if a64_eat(mut c, .RParen) {
+            a64_mov_i64(mut a, 0, 0)?
+            a64_push(mut a, 0)?
+            return .Ok("")
+        }
+        a64_emit_expr(mut c, mut a, 1)?
+        a64_expect(mut c, .RParen, "expected ')'")?
+        return .Ok("")
+    }
+    if a64_eat(mut c, .Minus) {
+        let _ = a64_emit_unary(mut c, mut a)?
+        a64_pop(mut a, 0)?
+        quarz_aarch64.emit_neg(mut a, .W64, 0, 0) catch { e => return .Err(a64_enc_err(e)) }
+        a64_push(mut a, 0)?
+        return .Ok("")
+    }
+    if a64_eat(mut c, .Bang) {
+        let _ = a64_emit_unary(mut c, mut a)?
+        a64_pop(mut a, 0)?
+        quarz_aarch64.emit_cmp_imm(mut a, .W64, 0, 0) catch { e => return .Err(a64_enc_err(e)) }
+        quarz_aarch64.emit_cset(mut a, .W64, 0, .Eq) catch { e => return .Err(a64_enc_err(e)) }
+        a64_push(mut a, 0)?
+        return .Ok("")
+    }
+    if a64_eat(mut c, .Amp) {
+        let _ = a64_eat(mut c, .KwMut)
+        return a64_emit_unary(mut c, mut a)
+    }
+    if a64_eat(mut c, .Star) {
+        return a64_emit_unary(mut c, mut a)
+    }
+    if a64_eat(mut c, .KwIf) {
+        a64_emit_if(mut c, mut a, true)?
+        return .Ok("")
+    }
+    if a64_eat(mut c, .KwMatch) {
+        a64_emit_match(mut c, mut a, true)?
+        return .Ok("")
+    }
+    if k == .LBrace {
+        a64_emit_block(mut c, mut a, true)?
+        return .Ok("")
+    }
+    if a64_eat(mut c, .LBracket) {
+        if a64_eat(mut c, .RBracket) {
+            a64_mov_i64(mut a, 0, 0)?
+            a64_push(mut a, 0)?
+            return .Ok("")
+        }
+        let first_slot = a64_alloc_temp(mut c)?
+        a64_emit_expr(mut c, mut a, 1)?
+        a64_pop(mut a, 0)?
+        a64_store_local(mut a, 0, first_slot)?
+        if a64_eat(mut c, .Semi) {
+            let count: i64 = if a64_eval_const_bin(c, c.pos, 1) is .Some((cv, np)) {
+                c.pos = np
+                cv
+            } else {
+                parse_rust_int(a64_text(c, a64_bump(mut c)))?
+            }
+            if count < 0 { return .Err("negative array length") }
+            a64_expect(mut c, .RBracket, "expected ']' in repeat array")?
+            a64_bump_alloc(mut a, 9, count.to_u32() * 8)?
+            a64_load_local(mut a, 0, first_slot)?
+            for i in 0..count.to_u64() {
+                quarz_aarch64.emit_str(mut a, .W64, 0, 9, i * 8) catch { e => return .Err(a64_enc_err(e)) }
+            }
+            a64_push(mut a, 9)?
+            return .Ok("")
+        }
+        let elem_slots: Vec<u32> = [first_slot]
+        while a64_eat(mut c, .Comma) {
+            if a64_kind(c) == .RBracket { break }
+            let es = a64_alloc_temp(mut c)?
+            a64_emit_expr(mut c, mut a, 1)?
+            a64_pop(mut a, 0)?
+            a64_store_local(mut a, 0, es)?
+            elem_slots.push(es)
+        }
+        a64_expect(mut c, .RBracket, "expected ']' closing array literal")?
+        a64_bump_alloc(mut a, 9, elem_slots.len().to_u32() * 8)?
+        for i in 0..elem_slots.len() {
+            a64_load_local(mut a, 0, elem_slots[i])?
+            quarz_aarch64.emit_str(mut a, .W64, 0, 9, i * 8) catch { e => return .Err(a64_enc_err(e)) }
+        }
+        a64_push(mut a, 9)?
+        return .Ok("")
+    }
+    if k == .StrLit {
+        let _ = a64_bump(mut c)
+        a64_mov_i64(mut a, 0, 0)?
+        a64_push(mut a, 0)?
+        return .Ok("")
+    }
+    if k == .Ident || k == .KwSelfLower || k == .KwSelfUpper {
+        let raw_name = a64_text(c, a64_bump(mut c)).to_owned()
+        let name = a64_resolve_ty(c, raw_name)
+
+        if a64_eat(mut c, .ColonColon) {
+            if a64_kind(c) != .Ident { return .Err("expected identifier after '::'") }
+            let member = a64_text(c, a64_bump(mut c)).to_owned()
+            let mangled = "$name::$member"
+            if a64_find_enum_variant(c, name, member) is .Some((tag, has_pay)) {
+                let pay_slot = a64_alloc_temp(mut c)?
+                if has_pay && a64_eat(mut c, .LParen) {
+                    a64_emit_expr(mut c, mut a, 1)?
+                    a64_expect(mut c, .RParen, "expected ')' closing enum payload")?
+                    a64_pop(mut a, 0)?
+                    a64_store_local(mut a, 0, pay_slot)?
+                } else {
+                    if a64_eat(mut c, .LParen) {
+                        if a64_kind(c) != .RParen {
+                            a64_emit_expr(mut c, mut a, 1)?
+                            a64_pop(mut a, 0)?
+                            a64_store_local(mut a, 0, pay_slot)?
+                        } else {
+                            a64_mov_i64(mut a, 0, 0)?
+                            a64_store_local(mut a, 0, pay_slot)?
+                        }
+                        a64_expect(mut c, .RParen, "expected ')'")?
+                    } else {
+                        a64_mov_i64(mut a, 0, 0)?
+                        a64_store_local(mut a, 0, pay_slot)?
+                    }
+                }
+                a64_bump_alloc(mut a, 9, 16)?
+                a64_mov_i64(mut a, 0, tag)?
+                quarz_aarch64.emit_str(mut a, .W64, 0, 9, 0) catch { e => return .Err(a64_enc_err(e)) }
+                a64_load_local(mut a, 0, pay_slot)?
+                quarz_aarch64.emit_str(mut a, .W64, 0, 9, 8) catch { e => return .Err(a64_enc_err(e)) }
+                a64_push(mut a, 9)?
+                return .Ok(name)
+            }
+            if a64_eat(mut c, .LParen) {
+                let fd = match a64_find_func(c, mangled) {
+                    .Some(f) => f,
+                    .None => return .Err("unknown associated function '$mangled'"),
+                }
+                return a64_emit_call(mut c, mut a, fd, false)
+            }
+            if a64_find_const(c, mangled) is .Some(cv) {
+                a64_mov_i64(mut a, 0, cv)?
+                a64_push(mut a, 0)?
+                return .Ok("")
+            }
+            return .Err("unknown path '$mangled'")
+        }
+
+        if a64_eat(mut c, .Bang) {
+            if a64_kind(c) == .LParen { a64_skip_balanced(mut c, .LParen, .RParen) }
+            else if a64_kind(c) == .LBracket { a64_skip_balanced(mut c, .LBracket, .RBracket) }
+            else if a64_kind(c) == .LBrace { a64_skip_balanced(mut c, .LBrace, .RBrace) }
+            a64_mov_i64(mut a, 0, 0)?
+            a64_emit_sys_write_i64(mut a)?
+            a64_push(mut a, 0)?
+            return .Ok("")
+        }
+
+        if a64_eat(mut c, .LParen) {
+            if name == "print_i64" || name == "println_i64" {
+                while a64_kind(c) != .RParen && a64_kind(c) != .Eof {
+                    a64_emit_expr(mut c, mut a, 1)?
+                    a64_pop(mut a, 0)?
+                    a64_emit_sys_write_i64(mut a)?
+                    if !a64_eat(mut c, .Comma) { break }
+                }
+                a64_expect(mut c, .RParen, "expected ')'")?
+                a64_mov_i64(mut a, 0, 0)?
+                a64_push(mut a, 0)?
+                return .Ok("")
+            }
+            let fd = match a64_find_func(c, name) {
+                .Some(f) => f,
+                .None => return .Err("unknown function '$name'"),
+            }
+            return a64_emit_call(mut c, mut a, fd, false)
+        }
+
+        if a64_kind(c) == .LBrace && a64_find_struct(c, name) is .Some(si) {
+            let _ = a64_bump(mut c)
+            let byte_size = c.structs[si].byte_size
+            let base_slot = a64_alloc_temp(mut c)?
+            a64_bump_alloc(mut a, 9, byte_size)?
+            a64_store_local(mut a, 9, base_slot)?
+            while a64_kind(c) != .RBrace && a64_kind(c) != .Eof {
+                if a64_kind(c) != .Ident { return .Err("expected struct field name") }
+                let fname = a64_text(c, a64_bump(mut c)).to_owned()
+                let foff = a64_find_field_offset(c, name, fname)?
+                if a64_eat(mut c, .Colon) {
+                    a64_emit_expr(mut c, mut a, 1)?
+                } else {
+                    match a64_find_local(c, fname) {
+                        .Some(l) => {
+                            a64_load_local(mut a, 0, l.slot)?
+                            a64_push(mut a, 0)?
+                        }
+                        .None => return .Err("unknown shorthand field '$fname'"),
+                    }
+                }
+                a64_pop(mut a, 0)?
+                a64_load_local(mut a, 9, base_slot)?
+                quarz_aarch64.emit_str(mut a, .W64, 0, 9, foff.to_u64()) catch { e => return .Err(a64_enc_err(e)) }
+                if !a64_eat(mut c, .Comma) { break }
+            }
+            a64_expect(mut c, .RBrace, "expected '}' closing struct literal")?
+            a64_load_local(mut a, 9, base_slot)?
+            a64_push(mut a, 9)?
+            return .Ok(name)
+        }
+
+        if a64_find_local(c, name) is .Some(loc) {
+            a64_load_local(mut a, 0, loc.slot)?
+            a64_push(mut a, 0)?
+            return .Ok(loc.ty_name)
+        }
+        if a64_find_const(c, name) is .Some(cv) {
+            a64_mov_i64(mut a, 0, cv)?
+            a64_push(mut a, 0)?
+            return .Ok("")
+        }
+        return .Err("unknown identifier '$name'")
+    }
+    .Err("unexpected token in expression")
+}
+
+priv fn a64_emit_unary(mut c: A64Compiler, mut a: quarz_aarch64.Asm) -> Result<str, str> {
+    let ty_name = a64_emit_primary(mut c, mut a)?
+    loop {
+        if a64_eat(mut c, .Dot) {
+            if a64_kind(c) != .Ident { return .Err("expected field or method name after '.'") }
+            let fname = a64_text(c, a64_bump(mut c)).to_owned()
+            if a64_eat(mut c, .LParen) {
+                let fd = match a64_find_method(c, ty_name, fname) {
+                    .Some(f) => f,
+                    .None => return .Err("unknown method '$fname'"),
+                }
+                ty_name = a64_emit_call(mut c, mut a, fd, true)?
+            } else {
+                let foff = a64_find_field_offset(c, ty_name, fname)?
+                a64_pop(mut a, 0)?
+                quarz_aarch64.emit_ldr(mut a, .W64, 0, 0, foff.to_u64()) catch { e => return .Err(a64_enc_err(e)) }
+                a64_push(mut a, 0)?
+                ty_name = ""
+            }
+        } else if a64_eat(mut c, .LBracket) {
+            a64_emit_expr(mut c, mut a, 1)?
+            a64_pop(mut a, 1)? // idx
+            a64_pop(mut a, 0)? // base
+            quarz_aarch64.emit_add_reg(mut a, .W64, 0, 0, 1, .Lsl, 3) catch { e => return .Err(a64_enc_err(e)) }
+            quarz_aarch64.emit_ldr(mut a, .W64, 0, 0, 0) catch { e => return .Err(a64_enc_err(e)) }
+            a64_push(mut a, 0)?
+            a64_expect(mut c, .RBracket, "expected ']' after index")?
+            ty_name = ""
+        } else if a64_eat(mut c, .KwAs) {
+            let _ = a64_read_simple_type_name(mut c)
+            ty_name = ""
+        } else {
+            break
+        }
+    }
+    .Ok(ty_name)
+}
+
+priv fn a64_emit_binop(mut a: quarz_aarch64.Asm, op: quarz_rust_parser.TokenKind) -> Result<(), str> {
+    match op {
+        .Plus => { quarz_aarch64.emit_add_reg(mut a, .W64, 0, 0, 1, .Lsl, 0) catch { e => return .Err(a64_enc_err(e)) } }
+        .Minus => { quarz_aarch64.emit_sub_reg(mut a, .W64, 0, 0, 1, .Lsl, 0) catch { e => return .Err(a64_enc_err(e)) } }
+        .Star => { quarz_aarch64.emit_mul(mut a, .W64, 0, 0, 1) catch { e => return .Err(a64_enc_err(e)) } }
+        .Slash => { quarz_aarch64.emit_sdiv(mut a, .W64, 0, 0, 1) catch { e => return .Err(a64_enc_err(e)) } }
+        .Percent => {
+            quarz_aarch64.emit_sdiv(mut a, .W64, 2, 0, 1) catch { e => return .Err(a64_enc_err(e)) }
+            quarz_aarch64.emit_msub(mut a, .W64, 0, 2, 1, 0) catch { e => return .Err(a64_enc_err(e)) }
+        }
+        .Amp => { quarz_aarch64.emit_and_reg(mut a, .W64, 0, 0, 1) catch { e => return .Err(a64_enc_err(e)) } }
+        .Pipe => { quarz_aarch64.emit_orr_reg(mut a, .W64, 0, 0, 1) catch { e => return .Err(a64_enc_err(e)) } }
+        .Caret => { quarz_aarch64.emit_eor_reg(mut a, .W64, 0, 0, 1) catch { e => return .Err(a64_enc_err(e)) } }
+        .Shl => { quarz_aarch64.emit_lslv(mut a, .W64, 0, 0, 1) catch { e => return .Err(a64_enc_err(e)) } }
+        .Shr => { quarz_aarch64.emit_asrv(mut a, .W64, 0, 0, 1) catch { e => return .Err(a64_enc_err(e)) } }
+        .EqEq => {
+            quarz_aarch64.emit_cmp_reg(mut a, .W64, 0, 1) catch { e => return .Err(a64_enc_err(e)) }
+            quarz_aarch64.emit_cset(mut a, .W64, 0, .Eq) catch { e => return .Err(a64_enc_err(e)) }
+        }
+        .BangEq => {
+            quarz_aarch64.emit_cmp_reg(mut a, .W64, 0, 1) catch { e => return .Err(a64_enc_err(e)) }
+            quarz_aarch64.emit_cset(mut a, .W64, 0, .Ne) catch { e => return .Err(a64_enc_err(e)) }
+        }
+        .Lt => {
+            quarz_aarch64.emit_cmp_reg(mut a, .W64, 0, 1) catch { e => return .Err(a64_enc_err(e)) }
+            quarz_aarch64.emit_cset(mut a, .W64, 0, .Lt) catch { e => return .Err(a64_enc_err(e)) }
+        }
+        .LtEq => {
+            quarz_aarch64.emit_cmp_reg(mut a, .W64, 0, 1) catch { e => return .Err(a64_enc_err(e)) }
+            quarz_aarch64.emit_cset(mut a, .W64, 0, .Le) catch { e => return .Err(a64_enc_err(e)) }
+        }
+        .Gt => {
+            quarz_aarch64.emit_cmp_reg(mut a, .W64, 0, 1) catch { e => return .Err(a64_enc_err(e)) }
+            quarz_aarch64.emit_cset(mut a, .W64, 0, .Gt) catch { e => return .Err(a64_enc_err(e)) }
+        }
+        .GtEq => {
+            quarz_aarch64.emit_cmp_reg(mut a, .W64, 0, 1) catch { e => return .Err(a64_enc_err(e)) }
+            quarz_aarch64.emit_cset(mut a, .W64, 0, .Ge) catch { e => return .Err(a64_enc_err(e)) }
+        }
+        _ => return .Err("unsupported binary operator in aarch64 backend"),
+    }
+    .Ok(())
+}
+
+priv fn a64_compound_to_bin(op: quarz_rust_parser.TokenKind) -> Result<quarz_rust_parser.TokenKind, str> {
+    match op {
+        .PlusEq => .Ok(.Plus),
+        .MinusEq => .Ok(.Minus),
+        .StarEq => .Ok(.Star),
+        .SlashEq => .Ok(.Slash),
+        .PercentEq => .Ok(.Percent),
+        .AmpEq => .Ok(.Amp),
+        .PipeEq => .Ok(.Pipe),
+        .CaretEq => .Ok(.Caret),
+        .ShlEq => .Ok(.Shl),
+        .ShrEq => .Ok(.Shr),
+        _ => .Err("unsupported compound assignment"),
+    }
+}
+
+priv fn a64_emit_expr(mut c: A64Compiler, mut a: quarz_aarch64.Asm, min_prec: u32) -> Result<(), str> {
+    if min_prec == 1 {
+        if a64_eval_const_bin(c, c.pos, 1) is .Some((cv, np)) {
+            if wc_is_expr_end_for_fold(a64_pos_kind(c, np)) {
+                c.pos = np
+                a64_mov_i64(mut a, 0, cv)?
+                a64_push(mut a, 0)?
+                return .Ok(())
+            }
+        }
+    }
+    let _ = a64_emit_unary(mut c, mut a)?
+    loop {
+        let k = a64_kind(c)
+        let prec = wc_bin_prec(k)
+        if prec < min_prec || prec == 0 { break }
+        let _ = a64_bump(mut c)
+        if k == .AndAnd {
+            let l_false = quarz_aarch64.create_label(mut a)
+            let l_end = quarz_aarch64.create_label(mut a)
+            a64_pop(mut a, 0)?
+            quarz_aarch64.emit_cbz_label(mut a, .W64, 0, l_false) catch { e => return .Err(a64_enc_err(e)) }
+            a64_emit_expr(mut c, mut a, prec + 1)?
+            a64_pop(mut a, 0)?
+            quarz_aarch64.emit_cmp_imm(mut a, .W64, 0, 0) catch { e => return .Err(a64_enc_err(e)) }
+            quarz_aarch64.emit_cset(mut a, .W64, 0, .Ne) catch { e => return .Err(a64_enc_err(e)) }
+            quarz_aarch64.emit_b_label(mut a, l_end) catch { e => return .Err(a64_enc_err(e)) }
+            quarz_aarch64.bind_label(mut a, l_false) catch { e => return .Err(a64_enc_err(e)) }
+            a64_mov_i64(mut a, 0, 0)?
+            quarz_aarch64.bind_label(mut a, l_end) catch { e => return .Err(a64_enc_err(e)) }
+            a64_push(mut a, 0)?
+        } else if k == .OrOr {
+            let l_true = quarz_aarch64.create_label(mut a)
+            let l_end = quarz_aarch64.create_label(mut a)
+            a64_pop(mut a, 0)?
+            quarz_aarch64.emit_cbnz_label(mut a, .W64, 0, l_true) catch { e => return .Err(a64_enc_err(e)) }
+            a64_emit_expr(mut c, mut a, prec + 1)?
+            a64_pop(mut a, 0)?
+            quarz_aarch64.emit_cmp_imm(mut a, .W64, 0, 0) catch { e => return .Err(a64_enc_err(e)) }
+            quarz_aarch64.emit_cset(mut a, .W64, 0, .Ne) catch { e => return .Err(a64_enc_err(e)) }
+            quarz_aarch64.emit_b_label(mut a, l_end) catch { e => return .Err(a64_enc_err(e)) }
+            quarz_aarch64.bind_label(mut a, l_true) catch { e => return .Err(a64_enc_err(e)) }
+            a64_mov_i64(mut a, 0, 1)?
+            quarz_aarch64.bind_label(mut a, l_end) catch { e => return .Err(a64_enc_err(e)) }
+            a64_push(mut a, 0)?
+        } else {
+            a64_emit_expr(mut c, mut a, prec + 1)?
+            a64_pop(mut a, 1)? // rhs
+            a64_pop(mut a, 0)? // lhs
+            a64_emit_binop(mut a, k)?
+            a64_push(mut a, 0)?
+        }
+    }
+    .Ok(())
+}
+
+priv fn a64_emit_block(mut c: A64Compiler, mut a: quarz_aarch64.Asm, need_val: bool) -> Result<(), str> {
+    a64_expect(mut c, .LBrace, "expected '{'")?
+    let saved_locals = c.locals.len()
+    let saved_consts = c.consts.len()
+    let produced_val = false
+
+    while a64_kind(c) != .RBrace && a64_kind(c) != .Eof {
+        if a64_eat(mut c, .Semi) { continue }
+        if a64_eat(mut c, .KwConst) {
+            if a64_kind(c) != .Ident { return .Err("expected const name") }
+            let cname = a64_text(c, a64_bump(mut c)).to_owned()
+            if a64_eat(mut c, .Colon) { a64_skip_type(mut c) }
+            a64_expect(mut c, .Eq, "expected '=' in const declaration")?
+            if a64_eval_const_bin(c, c.pos, 1) is .Some((cv, np)) {
+                c.consts.push(A64ConstDef { name: cname, val: cv })
+                c.pos = np
+            } else {
+                return .Err("const initializer '$cname' is not constant")
+            }
+            let _ = a64_eat(mut c, .Semi)
+            continue
+        }
+        if a64_eat(mut c, .KwLet) {
+            let _ = a64_eat(mut c, .KwMut)
+            if a64_kind(c) != .Ident { return .Err("expected local variable name") }
+            let name = a64_text(c, a64_bump(mut c)).to_owned()
+            let ty_name = ""
+            if a64_eat(mut c, .Colon) { ty_name = a64_read_simple_type_name(mut c) }
+            if a64_eat(mut c, .Eq) {
+                if a64_kind(c) == .Ident || a64_kind(c) == .KwSelfUpper {
+                    let cand = a64_resolve_ty(c, a64_cur_text(c).to_owned())
+                    if a64_peek(c, 1) == .LBrace && a64_find_struct(c, cand).is_some() {
+                        ty_name = cand
+                    } else if a64_peek(c, 1) == .ColonColon {
+                        if a64_find_enum(c, cand).is_some() {
+                            ty_name = cand
+                        } else if a64_peek(c, 2) == .Ident {
+                            let m_name = a64_pos_text(c, c.pos + 2)
+                            if a64_find_func(c, "$cand::$m_name") is .Some(fd) {
+                                if !fd.ret_ty.is_empty() { ty_name = fd.ret_ty }
+                            }
+                        }
+                    }
+                }
+                a64_emit_expr(mut c, mut a, 1)?
+            } else {
+                a64_mov_i64(mut a, 0, 0)?
+                a64_push(mut a, 0)?
+            }
+            let slot = a64_alloc_slot(mut c, name, ty_name)?
+            a64_pop(mut a, 0)?
+            a64_store_local(mut a, 0, slot)?
+            let _ = a64_eat(mut c, .Semi)
+            continue
+        }
+        if a64_eat(mut c, .KwReturn) {
+            if a64_kind(c) == .Semi || a64_kind(c) == .RBrace {
+                a64_mov_i64(mut a, 0, 0)?
+            } else {
+                a64_emit_expr(mut c, mut a, 1)?
+                a64_pop(mut a, 0)?
+            }
+            quarz_aarch64.emit_b_label(mut a, c.epilogue_lbl) catch { e => return .Err(a64_enc_err(e)) }
+            let _ = a64_eat(mut c, .Semi)
+            produced_val = true
+            continue
+        }
+        if a64_eat(mut c, .KwBreak) {
+            if c.loops.is_empty() { return .Err("break outside loop") }
+            let target = c.loops[c.loops.len() - 1]
+            quarz_aarch64.emit_b_label(mut a, target.break_lbl) catch { e => return .Err(a64_enc_err(e)) }
+            let _ = a64_eat(mut c, .Semi)
+            continue
+        }
+        if a64_eat(mut c, .KwContinue) {
+            if c.loops.is_empty() { return .Err("continue outside loop") }
+            let target = c.loops[c.loops.len() - 1]
+            quarz_aarch64.emit_b_label(mut a, target.cont_lbl) catch { e => return .Err(a64_enc_err(e)) }
+            let _ = a64_eat(mut c, .Semi)
+            continue
+        }
+        if a64_eat(mut c, .KwFor) { a64_emit_for(mut c, mut a)?; continue }
+        if a64_eat(mut c, .KwWhile) { a64_emit_while(mut c, mut a)?; continue }
+        if a64_eat(mut c, .KwLoop) { a64_emit_loop(mut c, mut a)?; continue }
+        if a64_eat(mut c, .KwIf) {
+            a64_emit_if(mut c, mut a, need_val)?
+            if a64_kind(c) == .RBrace {
+                if need_val { produced_val = true }
+            } else {
+                if need_val { a64_pop(mut a, 9)? }
+                let _ = a64_eat(mut c, .Semi)
+            }
+            continue
+        }
+        if a64_eat(mut c, .KwMatch) {
+            a64_emit_match(mut c, mut a, need_val)?
+            if a64_kind(c) == .RBrace {
+                if need_val { produced_val = true }
+            } else {
+                if need_val { a64_pop(mut a, 9)? }
+                let _ = a64_eat(mut c, .Semi)
+            }
+            continue
+        }
+
+        // Assignments: `x = e`, `p.x = e`, `a[i] = e`.
+        if a64_kind(c) == .Ident && wc_is_assign_op(a64_peek(c, 1)) {
+            let name = a64_text(c, a64_bump(mut c))
+            let loc = match a64_find_local(c, name) {
+                .Some(l) => l,
+                .None => return .Err("unknown local '$name' in assignment"),
+            }
+            let op = a64_bump(mut c).kind
+            a64_emit_expr(mut c, mut a, 1)?
+            a64_pop(mut a, 1)?
+            if op == .Eq {
+                a64_store_local(mut a, 1, loc.slot)?
+            } else {
+                a64_load_local(mut a, 0, loc.slot)?
+                let bop = a64_compound_to_bin(op)?
+                a64_emit_binop(mut a, bop)?
+                a64_store_local(mut a, 0, loc.slot)?
+            }
+            let _ = a64_eat(mut c, .Semi)
+            continue
+        }
+        if a64_kind(c) == .Ident && a64_peek(c, 1) == .Dot && a64_peek(c, 2) == .Ident && wc_is_assign_op(a64_peek(c, 3)) {
+            let name = a64_text(c, a64_bump(mut c))
+            let loc = match a64_find_local(c, name) {
+                .Some(l) => l,
+                .None => return .Err("unknown local '$name' in field write"),
+            }
+            let _ = a64_bump(mut c) // '.'
+            let foff = a64_find_field_offset(c, loc.ty_name, a64_text(c, a64_bump(mut c)))?
+            let op = a64_bump(mut c).kind
+            a64_emit_expr(mut c, mut a, 1)?
+            a64_pop(mut a, 1)?
+            a64_load_local(mut a, 9, loc.slot)?
+            if op == .Eq {
+                quarz_aarch64.emit_str(mut a, .W64, 1, 9, foff.to_u64()) catch { e => return .Err(a64_enc_err(e)) }
+            } else {
+                quarz_aarch64.emit_ldr(mut a, .W64, 0, 9, foff.to_u64()) catch { e => return .Err(a64_enc_err(e)) }
+                let bop = a64_compound_to_bin(op)?
+                a64_emit_binop(mut a, bop)?
+                quarz_aarch64.emit_str(mut a, .W64, 0, 9, foff.to_u64()) catch { e => return .Err(a64_enc_err(e)) }
+            }
+            let _ = a64_eat(mut c, .Semi)
+            continue
+        }
+        if a64_kind(c) == .Ident && a64_peek(c, 1) == .LBracket {
+            let saved_p = c.pos
+            let name_tok = a64_bump(mut c)
+            let _ = a64_bump(mut c) // '['
+            let depth: u32 = 1
+            while a64_kind(c) != .Eof && depth > 0 {
+                let kk = a64_bump(mut c).kind
+                if kk == .LBracket { depth += 1 } else if kk == .RBracket { depth -= 1 }
+            }
+            if wc_is_assign_op(a64_kind(c)) {
+                let name = a64_text(c, name_tok)
+                let loc = match a64_find_local(c, name) {
+                    .Some(l) => l,
+                    .None => return .Err("unknown array '$name' in index write"),
+                }
+                let assign_pos = c.pos
+                let op = a64_kind(c)
+                c.pos = saved_p + 2
+                let addr_slot = a64_alloc_temp(mut c)?
+                a64_emit_expr(mut c, mut a, 1)?
+                a64_pop(mut a, 1)?
+                a64_load_local(mut a, 0, loc.slot)?
+                quarz_aarch64.emit_add_reg(mut a, .W64, 0, 0, 1, .Lsl, 3) catch { e => return .Err(a64_enc_err(e)) }
+                a64_store_local(mut a, 0, addr_slot)?
+                c.pos = assign_pos + 1
+                a64_emit_expr(mut c, mut a, 1)?
+                a64_pop(mut a, 1)?
+                a64_load_local(mut a, 9, addr_slot)?
+                if op == .Eq {
+                    quarz_aarch64.emit_str(mut a, .W64, 1, 9, 0) catch { e => return .Err(a64_enc_err(e)) }
+                } else {
+                    quarz_aarch64.emit_ldr(mut a, .W64, 0, 9, 0) catch { e => return .Err(a64_enc_err(e)) }
+                    let bop = a64_compound_to_bin(op)?
+                    a64_emit_binop(mut a, bop)?
+                    quarz_aarch64.emit_str(mut a, .W64, 0, 9, 0) catch { e => return .Err(a64_enc_err(e)) }
+                }
+                let _ = a64_eat(mut c, .Semi)
+                continue
+            } else {
+                c.pos = saved_p
+            }
+        }
+
+        a64_emit_expr(mut c, mut a, 1)?
+        if a64_eat(mut c, .Semi) {
+            a64_pop(mut a, 9)?
+        } else if a64_kind(c) == .RBrace && need_val {
+            produced_val = true
+        } else {
+            a64_pop(mut a, 9)?
+        }
+    }
+
+    a64_expect(mut c, .RBrace, "expected '}'")?
+    while c.locals.len() > saved_locals {
+        let _ = c.locals.pop() catch { NotFound {} => return .Err("local stack underflow") }
+    }
+    while c.consts.len() > saved_consts {
+        let _ = c.consts.pop() catch { NotFound {} => return .Err("const stack underflow") }
+    }
+    if need_val && !produced_val {
+        a64_mov_i64(mut a, 0, 0)?
+        a64_push(mut a, 0)?
+    }
+    .Ok(())
+}
+
+// ---------- Pass 2: Compile functions ----------
+
+priv fn a64_compile_one_fn(mut c: A64Compiler, mut a: quarz_aarch64.Asm, impl_ty: str) -> Result<(), str> {
+    let raw_name = a64_text(c, a64_bump(mut c)).to_owned()
+    let fname = if impl_ty.is_empty() { raw_name } else { "$impl_ty::$raw_name" }
+    let fd = match a64_find_func(c, fname) {
+        .Some(f) => f,
+        .None => return .Err("internal error: missing function label for '$fname'"),
+    }
+    if a64_kind(c) == .Lt { a64_skip_balanced(mut c, .Lt, .Gt) }
+    a64_expect(mut c, .LParen, "expected '('")?
+    c.locals.clear()
+    c.loops.clear()
+    c.next_slot = 0
+    c.max_slot = 0
+    c.cur_impl_ty = impl_ty.clone()
+
+    let p_idx: u32 = 0
+    while a64_kind(c) != .RParen && a64_kind(c) != .Eof {
+        let _ = a64_eat(mut c, .Amp)
+        let _ = a64_eat(mut c, .KwMut)
+        let pname = if a64_kind(c) == .Ident || a64_kind(c) == .KwSelfLower {
+            a64_text(c, a64_bump(mut c)).to_owned()
+        } else {
+            ""
+        }
+        let pty = if pname == "self" { impl_ty.clone() } else { "" }
+        if a64_eat(mut c, .Colon) { pty = a64_read_simple_type_name(mut c) }
+        let _ = a64_alloc_slot(mut c, pname, pty)?
+        p_idx += 1
+        if !a64_eat(mut c, .Comma) { break }
+    }
+    a64_expect(mut c, .RParen, "expected ')'")?
+    if a64_eat(mut c, .Arrow) {
+        if a64_kind(c) == .LParen && a64_peek(c, 1) == .RParen {
+            let _ = a64_bump(mut c)
+            let _ = a64_bump(mut c)
+        } else {
+            a64_skip_type(mut c)
+        }
+    }
+
+    quarz_aarch64.bind_label(mut a, fd.label) catch { e => return .Err(a64_enc_err(e)) }
+    // AAPCS64 prologue: save fp/lr, set fp, reserve 16-byte aligned local frame.
+    quarz_aarch64.emit_stp_pre(mut a, quarz_aarch64.FP, quarz_aarch64.LR, quarz_aarch64.SP, -16) catch { e => return .Err(a64_enc_err(e)) }
+    quarz_aarch64.emit_mov_sp(mut a, quarz_aarch64.FP, quarz_aarch64.SP) catch { e => return .Err(a64_enc_err(e)) }
+    quarz_aarch64.emit_sub_imm(mut a, .W64, quarz_aarch64.SP, quarz_aarch64.SP, A64_FRAME_BYTES, false) catch { e => return .Err(a64_enc_err(e)) }
+
+    // Spill incoming AAPCS64 arguments x0..x7 into local slots.
+    if p_idx > 8 { return .Err("more than 8 function parameters unsupported in aarch64 backend") }
+    for pi in 0..p_idx {
+        a64_store_local(mut a, pi.to_u8(), pi)?
+    }
+
+    let ep = quarz_aarch64.create_label(mut a)
+    c.epilogue_lbl = ep
+    a64_emit_block(mut c, mut a, true)?
+    a64_pop(mut a, 0)?
+
+    quarz_aarch64.bind_label(mut a, ep) catch { e => return .Err(a64_enc_err(e)) }
+    // AAPCS64 epilogue: restore sp, pop fp/lr, return via x30.
+    quarz_aarch64.emit_mov_sp(mut a, quarz_aarch64.SP, quarz_aarch64.FP) catch { e => return .Err(a64_enc_err(e)) }
+    quarz_aarch64.emit_ldp_post(mut a, quarz_aarch64.FP, quarz_aarch64.LR, quarz_aarch64.SP, 16) catch { e => return .Err(a64_enc_err(e)) }
+    quarz_aarch64.emit_ret(mut a, quarz_aarch64.LR) catch { e => return .Err(a64_enc_err(e)) }
+    c.cur_impl_ty = ""
+    .Ok(())
+}
+
+priv fn a64_compile_funcs(mut c: A64Compiler, mut a: quarz_aarch64.Asm) -> Result<(), str> {
+    c.pos = 0
+    while a64_kind(c) != .Eof {
+        while a64_kind(c) == .Pound {
+            let _ = a64_bump(mut c)
+            if a64_kind(c) == .LBracket { a64_skip_balanced(mut c, .LBracket, .RBracket) }
+        }
+        let _ = a64_eat(mut c, .KwPub)
+        if a64_kind(c) == .LParen { a64_skip_balanced(mut c, .LParen, .RParen) }
+        if a64_eat(mut c, .KwStruct) {
+            if a64_kind(c) == .Ident { let _ = a64_bump(mut c) }
+            if a64_kind(c) == .LBrace { a64_skip_balanced(mut c, .LBrace, .RBrace) }
+            else {
+                while a64_kind(c) != .Semi && a64_kind(c) != .Eof { let _ = a64_bump(mut c) }
+                let _ = a64_eat(mut c, .Semi)
+            }
+        } else if a64_eat(mut c, .KwEnum) {
+            if a64_kind(c) == .Ident { let _ = a64_bump(mut c) }
+            if a64_kind(c) == .LBrace { a64_skip_balanced(mut c, .LBrace, .RBrace) }
+        } else if a64_eat(mut c, .KwImpl) {
+            if a64_kind(c) == .Lt { a64_skip_balanced(mut c, .Lt, .Gt) }
+            if a64_kind(c) != .Ident { return .Err("expected type name after impl") }
+            let impl_ty = a64_text(c, a64_bump(mut c)).to_owned()
+            if a64_kind(c) == .Lt { a64_skip_balanced(mut c, .Lt, .Gt) }
+            if a64_eat(mut c, .KwFor) {
+                if a64_kind(c) == .Ident {
+                    impl_ty = a64_text(c, a64_bump(mut c)).to_owned()
+                    if a64_kind(c) == .Lt { a64_skip_balanced(mut c, .Lt, .Gt) }
+                }
+            }
+            if a64_eat(mut c, .LBrace) {
+                while a64_kind(c) != .RBrace && a64_kind(c) != .Eof {
+                    while a64_kind(c) == .Pound {
+                        let _ = a64_bump(mut c)
+                        if a64_kind(c) == .LBracket { a64_skip_balanced(mut c, .LBracket, .RBracket) }
+                    }
+                    let _ = a64_eat(mut c, .KwPub)
+                    if a64_eat(mut c, .KwFn) {
+                        a64_compile_one_fn(mut c, mut a, impl_ty)?
+                    } else if a64_eat(mut c, .KwConst) {
+                        while a64_kind(c) != .Semi && a64_kind(c) != .Eof { let _ = a64_bump(mut c) }
+                        let _ = a64_eat(mut c, .Semi)
+                    } else if a64_kind(c) == .LBrace {
+                        a64_skip_balanced(mut c, .LBrace, .RBrace)
+                    } else {
+                        let _ = a64_bump(mut c)
+                    }
+                }
+                let _ = a64_eat(mut c, .RBrace)
+            }
+        } else if a64_eat(mut c, .KwConst) {
+            while a64_kind(c) != .Semi && a64_kind(c) != .Eof { let _ = a64_bump(mut c) }
+            let _ = a64_eat(mut c, .Semi)
+        } else if a64_eat(mut c, .KwFn) {
+            a64_compile_one_fn(mut c, mut a, "")?
+        } else if a64_kind(c) == .LBrace {
+            a64_skip_balanced(mut c, .LBrace, .RBrace)
+        } else {
+            let _ = a64_bump(mut c)
+        }
+    }
+    .Ok(())
+}
+
+// ---------- ELF64 packaging ----------
+
+priv fn a64_wrap_elf64(code: [u8]) -> Result<Vec<u8>, str> {
+    let text_len = code.len()
+    let b = quarz_elf64.ElfBuilder.new(quarz_elf64.ET_EXEC, quarz_elf64.EM_AARCH64)
+    b.set_entry(A64_TEXT_VADDR)
+
+    // PT_LOAD covering headers + .text (RX)
+    let code_end_off = A64_TEXT_OFF + text_len
+    b.add_phdr(quarz_elf64.Phdr {
+        p_type: quarz_elf64.PT_LOAD,
+        p_flags: quarz_elf64.PF_R | quarz_elf64.PF_X,
+        p_offset: 0,
+        p_vaddr: A64_BASE_VADDR,
+        p_paddr: A64_BASE_VADDR,
+        p_filesz: code_end_off,
+        p_memsz: code_end_off,
+        p_align: 0x1000,
+    })
+
+    // PT_LOAD for bump allocator heap (.bss RW)
+    b.add_phdr(quarz_elf64.Phdr {
+        p_type: quarz_elf64.PT_LOAD,
+        p_flags: quarz_elf64.PF_R | quarz_elf64.PF_W,
+        p_offset: code_end_off,
+        p_vaddr: A64_HEAP_VADDR,
+        p_paddr: A64_HEAP_VADDR,
+        p_filesz: 0,
+        p_memsz: A64_HEAP_SIZE,
+        p_align: 0x1000,
+    })
+
+    let _text_idx = b.add_section(".text", quarz_elf64.Shdr {
+        sh_name: 0,
+        sh_type: quarz_elf64.SHT_PROGBITS,
+        sh_flags: quarz_elf64.SHF_ALLOC | quarz_elf64.SHF_EXECINSTR,
+        sh_addr: A64_TEXT_VADDR,
+        sh_offset: 0,
+        sh_size: text_len,
+        sh_link: 0,
+        sh_info: 0,
+        sh_addralign: A64_TEXT_OFF,
+        sh_entsize: 0,
+    }, code)
+
+    let _bss_idx = b.add_section(".bss", quarz_elf64.Shdr {
+        sh_name: 0,
+        sh_type: quarz_elf64.SHT_NOBITS,
+        sh_flags: quarz_elf64.SHF_ALLOC | quarz_elf64.SHF_WRITE,
+        sh_addr: A64_HEAP_VADDR,
+        sh_offset: 0,
+        sh_size: A64_HEAP_SIZE,
+        sh_link: 0,
+        sh_info: 0,
+        sh_addralign: 16,
+        sh_entsize: 0,
+    }, [])
+
+    let elf_bytes = b.finish()
+    match quarz_elf64.validate_full(elf_bytes.view_of()) {
+        .Ok(_) => .Ok(elf_bytes),
+        .Err(_) => .Err("emitted AArch64 ELF64 failed structural validation"),
+    }
+}
+
+pub fn compile_rust_to_aarch64(src: str) -> Result<Vec<u8>, str> {
+    let ast = quarz_rust_parser.parse_edition(src, .Rust2021)
+    if !ast.errors.is_empty() {
+        return .Err(ast.errors[0].msg.clone())
+    }
+    let toks = quarz_rust_parser.lex(src, .Rust2021)
+    let a = quarz_aarch64.asm_new(A64_TEXT_VADDR)
+    let c = A64Compiler {
+        src: src.clone(),
+        toks: move toks,
+        pos: 0,
+        structs: [],
+        enums: [],
+        consts: [],
+        funcs: [],
+        locals: [],
+        next_slot: 0,
+        loops: [],
+        epilogue_lbl: 0,
+        cur_impl_ty: "",
+        max_slot: 0,
+    }
+    a64_collect_items(mut c, mut a)?
+    let main_fd = match a64_find_func(c, "main") {
+        .Some(fd) => fd,
+        .None => return .Err("missing `fn main` in Rust source"),
+    }
+
+    // Emit `_start`: initialize bump heap pointer x28, call main, sys_exit(93).
+    a64_mov_i64(mut a, 28, A64_HEAP_VADDR.to_i64())?
+    quarz_aarch64.emit_bl_label(mut a, main_fd.label) catch { e => return .Err(a64_enc_err(e)) }
+    quarz_aarch64.emit_movz(mut a, .W64, 8, SYS_EXIT_AARCH64.to_u16(), 0) catch { e => return .Err(a64_enc_err(e)) }
+    quarz_aarch64.emit_svc(mut a, 0)
+
+    a64_compile_funcs(mut c, mut a)?
+    let code = quarz_aarch64.finalize(mut a) catch { e => return .Err(a64_enc_err(e)) }
+    a64_wrap_elf64(code.view_of())
+}

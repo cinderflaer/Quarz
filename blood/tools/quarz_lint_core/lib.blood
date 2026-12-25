@@ -1,0 +1,659 @@
+namespace quarz_lint_core
+
+// Driver, scoped attribute propagation, deterministic sorting, non-overlapping
+// machine fix applicator, CLI, and throughput benchmark for `quarz_lint_core`.
+
+@derive(Copy)
+priv struct WorkItem {
+    node: u32
+    level_id: u32
+    in_fn_tail: bool
+}
+
+priv fn cmp_str_bytes(a: str, b: str) -> Ordering {
+    let la = a.len()
+    let lb = b.len()
+    let n = if (la < lb) { la } else { lb }
+    for i in 0..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if (ba < bb) { return .Less }
+        if (ba > bb) { return .Greater }
+    }
+    if (la < lb) { return .Less }
+    if (la > lb) { return .Greater }
+    .Equal
+}
+
+priv fn finding_less(a: Finding, b: Finding) -> Ordering {
+    if (a.span.start < b.span.start) { return .Less }
+    if (a.span.start > b.span.start) { return .Greater }
+    if (a.span.end < b.span.end) { return .Less }
+    if (a.span.end > b.span.end) { return .Greater }
+    cmp_str_bytes(a.lint, b.lint)
+}
+
+priv fn fix_desc_order(a: Fix, b: Fix) -> Ordering {
+    if (a.span.start > b.span.start) { return .Less }
+    if (a.span.start < b.span.start) { return .Greater }
+    if (a.span.end > b.span.end) { return .Less }
+    if (a.span.end < b.span.end) { return .Greater }
+    .Equal
+}
+
+priv fn apply_attr_rec(src: str, toks: TokenStream, mut ls: LevelSet, ar: AttrRec) {
+    let lvl_opt = parse_level_name(tok_view(src, toks, ar.level_tok.to_u64()))
+    let .Some(lvl) = lvl_opt else { return }
+
+    let i = ar.arg_start.to_u64()
+    let end_i = ar.arg_end.to_u64()
+    let n_toks = toks.kinds.len()
+    if (end_i > n_toks) {
+        end_i = n_toks
+    }
+
+    while (i < end_i) {
+        let tg = toks.kinds[i]
+        if (tg == .Comma || tg == .DocOuter || tg == .DocInner) {
+            i += 1
+            continue
+        }
+        if (tg == .RParen || tg == .Eof) {
+            break
+        }
+        if (is_ident_like(tg)) {
+            let first: view str = tok_view(src, toks, i)
+            if (i + 2 < end_i && toks.kinds[i + 1] == .ColonColon && is_ident_like(toks.kinds[i + 2])) {
+                let second: view str = tok_view(src, toks, i + 2)
+                if (is_known_tool_prefix(first)) {
+                    level_set_apply_bare(mut ls, second, lvl)
+                }
+                i += 3
+                continue
+            }
+            if (first == "reason") {
+                while (i < end_i && toks.kinds[i] != .Comma && toks.kinds[i] != .RParen) {
+                    i += 1
+                }
+                continue
+            }
+            level_set_apply_bare(mut ls, first, lvl)
+            i += 1
+            continue
+        }
+        i += 1
+    }
+}
+
+priv fn resolve_node_levels(
+    src: str,
+    toks: TokenStream,
+    ast: Ast,
+    mut pool: Vec<LevelSet>,
+    parent_id: u32,
+    nd: Node,
+) -> u32 {
+    if (nd.attr_len == 0u32) {
+        return parent_id
+    }
+    let next_ls = level_set_clone(pool[parent_id.to_u64()])
+    let base = nd.attr_start.to_u64()
+    for k in 0..nd.attr_len.to_u64() {
+        apply_attr_rec(src, toks, mut next_ls, ast.attrs[base + k])
+    }
+    let new_id = clamp_u32(pool.len())
+    pool.push(next_ls)
+    new_id
+}
+
+priv fn push_work_children(ast: Ast, nd: Node, level_id: u32, in_fn_tail: bool, mut work: Vec<WorkItem>) {
+    match nd.kind {
+        .Root => {
+            let cnt = nd.b.to_u64()
+            let i = cnt
+            while (i > 0) {
+                i -= 1
+                let ch = ast.children[nd.a.to_u64() + i]
+                if (ch != NO_IDX) {
+                    work.push(WorkItem { node: ch, level_id: level_id, in_fn_tail: false })
+                }
+            }
+        },
+        .ItemContainer => {
+            let cnt = nd.b.to_u64()
+            let i = cnt
+            while (i > 0) {
+                i -= 1
+                let ch = ast.children[nd.a.to_u64() + i]
+                if (ch != NO_IDX) {
+                    work.push(WorkItem { node: ch, level_id: level_id, in_fn_tail: false })
+                }
+            }
+        },
+        .ItemFn => {
+            if (nd.c != NO_IDX) {
+                work.push(WorkItem { node: nd.c, level_id: level_id, in_fn_tail: true })
+            }
+            let cnt = nd.b.to_u64()
+            let i = cnt
+            while (i > 0) {
+                i -= 1
+                let ch = ast.children[nd.a.to_u64() + i]
+                if (ch != NO_IDX) {
+                    work.push(WorkItem { node: ch, level_id: level_id, in_fn_tail: false })
+                }
+            }
+        },
+        .Block => {
+            let cnt = nd.b.to_u64()
+            let i = cnt
+            while (i > 0) {
+                i -= 1
+                let ch = ast.children[nd.a.to_u64() + i]
+                if (ch != NO_IDX) {
+                    let is_tail = in_fn_tail && (i + 1 == cnt)
+                    work.push(WorkItem { node: ch, level_id: level_id, in_fn_tail: is_tail })
+                }
+            }
+        },
+        .StmtExpr => {
+            if (nd.a != NO_IDX) {
+                work.push(WorkItem { node: nd.a, level_id: level_id, in_fn_tail: in_fn_tail })
+            }
+        },
+        .StmtLet => {
+            if (nd.b != NO_IDX) {
+                work.push(WorkItem { node: nd.b, level_id: level_id, in_fn_tail: false })
+            }
+        },
+        .ExprIf => {
+            if (nd.c != NO_IDX) { work.push(WorkItem { node: nd.c, level_id: level_id, in_fn_tail: false }) }
+            if (nd.b != NO_IDX) { work.push(WorkItem { node: nd.b, level_id: level_id, in_fn_tail: false }) }
+            if (nd.a != NO_IDX) { work.push(WorkItem { node: nd.a, level_id: level_id, in_fn_tail: false }) }
+        },
+        .ExprMatch => {
+            let cnt = nd.c.to_u64()
+            let i = cnt
+            while (i > 0) {
+                i -= 1
+                let ch = ast.children[nd.b.to_u64() + i]
+                if (ch != NO_IDX) {
+                    work.push(WorkItem { node: ch, level_id: level_id, in_fn_tail: false })
+                }
+            }
+            if (nd.a != NO_IDX) { work.push(WorkItem { node: nd.a, level_id: level_id, in_fn_tail: false }) }
+        },
+        .Arm => {
+            if (nd.a != NO_IDX) { work.push(WorkItem { node: nd.a, level_id: level_id, in_fn_tail: false }) }
+        },
+        .ExprLoop => {
+            if (nd.a != NO_IDX) { work.push(WorkItem { node: nd.a, level_id: level_id, in_fn_tail: false }) }
+        },
+        .ExprWhile => {
+            if (nd.b != NO_IDX) { work.push(WorkItem { node: nd.b, level_id: level_id, in_fn_tail: false }) }
+            if (nd.a != NO_IDX) { work.push(WorkItem { node: nd.a, level_id: level_id, in_fn_tail: false }) }
+        },
+        .ExprFor => {
+            if (nd.b != NO_IDX) { work.push(WorkItem { node: nd.b, level_id: level_id, in_fn_tail: false }) }
+            if (nd.a != NO_IDX) { work.push(WorkItem { node: nd.a, level_id: level_id, in_fn_tail: false }) }
+        },
+        .ExprBinary => {
+            if (nd.b != NO_IDX) { work.push(WorkItem { node: nd.b, level_id: level_id, in_fn_tail: false }) }
+            if (nd.a != NO_IDX) { work.push(WorkItem { node: nd.a, level_id: level_id, in_fn_tail: false }) }
+        },
+        .ExprAssign => {
+            if (nd.b != NO_IDX) { work.push(WorkItem { node: nd.b, level_id: level_id, in_fn_tail: false }) }
+            if (nd.a != NO_IDX) { work.push(WorkItem { node: nd.a, level_id: level_id, in_fn_tail: false }) }
+        },
+        .ExprRange => {
+            if (nd.b != NO_IDX) { work.push(WorkItem { node: nd.b, level_id: level_id, in_fn_tail: false }) }
+            if (nd.a != NO_IDX) { work.push(WorkItem { node: nd.a, level_id: level_id, in_fn_tail: false }) }
+        },
+        .ExprUnary => {
+            if (nd.a != NO_IDX) { work.push(WorkItem { node: nd.a, level_id: level_id, in_fn_tail: false }) }
+        },
+        .ExprParen => {
+            if (nd.a != NO_IDX) { work.push(WorkItem { node: nd.a, level_id: level_id, in_fn_tail: false }) }
+        },
+        .ExprBorrow => {
+            if (nd.a != NO_IDX) { work.push(WorkItem { node: nd.a, level_id: level_id, in_fn_tail: false }) }
+        },
+        .ExprTry => {
+            if (nd.a != NO_IDX) { work.push(WorkItem { node: nd.a, level_id: level_id, in_fn_tail: false }) }
+        },
+        .ExprAwait => {
+            if (nd.a != NO_IDX) { work.push(WorkItem { node: nd.a, level_id: level_id, in_fn_tail: false }) }
+        },
+        .ExprReturn => {
+            if (nd.a != NO_IDX) { work.push(WorkItem { node: nd.a, level_id: level_id, in_fn_tail: false }) }
+        },
+        .ExprBreak => {
+            if (nd.a != NO_IDX) { work.push(WorkItem { node: nd.a, level_id: level_id, in_fn_tail: false }) }
+        },
+        .ExprLet => {
+            if (nd.a != NO_IDX) { work.push(WorkItem { node: nd.a, level_id: level_id, in_fn_tail: false }) }
+        },
+        .ExprIndex => {
+            if (nd.b != NO_IDX) { work.push(WorkItem { node: nd.b, level_id: level_id, in_fn_tail: false }) }
+            if (nd.a != NO_IDX) { work.push(WorkItem { node: nd.a, level_id: level_id, in_fn_tail: false }) }
+        },
+        .ExprField => {
+            if (nd.a != NO_IDX) { work.push(WorkItem { node: nd.a, level_id: level_id, in_fn_tail: false }) }
+        },
+        .ExprCall => {
+            let cnt = nd.c.to_u64()
+            let i = cnt
+            while (i > 0) {
+                i -= 1
+                let ch = ast.children[nd.b.to_u64() + i]
+                if (ch != NO_IDX) { work.push(WorkItem { node: ch, level_id: level_id, in_fn_tail: false }) }
+            }
+            if (nd.a != NO_IDX) { work.push(WorkItem { node: nd.a, level_id: level_id, in_fn_tail: false }) }
+        },
+        .ExprMethod => {
+            let cnt = nd.c.to_u64()
+            let i = cnt
+            while (i > 0) {
+                i -= 1
+                let ch = ast.children[nd.b.to_u64() + i]
+                if (ch != NO_IDX) { work.push(WorkItem { node: ch, level_id: level_id, in_fn_tail: false }) }
+            }
+            if (nd.a != NO_IDX) { work.push(WorkItem { node: nd.a, level_id: level_id, in_fn_tail: false }) }
+        },
+        .ExprTuple => {
+            let cnt = nd.b.to_u64()
+            let i = cnt
+            while (i > 0) {
+                i -= 1
+                let ch = ast.children[nd.a.to_u64() + i]
+                if (ch != NO_IDX) { work.push(WorkItem { node: ch, level_id: level_id, in_fn_tail: false }) }
+            }
+        },
+        .ExprArray => {
+            let cnt = nd.b.to_u64()
+            let i = cnt
+            while (i > 0) {
+                i -= 1
+                let ch = ast.children[nd.a.to_u64() + i]
+                if (ch != NO_IDX) { work.push(WorkItem { node: ch, level_id: level_id, in_fn_tail: false }) }
+            }
+        },
+        .ExprStruct => {
+            let cnt = nd.b.to_u64()
+            let i = cnt
+            while (i > 0) {
+                i -= 1
+                let ch = ast.children[nd.a.to_u64() + i]
+                if (ch != NO_IDX) { work.push(WorkItem { node: ch, level_id: level_id, in_fn_tail: false }) }
+            }
+        },
+        .ExprStructField => {
+            if (nd.a != NO_IDX) { work.push(WorkItem { node: nd.a, level_id: level_id, in_fn_tail: false }) }
+        },
+        .ExprClosure => {
+            if (nd.c != NO_IDX) { work.push(WorkItem { node: nd.c, level_id: level_id, in_fn_tail: false }) }
+        },
+        _ => (),
+    }
+}
+
+/// Runs all 82 Clippy-class AST and token rules on `src`, respecting crate
+/// `#![allow/warn/deny/forbid]` and scoped item/stmt/expr `#[...]` attributes
+/// plus CLI `cfg.overrides` and `cfg.deny_warnings`.
+pub fn lint_source(file: str, src: str, cfg: Config) -> Vec<Finding> {
+    if (src.len() == 0 || src.len() >= 0xFFFFFFFFu64) {
+        return []
+    }
+    let toks = lex_rust(src)
+    let ast = parse_rust(src, toks)
+    let li = build_line_index(src)
+
+    let root_levels = level_set_defaults()
+    for i in 0..cfg.overrides.len() {
+        let ov = cfg.overrides[i]
+        level_set_apply_override(mut root_levels, ov.name, ov.level)
+    }
+
+    let pool: Vec<LevelSet> = Vec.with_capacity(16)
+    pool.push(root_levels)
+    let root_nd = ast.nodes[ast.root.to_u64()]
+    let root_lvl_id = resolve_node_levels(src, toks, ast, mut pool, 0u32, root_nd)
+
+    let max_f = if (cfg.max_findings == 0) { MAX_FINDINGS_DEFAULT } else { cfg.max_findings }
+    let ctx = LintCtx {
+        file: file.clone(),
+        findings: Vec.with_capacity(32),
+        deny_warnings: cfg.deny_warnings,
+        max_findings: max_f,
+        in_fn_tail: false,
+    }
+
+    // Token-level rules run even if the file has parse faults.
+    check_doc_comments(src, toks, li, mut ctx, pool[root_lvl_id.to_u64()])
+    check_token_lints(src, toks, li, mut ctx, pool[root_lvl_id.to_u64()])
+
+    // Iterative DFS worklist with copy-on-write level pool.
+    let work: Vec<WorkItem> = Vec.with_capacity(64)
+    push_work_children(ast, root_nd, root_lvl_id, false, mut work)
+
+    let visited: u64 = 0
+    while (work.len() > 0 && visited < MAX_WORK_NODES) {
+        let top = work.len() - 1
+        let item = work[top]
+        work.truncate(top)
+        visited += 1
+        if (item.node == NO_IDX) { continue }
+
+        let nd = ast.nodes[item.node.to_u64()]
+        let lvl_id = resolve_node_levels(src, toks, ast, mut pool, item.level_id, nd)
+        ctx.in_fn_tail = item.in_fn_tail
+        check_node(src, toks, li, ast, mut ctx, pool[lvl_id.to_u64()], item.node)
+        push_work_children(ast, nd, lvl_id, item.in_fn_tail, mut work)
+    }
+
+    let out = ctx.findings
+    out.sort_by { a, b => finding_less(a, b) }
+    out
+}
+
+/// Applies non-overlapping machine-applicable fixes to `src` deterministically
+/// (descending span order, rightmost edit wins). Skips `.Maybe`, overlapping,
+/// out-of-bounds, and duplicate zero-width edits.
+pub fn apply_fixes(src: str, findings: Vec<Finding>) -> ApplyResult {
+    let fixes: Vec<Fix> = []
+    let src_len = src.len()
+    for i in 0..findings.len() {
+        let f_opt = findings[i].fix
+        if (f_opt is .Some(fx)) {
+            if (fx.applicability != .Machine) { continue }
+            let st = fx.span.start.to_u64()
+            let en = fx.span.end.to_u64()
+            if (st > en || en > src_len) { continue }
+            fixes.push(Fix {
+                message: fx.message.clone(),
+                span: fx.span,
+                replacement: fx.replacement.clone(),
+                applicability: fx.applicability,
+            })
+        }
+    }
+    if (fixes.len() == 0) {
+        return ApplyResult { text: src.clone(), applied: 0u32 }
+    }
+
+    fixes.sort_by { a, b => fix_desc_order(a, b) }
+
+    let chosen: Vec<Fix> = Vec.with_capacity(fixes.len())
+    let min_start: u64 = src_len
+    for i in 0..fixes.len() {
+        let fx = fixes[i]
+        let st = fx.span.start.to_u64()
+        let en = fx.span.end.to_u64()
+        if (en > min_start) { continue }
+        if (st == en && chosen.len() > 0) {
+            let prev = chosen[chosen.len() - 1]
+            if (prev.span.start == fx.span.start && prev.span.end == fx.span.end) {
+                continue
+            }
+        }
+        chosen.push(Fix {
+            message: fx.message.clone(),
+            span: fx.span,
+            replacement: fx.replacement.clone(),
+            applicability: fx.applicability,
+        })
+        min_start = st
+    }
+
+    let out = std.bytes.Bytes.with_capacity(src_len + 64)
+    let cursor: u64 = 0
+    let applied: u32 = 0u32
+    let idx = chosen.len()
+    while (idx > 0) {
+        idx -= 1
+        let fx = chosen[idx]
+        let st = fx.span.start.to_u64()
+        let en = fx.span.end.to_u64()
+        let need = out.len() + (st - cursor) + fx.replacement.len()
+        if (need > MAX_FIX_BYTES) { break }
+        if (st > cursor) {
+            let seg: view str = src[cursor..st]
+            out.push_str(seg)
+        }
+        out.push_str(fx.replacement)
+        cursor = en
+        applied += 1u32
+    }
+    if (cursor < src_len) {
+        let tail: view str = src[cursor..src_len]
+        out.push_str(tail)
+    }
+    let text = out.to_str() catch { std.Malformed { .. } => src.clone() }
+    ApplyResult { text: text, applied: applied }
+}
+
+/// Formats one finding as a stable compiler-style diagnostic line.
+pub fn format_finding(f: Finding) -> str {
+    let out = "${f.file}:${f.span.line}:${f.span.col}: ${level_str(f.level)}[${category_str(f.category)}::${f.lint}]: ${f.message}"
+    if (f.has_help) {
+        out.push("\n  help: ${f.help}")
+    }
+    out
+}
+
+priv fn make_bench_corpus(reps: u64) -> str {
+    let snippet = """
+/// doc with\ttab
+fn bench_sample(a: i32, _a: i32, x: bool, y: i32, s: &str, opt: Option<Vec<i32>>, xs: Vec<i32>) -> i32 {
+    let _ = y == y;
+    let _ = y * 0;
+    let _ = x == true;
+    let _ = xs.len() == 0;
+    let _ = if x { true } else { false };
+    let _ = ((y + 0));
+    let _ = (y & 0) == 0;
+    let _ = s.contains("a");
+    let mut v = Vec::new();
+    v.push(1);
+    let _ = xs.iter().map(|z| foo(z));
+    let _ = opt.unwrap_or(Vec::new());
+    let _ = opt.expect(&format!("hi"));
+    let _ = opt.unwrap_or(bar());
+    let _ = xs.iter().find(|z| **z == 1).is_some();
+    for item in vec![1, 2, 3] {
+        let _ = item;
+    }
+    let _ = xs.iter().map(|z| z).flatten();
+    if x { 1; } else if x { 2; }
+    if x { y; } else { y; }
+    if x { if !x { let _ = 1; } }
+    match opt { Some(val) => { let _ = val; } _ => {} }
+    match x { true => 1, false => 2 };
+    let mut n = 1;
+    n = n + 2;
+    let mut z = y;
+    z = z;
+    let mut p = 1;
+    let mut q = 2;
+    p = q;
+    q = p;
+    for _ in 10..5 {}
+    loop { break; }
+    dbg!(n);
+    return n;
+}
+struct BenchS { a: i32, b: i32 }
+impl BenchS {
+    fn clean(&mut self, other: &BenchS, f: bool) -> i32 {
+        self.a = self.b;
+        if self.a < self.b {
+            let _ = f || !self.check();
+        } else if self.b < self.a {
+            let _ = other.a;
+        }
+        let sum = self.a + self.b;
+        if sum > 0 { sum } else { 0 }
+    }
+    fn check(&self) -> bool { self.a == 0 }
+}
+"""
+    let out = std.bytes.Bytes.with_capacity(snippet.len() * reps + 16)
+    for _i in 0..reps {
+        out.push_str(snippet)
+    }
+    out.to_str() catch { std.Malformed { .. } => snippet }
+}
+
+priv fn format_rate_mbs(bytes: u64, ns: u64) -> str {
+    if (ns == 0) { return "inf" }
+    // MB/s = bytes / 1e6 / (ns / 1e9) = bytes * 1000 / ns.
+    let whole = (bytes * 1000) / ns
+    let frac = (((bytes * 1000) % ns) * 10) / ns
+    "$whole.$frac"
+}
+
+@overflow(wrap)
+priv fn mix_chk(chk: u64, v: u64) -> u64 {
+    (chk * 131u64) ^ v
+}
+
+/// Deterministic throughput benchmark reporting MB/s for `lint_source` + `apply_fixes`.
+pub fn run_bench(iters: u64) -> str needs { std.sys.Clock } {
+    let eff_iters = if (iters == 0) { 1 } else { iters }
+    let corpus = make_bench_corpus(16)
+    let cfg = default_config()
+    let total_bytes = corpus.len() * eff_iters
+
+    // Warmup
+    let warm = lint_source("bench.rs", corpus, cfg)
+    let warm_fx = apply_fixes(corpus, warm)
+    let chk: u64 = warm_fx.applied.to_u64()
+
+    let t0 = std.sys.Clock.now()
+    let total_findings: u64 = 0
+    let total_applied: u64 = 0
+    for _i in 0..eff_iters {
+        let fs = lint_source("bench.rs", corpus, cfg)
+        total_findings += fs.len()
+        let fx = apply_fixes(corpus, fs)
+        total_applied += fx.applied.to_u64()
+        chk = mix_chk(chk, fx.text.len())
+    }
+    let dt = std.sys.Clock.now() - t0
+    let rate = format_rate_mbs(total_bytes, dt)
+    let ms = dt / 1000000
+    "quarz_lint_core bench: ${corpus.len()} B x $eff_iters = $total_bytes B in $ms ms ($rate MB/s, findings=$total_findings, applied=$total_applied, chk=$chk)\n"
+}
+
+priv fn usage_text() -> str {
+    "usage:\n  quarz_lint_core bench [ITERS]\n  quarz_lint_core rules\n  quarz_lint_core lint [--fix] [--deny-warnings] [--allow|--warn|--deny|--forbid NAME] PATH\n"
+}
+
+priv fn write_stdout_checked(s: str) -> u8 needs { std.sys.Stdio } {
+    let res = try std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())
+    if (res.is_err()) { return 1u8 }
+    0u8
+}
+
+priv fn parse_cli_override(flag: str) -> Option<Level> {
+    if (flag == "--allow") { return .Some(.Allow) }
+    if (flag == "--warn") { return .Some(.Warn) }
+    if (flag == "--deny") { return .Some(.Deny) }
+    if (flag == "--forbid") { return .Some(.Forbid) }
+    .None
+}
+
+priv fn run_cli_lint(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg = default_config()
+    let do_fix = false
+    let path: str = ""
+    let has_path = false
+    let i: u64 = 1
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "--fix") {
+            do_fix = true
+            i += 1
+            continue
+        }
+        if (a == "--deny-warnings") {
+            cfg.deny_warnings = true
+            i += 1
+            continue
+        }
+        if (parse_cli_override(a) is .Some(lvl)) {
+            if (i + 1 < args.len()) {
+                cfg.overrides.push(Override { name: args[i + 1].clone(), level: lvl })
+                i += 2
+                continue
+            }
+            return write_stdout_checked("missing lint name after $a\n") | 1u8
+        }
+        path = a.clone()
+        has_path = true
+        i += 1
+    }
+    if (!has_path) {
+        return write_stdout_checked(usage_text()) | 1u8
+    }
+    let src = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return write_stdout_checked("error reading $path\n") | 1u8,
+        std.Malformed { .. } => return write_stdout_checked("invalid utf-8 in $path\n") | 1u8,
+    }
+    let findings = lint_source(path, src, cfg)
+    let out: str = ""
+    let has_deny = false
+    for j in 0..findings.len() {
+        let f = findings[j]
+        if (f.level == .Deny || f.level == .Forbid) {
+            has_deny = true
+        }
+        out.push(format_finding(f))
+        out.push("\n")
+    }
+    if (do_fix) {
+        let res = apply_fixes(src, findings)
+        out.push("applied ${res.applied} machine fixes\n")
+    }
+    let wrc = write_stdout_checked(out)
+    if (wrc != 0u8 || has_deny) { return 1u8 }
+    0u8
+}
+
+/// CLI and benchmark entrypoint for `quarz_lint_core`.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if (args.len() == 0) {
+            return write_stdout_checked(run_bench(12))
+        }
+        let cmd = args[0]
+        if (cmd == "--help" || cmd == "-h") {
+            return write_stdout_checked(usage_text())
+        }
+        if (cmd == "rules") {
+            let rs = rules()
+            let out: str = ""
+            for i in 0..rs.len() {
+                let r = rs[i]
+                out.push("${r.name} [${category_str(r.category)}, default=${level_str(r.default_level)}] - ${r.summary}\n")
+            }
+            return write_stdout_checked(out)
+        }
+        if (cmd == "bench") {
+            let iters: u64 = if (args.len() >= 2) {
+                std.num.parse_u64(args[1]) catch {
+                    std.Malformed { .. } => 12,
+                    std.Overflow { .. } => 12,
+                }
+            } else {
+                12
+            }
+            return write_stdout_checked(run_bench(iters))
+        }
+        if (cmd == "lint") {
+            return run_cli_lint(args)
+        }
+        write_stdout_checked(usage_text()) | 1u8
+    }
+}

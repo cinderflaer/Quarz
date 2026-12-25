@@ -1,0 +1,274 @@
+namespace quarz_par
+
+// Reusable pure-Blood parallel execution library backed by `std.sys.Threads`.
+//
+// Blood v0.0.23 design note:
+// `std.Portable` is derived structurally at each `std.sys.Thread.spawn` call site,
+// and `fn(...) -> ...` fields inside spawn argument structs are not `Portable`.
+// Callers therefore pass data-only structs + a named worker `fn` to `Thread.spawn`,
+// while reusing `quarz_par` for worker-count clamping, range/bucket partitioning,
+// channel-backed `WorkQueue<T>`, `Shared` batch helpers, and ordered result assembly.
+
+pub const DEFAULT_WORKERS: u64 = 4
+pub const MAX_WORKERS: u64 = 64
+
+/// Pure default worker count (requires no `std.os.Libc` / `.Ffi`).
+pub fn default_workers() -> u64 {
+    DEFAULT_WORKERS
+}
+
+/// Detects logical CPU count from `/proc/cpuinfo` on Linux without `.Ffi`,
+/// clamped to `[1, MAX_WORKERS]`. Falls back to `DEFAULT_WORKERS` if unreadable.
+pub fn detect_workers() -> u64 needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text("/proc/cpuinfo")?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return DEFAULT_WORKERS,
+    }
+    let count: u64 = 0
+    for line in text.lines() {
+        if line.starts_with("processor\t") || line.starts_with("processor ") || line.starts_with("processor:") {
+            count += 1
+        }
+    }
+    if count == 0 {
+        DEFAULT_WORKERS
+    } else {
+        clamp_workers(count, MAX_WORKERS)
+    }
+}
+
+/// Clamps `requested` workers against `MAX_WORKERS` and `items`.
+/// `requested == 0` resolves to `1`. Returns `0` only when `items == 0`.
+pub fn clamp_workers(requested: u64, items: u64) -> u64 {
+    if items == 0 {
+        return 0
+    }
+    let w = if requested == 0 { 1 } else { requested }
+    let capped = if w > MAX_WORKERS { MAX_WORKERS } else { w }
+    if capped > items { items } else { capped }
+}
+
+/// Half-open index range `[start, end)`.
+@derive(Copy, Eq, Show)
+pub struct WorkRange {
+    pub start: u64
+    pub end: u64
+}
+
+/// Partitions `total` items into up to `workers` contiguous, non-empty ranges.
+pub fn split_ranges(total: u64, workers: u64) -> Vec<WorkRange> {
+    let out: Vec<WorkRange> = []
+    let w = clamp_workers(workers, total)
+    if w == 0 {
+        return out
+    }
+    let base = total / w
+    let rem = total % w
+    let cur: u64 = 0
+    for i in 0..w {
+        let len = if i < rem { base + 1 } else { base }
+        out.push(WorkRange { start: cur, end: cur + len })
+        cur += len
+    }
+    out
+}
+
+/// Tagged item carrying its original input index for deterministic reassembly.
+@derive(Copy)
+pub struct IndexedItem<T> {
+    pub index: u64
+    pub value: T
+}
+
+/// Reorders indexed results in ascending `index` order and strips the index tags.
+pub fn sort_indexed<T: std.Portable>(move items: Vec<IndexedItem<T>>) -> Vec<T> {
+    items.sort_by { a, b => a.index.cmp(b.index) }
+    let out: Vec<T> = Vec.with_capacity(items.len())
+    for item in move items {
+        out.push(item.value)
+    }
+    out
+}
+
+/// Distributes `items` round-robin into `workers` disjoint indexed buckets
+/// so worker threads run with zero lock contention during execution.
+pub fn partition_indexed<T: std.Portable>(
+    move items: Vec<T>,
+    workers: u64,
+) -> Vec<Vec<IndexedItem<T>>> {
+    let w = clamp_workers(workers, items.len())
+    let buckets: Vec<Vec<IndexedItem<T>>> = []
+    if w == 0 {
+        return buckets
+    }
+    for _ in 0..w {
+        buckets.push([])
+    }
+    let idx: u64 = 0
+    for item in move items {
+        buckets[idx % w].push(IndexedItem { index: idx, value: item })
+        idx += 1
+    }
+    buckets
+}
+
+/// Thread-safe work queue backed by `std.sync.Channel<T>`.
+pub linear struct WorkQueue<T> {
+    ch: std.sync.Channel<T>
+}
+
+pub fn WorkQueue.new<T: ?Discard + std.Portable>(cap: u64) -> WorkQueue<T> {
+    WorkQueue { ch: std.sync.Channel.new(cap) }
+}
+
+pub fn WorkQueue.unbounded<T: ?Discard + std.Portable>() -> WorkQueue<T> {
+    WorkQueue { ch: std.sync.Channel.unbounded() }
+}
+
+pub fn WorkQueue.push<T: ?Discard + std.Portable>(
+    q: WorkQueue<T>,
+    move item: T,
+) -> Result<(), std.sync.SendError<T>> {
+    std.sync.Channel.send(q.ch, move item)
+}
+
+pub fn WorkQueue.pop<T: ?Discard + std.Portable>(
+    q: WorkQueue<T>,
+) -> T fails { std.sync.ChannelClosed } {
+    std.sync.Channel.recv(q.ch)?
+}
+
+pub fn WorkQueue.close<T: ?Discard + std.Portable>(q: WorkQueue<T>) {
+    std.sync.Channel.close(q.ch)
+}
+
+pub fn WorkQueue.len<T: ?Discard + std.Portable>(q: WorkQueue<T>) -> u64 {
+    std.sync.Channel.len(q.ch)
+}
+
+pub fn WorkQueue.is_closed<T: ?Discard + std.Portable>(q: WorkQueue<T>) -> bool {
+    std.sync.Channel.is_closed(q.ch)
+}
+
+pub fn WorkQueue.release<T: std.Portable>(move q: WorkQueue<T>) {
+    let WorkQueue { ch } = move q
+    std.sync.Channel.release(move ch)
+}
+
+/// Runs a parallel `std.sys.Threads` sum over `[0, total)` split across `workers` threads.
+/// Useful as a zero-overhead reference pattern and smoke test for `std.sys.Threads`.
+pub fn par_sum_range(total: u64, workers: u64) -> u64 needs { std.sys.Threads } {
+    let ranges = split_ranges(total, workers)
+    if ranges.is_empty() {
+        return 0
+    }
+    if ranges.len() == 1 {
+        return sum_work_range(ranges[0])
+    }
+    let handles: Vec<std.sys.Thread<u64>> = std.Vec.new_linear()
+    let acc: u64 = 0
+    for r in ranges {
+        match std.sys.Thread.spawn(r, std.sys.Thread.Options {}, sum_work_range) {
+            .Ok(t) => handles.push_linear(move t),
+            .Err(err) => acc += sum_work_range(err.arg),
+        }
+    }
+    std.Vec.drain_with(move handles) { move h =>
+        acc += std.sys.Thread.join(move h)
+    }
+    acc
+}
+
+priv fn sum_work_range(move r: WorkRange) -> u64 {
+    let acc: u64 = 0
+    for i in r.start..r.end {
+        acc += i
+    }
+    acc
+}
+
+/// Built-in worker-pool example using `std.sync.Channel` + `std.sys.Threads` to
+/// compute `x * x` over `items` in deterministic input order.
+pub fn par_pool_squares(move items: Vec<u64>, workers: u64) -> Vec<u64> needs { std.sys.Threads } {
+    let n = items.len()
+    if n == 0 {
+        return []
+    }
+    let w = clamp_workers(workers, n)
+    if w <= 1 {
+        let out: Vec<u64> = Vec.with_capacity(n)
+        for x in items {
+            out.push(x * x)
+        }
+        return out
+    }
+    let work_ch = std.sync.Channel.new<IndexedItem<u64>>(n)
+    for i in 0..n {
+        let _ = std.sync.Channel.send(work_ch, IndexedItem { index: i, value: items[i] })
+    }
+    std.sync.Channel.close(work_ch)
+
+    let out_ch = std.sync.Channel.new<IndexedItem<u64>>(n)
+    let handles: Vec<std.sys.Thread<u64>> = std.Vec.new_linear()
+    std.sync.Channel.with_receiver(work_ch) { rx =>
+        for _ in 0..w {
+            let arg = PoolSquareArg {
+                work_rx: std.sync.Receiver.share(rx),
+                out_sink: std.sync.Channel.sink(out_ch),
+            }
+            match std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, pool_square_worker) {
+                .Ok(t) => handles.push_linear(move t),
+                .Err(err) => {
+                    let _ = pool_square_worker(move err.arg)
+                },
+            }
+        }
+    }
+    std.sync.Channel.release(move work_ch)
+    let total_done: u64 = 0
+    std.Vec.drain_with(move handles) { move h =>
+        total_done += std.sys.Thread.join(move h)
+    }
+    let results: Vec<IndexedItem<u64>> = Vec.with_capacity(n)
+    let drained = std.sync.Channel.drain(out_ch, mut results)
+    std.sync.Channel.release(move out_ch)
+    if drained < total_done {
+        return []
+    }
+    sort_indexed(move results)
+}
+
+priv linear struct PoolSquareArg {
+    work_rx: std.sync.Receiver<IndexedItem<u64>>
+    out_sink: std.sync.Sink<IndexedItem<u64>>
+}
+
+priv fn pool_square_worker(move arg: PoolSquareArg) -> u64 {
+    let PoolSquareArg { work_rx, out_sink } = move arg
+    let done: u64 = 0
+    loop {
+        let next = std.sync.Receiver.recv(work_rx) catch {
+            std.sync.ChannelClosed => break,
+        }
+        let sq = next.value * next.value
+        let _ = std.sync.Sink.send(out_sink, IndexedItem { index: next.index, value: sq })
+        done += 1
+    }
+    std.sync.Sink.release(move out_sink)
+    std.sync.Receiver.release(move work_rx)
+    done
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let msg = "quarz_par: ready (default_workers=$DEFAULT_WORKERS, max_workers=$MAX_WORKERS)\n"
+    try {
+        std.sys.Stdio.write_out(msg)?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("quarz_par: $path: $kind")
+            1
+        },
+    }
+}

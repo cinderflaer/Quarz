@@ -1,0 +1,684 @@
+namespace quarz_test_runner
+
+// Pure-Blood test harness, filter engine, deterministic scheduler, and reporter.
+//
+// Features:
+//   - `--list` deterministic test/benchmark listing
+//   - `-k` / `--filter` / positional include filters (substring or `--exact`)
+//   - `--skip` exclusion filters (take precedence over include filters)
+//   - `--ignored` (only ignored), `--include-ignored` (normal + ignored)
+//   - `--nocapture`, `--quiet` / `-q`, `--fail-fast`, `--json` (RFC 8259 escaped)
+//   - `should_panic` with optional expected substring verification
+//   - Duplicate test-name detection & canonical lexicographical ordering
+//   - `bench [ITERS]` throughput benchmark measuring suites/s and tests/s
+
+priv const MAX_SUITE_CASES: u64 = 100_000
+priv const MAX_PATTERNS: u64 = 256
+
+@derive(Copy, Eq, Show)
+pub enum TestOutcome {
+    Passed
+    Failed
+    Ignored
+    Filtered
+}
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    DuplicateTest
+    BadArg
+    TooManyTests
+    TooManyPatterns
+}
+
+/// Structured error returned by suite validation or CLI argument parsing.
+pub struct RunnerError {
+    pub kind: ErrorKind
+    pub message: str
+}
+
+/// Metadata describing one registered test or benchmark case.
+pub struct TestCase {
+    pub name: str
+    pub ignored: bool = false
+    pub should_panic: bool = false
+    pub expected_panic: Option<str> = .None
+    pub is_bench: bool = false
+}
+
+/// Raw result returned by executing one test case.
+pub struct TestExecution {
+    pub panicked: bool = false
+    pub panic_msg: str = ""
+    pub output: str = ""
+    pub duration_ns: u64 = 0
+}
+
+/// Evaluated outcome and metadata for a single test case.
+pub struct CaseReport {
+    pub name: str
+    pub outcome: TestOutcome
+    pub duration_ns: u64
+    pub output: str
+    pub error_msg: str
+}
+
+/// Aggregate test-suite execution report.
+pub struct SuiteSummary {
+    pub total: u64
+    pub passed: u64
+    pub failed: u64
+    pub ignored: u64
+    pub filtered_out: u64
+    pub duration_ns: u64
+    pub reports: Vec<CaseReport>
+}
+
+/// CLI and harness filtering/reporting options.
+pub struct FilterOptions {
+    pub patterns: Vec<str> = []
+    pub skip_patterns: Vec<str> = []
+    pub exact: bool = false
+    pub include_ignored: bool = false
+    pub only_ignored: bool = false
+    pub list_only: bool = false
+    pub nocapture: bool = false
+    pub json: bool = false
+    pub quiet: bool = false
+    pub fail_fast: bool = false
+    pub run_bench: bool = false
+    pub bench_iters: u64 = 500
+    pub show_help: bool = false
+}
+
+priv fn rerr(kind: ErrorKind, message: str) -> RunnerError {
+    RunnerError { kind, message: message.clone() }
+}
+
+priv fn str_cmp(a: str, b: str) -> Ordering {
+    let n = if (a.len() < b.len()) { a.len() } else { b.len() }
+    for i in 0..n {
+        if (a.byte(i) < b.byte(i)) { return .Less }
+        if (a.byte(i) > b.byte(i)) { return .Greater }
+    }
+    if (a.len() < b.len()) {
+        .Less
+    } else if (a.len() > b.len()) {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn outcome_str(o: TestOutcome) -> str {
+    match o {
+        .Passed => "passed",
+        .Failed => "failed",
+        .Ignored => "ignored",
+        .Filtered => "filtered",
+    }
+}
+
+priv fn clone_case(c: TestCase) -> TestCase {
+    let exp: Option<str> = match c.expected_panic {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    TestCase {
+        name: c.name.clone(),
+        ignored: c.ignored,
+        should_panic: c.should_panic,
+        expected_panic: exp,
+        is_bench: c.is_bench,
+    }
+}
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    let hex: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    out.push_byte(hex[(b >> 4).to_u64()])
+    out.push_byte(hex[(b & 0x0Fu8).to_u64()])
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if (ch == '"') {
+            out.push_str("\\\"")
+        } else if (ch == '\\') {
+            out.push_str("\\\\")
+        } else if (ch == '\n') {
+            out.push_str("\\n")
+        } else if (ch == '\r') {
+            out.push_str("\\r")
+        } else if (ch == '\t') {
+            out.push_str("\\t")
+        } else if (ch == 8u8) {
+            out.push_str("\\b")
+        } else if (ch == 12u8) {
+            out.push_str("\\f")
+        } else if (ch < 0x20u8) {
+            out.push_str("\\u00")
+            push_hex_byte(mut out, ch)
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn pattern_matches(name: str, pattern: str, exact: bool) -> bool {
+    if (exact) {
+        name == pattern
+    } else {
+        name.contains(pattern)
+    }
+}
+
+/// Returns true if `name` passes include (`patterns`) and exclude (`skip_patterns`) filters.
+priv fn matches_name_filter(name: str, options: FilterOptions) -> bool {
+    for i in 0..options.skip_patterns.len() {
+        if (pattern_matches(name, options.skip_patterns[i], options.exact)) {
+            return false
+        }
+    }
+    if (options.patterns.is_empty()) {
+        return true
+    }
+    for i in 0..options.patterns.len() {
+        if (pattern_matches(name, options.patterns[i], options.exact)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates uniqueness and returns cases in deterministic lexicographical name order.
+pub fn prepare_cases(cases: Vec<TestCase>) -> Vec<TestCase> fails { RunnerError } {
+    if (cases.len() > MAX_SUITE_CASES) {
+        fail rerr(.TooManyTests, "suite exceeds MAX_SUITE_CASES")
+    }
+    let ordered: Vec<TestCase> = Vec.with_capacity(cases.len())
+    for i in 0..cases.len() {
+        ordered.push(clone_case(cases[i]))
+    }
+    ordered.sort_by({ a, b => str_cmp(a.name, b.name) })
+    for i in 1..ordered.len() {
+        if (ordered[i].name == ordered[i - 1].name) {
+            fail rerr(.DuplicateTest, "duplicate test name '${ordered[i].name}'")
+        }
+    }
+    ordered
+}
+
+/// Evaluates a single test's execution result against its `should_panic` contract.
+priv fn evaluate_execution(c: TestCase, exec: TestExecution) -> CaseReport {
+    if (c.should_panic) {
+        if (!exec.panicked) {
+            return CaseReport {
+                name: c.name.clone(),
+                outcome: .Failed,
+                duration_ns: exec.duration_ns,
+                output: exec.output.clone(),
+                error_msg: "test did not panic as expected",
+            }
+        }
+        if (c.expected_panic is .Some(expected)) {
+            if (!exec.panic_msg.contains(expected)) {
+                return CaseReport {
+                    name: c.name.clone(),
+                    outcome: .Failed,
+                    duration_ns: exec.duration_ns,
+                    output: exec.output.clone(),
+                    error_msg: "panic message '${exec.panic_msg}' did not contain '$expected'",
+                }
+            }
+        }
+        return CaseReport {
+            name: c.name.clone(),
+            outcome: .Passed,
+            duration_ns: exec.duration_ns,
+            output: exec.output.clone(),
+            error_msg: "",
+        }
+    }
+
+    if (exec.panicked) {
+        let msg = if (exec.panic_msg.is_empty()) {
+            "test panicked"
+        } else {
+            exec.panic_msg.clone()
+        }
+        return CaseReport {
+            name: c.name.clone(),
+            outcome: .Failed,
+            duration_ns: exec.duration_ns,
+            output: exec.output.clone(),
+            error_msg: msg,
+        }
+    }
+
+    CaseReport {
+        name: c.name.clone(),
+        outcome: .Passed,
+        duration_ns: exec.duration_ns,
+        output: exec.output.clone(),
+        error_msg: "",
+    }
+}
+
+/// Runs a suite deterministically using the supplied test executor closure.
+pub fn run_suite_with(
+    cases: Vec<TestCase>,
+    options: FilterOptions,
+    exec_fn: TestCase -> TestExecution,
+) -> SuiteSummary fails { RunnerError } {
+    if (options.patterns.len() > MAX_PATTERNS || options.skip_patterns.len() > MAX_PATTERNS) {
+        fail rerr(.TooManyPatterns, "filter pattern count exceeds limit")
+    }
+    let ordered = prepare_cases(cases)?
+    let total = ordered.len()
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let ignored: u64 = 0
+    let filtered_out: u64 = 0
+    let duration_ns: u64 = 0
+    let reports: Vec<CaseReport> = Vec.with_capacity(total)
+    let stopped = false
+
+    for i in 0..total {
+        let tc = ordered[i]
+        if (!matches_name_filter(tc.name, options)) {
+            filtered_out += 1
+            reports.push(CaseReport {
+                name: tc.name.clone(),
+                outcome: .Filtered,
+                duration_ns: 0,
+                output: "",
+                error_msg: "",
+            })
+            continue
+        }
+        if (options.only_ignored && !tc.ignored) {
+            filtered_out += 1
+            reports.push(CaseReport {
+                name: tc.name.clone(),
+                outcome: .Filtered,
+                duration_ns: 0,
+                output: "",
+                error_msg: "",
+            })
+            continue
+        }
+        if (tc.ignored && !options.only_ignored && !options.include_ignored) {
+            ignored += 1
+            reports.push(CaseReport {
+                name: tc.name.clone(),
+                outcome: .Ignored,
+                duration_ns: 0,
+                output: "",
+                error_msg: "",
+            })
+            continue
+        }
+        if (stopped) {
+            filtered_out += 1
+            reports.push(CaseReport {
+                name: tc.name.clone(),
+                outcome: .Filtered,
+                duration_ns: 0,
+                output: "",
+                error_msg: "",
+            })
+            continue
+        }
+
+        let exec = exec_fn(tc)
+        let rep = evaluate_execution(tc, exec)
+        duration_ns += rep.duration_ns
+        match rep.outcome {
+            .Passed => { passed += 1 },
+            .Failed => {
+                failed += 1
+                if (options.fail_fast) {
+                    stopped = true
+                }
+            },
+            .Ignored => { ignored += 1 },
+            .Filtered => { filtered_out += 1 },
+        }
+        reports.push(rep)
+    }
+
+    SuiteSummary {
+        total,
+        passed,
+        failed,
+        ignored,
+        filtered_out,
+        duration_ns,
+        reports,
+    }
+}
+
+/// Formats `--list` output matching libtest conventions.
+pub fn format_list(cases: Vec<TestCase>, options: FilterOptions) -> str fails { RunnerError } {
+    let ordered = prepare_cases(cases)?
+    let out = ""
+    let test_count: u64 = 0
+    let bench_count: u64 = 0
+    for i in 0..ordered.len() {
+        let tc = ordered[i]
+        if (!matches_name_filter(tc.name, options)) { continue }
+        if (options.only_ignored && !tc.ignored) { continue }
+        if (tc.is_bench) {
+            bench_count += 1
+            out.push("${tc.name}: benchmark\n")
+        } else {
+            test_count += 1
+            out.push("${tc.name}: test\n")
+        }
+    }
+    out.push("\n$test_count tests, $bench_count benchmarks\n")
+    out
+}
+
+priv fn format_duration_sec(ns: u64) -> str {
+    let cs = ns / 10_000_000
+    let whole = cs / 100
+    let frac = cs % 100
+    if (frac < 10) {
+        "$whole.0${frac}s"
+    } else {
+        "$whole.${frac}s"
+    }
+}
+
+/// Formats human-readable libtest-style summary output.
+pub fn format_human(summary: SuiteSummary, options: FilterOptions) -> str {
+    let out = ""
+    let active = summary.passed + summary.failed + summary.ignored
+    if (!options.quiet) {
+        out.push("\nrunning $active tests\n")
+    }
+    let fail_indices: Vec<u64> = []
+    for i in 0..summary.reports.len() {
+        let r = summary.reports[i]
+        if (r.outcome == .Filtered) { continue }
+        if (r.outcome == .Failed) { fail_indices.push(i) }
+        if (options.quiet) {
+            match r.outcome {
+                .Passed => out.push("."),
+                .Failed => out.push("F"),
+                .Ignored => out.push("i"),
+                .Filtered => {},
+            }
+        } else {
+            let status = match r.outcome {
+                .Passed => "ok",
+                .Failed => "FAILED",
+                .Ignored => "ignored",
+                .Filtered => "filtered",
+            }
+            out.push("test ${r.name} ... $status\n")
+            if (options.nocapture && !r.output.is_empty()) {
+                out.push(r.output)
+                if (!r.output.ends_with("\n")) { out.push("\n") }
+            }
+        }
+    }
+    if (options.quiet) { out.push("\n") }
+    if (!fail_indices.is_empty()) {
+        out.push("\nfailures:\n")
+        for k in 0..fail_indices.len() {
+            let r = summary.reports[fail_indices[k]]
+            out.push("\n---- ${r.name} stdout ----\n")
+            if (!r.output.is_empty()) {
+                out.push(r.output)
+                if (!r.output.ends_with("\n")) { out.push("\n") }
+            }
+            if (!r.error_msg.is_empty()) {
+                out.push("error: ${r.error_msg}\n")
+            }
+        }
+        out.push("\nfailures:\n")
+        for k in 0..fail_indices.len() {
+            let r = summary.reports[fail_indices[k]]
+            out.push("    ${r.name}\n")
+        }
+    }
+    let verdict = if (summary.failed == 0) { "ok" } else { "FAILED" }
+    out.push("\ntest result: $verdict. ${summary.passed} passed; ${summary.failed} failed; ${summary.ignored} ignored; ${summary.filtered_out} filtered out; finished in ${format_duration_sec(summary.duration_ns)}\n")
+    out
+}
+
+/// Formats strict RFC 8259 JSON summary report with full string escaping.
+pub fn format_json(summary: SuiteSummary) -> str {
+    let b = std.bytes.Bytes.with_capacity(256 + summary.reports.len() * 64)
+    let verdict = if (summary.failed == 0) { "ok" } else { "failed" }
+    b.push_str("{\"ok\":")
+    b.push_str(if (summary.failed == 0) { "true" } else { "false" })
+    b.push_str(",\"result\":")
+    push_json_str(mut b, verdict)
+    b.push_str(",\"total\":")
+    b.push_u64(summary.total)
+    b.push_str(",\"passed\":")
+    b.push_u64(summary.passed)
+    b.push_str(",\"failed\":")
+    b.push_u64(summary.failed)
+    b.push_str(",\"ignored\":")
+    b.push_u64(summary.ignored)
+    b.push_str(",\"filtered_out\":")
+    b.push_u64(summary.filtered_out)
+    b.push_str(",\"duration_ns\":")
+    b.push_u64(summary.duration_ns)
+    b.push_str(",\"tests\":[")
+    let emitted: u64 = 0
+    for i in 0..summary.reports.len() {
+        let r = summary.reports[i]
+        if (emitted > 0) { b.push_byte(',') }
+        emitted += 1
+        b.push_str("{\"name\":")
+        push_json_str(mut b, r.name)
+        b.push_str(",\"status\":")
+        push_json_str(mut b, outcome_str(r.outcome))
+        b.push_str(",\"duration_ns\":")
+        b.push_u64(r.duration_ns)
+        if (!r.error_msg.is_empty()) {
+            b.push_str(",\"error\":")
+            push_json_str(mut b, r.error_msg)
+        }
+        if (!r.output.is_empty()) {
+            b.push_str(",\"output\":")
+            push_json_str(mut b, r.output)
+        }
+        b.push_byte('}')
+    }
+    b.push_str("]}\n")
+    (try b.to_str()).ok() ?? "{}\n"
+}
+
+/// Parses CLI flags matching libtest / `quarz test` conventions.
+pub fn parse_cli_args(args: Vec<str>) -> FilterOptions fails { RunnerError } {
+    let options = FilterOptions {}
+    let after_dashdash = false
+    let n = args.len()
+    loop (i: u64 = 0) {
+        if (i >= n) { break options }
+        let a = args[i]
+        if (after_dashdash) {
+            options.patterns.push(a.clone())
+            continue(i + 1)
+        }
+        if (a == "--") {
+            after_dashdash = true
+            continue(i + 1)
+        } else if (a == "-h" || a == "--help") {
+            options.show_help = true
+            continue(i + 1)
+        } else if (a == "--list") {
+            options.list_only = true
+            continue(i + 1)
+        } else if (a == "--exact") {
+            options.exact = true
+            continue(i + 1)
+        } else if (a == "--ignored") {
+            options.only_ignored = true
+            continue(i + 1)
+        } else if (a == "--include-ignored") {
+            options.include_ignored = true
+            continue(i + 1)
+        } else if (a == "--nocapture") {
+            options.nocapture = true
+            continue(i + 1)
+        } else if (a == "--json") {
+            options.json = true
+            continue(i + 1)
+        } else if (a == "-q" || a == "--quiet") {
+            options.quiet = true
+            continue(i + 1)
+        } else if (a == "--fail-fast") {
+            options.fail_fast = true
+            continue(i + 1)
+        } else if (a == "-k" || a == "--filter") {
+            if (i + 1 >= n) { fail rerr(.BadArg, "$a requires a pattern") }
+            options.patterns.push(args[i + 1].clone())
+            continue(i + 2)
+        } else if (a == "--skip") {
+            if (i + 1 >= n) { fail rerr(.BadArg, "--skip requires a pattern") }
+            options.skip_patterns.push(args[i + 1].clone())
+            continue(i + 2)
+        } else if (a == "--bench") {
+            options.run_bench = true
+            if (i + 1 < n && !args[i + 1].starts_with("-")) {
+                let parsed = std.num.parse_u64(args[i + 1]) catch {
+                    Malformed { .. } => fail rerr(.BadArg, "invalid --bench iteration count"),
+                    std.Overflow { .. } => fail rerr(.BadArg, "--bench iteration count overflow"),
+                }
+                if (parsed == 0 || parsed > 100_000) {
+                    fail rerr(.BadArg, "--bench ITERS must be 1..100000")
+                }
+                options.bench_iters = parsed
+                continue(i + 2)
+            }
+            continue(i + 1)
+        } else if (a.starts_with("-")) {
+            fail rerr(.BadArg, "unknown flag: $a")
+        } else {
+            options.patterns.push(a.clone())
+            continue(i + 1)
+        }
+    }
+}
+
+priv fn make_sample_suite(count: u64) -> Vec<TestCase> {
+    let cases: Vec<TestCase> = Vec.with_capacity(count)
+    for i in 0..count {
+        let mod_name = if (i % 4 == 0) {
+            "parser"
+        } else if (i % 4 == 1) {
+            "resolver"
+        } else if (i % 4 == 2) {
+            "codegen"
+        } else {
+            "store"
+        }
+        cases.push(TestCase {
+            name: "${mod_name}::case_$i",
+            ignored: (i % 16 == 15),
+            should_panic: (i % 20 == 19),
+            expected_panic: if (i % 20 == 19) { .Some("boom") } else { .None },
+            is_bench: (i % 32 == 31),
+        })
+    }
+    cases
+}
+
+priv fn run_bench(iters: u64) -> str needs { std.sys.Clock } fails { RunnerError } {
+    let suite = make_sample_suite(256)
+    let options = FilterOptions {
+        patterns: ["parser", "resolver", "codegen", "store"],
+        skip_patterns: ["case_100"],
+        json: true,
+    }
+    let sink: u64 = 0
+    let t0 = std.sys.Clock.now()
+    for _ in 0..iters {
+        let summary = run_suite_with(suite, options, { tc =>
+            if (tc.should_panic) {
+                TestExecution { panicked: true, panic_msg: "boom expected", duration_ns: 1000 }
+            } else {
+                TestExecution { panicked: false, duration_ns: 500 }
+            }
+        })?
+        let js = format_json(summary)
+        sink += summary.passed + js.len()
+    }
+    let t1 = std.sys.Clock.now()
+    let elapsed_ns = if (t1 >= t0) { t1 - t0 } else { 1 }
+    let elapsed_ms = elapsed_ns / 1_000_000
+    let suites_per_sec = (iters * 1_000_000_000u64) / elapsed_ns
+    let tests_per_sec = (iters * 256u64 * 1_000_000_000u64) / elapsed_ns
+    "quarz-test-runner bench: iters=$iters cases=256 elapsed=${elapsed_ms}ms rate=$suites_per_sec suites/s tests_rate=$tests_per_sec tests/s sink=$sink\n"
+}
+
+priv fn usage() -> str {
+    "usage: quarz-test-runner [--list] [-k PAT] [--skip PAT] [--exact] [--ignored|--include-ignored] [--nocapture] [--quiet] [--fail-fast] [--json] [--bench [ITERS]] [FILTER...]\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let options = parse_cli_args(std.os.args()) catch {
+        RunnerError { message, .. } => {
+            std.sys.Stdio.eprintln("quarz-test-runner: $message")
+            return 2
+        },
+    }
+    if (options.show_help) {
+        std.sys.Stdio.write_out(std.bytes.of_str(usage()).view_of()) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    if (options.run_bench) {
+        let report = run_bench(options.bench_iters) catch {
+            RunnerError { message, .. } => {
+                std.sys.Stdio.eprintln("quarz-test-runner: $message")
+                return 1
+            },
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str(report).view_of()) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    let suite = make_sample_suite(16)
+    if (options.list_only) {
+        let text = format_list(suite, options) catch {
+            RunnerError { message, .. } => {
+                std.sys.Stdio.eprintln("quarz-test-runner: $message")
+                return 1
+            },
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    let summary = run_suite_with(suite, options, { _tc =>
+        TestExecution { panicked: false, output: "", duration_ns: 250 }
+    }) catch {
+        RunnerError { message, .. } => {
+            std.sys.Stdio.eprintln("quarz-test-runner: $message")
+            return 1
+        },
+    }
+    let out = if (options.json) {
+        format_json(summary)
+    } else {
+        format_human(summary, options)
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str(out).view_of()) catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    if (summary.failed == 0) { 0 } else { 1 }
+}

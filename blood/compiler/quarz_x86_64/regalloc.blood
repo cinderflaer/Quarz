@@ -1,0 +1,583 @@
+namespace quarz_x86_64
+
+// Linear-scan register allocator for x86-64 with live-interval construction,
+// live-interval splitting at eviction & clobber points, stack spill slot
+// allocation, and fixed-register constraints (idiv rax/rdx, shift rcx, ABI regs).
+
+/// Virtual register handle.
+@derive(Copy, Eq, Hash)
+pub struct VReg {
+    pub raw: u32
+}
+
+/// Pins a virtual register to a specific physical register at an instruction.
+@derive(Copy, Eq)
+pub struct FixedBinding {
+    pub vreg: u32
+    pub reg: Reg
+}
+
+/// Liveness and register constraint description for one instruction position.
+pub struct InstConstraints {
+    pub pos: u32
+    pub defs: Vec<u32>
+    pub uses: Vec<u32>
+    pub fixed_defs: Vec<FixedBinding>
+    pub fixed_uses: Vec<FixedBinding>
+    pub clobbers: Vec<Reg>
+}
+
+/// Live interval computed across a linear instruction sequence.
+@derive(Copy, Eq)
+pub struct LiveInterval {
+    pub vreg: u32
+    pub start: u32
+    pub end: u32
+    pub fixed_reg: Option<Reg>
+    pub def_count: u32
+    pub use_count: u32
+}
+
+/// Assigned storage location for a live interval segment.
+@derive(Copy, Eq)
+pub enum Location {
+    InReg { reg: Reg }
+    Spilled { slot: u32, rbp_disp: i32 }
+}
+
+/// Contiguous segment of a (possibly split) virtual register live interval.
+@derive(Copy, Eq)
+pub struct IntervalSegment {
+    pub vreg: u32
+    pub start: u32
+    pub end: u32
+    pub loc: Location
+}
+
+/// Transition move inserted when a live interval splits or reloads/spills.
+@derive(Copy, Eq)
+pub struct SplitMove {
+    pub at_pos: u32
+    pub vreg: u32
+    pub from: Location
+    pub to: Location
+}
+
+/// Output of the x86-64 linear-scan register allocator.
+pub struct RegAllocResult {
+    pub segments: Vec<IntervalSegment>
+    pub split_moves: Vec<SplitMove>
+    pub used_callee_saved: Vec<Reg>
+    pub spill_slots: u32
+    pub spill_bytes: u64
+    pub splits_count: u32
+    pub spills_count: u32
+    pub clobber_splits: u32
+}
+
+/// Helper constructor for `idiv`/`div` fixed-register constraints (`rax`/`rdx`).
+pub fn fixed_idiv_constraints(pos: u32, lhs: u32, rhs: u32, quot_dst: u32, rem_dst: u32) -> InstConstraints {
+    InstConstraints {
+        pos: pos
+        defs: [quot_dst, rem_dst]
+        uses: [lhs, rhs]
+        fixed_defs: [
+            FixedBinding { vreg: quot_dst, reg: .Rax },
+            FixedBinding { vreg: rem_dst, reg: .Rdx },
+        ]
+        fixed_uses: [
+            FixedBinding { vreg: lhs, reg: .Rax },
+        ]
+        clobbers: [.Rax, .Rdx]
+    }
+}
+
+/// Helper constructor for variable shift (`shl`/`shr`/`sar`) fixed `rcx` constraint.
+pub fn fixed_shift_cl_constraints(pos: u32, val: u32, shift_amt: u32, dst: u32) -> InstConstraints {
+    InstConstraints {
+        pos: pos
+        defs: [dst]
+        uses: [val, shift_amt]
+        fixed_defs: []
+        fixed_uses: [
+            FixedBinding { vreg: shift_amt, reg: .Rcx },
+        ]
+        clobbers: []
+    }
+}
+
+/// Default allocatable SysV AMD64 GPR pool (`Rsp`/`Rbp` reserved for stack/frame;
+/// `R11` reserved as spill scratch).
+pub fn default_allocatable_regs() -> Vec<Reg> {
+    [
+        .Rax, .Rcx, .Rdx, .Rsi, .Rdi, .R8, .R9, .R10,
+        .Rbx, .R12, .R13, .R14, .R15,
+    ]
+}
+
+/// Build live intervals from instruction def/use/fixed constraints, sorted by `start`.
+pub fn build_live_intervals(insts: [InstConstraints]) -> Vec<LiveInterval> {
+    let intervals: Vec<LiveInterval> = []
+    let idx_by_vreg: Map<u32, u64> = Map.new()
+
+    for i in 0..insts.len() {
+        let p = insts[i].pos
+        for d in 0..insts[i].defs.len() {
+            let v = insts[i].defs[d]
+            match idx_by_vreg.lookup(v) {
+                .Some(idx) => {
+                    if p < intervals[idx].start { intervals[idx].start = p }
+                    if p > intervals[idx].end { intervals[idx].end = p }
+                    intervals[idx].def_count += 1
+                }
+                .None => {
+                    idx_by_vreg.insert(v, intervals.len())
+                    intervals.push(LiveInterval {
+                        vreg: v
+                        start: p
+                        end: p
+                        fixed_reg: .None
+                        def_count: 1
+                        use_count: 0
+                    })
+                }
+            }
+        }
+        for u in 0..insts[i].uses.len() {
+            let v = insts[i].uses[u]
+            match idx_by_vreg.lookup(v) {
+                .Some(idx) => {
+                    if p < intervals[idx].start { intervals[idx].start = p }
+                    if p > intervals[idx].end { intervals[idx].end = p }
+                    intervals[idx].use_count += 1
+                }
+                .None => {
+                    idx_by_vreg.insert(v, intervals.len())
+                    intervals.push(LiveInterval {
+                        vreg: v
+                        start: p
+                        end: p
+                        fixed_reg: .None
+                        def_count: 0
+                        use_count: 1
+                    })
+                }
+            }
+        }
+        for fd in 0..insts[i].fixed_defs.len() {
+            let fb = insts[i].fixed_defs[fd]
+            match idx_by_vreg.lookup(fb.vreg) {
+                .Some(idx) => {
+                    if intervals[idx].fixed_reg is .None {
+                        intervals[idx].fixed_reg = .Some(fb.reg)
+                    }
+                }
+                .None => {}
+            }
+        }
+        for fu in 0..insts[i].fixed_uses.len() {
+            let fb = insts[i].fixed_uses[fu]
+            match idx_by_vreg.lookup(fb.vreg) {
+                .Some(idx) => {
+                    if intervals[idx].fixed_reg is .None {
+                        intervals[idx].fixed_reg = .Some(fb.reg)
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+
+    // Insertion sort by (start, end, vreg) for deterministic ordering.
+    let n = intervals.len()
+    for i in 1..n {
+        let key = intervals[i]
+        let j = i
+        while j > 0 {
+            let prev = intervals[j - 1]
+            let swap = prev.start > key.start
+                || (prev.start == key.start && prev.end > key.end)
+                || (prev.start == key.start && prev.end == key.end && prev.vreg > key.vreg)
+            if !swap { break }
+            intervals[j] = prev
+            j -= 1
+        }
+        intervals[j] = key
+    }
+    intervals
+}
+
+@derive(Copy, Eq)
+priv struct ActiveEntry {
+    seg_idx: u64
+    vreg: u32
+    end: u32
+    reg: Reg
+    is_fixed: bool
+}
+
+priv fn reg_in_list(regs: [Reg], target: Reg) -> bool {
+    for i in 0..regs.len() {
+        if regs[i] == target { return true }
+    }
+    false
+}
+
+priv fn find_free_reg(pool: [Reg], active: [ActiveEntry], clobbered_at_start: [Reg]) -> Option<Reg> {
+    for i in 0..pool.len() {
+        let cand = pool[i]
+        if reg_in_list(clobbered_at_start, cand) { continue }
+        let busy = for j in 0..active.len() {
+            if active[j].reg == cand { break true }
+        } else {
+            false
+        }
+        if !busy {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+priv fn collect_clobbers_at(insts: [InstConstraints], pos: u32) -> Vec<Reg> {
+    let out: Vec<Reg> = []
+    for i in 0..insts.len() {
+        if insts[i].pos == pos {
+            for c in 0..insts[i].clobbers.len() {
+                let r = insts[i].clobbers[c]
+                if !out.contains(r) { out.push(r) }
+            }
+        }
+    }
+    out
+}
+
+priv fn collect_clobbers_in_range(insts: [InstConstraints], start: u32, end: u32) -> Vec<Reg> {
+    let out: Vec<Reg> = []
+    for i in 0..insts.len() {
+        let p = insts[i].pos
+        if p > start && p <= end {
+            for c in 0..insts[i].clobbers.len() {
+                let r = insts[i].clobbers[c]
+                if !out.contains(r) { out.push(r) }
+            }
+        }
+    }
+    out
+}
+
+priv fn first_clobber_pos(insts: [InstConstraints], start: u32, end: u32, reg: Reg) -> Option<u32> {
+    for i in 0..insts.len() {
+        let p = insts[i].pos
+        if p > start && p < end && reg_in_list(insts[i].clobbers.view_of(), reg) {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+/// Compute `rbp`-relative displacement for spill slot `slot` (0-based).
+pub fn spill_rbp_disp(slot: u32, num_callee_saved: u64) -> i32 {
+    let base = (num_callee_saved + 1) * 8
+    -((base + slot.to_u64() * 8).to_i32())
+}
+
+/// Run linear-scan register allocation with live-interval splitting, spilling,
+/// and fixed-register constraint handling.
+pub fn allocate_registers_x86_64(insts: [InstConstraints], pool: [Reg]) -> RegAllocResult {
+    let intervals = build_live_intervals(insts)
+    let segments: Vec<IntervalSegment> = []
+    let split_moves: Vec<SplitMove> = []
+    let active: Vec<ActiveEntry> = []
+    let used_callee: Vec<Reg> = []
+    let spill_slots: u32 = 0
+    let splits_count: u32 = 0
+    let spills_count: u32 = 0
+    let clobber_splits: u32 = 0
+
+    for i in 0..intervals.len() {
+        let iv = intervals[i]
+
+        // 1. Expire intervals ending strictly before current start.
+        let keep: Vec<ActiveEntry> = []
+        for a in 0..active.len() {
+            if active[a].end >= iv.start {
+                keep.push(active[a])
+            }
+        }
+        active = keep
+
+        // 2. Check fixed-register constraint for this interval.
+        let clob_at_start = collect_clobbers_at(insts, iv.start)
+        let assigned_reg: Option<Reg> = .None
+        let is_fixed = false
+
+        match iv.fixed_reg {
+            .Some(req) => {
+                is_fixed = true
+                // Evict any active non-fixed occupant of `req` by splitting it to a spill slot.
+                let next_active: Vec<ActiveEntry> = []
+                for a in 0..active.len() {
+                    if active[a].reg == req {
+                        let victim = active[a]
+                        let slot = spill_slots
+                        spill_slots += 1
+                        spills_count += 1
+                        splits_count += 1
+                        let v_disp = spill_rbp_disp(slot, used_callee.len())
+                        let v_orig_end = segments[victim.seg_idx].end
+                        let v_orig_start = segments[victim.seg_idx].start
+                        if iv.start > v_orig_start {
+                            segments[victim.seg_idx].end = iv.start - 1
+                        }
+                        let new_loc: Location = .Spilled { slot: slot, rbp_disp: v_disp }
+                        split_moves.push(SplitMove {
+                            at_pos: iv.start
+                            vreg: victim.vreg
+                            from: .InReg { reg: victim.reg }
+                            to: new_loc
+                        })
+                        segments.push(IntervalSegment {
+                            vreg: victim.vreg
+                            start: iv.start
+                            end: v_orig_end
+                            loc: new_loc
+                        })
+                    } else {
+                        next_active.push(active[a])
+                    }
+                }
+                active = next_active
+                assigned_reg = .Some(req)
+            }
+            .None => {
+                // Prefer a register not clobbered inside [start, end]; fall back to any free reg.
+                let range_clob = collect_clobbers_in_range(insts, iv.start, iv.end)
+                let clean = find_free_reg(pool, active.view_of(), range_clob.view_of())
+                assigned_reg = match clean {
+                    .Some(r) => .Some(r)
+                    .None => find_free_reg(pool, active.view_of(), clob_at_start.view_of())
+                }
+            }
+        }
+
+        match assigned_reg {
+            .Some(r) => {
+                if is_sysv_callee_saved(r) && !used_callee.contains(r) {
+                    used_callee.push(r)
+                }
+                // Live-interval splitting across an interior clobber point for non-fixed intervals.
+                let split_at: Option<u32> = if !is_fixed {
+                    first_clobber_pos(insts, iv.start, iv.end, r)
+                } else {
+                    .None
+                }
+                match split_at {
+                    .Some(cp) => {
+                        let slot = spill_slots
+                        spill_slots += 1
+                        spills_count += 1
+                        splits_count += 1
+                        clobber_splits += 1
+                        let disp = spill_rbp_disp(slot, used_callee.len())
+                        let s_loc: Location = .Spilled { slot: slot, rbp_disp: disp }
+                        let seg_idx = segments.len()
+                        segments.push(IntervalSegment {
+                            vreg: iv.vreg
+                            start: iv.start
+                            end: cp - 1
+                            loc: .InReg { reg: r }
+                        })
+                        split_moves.push(SplitMove {
+                            at_pos: cp
+                            vreg: iv.vreg
+                            from: .InReg { reg: r }
+                            to: s_loc
+                        })
+                        segments.push(IntervalSegment {
+                            vreg: iv.vreg
+                            start: cp
+                            end: iv.end
+                            loc: s_loc
+                        })
+                        active.push(ActiveEntry {
+                            seg_idx: seg_idx
+                            vreg: iv.vreg
+                            end: cp - 1
+                            reg: r
+                            is_fixed: false
+                        })
+                    }
+                    .None => {
+                        let seg_idx = segments.len()
+                        segments.push(IntervalSegment {
+                            vreg: iv.vreg
+                            start: iv.start
+                            end: iv.end
+                            loc: .InReg { reg: r }
+                        })
+                        active.push(ActiveEntry {
+                            seg_idx: seg_idx
+                            vreg: iv.vreg
+                            end: iv.end
+                            reg: r
+                            is_fixed: is_fixed
+                        })
+                    }
+                }
+            }
+            .None => {
+                // Spill-or-split heuristic (Poletto-Sarkar):
+                // Find the active non-fixed interval with the furthest end point.
+                let has_victim = false
+                let victim_idx: u64 = 0
+                let furthest_end: u32 = iv.end
+                for a in 0..active.len() {
+                    if !active[a].is_fixed && active[a].end > furthest_end {
+                        furthest_end = active[a].end
+                        victim_idx = a
+                        has_victim = true
+                    }
+                }
+
+                if has_victim {
+                    // Split the longer active interval and give its register to `iv`.
+                    let victim = active[victim_idx]
+                    let stolen_reg = victim.reg
+                    let slot = spill_slots
+                    spill_slots += 1
+                    spills_count += 1
+                    splits_count += 1
+                    let v_disp = spill_rbp_disp(slot, used_callee.len())
+                    let v_orig_end = segments[victim.seg_idx].end
+                    let v_orig_start = segments[victim.seg_idx].start
+                    if iv.start > v_orig_start {
+                        segments[victim.seg_idx].end = iv.start - 1
+                    }
+                    let v_spill_loc: Location = .Spilled { slot: slot, rbp_disp: v_disp }
+                    split_moves.push(SplitMove {
+                        at_pos: iv.start
+                        vreg: victim.vreg
+                        from: .InReg { reg: stolen_reg }
+                        to: v_spill_loc
+                    })
+                    segments.push(IntervalSegment {
+                        vreg: victim.vreg
+                        start: iv.start
+                        end: v_orig_end
+                        loc: v_spill_loc
+                    })
+                    let seg_idx = segments.len()
+                    segments.push(IntervalSegment {
+                        vreg: iv.vreg
+                        start: iv.start
+                        end: iv.end
+                        loc: .InReg { reg: stolen_reg }
+                    })
+                    active[victim_idx] = ActiveEntry {
+                        seg_idx: seg_idx
+                        vreg: iv.vreg
+                        end: iv.end
+                        reg: stolen_reg
+                        is_fixed: false
+                    }
+                } else {
+                    // Spill the new interval directly.
+                    let slot = spill_slots
+                    spill_slots += 1
+                    spills_count += 1
+                    let disp = spill_rbp_disp(slot, used_callee.len())
+                    segments.push(IntervalSegment {
+                        vreg: iv.vreg
+                        start: iv.start
+                        end: iv.end
+                        loc: .Spilled { slot: slot, rbp_disp: disp }
+                    })
+                }
+            }
+        }
+    }
+
+    // Recompute final rbp displacements using the final count of callee-saved registers.
+    let final_callee_count = used_callee.len()
+    for s in 0..segments.len() {
+        match segments[s].loc {
+            .Spilled { slot, .. } => {
+                segments[s].loc = .Spilled {
+                    slot: slot
+                    rbp_disp: spill_rbp_disp(slot, final_callee_count)
+                }
+            }
+            _ => {}
+        }
+    }
+    for m in 0..split_moves.len() {
+        match split_moves[m].to {
+            .Spilled { slot, .. } => {
+                split_moves[m].to = .Spilled {
+                    slot: slot
+                    rbp_disp: spill_rbp_disp(slot, final_callee_count)
+                }
+            }
+            _ => {}
+        }
+        match split_moves[m].from {
+            .Spilled { slot, .. } => {
+                split_moves[m].from = .Spilled {
+                    slot: slot
+                    rbp_disp: spill_rbp_disp(slot, final_callee_count)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    RegAllocResult {
+        segments: segments
+        split_moves: split_moves
+        used_callee_saved: used_callee
+        spill_slots: spill_slots
+        spill_bytes: spill_slots.to_u64() * 8
+        splits_count: splits_count
+        spills_count: spills_count
+        clobber_splits: clobber_splits
+    }
+}
+
+/// Allocate registers using the default 13-GPR SysV pool.
+pub fn allocate_registers_default(insts: [InstConstraints]) -> RegAllocResult {
+    let pool = default_allocatable_regs()
+    allocate_registers_x86_64(insts, pool.view_of())
+}
+
+/// Query the assigned storage location of `vreg` at instruction position `pos`.
+pub fn location_of(res: RegAllocResult, vreg: u32, pos: u32) -> Option<Location> {
+    for i in 0..res.segments.len() {
+        let seg = res.segments[i]
+        if seg.vreg == vreg && pos >= seg.start && pos <= seg.end {
+            return .Some(seg.loc)
+        }
+    }
+    .None
+}
+
+/// Emit the x86-64 machine instruction(s) realizing a `SplitMove` (spill/reload/reg-reg).
+pub fn emit_split_move(mut a: Asm, mv: SplitMove, scratch: Reg) fails { AsmError } {
+    match (mv.from, mv.to) {
+        (.InReg { reg: src }, .InReg { reg: dst }) => {
+            a.mov_rr(dst, src)
+        }
+        (.InReg { reg: src }, .Spilled { rbp_disp, .. }) => {
+            a.mov_mr(.BaseDisp { base: .Rbp, disp: rbp_disp }, src)?
+        }
+        (.Spilled { rbp_disp, .. }, .InReg { reg: dst }) => {
+            a.mov_rm(dst, .BaseDisp { base: .Rbp, disp: rbp_disp })?
+        }
+        (.Spilled { rbp_disp: src_disp, .. }, .Spilled { rbp_disp: dst_disp, .. }) => {
+            if src_disp != dst_disp {
+                a.mov_rm(scratch, .BaseDisp { base: .Rbp, disp: src_disp })?
+                a.mov_mr(.BaseDisp { base: .Rbp, disp: dst_disp }, scratch)?
+            }
+        }
+    }
+}

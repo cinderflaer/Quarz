@@ -1,0 +1,359 @@
+namespace quarz_lsp_server
+
+priv const E2E_READ_TIMEOUT_NS: u64 = 5_000_000_000
+priv const E2E_MAX_SKIPPED_NOTIFS: u64 = 64
+
+priv struct TempRustWorkspace {
+    root_dir: str
+    lib_path: str
+    main_path: str
+    lib_uri: str
+    main_uri: str
+    lib_src: str
+    main_src: str
+}
+
+priv fn make_temp_rust_workspace(tmp: std.r#test.TempDir) -> TempRustWorkspace needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root_dir = tmp.path()
+    let src_dir = std.path.join(root_dir, "src")
+    std.sys.Fs.make_dir_all(src_dir)?
+
+    let cargo_path = std.path.join(root_dir, "Cargo.toml")
+    std.sys.write_text(cargo_path, "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")?
+
+    let lib_src = "/// A 2D vector in Euclidean space.\npub struct Vec2 {\n    pub x: f64,\n    pub y: f64,\n}\n\npub trait Metric {\n    fn length(&self) -> f64;\n}\n\nimpl Vec2 {\n    pub fn new(x: f64, y: f64) -> Vec2 {\n        Vec2 { x, y }\n    }\n}\n\nimpl Metric for Vec2 {\n    fn length(&self) -> f64 {\n        (self.x * self.x + self.y * self.y).sqrt()\n    }\n}\n\npub fn dot(a: Vec2, b: Vec2) -> f64 {\n    a.x * b.x + a.y * b.y\n}\n"
+    let main_src = "mod lib;\nuse crate::lib::{Vec2, dot};\n\nfn main() {\n    let a = Vec2::new(3.0, 4.0);\n    let b = Vec2::new(1.0, 2.0);\n    let _d = dot(a, b);\n    let _l = a.length();\n}\n"
+
+    let lib_path = std.path.join(src_dir, "lib.rs")
+    let main_path = std.path.join(src_dir, "main.rs")
+    std.sys.write_text(lib_path, lib_src)?
+    std.sys.write_text(main_path, main_src)?
+
+    TempRustWorkspace {
+        root_dir,
+        lib_path: lib_path.clone(),
+        main_path: main_path.clone(),
+        lib_uri: quarz_lsp_core.path_to_uri(lib_path),
+        main_uri: quarz_lsp_core.path_to_uri(main_path),
+        lib_src,
+        main_src,
+    }
+}
+
+priv fn assert_valid_json_id(resp: str, expected_id: u64) fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(resp)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let got_id = cur.field("id")?.as_u64()?
+    assert got_id == expected_id
+}
+
+priv fn assert_valid_diagnostics_notification(note: str) fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(note)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    assert cur.field("method")?.as_str()? == "textDocument/publishDiagnostics"
+}
+
+priv fn shift_buf_left(mut buf: std.bytes.Bytes, consumed: u64) {
+    let view = buf.view_of()
+    let n = view.len()
+    if consumed >= n {
+        buf.clear()
+        return
+    }
+    let rest = std.bytes.Bytes.with_capacity(n - consumed)
+    rest.push_bytes(view[consumed..n])
+    buf = move rest
+}
+
+priv fn send_lsp_frame(mut child: std.sys.IoChild, body: str) fails { std.sys.IoError } {
+    let frame = quarz_lsp_core.encode_message(body)
+    child.write_all(frame.view_of())?
+}
+
+priv fn read_lsp_frame(mut child: std.sys.IoChild, mut rx: std.bytes.Bytes) -> str fails { std.sys.IoError } {
+    loop (iter: u64 = 0) {
+        if iter >= 128 {
+            assert false
+            return ""
+        }
+        match quarz_lsp_core.parse_frame(rx.view_of()) {
+            .Complete { body, consumed } => {
+                shift_buf_left(mut rx, consumed)
+                return body
+            },
+            .Invalid { reason } => {
+                let _ = reason
+                assert false
+                return ""
+            },
+            .NeedMore => {
+                let n = child.read_stdout_within(mut rx, E2E_READ_TIMEOUT_NS)?
+                if n == 0 {
+                    assert false
+                    return ""
+                }
+                continue(iter + 1)
+            },
+        }
+    }
+}
+
+priv fn read_response_for_id(mut child: std.sys.IoChild, mut rx: std.bytes.Bytes, expected_id: u64) -> str fails { std.sys.IoError } {
+    loop (skipped: u64 = 0) {
+        assert skipped < E2E_MAX_SKIPPED_NOTIFS
+        let msg = read_lsp_frame(mut child, mut rx)?
+        let bytes = std.bytes.of_str(msg)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        let id_opt = try {
+            let v = cur.field("id")?.as_u64()?
+            Option.Some(v)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        match id_opt {
+            .Some(got_id) => {
+                assert got_id == expected_id
+                return msg
+            },
+            .None => continue(skipped + 1),
+        }
+    }
+}
+
+priv fn json_escape_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "\"\"",
+    }
+}
+
+test "bench helpers parse VmRSS and compute percentiles cleanly" {
+    let sample_status = "Name:\tquarz-lsp\nState:\tR (running)\nVmPeak:\t   99999 kB\nVmRSS:\t   42168 kB\nThreads:\t4\n"
+    assert parse_proc_status_vm_rss_kb(sample_status) == 42168
+    assert parse_proc_status_vm_rss_kb("Name:\tempty\n") == 0
+
+    let vals: Vec<u64> = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
+    let v = vals.view_of()
+    assert percentile_sorted(v, 0) == 10
+    assert percentile_sorted(v, 50) == 50
+    assert percentile_sorted(v, 99) == 90
+    assert percentile_sorted(v, 100) == 100
+
+    let empty: Vec<u64> = []
+    assert percentile_sorted(empty.view_of(), 50) == 0
+}
+
+test "run_workspace_bench emits all required metrics on a temp Rust workspace" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("quarz_lsp_bench_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ws = make_temp_rust_workspace(tmp)?
+        let report = run_workspace_bench(ws.root_dir)
+        assert report.contains("quarz-lsp-bench")
+        assert report.contains("cold_index_ms:")
+        assert report.contains("vm_rss_after_kb:")
+        assert report.contains("hover:")
+        assert report.contains("definition:")
+        assert report.contains("completion:")
+        assert report.contains("references:")
+        assert report.contains("inlayHint:")
+    }
+}
+
+test "in-process LSP handlers return valid JSON-RPC responses for every method" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("quarz_lsp_handlers_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ws = make_temp_rust_workspace(tmp)?
+
+        let idx = quarz_lsp_core.WorkspaceIndex.scan_workspace(ws.root_dir, 2)
+        let pos_vec = quarz_lsp_core.Position { line: 4, character: 14 }
+        let pos_dot = quarz_lsp_core.Position { line: 6, character: 14 }
+        let full_range = quarz_lsp_core.Range {
+            start: quarz_lsp_core.Position { line: 0, character: 0 },
+            end: quarz_lsp_core.Position { line: 8, character: 0 },
+        }
+
+        assert_valid_json_id(handle_hover(idx, ws.main_src, ws.main_uri, pos_vec, "1"), 1)?
+        assert_valid_json_id(handle_definition(idx, ws.main_src, ws.main_uri, pos_dot, "2"), 2)?
+        assert_valid_json_id(handle_declaration(idx, ws.main_src, ws.main_uri, pos_dot, "3"), 3)?
+        assert_valid_json_id(handle_type_definition(idx, ws.main_src, ws.main_uri, pos_vec, "4"), 4)?
+        assert_valid_json_id(handle_references(idx, ws.lib_src, ws.lib_uri, quarz_lsp_core.Position { line: 1, character: 12 }, true, "5"), 5)?
+        assert_valid_json_id(handle_prepare_rename(idx, ws.lib_src, ws.lib_uri, quarz_lsp_core.Position { line: 1, character: 12 }, "6"), 6)?
+        assert_valid_json_id(handle_rename(idx, ws.lib_src, ws.lib_uri, quarz_lsp_core.Position { line: 1, character: 12 }, "Point2", "7"), 7)?
+        assert_valid_json_id(handle_document_symbol(idx, ws.lib_src, ws.lib_uri, "8"), 8)?
+        assert_valid_json_id(handle_workspace_symbol(idx, "Vec2", "9"), 9)?
+        assert_valid_json_id(handle_completion(idx, ws.main_src, ws.main_uri, pos_dot, "10"), 10)?
+        assert_valid_json_id(handle_signature_help(idx, ws.main_src, ws.main_uri, quarz_lsp_core.Position { line: 6, character: 18 }, "11"), 11)?
+        assert_valid_json_id(handle_inlay_hint(idx, ws.main_src, ws.main_uri, full_range, "12"), 12)?
+        assert_valid_json_id(handle_semantic_tokens_full(idx, ws.lib_src, ws.lib_uri, "13"), 13)?
+        assert_valid_json_id(handle_code_action(idx, ws.main_src, ws.main_uri, full_range, "14"), 14)?
+        assert_valid_json_id(handle_formatting(ws.lib_src, "15"), 15)?
+        assert_valid_json_id(handle_range_formatting(ws.lib_src, full_range, "16"), 16)?
+        assert_valid_diagnostics_notification(build_document_diagnostics(idx, ws.main_src, ws.main_uri, .Some(1)))?
+    }
+}
+
+test "in-process LSP lifecycle covers initialize, document sync, cancel, shutdown, exit" {
+    let srv = quarz_lsp_core.LspServer {}
+    let init = quarz_lsp_core.dispatch_message(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file:///tmp\"}}")
+    assert srv.state == .Initialized
+    assert init.response is .Some(r) && r.contains("\"capabilities\"")
+
+    let _ = quarz_lsp_core.dispatch_message(mut srv, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+    assert quarz_lsp_core.handle_did_open(mut srv, "file:///sample.rs", "rust", 1, "pub fn alpha() -> u64 { 1 }\n") is .Ok(())
+    let edit_rg = quarz_lsp_core.Range {
+        start: quarz_lsp_core.Position { line: 0, character: 24 },
+        end: quarz_lsp_core.Position { line: 0, character: 25 },
+    }
+    assert quarz_lsp_core.handle_did_change(mut srv, "file:///sample.rs", 2, .Some(edit_rg), "42") is .Ok(())
+    assert quarz_lsp_core.handle_did_save(mut srv, "file:///sample.rs", .None) is .Ok(())
+
+    let ds = quarz_lsp_core.dispatch_message(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///sample.rs\"}}}")
+    assert ds.response is .Some(r) && r.contains("\"alpha\"")
+
+    let _ = quarz_lsp_core.dispatch_message(mut srv, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":3}}")
+    let cancelled = quarz_lsp_core.dispatch_message(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\"}")
+    assert cancelled.response is .Some(r) && r.contains("-32800")
+
+    assert quarz_lsp_core.handle_did_close(mut srv, "file:///sample.rs")
+    let shut = quarz_lsp_core.dispatch_message(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\"}")
+    assert srv.state == .ShuttingDown && shut.response is .Some(r) && r.contains("null")
+    let ex = quarz_lsp_core.dispatch_message(mut srv, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+    assert ex.exit_now && srv.exit_code == 0
+}
+
+priv fn drive_stdio_lsp_session(mut child: std.sys.IoChild, ws: TempRustWorkspace) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.with_capacity(4096)
+
+    let root_uri = quarz_lsp_core.path_to_uri(ws.root_dir)
+    let root_uri_j = json_escape_str(root_uri)
+    let lib_uri_j = json_escape_str(ws.lib_uri)
+    let main_uri_j = json_escape_str(ws.main_uri)
+    let lib_src_j = json_escape_str(ws.lib_src)
+    let main_src_j = json_escape_str(ws.main_src)
+
+    // 1. initialize + initialized
+    send_lsp_frame(mut child, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":$root_uri_j,\"capabilities\":{}}}")?
+    let init_resp = read_response_for_id(mut child, mut rx, 1)?
+    assert init_resp.contains("\"capabilities\"")
+    send_lsp_frame(mut child, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")?
+
+    // 2. didOpen (lib.rs and main.rs)
+    send_lsp_frame(mut child, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":$lib_uri_j,\"languageId\":\"rust\",\"version\":1,\"text\":$lib_src_j}}}")?
+    send_lsp_frame(mut child, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":$main_uri_j,\"languageId\":\"rust\",\"version\":1,\"text\":$main_src_j}}}")?
+
+    // 3. didChange + didSave
+    send_lsp_frame(mut child, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":$main_uri_j,\"version\":2},\"contentChanges\":[{\"range\":{\"start\":{\"line\":4,\"character\":23},\"end\":{\"line\":4,\"character\":26}},\"text\":\"3.0\"}]}}")?
+    send_lsp_frame(mut child, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{\"textDocument\":{\"uri\":$main_uri_j}}}")?
+
+    // 4. Navigation & symbol methods
+    send_lsp_frame(mut child, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":$main_uri_j},\"position\":{\"line\":4,\"character\":14}}}")?
+    let _ = read_response_for_id(mut child, mut rx, 2)?
+
+    send_lsp_frame(mut child, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":$main_uri_j},\"position\":{\"line\":6,\"character\":14}}}")?
+    let _ = read_response_for_id(mut child, mut rx, 3)?
+
+    send_lsp_frame(mut child, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/declaration\",\"params\":{\"textDocument\":{\"uri\":$main_uri_j},\"position\":{\"line\":6,\"character\":14}}}")?
+    let _ = read_response_for_id(mut child, mut rx, 4)?
+
+    send_lsp_frame(mut child, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/typeDefinition\",\"params\":{\"textDocument\":{\"uri\":$main_uri_j},\"position\":{\"line\":4,\"character\":14}}}")?
+    let _ = read_response_for_id(mut child, mut rx, 5)?
+
+    send_lsp_frame(mut child, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"textDocument/references\",\"params\":{\"textDocument\":{\"uri\":$lib_uri_j},\"position\":{\"line\":1,\"character\":12},\"context\":{\"includeDeclaration\":true}}}")?
+    let _ = read_response_for_id(mut child, mut rx, 6)?
+
+    send_lsp_frame(mut child, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/prepareRename\",\"params\":{\"textDocument\":{\"uri\":$lib_uri_j},\"position\":{\"line\":1,\"character\":12}}}")?
+    let _ = read_response_for_id(mut child, mut rx, 7)?
+
+    send_lsp_frame(mut child, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":$lib_uri_j},\"position\":{\"line\":1,\"character\":12},\"newName\":\"Point2\"}}")?
+    let _ = read_response_for_id(mut child, mut rx, 8)?
+
+    send_lsp_frame(mut child, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":$lib_uri_j}}}")?
+    let _ = read_response_for_id(mut child, mut rx, 9)?
+
+    send_lsp_frame(mut child, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"Vec2\"}}")?
+    let _ = read_response_for_id(mut child, mut rx, 10)?
+
+    // 5. Intelligence, actions, formatting methods
+    send_lsp_frame(mut child, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":$main_uri_j},\"position\":{\"line\":6,\"character\":14}}}")?
+    let _ = read_response_for_id(mut child, mut rx, 11)?
+
+    send_lsp_frame(mut child, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"textDocument/signatureHelp\",\"params\":{\"textDocument\":{\"uri\":$main_uri_j},\"position\":{\"line\":6,\"character\":18}}}")?
+    let _ = read_response_for_id(mut child, mut rx, 12)?
+
+    send_lsp_frame(mut child, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"textDocument/inlayHint\",\"params\":{\"textDocument\":{\"uri\":$main_uri_j},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":8,\"character\":0}}}}")?
+    let _ = read_response_for_id(mut child, mut rx, 13)?
+
+    send_lsp_frame(mut child, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"textDocument/semanticTokens/full\",\"params\":{\"textDocument\":{\"uri\":$lib_uri_j}}}")?
+    let _ = read_response_for_id(mut child, mut rx, 14)?
+
+    send_lsp_frame(mut child, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"textDocument/codeAction\",\"params\":{\"textDocument\":{\"uri\":$main_uri_j},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":8,\"character\":0}},\"context\":{\"diagnostics\":[]}}}")?
+    let _ = read_response_for_id(mut child, mut rx, 15)?
+
+    send_lsp_frame(mut child, "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":$lib_uri_j},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}}")?
+    let _ = read_response_for_id(mut child, mut rx, 16)?
+
+    send_lsp_frame(mut child, "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"textDocument/rangeFormatting\",\"params\":{\"textDocument\":{\"uri\":$lib_uri_j},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":4,\"character\":0}},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}}")?
+    let _ = read_response_for_id(mut child, mut rx, 17)?
+
+    // 6. didClose + shutdown + exit
+    send_lsp_frame(mut child, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":$main_uri_j}}}")?
+    send_lsp_frame(mut child, "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"shutdown\"}")?
+    let shut_resp = read_response_for_id(mut child, mut rx, 18)?
+    assert shut_resp.contains("null")
+    send_lsp_frame(mut child, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")?
+    child.close_stdin()
+    true
+}
+
+test "live stdio subprocess E2E exercises every LSP method when QUARZ_LSP_BIN is set" {
+    // Always verify wire framing round-trip even when no live binary is supplied.
+    let probe = quarz_lsp_core.encode_message("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"shutdown\"}")
+    assert quarz_lsp_core.parse_frame(probe.view_of()) is .Complete { .. }
+
+    provide { std.sys.Host } {
+        let bin_opt = std.sys.Env.var("QUARZ_LSP_BIN")
+        let .Some(bin_path) = bin_opt else { return }
+        if bin_path.is_empty() { return }
+
+        let tmp = std.r#test.TempDir.with_prefix("quarz_lsp_stdio_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ws = make_temp_rust_workspace(tmp)?
+
+        let cmd = std.sys.Command {
+            program: bin_path,
+            args: ["serve"],
+            cwd: ws.root_dir.clone(),
+            stdout: .Capture,
+            stderr: .Null,
+            timeout_ns: 30_000_000_000,
+        }
+        let opts = std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Capture,
+            stderr: .Null,
+            own_group: false,
+            reset_sigpipe: true,
+        }
+        let child = std.sys.spawn_io(cmd, opts)?
+        let ok = try {
+            drive_stdio_lsp_session(mut child, ws)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ok {
+            let exit_status = child.close_exit()?
+            match exit_status {
+                .Code(code) => assert code == 0,
+                _ => assert false,
+            }
+        } else {
+            child.abort()
+            assert false
+        }
+    }
+}

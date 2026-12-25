@@ -1,0 +1,1457 @@
+namespace quarz_rust_mir
+
+// Flat-arena Rust MIR CFG builder: basic blocks, locals, projections,
+// operands/rvalues, drops, switchInt terminators, iterative CFG/RPO,
+// Cooper-Harvey-Kennedy dominator tree + dominance frontiers, drop audit,
+// dead-block pruning, and canonical text formatter.
+
+pub const INVALID_U32: u32 = 0xffffffffu32
+pub const LOCAL_MUT: u32 = 1u32
+pub const LOCAL_DROP: u32 = 2u32
+
+// ---------------------------------------------------------------------------
+// Error type
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MirError {
+    InvalidBlock { id: u32 }
+    InvalidLocal { id: u32 }
+    InvalidSym { id: u32 }
+    InvalidRange { start: u32, len: u32, total: u64 }
+    MissingEntryBlock
+    MissingTerminator { block: u32 }
+    InvalidArgCount { arg_count: u32, locals: u64 }
+    EmptySwitch { block: u32 }
+}
+
+// ---------------------------------------------------------------------------
+// Typed u32 indices
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show)
+pub struct BlockId {
+    pub raw: u32
+}
+
+pub fn BlockId.none() -> BlockId { BlockId { raw: INVALID_U32 } }
+pub fn BlockId.from_raw(raw: u32) -> BlockId { BlockId { raw: raw } }
+pub fn BlockId.is_valid(id: BlockId) -> bool { id.raw != INVALID_U32 }
+pub fn BlockId.index(id: BlockId) -> u64 { id.raw.to_u64() }
+
+@derive(Copy, std.Eq, std.Show)
+pub struct LocalId {
+    pub raw: u32
+}
+
+pub fn LocalId.from_raw(raw: u32) -> LocalId { LocalId { raw: raw } }
+pub fn LocalId.index(id: LocalId) -> u64 { id.raw.to_u64() }
+
+// ---------------------------------------------------------------------------
+// Locals, Places, Projections, Operands, Rvalues
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LocalKind {
+    ReturnPlace
+    Arg
+    User
+    Temp
+}
+
+@derive(Copy, std.Eq)
+pub struct LocalDecl {
+    pub kind: LocalKind
+    pub ty_id: u32
+    pub sym: u32
+    pub needs_drop: bool
+    pub is_mut: bool
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Projection {
+    Deref
+    Field { index: u32 }
+    Index { local: LocalId }
+    Downcast { variant: u32 }
+    Subslice { from: u32, to: u32 }
+}
+
+@derive(Copy, std.Eq)
+pub struct Place {
+    pub local: LocalId
+    pub proj_start: u32
+    pub proj_len: u32
+}
+
+pub fn Place.local_only(local: LocalId) -> Place {
+    Place { local: local, proj_start: 0, proj_len: 0 }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ConstVal {
+    Unit
+    Bool { val: bool }
+    Int { val: u64 }
+    Sym { sym: u32 }
+}
+
+@derive(Copy, std.Eq)
+pub enum Operand {
+    Copy { place: Place }
+    Move { place: Place }
+    Const { value: ConstVal }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BinOp {
+    Add
+    Sub
+    Mul
+    Div
+    Rem
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    BitAnd
+    BitOr
+    BitXor
+}
+
+priv fn bin_op_name(op: BinOp) -> str {
+    match (op) {
+        .Add => "Add"
+        .Sub => "Sub"
+        .Mul => "Mul"
+        .Div => "Div"
+        .Rem => "Rem"
+        .Eq => "Eq"
+        .Ne => "Ne"
+        .Lt => "Lt"
+        .Le => "Le"
+        .Gt => "Gt"
+        .Ge => "Ge"
+        .BitAnd => "BitAnd"
+        .BitOr => "BitOr"
+        .BitXor => "BitXor"
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum UnOp {
+    Neg
+    Not
+}
+
+@derive(Copy, std.Eq)
+pub enum Rvalue {
+    Use { operand: Operand }
+    Binary { op: BinOp, lhs: Operand, rhs: Operand }
+    Unary { op: UnOp, operand: Operand }
+    Ref { is_mut: bool, place: Place }
+    Aggregate { kind: u32, args_start: u32, args_len: u32 }
+    Cast { operand: Operand, ty_id: u32 }
+    Len { place: Place }
+    Discriminant { place: Place }
+}
+
+@derive(Copy, std.Eq)
+pub enum Statement {
+    Assign { place: Place, rvalue: Rvalue }
+    StorageLive { local: LocalId }
+    StorageDead { local: LocalId }
+    Deinit { place: Place }
+    Nop
+}
+
+@derive(Copy, std.Eq)
+pub struct SwitchTarget {
+    pub value: u64
+    pub target: BlockId
+}
+
+@derive(Copy, std.Eq)
+pub enum Terminator {
+    Unset
+    Goto { target: BlockId }
+    SwitchInt { discr: Operand, start: u32, len: u32, otherwise: BlockId }
+    Return
+    Unreachable
+    Call { func: Operand, args_start: u32, args_len: u32, dest: Place, target: BlockId, unwind: BlockId }
+    Drop { place: Place, target: BlockId, unwind: BlockId }
+    Assert { cond: Operand, expected: bool, target: BlockId, unwind: BlockId }
+}
+
+pub struct BasicBlockData {
+    pub stmts: Vec<Statement>
+    pub terminator: Terminator
+    pub is_cleanup: bool
+}
+
+// ---------------------------------------------------------------------------
+// MirBody
+// ---------------------------------------------------------------------------
+
+pub struct MirBody {
+    pub name: str
+    pub arg_count: u32
+    pub locals: Vec<LocalDecl>
+    pub syms: Vec<str>
+    pub projections: Vec<Projection>
+    pub operands: Vec<Operand>
+    pub switch_targets: Vec<SwitchTarget>
+    pub blocks: Vec<BasicBlockData>
+}
+
+pub fn MirBody.new(name: str, ret_ty_id: u32) -> MirBody {
+    let locals: Vec<LocalDecl> = []
+    locals.push(LocalDecl {
+        kind: .ReturnPlace
+        ty_id: ret_ty_id
+        sym: INVALID_U32
+        needs_drop: false
+        is_mut: true
+    })
+    MirBody {
+        name: name.clone()
+        arg_count: 0
+        locals: move locals
+        syms: []
+        projections: []
+        operands: []
+        switch_targets: []
+        blocks: []
+    }
+}
+
+pub fn MirBody.intern_sym(mut m: MirBody, s: str) -> u32 {
+    for i in 0u64..m.syms.len() {
+        if (m.syms[i] == s) {
+            return i.to_u32()
+        }
+    }
+    let id = m.syms.len().to_u32()
+    m.syms.push(s.clone())
+    id
+}
+
+pub fn MirBody.add_arg(mut m: MirBody, ty_id: u32, name: str, needs_drop: bool) -> LocalId {
+    let sym = m.intern_sym(name)
+    let id = m.locals.len().to_u32()
+    m.locals.push(LocalDecl {
+        kind: .Arg
+        ty_id: ty_id
+        sym: sym
+        needs_drop: needs_drop
+        is_mut: false
+    })
+    m.arg_count += 1
+    LocalId { raw: id }
+}
+
+pub fn MirBody.add_local(mut m: MirBody, ty_id: u32, name: str, flags: u32) -> LocalId {
+    let sym = m.intern_sym(name)
+    let id = m.locals.len().to_u32()
+    m.locals.push(LocalDecl {
+        kind: .User
+        ty_id: ty_id
+        sym: sym
+        needs_drop: (flags & LOCAL_DROP) != 0
+        is_mut: (flags & LOCAL_MUT) != 0
+    })
+    LocalId { raw: id }
+}
+
+pub fn MirBody.add_temp(mut m: MirBody, ty_id: u32, needs_drop: bool) -> LocalId {
+    let id = m.locals.len().to_u32()
+    m.locals.push(LocalDecl {
+        kind: .Temp
+        ty_id: ty_id
+        sym: INVALID_U32
+        needs_drop: needs_drop
+        is_mut: true
+    })
+    LocalId { raw: id }
+}
+
+pub fn MirBody.new_block(mut m: MirBody, is_cleanup: bool) -> BlockId {
+    let id = m.blocks.len().to_u32()
+    m.blocks.push(BasicBlockData {
+        stmts: []
+        terminator: .Unset
+        is_cleanup: is_cleanup
+    })
+    BlockId { raw: id }
+}
+
+pub fn MirBody.make_place(mut m: MirBody, local: LocalId, projs: [Projection]) -> Place fails { MirError } {
+    if (local.raw.to_u64() >= m.locals.len()) {
+        fail MirError.InvalidLocal { id: local.raw }
+    }
+    let start = m.projections.len().to_u32()
+    for i in 0u64..projs.len() {
+        m.projections.push(projs[i])
+    }
+    Place { local: local, proj_start: start, proj_len: projs.len().to_u32() }
+}
+
+pub fn MirBody.push_operands(mut m: MirBody, ops: [Operand]) -> (u32, u32) {
+    let start = m.operands.len().to_u32()
+    for i in 0u64..ops.len() {
+        m.operands.push(ops[i])
+    }
+    (start, ops.len().to_u32())
+}
+
+pub fn MirBody.push_stmt(mut m: MirBody, bb: BlockId, stmt: Statement) fails { MirError } {
+    if (bb.raw.to_u64() >= m.blocks.len()) {
+        fail MirError.InvalidBlock { id: bb.raw }
+    }
+    m.blocks[bb.raw.to_u64()].stmts.push(stmt)
+}
+
+pub fn MirBody.set_terminator(mut m: MirBody, bb: BlockId, term: Terminator) fails { MirError } {
+    if (bb.raw.to_u64() >= m.blocks.len()) {
+        fail MirError.InvalidBlock { id: bb.raw }
+    }
+    m.blocks[bb.raw.to_u64()].terminator = term
+}
+
+pub fn MirBody.set_switch(mut m: MirBody, bb: BlockId, discr: Operand, targets: [SwitchTarget], otherwise: BlockId) fails { MirError } {
+    if (bb.raw.to_u64() >= m.blocks.len()) {
+        fail MirError.InvalidBlock { id: bb.raw }
+    }
+    if (targets.len() == 0) {
+        fail MirError.EmptySwitch { block: bb.raw }
+    }
+    let start = m.switch_targets.len().to_u32()
+    for i in 0u64..targets.len() {
+        m.switch_targets.push(targets[i])
+    }
+    m.blocks[bb.raw.to_u64()].terminator = .SwitchInt {
+        discr: discr
+        start: start
+        len: targets.len().to_u32()
+        otherwise: otherwise
+    }
+}
+
+pub fn MirBody.set_call(
+    mut m: MirBody
+    bb: BlockId
+    func: Operand
+    args: [Operand]
+    dest: Place
+    target: BlockId
+    unwind: BlockId
+) fails { MirError } {
+    if (bb.raw.to_u64() >= m.blocks.len()) {
+        fail MirError.InvalidBlock { id: bb.raw }
+    }
+    let start = m.operands.len().to_u32()
+    for i in 0u64..args.len() {
+        m.operands.push(args[i])
+    }
+    m.blocks[bb.raw.to_u64()].terminator = .Call {
+        func: func
+        args_start: start
+        args_len: args.len().to_u32()
+        dest: dest
+        target: target
+        unwind: unwind
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
+
+priv fn check_local(id: LocalId, count: u64) fails { MirError } {
+    if (id.raw.to_u64() >= count) {
+        fail MirError.InvalidLocal { id: id.raw }
+    }
+}
+
+priv fn check_block(id: BlockId, count: u64) fails { MirError } {
+    if (id.raw.to_u64() >= count) {
+        fail MirError.InvalidBlock { id: id.raw }
+    }
+}
+
+priv fn check_opt_block(id: BlockId, count: u64) fails { MirError } {
+    if (id.raw != INVALID_U32 && id.raw.to_u64() >= count) {
+        fail MirError.InvalidBlock { id: id.raw }
+    }
+}
+
+priv fn check_place(m: MirBody, p: Place) fails { MirError } {
+    check_local(p.local, m.locals.len())?
+    let s = p.proj_start.to_u64()
+    let l = p.proj_len.to_u64()
+    if (s + l > m.projections.len()) {
+        fail MirError.InvalidRange { start: p.proj_start, len: p.proj_len, total: m.projections.len() }
+    }
+    for i in s..(s + l) {
+        if (m.projections[i] is .Index { local }) {
+            check_local(local, m.locals.len())?
+        }
+    }
+}
+
+priv fn check_operand(m: MirBody, op: Operand) fails { MirError } {
+    match (op) {
+        .Copy { place } => check_place(m, place)?
+        .Move { place } => check_place(m, place)?
+        .Const { value } => {
+            if (value is .Sym { sym }) {
+                if (sym.to_u64() >= m.syms.len()) {
+                    fail MirError.InvalidSym { id: sym }
+                }
+            }
+        }
+    }
+}
+
+pub fn validate(m: MirBody) fails { MirError } {
+    if (m.blocks.len() == 0) {
+        fail MirError.MissingEntryBlock
+    }
+    if (m.arg_count.to_u64() + 1 > m.locals.len()) {
+        fail MirError.InvalidArgCount { arg_count: m.arg_count, locals: m.locals.len() }
+    }
+    for i in 0u64..m.locals.len() {
+        let sym = m.locals[i].sym
+        if (sym != INVALID_U32 && sym.to_u64() >= m.syms.len()) {
+            fail MirError.InvalidSym { id: sym }
+        }
+    }
+    let blen = m.blocks.len()
+    for bi in 0u64..blen {
+        let blk = m.blocks[bi]
+        for si in 0u64..blk.stmts.len() {
+            match (blk.stmts[si]) {
+                .Assign { place, rvalue } => {
+                    check_place(m, place)?
+                    match (rvalue) {
+                        .Use { operand } => check_operand(m, operand)?
+                        .Binary { op, lhs, rhs } => {
+                            let _ = op
+                            check_operand(m, lhs)?
+                            check_operand(m, rhs)?
+                        }
+                        .Unary { op, operand } => {
+                            let _ = op
+                            check_operand(m, operand)?
+                        }
+                        .Ref { is_mut, place } => {
+                            let _ = is_mut
+                            check_place(m, place)?
+                        }
+                        .Aggregate { kind, args_start, args_len } => {
+                            let _ = kind
+                            let s = args_start.to_u64()
+                            let l = args_len.to_u64()
+                            if (s + l > m.operands.len()) {
+                                fail MirError.InvalidRange { start: args_start, len: args_len, total: m.operands.len() }
+                            }
+                            for oi in s..(s + l) {
+                                check_operand(m, m.operands[oi])?
+                            }
+                        }
+                        .Cast { operand, ty_id } => {
+                            let _ = ty_id
+                            check_operand(m, operand)?
+                        }
+                        .Len { place } | .Discriminant { place } => check_place(m, place)?
+                    }
+                }
+                .StorageLive { local } | .StorageDead { local } => check_local(local, m.locals.len())?
+                .Deinit { place } => check_place(m, place)?
+                .Nop => {}
+            }
+        }
+        match (blk.terminator) {
+            .Unset => fail MirError.MissingTerminator { block: bi.to_u32() }
+            .Goto { target } => check_block(target, blen)?
+            .SwitchInt { discr, start, len, otherwise } => {
+                check_operand(m, discr)?
+                check_block(otherwise, blen)?
+                let s = start.to_u64()
+                let l = len.to_u64()
+                if (l == 0) {
+                    fail MirError.EmptySwitch { block: bi.to_u32() }
+                }
+                if (s + l > m.switch_targets.len()) {
+                    fail MirError.InvalidRange { start: start, len: len, total: m.switch_targets.len() }
+                }
+                for ti in s..(s + l) {
+                    check_block(m.switch_targets[ti].target, blen)?
+                }
+            }
+            .Return | .Unreachable => {}
+            .Call { func, args_start, args_len, dest, target, unwind } => {
+                check_operand(m, func)?
+                let s = args_start.to_u64()
+                let l = args_len.to_u64()
+                if (s + l > m.operands.len()) {
+                    fail MirError.InvalidRange { start: args_start, len: args_len, total: m.operands.len() }
+                }
+                for oi in s..(s + l) {
+                    check_operand(m, m.operands[oi])?
+                }
+                check_place(m, dest)?
+                check_block(target, blen)?
+                check_opt_block(unwind, blen)?
+            }
+            .Drop { place, target, unwind } => {
+                check_place(m, place)?
+                check_block(target, blen)?
+                check_opt_block(unwind, blen)?
+            }
+            .Assert { cond, expected, target, unwind } => {
+                let _ = expected
+                check_operand(m, cond)?
+                check_block(target, blen)?
+                check_opt_block(unwind, blen)?
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CFG & Reverse Postorder (iterative DFS)
+// ---------------------------------------------------------------------------
+
+pub struct CfgInfo {
+    pub preds: Vec<Vec<BlockId>>
+    pub succs: Vec<Vec<BlockId>>
+    pub rpo: Vec<BlockId>
+    pub rpo_index: Vec<u32>
+    pub reachable: Vec<bool>
+    pub reachable_count: u64
+}
+
+priv fn push_succ(mut succs: Vec<BlockId>, target: BlockId) {
+    for i in 0u64..succs.len() {
+        if (succs[i] == target) { return }
+    }
+    succs.push(target)
+}
+
+pub fn compute_cfg(m: MirBody) -> CfgInfo fails { MirError } {
+    let n = m.blocks.len()
+    if (n == 0) {
+        fail MirError.MissingEntryBlock
+    }
+    let succs: Vec<Vec<BlockId>> = []
+    let preds: Vec<Vec<BlockId>> = []
+    for _ in 0u64..n {
+        succs.push([])
+        preds.push([])
+    }
+    for bi in 0u64..n {
+        let s: Vec<BlockId> = []
+        match (m.blocks[bi].terminator) {
+            .Unset | .Return | .Unreachable => {}
+            .Goto { target } => push_succ(mut s, target)
+            .SwitchInt { discr, start, len, otherwise } => {
+                let _ = discr
+                let st = start.to_u64()
+                let ln = len.to_u64()
+                if (st + ln > m.switch_targets.len()) {
+                    fail MirError.InvalidRange { start: start, len: len, total: m.switch_targets.len() }
+                }
+                for ti in st..(st + ln) {
+                    push_succ(mut s, m.switch_targets[ti].target)
+                }
+                push_succ(mut s, otherwise)
+            }
+            .Call { func, args_start, args_len, dest, target, unwind } => {
+                let _ = func
+                let _ = args_start
+                let _ = args_len
+                let _ = dest
+                push_succ(mut s, target)
+                if (unwind.is_valid()) { push_succ(mut s, unwind) }
+            }
+            .Drop { place, target, unwind } => {
+                let _ = place
+                push_succ(mut s, target)
+                if (unwind.is_valid()) { push_succ(mut s, unwind) }
+            }
+            .Assert { cond, expected, target, unwind } => {
+                let _ = cond
+                let _ = expected
+                push_succ(mut s, target)
+                if (unwind.is_valid()) { push_succ(mut s, unwind) }
+            }
+        }
+        for k in 0u64..s.len() {
+            let t = s[k]
+            if (t.raw.to_u64() >= n) {
+                fail MirError.InvalidBlock { id: t.raw }
+            }
+            preds[t.raw.to_u64()].push(BlockId { raw: bi.to_u32() })
+        }
+        succs[bi] = move s
+    }
+
+    // Iterative postorder DFS from bb0
+    let visited = Vec.filled<bool>(n, false)
+    let postorder: Vec<BlockId> = []
+    let stack_b: Vec<u32> = []
+    let stack_i: Vec<u64> = []
+    visited[0] = true
+    stack_b.push(0u32)
+    stack_i.push(0u64)
+
+    while (stack_b.len() > 0) {
+        let top = stack_b.len() - 1
+        let b = stack_b[top]
+        let idx = stack_i[top]
+        if (idx < succs[b.to_u64()].len()) {
+            stack_i[top] = idx + 1
+            let nxt = succs[b.to_u64()][idx].raw
+            if (!visited[nxt.to_u64()]) {
+                visited[nxt.to_u64()] = true
+                stack_b.push(nxt)
+                stack_i.push(0u64)
+            }
+        } else {
+            stack_b.truncate(top)
+            stack_i.truncate(top)
+            postorder.push(BlockId { raw: b })
+        }
+    }
+
+    let rpo: Vec<BlockId> = []
+    let rpo_index = Vec.filled<u32>(n, INVALID_U32)
+    let plen = postorder.len()
+    for i in 0u64..plen {
+        let bid = postorder[plen - 1 - i]
+        rpo_index[bid.raw.to_u64()] = i.to_u32()
+        rpo.push(bid)
+    }
+
+    CfgInfo {
+        preds: move preds
+        succs: move succs
+        rpo: move rpo
+        rpo_index: move rpo_index
+        reachable: move visited
+        reachable_count: plen
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cooper-Harvey-Kennedy Dominator Tree + Dominance Frontiers
+// ---------------------------------------------------------------------------
+
+pub struct DomTree {
+    pub entry: BlockId
+    priv idom_raw: Vec<u32>
+    pub depth: Vec<u32>
+    pub children: Vec<Vec<BlockId>>
+    pub frontiers: Vec<Vec<BlockId>>
+}
+
+priv fn intersect_idom(idom: Vec<u32>, rpo_index: Vec<u32>, a_in: u32, b_in: u32) -> u32 {
+    let f1 = a_in
+    let f2 = b_in
+    while (f1 != f2) {
+        while (rpo_index[f1.to_u64()] > rpo_index[f2.to_u64()]) {
+            f1 = idom[f1.to_u64()]
+        }
+        while (rpo_index[f2.to_u64()] > rpo_index[f1.to_u64()]) {
+            f2 = idom[f2.to_u64()]
+        }
+    }
+    f1
+}
+
+priv fn push_unique_block(mut v: Vec<BlockId>, b: BlockId) {
+    for i in 0u64..v.len() {
+        if (v[i] == b) { return }
+    }
+    v.push(b)
+}
+
+pub fn compute_dom_tree(cfg: CfgInfo) -> DomTree {
+    let n = cfg.preds.len()
+    let idom = Vec.filled<u32>(n, INVALID_U32)
+    if (n == 0 || cfg.rpo.len() == 0) {
+        return DomTree {
+            entry: BlockId.none()
+            idom_raw: move idom
+            depth: []
+            children: []
+            frontiers: []
+        }
+    }
+    let entry = cfg.rpo[0].raw
+    idom[entry.to_u64()] = entry
+
+    let changed = true
+    while (changed) {
+        changed = false
+        for ri in 1u64..cfg.rpo.len() {
+            let b = cfg.rpo[ri].raw
+            let b_preds = cfg.preds[b.to_u64()].view_of()
+            let new_idom = INVALID_U32
+            for pi in 0u64..b_preds.len() {
+                let p = b_preds[pi].raw
+                if (idom[p.to_u64()] == INVALID_U32) {
+                    continue
+                }
+                if (new_idom == INVALID_U32) {
+                    new_idom = p
+                } else {
+                    new_idom = intersect_idom(idom, cfg.rpo_index, p, new_idom)
+                }
+            }
+            if (new_idom != INVALID_U32 && idom[b.to_u64()] != new_idom) {
+                idom[b.to_u64()] = new_idom
+                changed = true
+            }
+        }
+    }
+
+    let children: Vec<Vec<BlockId>> = []
+    let frontiers: Vec<Vec<BlockId>> = []
+    let depth = Vec.filled<u32>(n, 0u32)
+    for _ in 0u64..n {
+        children.push([])
+        frontiers.push([])
+    }
+    for ri in 1u64..cfg.rpo.len() {
+        let b = cfg.rpo[ri].raw
+        let p = idom[b.to_u64()]
+        if (p != INVALID_U32 && p != b) {
+            children[p.to_u64()].push(BlockId { raw: b })
+            depth[b.to_u64()] = depth[p.to_u64()] + 1
+        }
+    }
+
+    // Compute dominance frontiers
+    for ri in 0u64..cfg.rpo.len() {
+        let b = cfg.rpo[ri].raw
+        let b_preds = cfg.preds[b.to_u64()].view_of()
+        if (b_preds.len() < 2) {
+            continue
+        }
+        let target_idom = idom[b.to_u64()]
+        for pi in 0u64..b_preds.len() {
+            let runner = b_preds[pi].raw
+            if (!cfg.reachable[runner.to_u64()]) {
+                continue
+            }
+            while (runner != target_idom && runner != INVALID_U32) {
+                push_unique_block(mut frontiers[runner.to_u64()], BlockId { raw: b })
+                if (runner == idom[runner.to_u64()]) {
+                    break
+                }
+                runner = idom[runner.to_u64()]
+            }
+        }
+    }
+
+    DomTree {
+        entry: BlockId { raw: entry }
+        idom_raw: move idom
+        depth: move depth
+        children: move children
+        frontiers: move frontiers
+    }
+}
+
+pub fn DomTree.idom(d: DomTree, b: BlockId) -> Option<BlockId> {
+    if (b.raw.to_u64() >= d.idom_raw.len() || b == d.entry) {
+        return .None
+    }
+    let p = d.idom_raw[b.raw.to_u64()]
+    if (p == INVALID_U32) { .None } else { .Some(BlockId { raw: p }) }
+}
+
+pub fn DomTree.dominates(d: DomTree, a: BlockId, b: BlockId) -> bool {
+    if (a.raw.to_u64() >= d.idom_raw.len() || b.raw.to_u64() >= d.idom_raw.len()) {
+        return false
+    }
+    if (d.idom_raw[b.raw.to_u64()] == INVALID_U32) {
+        return false
+    }
+    let cur = b.raw
+    loop (c: u32 = cur) {
+        if (c == a.raw) { break true }
+        let p = d.idom_raw[c.to_u64()]
+        if (p == INVALID_U32 || p == c) { break false }
+        continue(p)
+    }
+}
+
+pub fn DomTree.frontier(d: DomTree, b: BlockId) -> [BlockId] {
+    d.frontiers[b.raw.to_u64()].view_of()
+}
+
+// ---------------------------------------------------------------------------
+// Drop Audit & Dead-Block Pruning
+// ---------------------------------------------------------------------------
+
+pub struct DropReport {
+    pub drop_terminators: u64
+    pub live_markers: u64
+    pub dead_markers: u64
+    pub unmatched_live: Vec<LocalId>
+    pub double_drop_blocks: Vec<BlockId>
+}
+
+pub fn audit_drops(m: MirBody) -> DropReport {
+    let drop_terms: u64 = 0
+    let live_m: u64 = 0
+    let dead_m: u64 = 0
+    let live_state = Vec.filled<bool>(m.locals.len(), false)
+    let double_blocks: Vec<BlockId> = []
+
+    for bi in 0u64..m.blocks.len() {
+        let dropped = Vec.filled<bool>(m.locals.len(), false)
+        let blk = m.blocks[bi]
+        for si in 0u64..blk.stmts.len() {
+            match (blk.stmts[si]) {
+                .StorageLive { local } => {
+                    live_m += 1
+                    live_state[local.raw.to_u64()] = true
+                    dropped[local.raw.to_u64()] = false
+                }
+                .StorageDead { local } => {
+                    dead_m += 1
+                    live_state[local.raw.to_u64()] = false
+                }
+                .Assign { place, rvalue } => {
+                    let _ = rvalue
+                    if (place.proj_len == 0) {
+                        dropped[place.local.raw.to_u64()] = false
+                    }
+                }
+                .Deinit { place } => {
+                    if (place.proj_len == 0) {
+                        dropped[place.local.raw.to_u64()] = true
+                    }
+                }
+                .Nop => {}
+            }
+        }
+        if (blk.terminator is .Drop { place, target, unwind }) {
+            let _ = target
+            let _ = unwind
+            drop_terms += 1
+            if (place.proj_len == 0) {
+                let li = place.local.raw.to_u64()
+                if (dropped[li]) {
+                    double_blocks.push(BlockId { raw: bi.to_u32() })
+                }
+                dropped[li] = true
+                live_state[li] = false
+            }
+        }
+    }
+
+    let unmatched: Vec<LocalId> = []
+    for li in 0u64..m.locals.len() {
+        if (m.locals[li].needs_drop && live_state[li]) {
+            unmatched.push(LocalId { raw: li.to_u32() })
+        }
+    }
+
+    DropReport {
+        drop_terminators: drop_terms
+        live_markers: live_m
+        dead_markers: dead_m
+        unmatched_live: move unmatched
+        double_drop_blocks: move double_blocks
+    }
+}
+
+priv fn remap_block(id: BlockId, map: Vec<u32>) -> BlockId {
+    if (id.raw == INVALID_U32) { return id }
+    BlockId { raw: map[id.raw.to_u64()] }
+}
+
+pub fn remove_unreachable_blocks(mut m: MirBody) -> u64 fails { MirError } {
+    let cfg = compute_cfg(m)?
+    let n = m.blocks.len()
+    if (cfg.reachable_count == n) {
+        return 0
+    }
+    let map = Vec.filled<u32>(n, INVALID_U32)
+    let kept: Vec<BasicBlockData> = []
+    let next_id: u32 = 0
+    let old_blocks = std.mem.take(mut m.blocks)
+    let bi: u64 = 0
+    for blk in move old_blocks {
+        if (cfg.reachable[bi]) {
+            map[bi] = next_id
+            next_id += 1
+            kept.push(move blk)
+        }
+        bi += 1
+    }
+    for i in 0u64..kept.len() {
+        let term = kept[i].terminator
+        match (term) {
+            .Goto { target } => {
+                kept[i].terminator = .Goto { target: remap_block(target, map) }
+            }
+            .SwitchInt { discr, start, len, otherwise } => {
+                let s = start.to_u64()
+                let l = len.to_u64()
+                for ti in s..(s + l) {
+                    let st = m.switch_targets[ti]
+                    m.switch_targets[ti] = SwitchTarget { value: st.value, target: remap_block(st.target, map) }
+                }
+                kept[i].terminator = .SwitchInt {
+                    discr: discr
+                    start: start
+                    len: len
+                    otherwise: remap_block(otherwise, map)
+                }
+            }
+            .Call { func, args_start, args_len, dest, target, unwind } => {
+                kept[i].terminator = .Call {
+                    func: func
+                    args_start: args_start
+                    args_len: args_len
+                    dest: dest
+                    target: remap_block(target, map)
+                    unwind: remap_block(unwind, map)
+                }
+            }
+            .Drop { place, target, unwind } => {
+                kept[i].terminator = .Drop {
+                    place: place
+                    target: remap_block(target, map)
+                    unwind: remap_block(unwind, map)
+                }
+            }
+            .Assert { cond, expected, target, unwind } => {
+                kept[i].terminator = .Assert {
+                    cond: cond
+                    expected: expected
+                    target: remap_block(target, map)
+                    unwind: remap_block(unwind, map)
+                }
+            }
+            .Unset | .Return | .Unreachable => {}
+        }
+    }
+    m.blocks = move kept
+    n - m.blocks.len()
+}
+
+// ---------------------------------------------------------------------------
+// Stats, Digest, Formatter
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show)
+pub struct MirStats {
+    pub blocks: u64
+    pub locals: u64
+    pub stmts: u64
+    pub projections: u64
+    pub operands: u64
+    pub switch_targets: u64
+    pub drops: u64
+    pub reachable_blocks: u64
+    pub dead_blocks: u64
+    pub digest: u64
+}
+
+@overflow(wrap)
+priv fn fnv_u32(h: u64, v: u32) -> u64 {
+    let h1 = (h ^ (v & 0xffu32).to_u64()) * 0x100000001b3u64
+    let h2 = (h1 ^ ((v >> 8) & 0xffu32).to_u64()) * 0x100000001b3u64
+    let h3 = (h2 ^ ((v >> 16) & 0xffu32).to_u64()) * 0x100000001b3u64
+    (h3 ^ ((v >> 24) & 0xffu32).to_u64()) * 0x100000001b3u64
+}
+
+pub fn mir_digest(m: MirBody) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    h = fnv_u32(h, m.arg_count)
+    h = fnv_u32(h, m.locals.len().to_u32())
+    for i in 0u64..m.locals.len() {
+        h = fnv_u32(h, m.locals[i].ty_id)
+        h = fnv_u32(h, if (m.locals[i].needs_drop) { 1u32 } else { 0u32 })
+    }
+    h = fnv_u32(h, m.blocks.len().to_u32())
+    for bi in 0u64..m.blocks.len() {
+        let blk = m.blocks[bi]
+        h = fnv_u32(h, blk.stmts.len().to_u32())
+        h = fnv_u32(h, if (blk.is_cleanup) { 1u32 } else { 0u32 })
+        let t_tag: u32 = match (blk.terminator) {
+            .Unset => 0
+            .Goto => 1
+            .SwitchInt => 2
+            .Return => 3
+            .Unreachable => 4
+            .Call => 5
+            .Drop => 6
+            .Assert => 7
+        }
+        h = fnv_u32(h, t_tag)
+    }
+    h
+}
+
+pub fn mir_stats(m: MirBody) -> MirStats fails { MirError } {
+    let cfg = compute_cfg(m)?
+    let stmts: u64 = 0
+    let drops: u64 = 0
+    for i in 0u64..m.blocks.len() {
+        stmts += m.blocks[i].stmts.len()
+        if (m.blocks[i].terminator is .Drop) {
+            drops += 1
+        }
+    }
+    MirStats {
+        blocks: m.blocks.len()
+        locals: m.locals.len()
+        stmts: stmts
+        projections: m.projections.len()
+        operands: m.operands.len()
+        switch_targets: m.switch_targets.len()
+        drops: drops
+        reachable_blocks: cfg.reachable_count
+        dead_blocks: m.blocks.len() - cfg.reachable_count
+        digest: mir_digest(m)
+    }
+}
+
+priv fn fmt_place(m: MirBody, p: Place, mut out: str) {
+    let has_deref = false
+    let s = p.proj_start.to_u64()
+    let l = p.proj_len.to_u64()
+    for i in s..(s + l) {
+        if (m.projections[i] is .Deref) {
+            out.push("(*")
+            has_deref = true
+        }
+    }
+    out.push("_")
+    std.text.push_u64(mut out, p.local.raw.to_u64())
+    for i in s..(s + l) {
+        match (m.projections[i]) {
+            .Deref => {
+                if (has_deref) { out.push(")") }
+            }
+            .Field { index } => {
+                out.push(".")
+                std.text.push_u64(mut out, index.to_u64())
+            }
+            .Index { local } => {
+                out.push("[_")
+                std.text.push_u64(mut out, local.raw.to_u64())
+                out.push("]")
+            }
+            .Downcast { variant } => {
+                out.push(" as variant#")
+                std.text.push_u64(mut out, variant.to_u64())
+            }
+            .Subslice { from, to } => {
+                out.push("[")
+                std.text.push_u64(mut out, from.to_u64())
+                out.push("..")
+                std.text.push_u64(mut out, to.to_u64())
+                out.push("]")
+            }
+        }
+    }
+}
+
+priv fn fmt_operand(m: MirBody, op: Operand, mut out: str) {
+    match (op) {
+        .Copy { place } => {
+            out.push("copy ")
+            fmt_place(m, place, mut out)
+        }
+        .Move { place } => {
+            out.push("move ")
+            fmt_place(m, place, mut out)
+        }
+        .Const { value } => {
+            match (value) {
+                .Unit => out.push("const ()")
+                .Bool { val } => out.push(if (val) { "const true" } else { "const false" })
+                .Int { val } => {
+                    out.push("const ")
+                    std.text.push_u64(mut out, val)
+                }
+                .Sym { sym } => {
+                    if (sym.to_u64() < m.syms.len()) {
+                        out.push("const ")
+                        out.push(m.syms[sym.to_u64()])
+                    } else {
+                        out.push("const <bad-sym>")
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn format_mir(m: MirBody) -> str {
+    let out = "fn ${m.name}("
+    for i in 0u64..m.arg_count.to_u64() {
+        if (i > 0) { out.push(", ") }
+        out.push("_")
+        std.text.push_u64(mut out, i + 1)
+    }
+    out.push(") {\n")
+    for li in 0u64..m.locals.len() {
+        let ld = m.locals[li]
+        out.push("    let ")
+        if (ld.is_mut) { out.push("mut ") }
+        out.push("_")
+        std.text.push_u64(mut out, li)
+        out.push(": ty")
+        std.text.push_u64(mut out, ld.ty_id.to_u64())
+        if (ld.needs_drop) { out.push(" /*drop*/") }
+        out.push(";\n")
+    }
+    for bi in 0u64..m.blocks.len() {
+        let blk = m.blocks[bi]
+        out.push("\n    bb")
+        std.text.push_u64(mut out, bi)
+        if (blk.is_cleanup) { out.push(" (cleanup)") }
+        out.push(": {\n")
+        for si in 0u64..blk.stmts.len() {
+            out.push("        ")
+            match (blk.stmts[si]) {
+                .Assign { place, rvalue } => {
+                    fmt_place(m, place, mut out)
+                    out.push(" = ")
+                    match (rvalue) {
+                        .Use { operand } => fmt_operand(m, operand, mut out)
+                        .Binary { op, lhs, rhs } => {
+                            out.push(bin_op_name(op))
+                            out.push("(")
+                            fmt_operand(m, lhs, mut out)
+                            out.push(", ")
+                            fmt_operand(m, rhs, mut out)
+                            out.push(")")
+                        }
+                        .Unary { op, operand } => {
+                            out.push(if (op == .Neg) { "Neg(" } else { "Not(" })
+                            fmt_operand(m, operand, mut out)
+                            out.push(")")
+                        }
+                        .Ref { is_mut, place } => {
+                            out.push(if (is_mut) { "&mut " } else { "&" })
+                            fmt_place(m, place, mut out)
+                        }
+                        .Aggregate { kind, args_start, args_len } => {
+                            out.push("Aggr#")
+                            std.text.push_u64(mut out, kind.to_u64())
+                            out.push("(")
+                            let s = args_start.to_u64()
+                            for k in 0u64..args_len.to_u64() {
+                                if (k > 0) { out.push(", ") }
+                                fmt_operand(m, m.operands[s + k], mut out)
+                            }
+                            out.push(")")
+                        }
+                        .Cast { operand, ty_id } => {
+                            fmt_operand(m, operand, mut out)
+                            out.push(" as ty")
+                            std.text.push_u64(mut out, ty_id.to_u64())
+                        }
+                        .Len { place } => {
+                            out.push("Len(")
+                            fmt_place(m, place, mut out)
+                            out.push(")")
+                        }
+                        .Discriminant { place } => {
+                            out.push("Discriminant(")
+                            fmt_place(m, place, mut out)
+                            out.push(")")
+                        }
+                    }
+                    out.push(";\n")
+                }
+                .StorageLive { local } => {
+                    out.push("StorageLive(_")
+                    std.text.push_u64(mut out, local.raw.to_u64())
+                    out.push(");\n")
+                }
+                .StorageDead { local } => {
+                    out.push("StorageDead(_")
+                    std.text.push_u64(mut out, local.raw.to_u64())
+                    out.push(");\n")
+                }
+                .Deinit { place } => {
+                    out.push("Deinit(")
+                    fmt_place(m, place, mut out)
+                    out.push(");\n")
+                }
+                .Nop => out.push("nop;\n")
+            }
+        }
+        out.push("        ")
+        match (blk.terminator) {
+            .Unset => out.push("<unset>;\n")
+            .Goto { target } => {
+                out.push("goto -> bb")
+                std.text.push_u64(mut out, target.raw.to_u64())
+                out.push(";\n")
+            }
+            .SwitchInt { discr, start, len, otherwise } => {
+                out.push("switchInt(")
+                fmt_operand(m, discr, mut out)
+                out.push(") -> [")
+                let s = start.to_u64()
+                for k in 0u64..len.to_u64() {
+                    if (k > 0) { out.push(", ") }
+                    std.text.push_u64(mut out, m.switch_targets[s + k].value)
+                    out.push(": bb")
+                    std.text.push_u64(mut out, m.switch_targets[s + k].target.raw.to_u64())
+                }
+                out.push(", otherwise: bb")
+                std.text.push_u64(mut out, otherwise.raw.to_u64())
+                out.push("];\n")
+            }
+            .Return => out.push("return;\n")
+            .Unreachable => out.push("unreachable;\n")
+            .Call { func, args_start, args_len, dest, target, unwind } => {
+                fmt_place(m, dest, mut out)
+                out.push(" = ")
+                fmt_operand(m, func, mut out)
+                out.push("(")
+                let s = args_start.to_u64()
+                for k in 0u64..args_len.to_u64() {
+                    if (k > 0) { out.push(", ") }
+                    fmt_operand(m, m.operands[s + k], mut out)
+                }
+                out.push(") -> [return: bb")
+                std.text.push_u64(mut out, target.raw.to_u64())
+                if (unwind.is_valid()) {
+                    out.push(", unwind: bb")
+                    std.text.push_u64(mut out, unwind.raw.to_u64())
+                }
+                out.push("];\n")
+            }
+            .Drop { place, target, unwind } => {
+                out.push("drop(")
+                fmt_place(m, place, mut out)
+                out.push(") -> [return: bb")
+                std.text.push_u64(mut out, target.raw.to_u64())
+                if (unwind.is_valid()) {
+                    out.push(", unwind: bb")
+                    std.text.push_u64(mut out, unwind.raw.to_u64())
+                }
+                out.push("];\n")
+            }
+            .Assert { cond, expected, target, unwind } => {
+                out.push("assert(")
+                fmt_operand(m, cond, mut out)
+                out.push(if (expected) { " == true" } else { " == false" })
+                out.push(") -> [success: bb")
+                std.text.push_u64(mut out, target.raw.to_u64())
+                if (unwind.is_valid()) {
+                    out.push(", unwind: bb")
+                    std.text.push_u64(mut out, unwind.raw.to_u64())
+                }
+                out.push("];\n")
+            }
+        }
+        out.push("    }\n")
+    }
+    out.push("}\n")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic CFG builder & benchmark
+// ---------------------------------------------------------------------------
+
+priv fn build_loop_diamond_cfg(stages: u64) -> MirBody fails { MirError } {
+    let m = MirBody.new("pipeline", 1)
+    let arg_n = m.add_arg(1, "n", false)
+    let acc = m.add_local(1, "acc", LOCAL_MUT)
+    let owned = m.add_local(2, "buf", LOCAL_MUT | LOCAL_DROP)
+    let cond = m.add_temp(3, false)
+    let callee_sym = m.intern_sym("step_fn")
+
+    let p_ret = Place.local_only(LocalId.from_raw(0))
+    let p_acc = Place.local_only(acc)
+    let p_owned = Place.local_only(owned)
+    let p_cond = Place.local_only(cond)
+    let p_arg = Place.local_only(arg_n)
+
+    let entry = m.new_block(false)
+    m.push_stmt(entry, .StorageLive { local: acc })?
+    m.push_stmt(entry, .StorageLive { local: owned })?
+    m.push_stmt(entry, .Assign { place: p_acc, rvalue: .Use { operand: .Copy { place: p_arg } } })?
+
+    let cur = entry
+    for i in 0u64..stages {
+        let b_then = m.new_block(false)
+        let b_else = m.new_block(false)
+        let b_join = m.new_block(false)
+        let b_call = m.new_block(false)
+
+        m.push_stmt(cur, .Assign {
+            place: p_cond
+            rvalue: .Binary { op: .Lt, lhs: .Copy { place: p_acc }, rhs: .Const { value: .Int { val: i + 10 } } }
+        })?
+        m.set_switch(cur, .Copy { place: p_cond }, [SwitchTarget { value: 0, target: b_else }], b_then)?
+
+        m.push_stmt(b_then, .Assign {
+            place: p_acc
+            rvalue: .Binary { op: .Add, lhs: .Copy { place: p_acc }, rhs: .Const { value: .Int { val: 1 } } }
+        })?
+        m.set_terminator(b_then, .Goto { target: b_join })?
+
+        m.push_stmt(b_else, .Assign {
+            place: p_acc
+            rvalue: .Binary { op: .Sub, lhs: .Copy { place: p_acc }, rhs: .Const { value: .Int { val: 1 } } }
+        })?
+        m.set_terminator(b_else, .Goto { target: b_join })?
+
+        m.set_call(b_join, .Const { value: .Sym { sym: callee_sym } }, [.Copy { place: p_acc }], p_acc, b_call, BlockId.none())?
+        cur = b_call
+    }
+
+    let b_ret = m.new_block(false)
+    m.push_stmt(cur, .Assign { place: p_ret, rvalue: .Use { operand: .Copy { place: p_acc } } })?
+    m.set_terminator(cur, .Drop { place: p_owned, target: b_ret, unwind: BlockId.none() })?
+    m.push_stmt(b_ret, .StorageDead { local: owned })?
+    m.push_stmt(b_ret, .StorageDead { local: acc })?
+    m.set_terminator(b_ret, .Return)?
+    m
+}
+
+priv fn self_check() -> bool {
+    let ok = try {
+        let m = build_loop_diamond_cfg(3)?
+        let p_field = m.make_place(LocalId.from_raw(1), [.Field { index: 0 }])?
+        let _ = p_field
+        let _ = m.push_operands([.Const { value: .Unit }])
+        let dead = m.new_block(false)
+        m.set_terminator(dead, .Unreachable)?
+        validate(m)?
+        let removed = remove_unreachable_blocks(mut m)?
+        if (removed != 1) { return false }
+
+        let cfg = compute_cfg(m)?
+        let dom = compute_dom_tree(cfg)
+        if (!dom.dominates(BlockId.from_raw(0), BlockId.from_raw(3))) { return false }
+        let _ = dom.idom(BlockId.from_raw(3))
+        let _ = dom.frontier(BlockId.from_raw(1))
+        let _ = LocalId.from_raw(0).index()
+        let _ = BlockId.from_raw(0).index()
+
+        let rep = audit_drops(m)
+        if (rep.drop_terminators != 1 || rep.unmatched_live.len() != 0) { return false }
+        let st = mir_stats(m)?
+        if (st.dead_blocks != 0 || st.blocks == 0) { return false }
+        let txt = format_mir(m)
+        if (!txt.contains("switchInt") || !txt.contains("drop(")) { return false }
+        let lok: Option<bool> = try {
+            let lreg = TypeRegistry.new()
+            let p_ty = lreg.add_struct(StructDef { ty_id: 10, name: "P", kind: .Named, fields: [FieldDef { name: "x", ty_id: 1, offset: 0 }], needs_drop: false })
+            let _ = lreg.find_struct_field(p_ty, "x")
+            let _ = lreg.add_enum(EnumDef { ty_id: 11, name: "E", variants: [VariantDef { name: "A", discriminant: 0, payload_tys: [] }], needs_drop: false })
+            let _ = lreg.add_vtable(VtableDesc { trait_name: "T", concrete_ty: 1, size_bytes: 8, align_bytes: 8, drop_sym: "d", method_syms: ["m"] })
+            let la = AstArena.new()
+            let le0 = la.add_expr(.Int { val: 1 })
+            let ls0 = la.add_stmt(.Expr { expr: le0 })
+            let lblk = la.add_expr(.Block { stmts: [ls0], tail: le0, has_tail: true, ty_id: 1 })
+            let _ = build_decision_table([MatchArm { pattern: .Wildcard, binding_name: "", binding_ty_id: 0, body: le0 }])
+            let lres = lower_function("sc_lower", 1, [], la, lblk, move lreg)?
+            lres.body.blocks.len() > 0
+        }
+        if (lok ?? false) { true } else { false }
+    }
+    match (ok) {
+        .Ok(v) => v
+        .Err(_) => false
+    }
+}
+
+priv fn fmt_rate(count: u64, ns: u64) -> str {
+    let denom = if (ns == 0) { 1 } else { ns }
+    let out: str = ""
+    std.text.push_u64(mut out, count * 1000000000 / denom)
+    out
+}
+
+/// CLI entrypoint: self-check + MIR CFG/dominator/formatter benchmark.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        if (!self_check()) {
+            std.sys.Stdio.eprintln("quarz_rust_mir: self-check failed")
+            return 1
+        }
+        let stages: u64 = 400
+        let t0 = std.sys.Clock.now()
+        let m = build_loop_diamond_cfg(stages) catch {
+            MirError.InvalidBlock { .. }
+            | MirError.InvalidLocal { .. }
+            | MirError.InvalidSym { .. }
+            | MirError.InvalidRange { .. }
+            | MirError.MissingEntryBlock
+            | MirError.MissingTerminator { .. }
+            | MirError.InvalidArgCount { .. }
+            | MirError.EmptySwitch { .. } => {
+                std.sys.Stdio.eprintln("quarz_rust_mir: build failed")
+                return 1
+            }
+        }
+        let build_ns = std.sys.Clock.now() - t0
+
+        let t1 = std.sys.Clock.now()
+        let vr = try { validate(m)? }
+        if (vr.is_err()) {
+            std.sys.Stdio.eprintln("quarz_rust_mir: validate failed")
+            return 1
+        }
+        let val_ns = std.sys.Clock.now() - t1
+
+        let t2 = std.sys.Clock.now()
+        let cfg = compute_cfg(m) catch {
+            MirError.InvalidBlock { .. }
+            | MirError.InvalidLocal { .. }
+            | MirError.InvalidSym { .. }
+            | MirError.InvalidRange { .. }
+            | MirError.MissingEntryBlock
+            | MirError.MissingTerminator { .. }
+            | MirError.InvalidArgCount { .. }
+            | MirError.EmptySwitch { .. } => {
+                std.sys.Stdio.eprintln("quarz_rust_mir: cfg failed")
+                return 1
+            }
+        }
+        let dom = compute_dom_tree(cfg)
+        let dom_ns = std.sys.Clock.now() - t2
+
+        let t3 = std.sys.Clock.now()
+        let rep = audit_drops(m)
+        let drop_ns = std.sys.Clock.now() - t3
+
+        let t4 = std.sys.Clock.now()
+        let txt = format_mir(m)
+        let fmt_ns = std.sys.Clock.now() - t4
+
+        let blocks = m.blocks.len()
+        let last_ok = dom.dominates(BlockId.from_raw(0), BlockId.from_raw((blocks - 1).to_u32()))
+        if (!last_ok || rep.drop_terminators != 1) {
+            std.sys.Stdio.eprintln("quarz_rust_mir: invariant check failed")
+            return 1
+        }
+        let report = "quarz_rust_mir ok: blocks=$blocks locals=${m.locals.len()} digest=${mir_digest(m)}\n  build:    ${fmt_rate(blocks, build_ns)} blocks/s (${build_ns / 1000} us)\n  validate: ${fmt_rate(blocks, val_ns)} blocks/s (${val_ns / 1000} us)\n  cfg+dom:  ${fmt_rate(blocks, dom_ns)} blocks/s (${dom_ns / 1000} us)\n  drops:    ${fmt_rate(blocks, drop_ns)} blocks/s (${drop_ns / 1000} us)\n  format:   ${fmt_rate(txt.len(), fmt_ns)} B/s (${txt.len()} B, ${fmt_ns / 1000} us)\n"
+        std.sys.Stdio.write_out(std.bytes.of_str(report).view_of()) catch {
+            std.sys.IoError { .. } => return 1
+        }
+        0
+    }
+}

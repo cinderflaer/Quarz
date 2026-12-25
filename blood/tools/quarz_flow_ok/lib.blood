@@ -1,0 +1,917 @@
+namespace quarz_flow_ok
+
+// Compact per-crate bitmap cache (`QRZFLOK1`) of bodies verified clean under `depth == .flow`.
+// Wire layout (matches `compiler/src/project/flow_ok.zig` with Quarz magic):
+//   [0..8]   magic      "QRZFLOK1" (8 bytes; legacy "BLZFLOK1" accepted via decode_compat)
+//   [8..12]  version    u32 LE (= 1)
+//   [12..16] item_count u32 LE (<= 16 Mi items)
+//   [16..24] sum        u64 LE (XXH64 checksum of payload bytes, seed 0)
+//   [24..56] key        [u8; 32] (domain-separated BLAKE3 soundness key)
+//   [56..64] pad        u64 LE (= 0)
+//   [64..]   payload    ceil(item_count / 64) * 8 bytes of LE u64 bitset words
+
+pub const STORE_SUBDIR: str = ".quarz/store/flow-ok-1"
+pub const VERSION: u32 = 1
+pub const HEADER_SIZE: u64 = 64
+pub const MAX_ITEMS: u32 = 16777216
+
+/// Rust/Quarz edition discriminant folded into soundness keys.
+@derive(Copy, Eq)
+pub enum Edition {
+    Rust2021
+    Rust2024
+    Quarz2027
+}
+
+priv fn edition_byte(ed: Edition) -> u8 {
+    match ed {
+        .Rust2021 => 0
+        .Rust2024 => 1
+        .Quarz2027 => 2
+    }
+}
+
+/// Compiler flag bundle folded into `crate_key`.
+@derive(Copy, Eq)
+pub struct KeyFlags {
+    pub obligations: bool = false
+    pub edition: Edition = .Rust2024
+    pub overflow: bool = true
+}
+
+/// Stage digests folded into `crate_key` so any compiler/layout change invalidates cached bits.
+pub struct StageDigests {
+    pub layout_rules: str
+    pub checked: str
+    pub graphs: str
+    pub verdicts: str
+}
+
+/// Returns default empty-label stage digests for standalone/testing callers.
+pub fn default_stage_digests() -> StageDigests {
+    StageDigests {
+        layout_rules: "quarz-heap-layout-1"
+        checked: "checked-v1"
+        graphs: "graphs-v1"
+        verdicts: "verdicts-v1"
+    }
+}
+
+/// Errors returned while constructing, decoding, or persisting `QRZFLOK1` caches.
+@derive(Copy, Eq)
+pub enum FlowOkError {
+    TooManyItems
+    TooShort
+    WrongSize
+    BadMagic
+    BadVersion
+    ItemCountMismatch
+    KeyMismatch
+    BadPad
+    BadChecksum
+    IoFailed
+}
+
+/// Returns a short diagnostic string for a `FlowOkError`.
+pub fn error_name(err: FlowOkError) -> str {
+    match err {
+        .TooManyItems => "too_many_items"
+        .TooShort => "too_short"
+        .WrongSize => "wrong_size"
+        .BadMagic => "bad_magic"
+        .BadVersion => "bad_version"
+        .ItemCountMismatch => "item_count_mismatch"
+        .KeyMismatch => "key_mismatch"
+        .BadPad => "bad_pad"
+        .BadChecksum => "bad_checksum"
+        .IoFailed => "io_failed"
+    }
+}
+
+/// Parsed 64-byte `QRZFLOK1` file header.
+@derive(Copy, Eq)
+pub struct Header {
+    pub is_legacy_magic: bool
+    pub version: u32
+    pub item_count: u32
+    pub sum: u64
+    pub key: [u8; 32]
+    pub pad: u64
+}
+
+// ---------- Fast XXH64 (official spec, seed 0) ----------
+
+pub const XXH_P1: u64 = 0x9E3779B185EBCA87
+pub const XXH_P2: u64 = 0xC2B2AE3D27D4EB4F
+pub const XXH_P3: u64 = 0x165667B19E3779F9
+pub const XXH_P4: u64 = 0x85EBCA77C2B2AE63
+pub const XXH_P5: u64 = 0x27D4EB2F165667C5
+
+@overflow(wrap)
+priv fn rotl64(x: u64, r: u64) -> u64 {
+    (x << r) | (x >> (64 - r))
+}
+
+@overflow(wrap)
+priv fn read_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1].to_u32() << 8)
+        | (data[off + 2].to_u32() << 16)
+        | (data[off + 3].to_u32() << 24)
+}
+
+@overflow(wrap)
+priv fn read_u64_le(data: [u8], off: u64) -> u64 {
+    data[off].to_u64()
+        | (data[off + 1].to_u64() << 8)
+        | (data[off + 2].to_u64() << 16)
+        | (data[off + 3].to_u64() << 24)
+        | (data[off + 4].to_u64() << 32)
+        | (data[off + 5].to_u64() << 40)
+        | (data[off + 6].to_u64() << 48)
+        | (data[off + 7].to_u64() << 56)
+}
+
+@overflow(wrap)
+priv fn xxh64_round(acc: u64, input: u64) -> u64 {
+    let v = acc + input * XXH_P2
+    rotl64(v, 31) * XXH_P1
+}
+
+@overflow(wrap)
+priv fn xxh64_merge_round(acc: u64, val: u64) -> u64 {
+    let v = acc ^ xxh64_round(0, val)
+    v * XXH_P1 + XXH_P4
+}
+
+@overflow(wrap)
+priv fn xxh64_avalanche(h: u64) -> u64 {
+    let x = h ^ (h >> 33)
+    x = x * XXH_P2
+    x = x ^ (x >> 29)
+    x = x * XXH_P3
+    x ^ (x >> 32)
+}
+
+/// Computes standard 64-bit XXH64 checksum over `data`.
+@overflow(wrap)
+pub fn xxh64(data: [u8], seed: u64) -> u64 {
+    let n = data.len()
+    let p: u64 = 0
+    let h: u64 = 0
+
+    if n >= 32 {
+        let v1 = seed + XXH_P1 + XXH_P2
+        let v2 = seed + XXH_P2
+        let v3 = seed
+        let v4 = seed - XXH_P1
+        let limit = n - 32
+        while p <= limit {
+            v1 = xxh64_round(v1, read_u64_le(data, p))
+            v2 = xxh64_round(v2, read_u64_le(data, p + 8))
+            v3 = xxh64_round(v3, read_u64_le(data, p + 16))
+            v4 = xxh64_round(v4, read_u64_le(data, p + 24))
+            p += 32
+        }
+        h = rotl64(v1, 1) + rotl64(v2, 7) + rotl64(v3, 12) + rotl64(v4, 18)
+        h = xxh64_merge_round(h, v1)
+        h = xxh64_merge_round(h, v2)
+        h = xxh64_merge_round(h, v3)
+        h = xxh64_merge_round(h, v4)
+    } else {
+        h = seed + XXH_P5
+    }
+
+    h = h + n
+
+    while p + 8 <= n {
+        let k1 = xxh64_round(0, read_u64_le(data, p))
+        h = h ^ k1
+        h = rotl64(h, 27) * XXH_P1 + XXH_P4
+        p += 8
+    }
+    while p + 4 <= n {
+        h = h ^ (read_u32_le(data, p).to_u64() * XXH_P1)
+        h = rotl64(h, 23) * XXH_P2 + XXH_P3
+        p += 4
+    }
+    while p < n {
+        h = h ^ (data[p].to_u64() * XXH_P5)
+        h = rotl64(h, 11) * XXH_P1
+        p += 1
+    }
+
+    xxh64_avalanche(h)
+}
+
+/// Branch-free SWAR population count for a 64-bit bitmap word.
+@overflow(wrap)
+pub fn popcount_u64(x: u64) -> u64 {
+    let v = x - ((x >> 1) & 0x5555555555555555)
+    v = (v & 0x3333333333333333) + ((v >> 2) & 0x3333333333333333)
+    v = (v + (v >> 4)) & 0x0F0F0F0F0F0F0F0F
+    (v * 0x0101010101010101) >> 56
+}
+
+priv fn word_count(item_count: u32) -> u64 {
+    (item_count.to_u64() + 63) / 64
+}
+
+priv fn tail_mask(item_count: u32) -> u64 {
+    let rem = item_count.to_u64() % 64
+    if rem == 0 {
+        std.u64.MAX
+    } else {
+        (1u64 << rem) - 1
+    }
+}
+
+priv fn feed_len_str(mut h: std.hash.Blake3, s: str) {
+    let lb = std.bytes.Bytes.with_capacity(8)
+    lb.push_u64_le(s.len())
+    h.update(lb.view_of())
+    let sb = std.bytes.of_str(s)
+    h.update(sb.view_of())
+}
+
+priv fn push_key_bytes(mut b: std.bytes.Bytes, key: [u8; 32]) {
+    for i in 0..32 {
+        b.push_byte(key[i])
+    }
+}
+
+/// Computes the exact 32-byte soundness key for one crate's `flow-ok-1` bitmap.
+/// Folds layout rules, compiler stage digests, crate content/dep key, and flags.
+pub fn crate_key(content_key: [u8; 32], digests: StageDigests, flags: KeyFlags) -> [u8; 32] {
+    let h = std.hash.Blake3.derive_key("quarz-flow-ok-1")
+    feed_len_str(mut h, digests.layout_rules)
+    feed_len_str(mut h, digests.checked)
+    feed_len_str(mut h, digests.graphs)
+    feed_len_str(mut h, digests.verdicts)
+
+    let kb = std.bytes.Bytes.with_capacity(40)
+    kb.push_u64_le(32)
+    push_key_bytes(mut kb, content_key)
+    h.update(kb.view_of())
+
+    let flag_buf = std.bytes.Bytes.with_capacity(3)
+    flag_buf.push_byte(if flags.obligations { 1 } else { 0 })
+    flag_buf.push_byte(edition_byte(flags.edition))
+    flag_buf.push_byte(if flags.overflow { 1 } else { 0 })
+    h.update(flag_buf.view_of())
+    h.finish()
+}
+
+/// Formats the first 16 bytes of `key` as 32 lowercase hex characters (`flow_ok.fileName`).
+pub fn file_name(key: [u8; 32]) -> str {
+    let digits = "0123456789abcdef"
+    let out: str = ""
+    for i in 0..16 {
+        let byte = key[i]
+        let hi = (byte >> 4).to_u64()
+        let lo = (byte & 0x0F).to_u64()
+        let hs: view str = digits[hi..hi + 1]
+        let ls: view str = digits[lo..lo + 1]
+        out.push(hs)
+        out.push(ls)
+    }
+    out
+}
+
+priv fn matches_magic(data: [u8], m0: u8, m1: u8, m2: u8) -> bool {
+    data[0] == m0 && data[1] == m1 && data[2] == m2
+        && data[3] == 'F' && data[4] == 'L' && data[5] == 'O' && data[6] == 'K' && data[7] == '1'
+}
+
+priv fn parse_header(data: [u8], allow_legacy: bool) -> Header fails { FlowOkError } {
+    if data.len() < HEADER_SIZE {
+        fail .TooShort
+    }
+    let is_quarz = matches_magic(data, 'Q', 'R', 'Z')
+    let is_legacy = matches_magic(data, 'B', 'L', 'Z')
+    if !is_quarz && !(allow_legacy && is_legacy) {
+        fail .BadMagic
+    }
+    let ver = read_u32_le(data, 8)
+    if ver != VERSION {
+        fail .BadVersion
+    }
+    let count = read_u32_le(data, 12)
+    if count > MAX_ITEMS {
+        fail .TooManyItems
+    }
+    let sum = read_u64_le(data, 16)
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        key[i] = data[24 + i]
+    }
+    let pad = read_u64_le(data, 56)
+    if pad != 0 {
+        fail .BadPad
+    }
+    Header {
+        is_legacy_magic: is_legacy && !is_quarz
+        version: ver
+        item_count: count
+        sum: sum
+        key: key
+        pad: pad
+    }
+}
+
+priv fn keys_equal(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0..32 {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    if dir.is_empty() {
+        return name.clone()
+    }
+    let out = dir.clone()
+    if !dir.ends_with("/") {
+        out.push("/")
+    }
+    out.push(name)
+    out
+}
+
+/// Per-crate bitmap of clean `depth == .flow` item verdicts.
+pub struct CrateCache {
+    pub key: [u8; 32]
+    pub item_count: u32
+    pub words: Vec<u64>
+    pub dirty: bool
+}
+
+/// Allocates a fresh empty `CrateCache` for `(key, item_count)`.
+pub fn CrateCache.init(key: [u8; 32], item_count: u32) -> CrateCache fails { FlowOkError } {
+    if item_count > MAX_ITEMS {
+        fail .TooManyItems
+    }
+    let wc = word_count(item_count)
+    let words: Vec<u64> = Vec.filled(wc, 0u64)
+    CrateCache {
+        key: key
+        item_count: item_count
+        words: words
+        dirty: false
+    }
+}
+
+/// Returns true if `item` is recorded as clean. Out-of-bounds indices return false.
+pub fn CrateCache.has_clean(c: CrateCache, item: u32) -> bool {
+    if item >= c.item_count {
+        return false
+    }
+    let idx = item.to_u64()
+    let bit = 1u64 << (idx % 64)
+    (c.words[idx / 64] & bit) != 0
+}
+
+/// Marks `item` as clean. Returns true if the bit transitioned from 0 to 1.
+pub fn CrateCache.mark_clean(mut c: CrateCache, item: u32) -> bool {
+    if item >= c.item_count {
+        return false
+    }
+    let idx = item.to_u64()
+    let w_idx = idx / 64
+    let bit = 1u64 << (idx % 64)
+    let prev = c.words[w_idx]
+    if (prev & bit) != 0 {
+        return false
+    }
+    c.words[w_idx] = prev | bit
+    c.dirty = true
+    true
+}
+
+/// Clears `item`'s clean bit. Returns true if the bit transitioned from 1 to 0.
+pub fn CrateCache.clear_clean(mut c: CrateCache, item: u32) -> bool {
+    if item >= c.item_count {
+        return false
+    }
+    let idx = item.to_u64()
+    let w_idx = idx / 64
+    let bit = 1u64 << (idx % 64)
+    let prev = c.words[w_idx]
+    if (prev & bit) == 0 {
+        return false
+    }
+    c.words[w_idx] = prev & (bit ^ std.u64.MAX)
+    c.dirty = true
+    true
+}
+
+/// Counts clean items across the bitmap, masking any unused tail bits.
+pub fn CrateCache.clean_count(c: CrateCache) -> u64 {
+    let wc = c.words.len()
+    if wc == 0 {
+        return 0
+    }
+    let total: u64 = 0
+    let mask = tail_mask(c.item_count)
+    for i in 0..wc {
+        let w = if i + 1 == wc { c.words[i] & mask } else { c.words[i] }
+        total += popcount_u64(w)
+    }
+    total
+}
+
+/// Encodes the bitmap into a `QRZFLOK1` 64-byte header + LE payload byte vector.
+pub fn CrateCache.encode(c: CrateCache) -> Vec<u8> {
+    let wc = c.words.len()
+    let body_bytes = wc * 8
+    let out = std.bytes.Bytes.with_capacity(HEADER_SIZE + body_bytes)
+    // Reserve 64-byte header first, then encode masked payload so checksum is computed in one pass.
+    out.push_str("QRZFLOK1")
+    out.push_u32_le(VERSION)
+    out.push_u32_le(c.item_count)
+    out.push_u64_le(0)
+    push_key_bytes(mut out, c.key)
+    out.push_u64_le(0)
+
+    let mask = tail_mask(c.item_count)
+    for i in 0..wc {
+        let w = if i + 1 == wc { c.words[i] & mask } else { c.words[i] }
+        out.push_u64_le(w)
+    }
+
+    let full_view = out.view_of()
+    let payload_view = full_view[HEADER_SIZE..HEADER_SIZE + body_bytes]
+    let sum = xxh64(payload_view, 0)
+    let sum_slot = out.slice_mut(16, 24)
+    for i in 0..8 {
+        sum_slot[i] = ((sum >> (i * 8)) & 0xFF).to_u8()
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_inner(data: [u8], expected_key: [u8; 32], expected_items: u32, check_expected: bool, allow_legacy: bool) -> (Header, CrateCache) fails { FlowOkError } {
+    let hdr = parse_header(data, allow_legacy)?
+    if check_expected {
+        if hdr.item_count != expected_items {
+            fail .ItemCountMismatch
+        }
+        if !keys_equal(hdr.key, expected_key) {
+            fail .KeyMismatch
+        }
+    }
+    let wc = word_count(hdr.item_count)
+    let want_size = HEADER_SIZE + wc * 8
+    if data.len() != want_size {
+        fail .WrongSize
+    }
+    let payload = data[HEADER_SIZE..want_size]
+    if xxh64(payload, 0) != hdr.sum {
+        fail .BadChecksum
+    }
+    let words: Vec<u64> = Vec.with_capacity(wc)
+    let mask = tail_mask(hdr.item_count)
+    for i in 0..wc {
+        let w = read_u64_le(payload, i * 8)
+        let masked = if i + 1 == wc { w & mask } else { w }
+        words.push(masked)
+    }
+    let cache = CrateCache {
+        key: hdr.key
+        item_count: hdr.item_count
+        words: words
+        dirty: false
+    }
+    (hdr, cache)
+}
+
+/// Decodes and strictly verifies a `QRZFLOK1` bitmap for `(expected_key, expected_items)`.
+pub fn CrateCache.decode(data: [u8], expected_key: [u8; 32], expected_items: u32) -> CrateCache fails { FlowOkError } {
+    let (_, cache) = decode_inner(data, expected_key, expected_items, true, false)?
+    cache
+}
+
+/// Decodes accepting either `"QRZFLOK1"` or legacy `"BLZFLOK1"` magic.
+pub fn CrateCache.decode_compat(data: [u8], expected_key: [u8; 32], expected_items: u32) -> CrateCache fails { FlowOkError } {
+    let (_, cache) = decode_inner(data, expected_key, expected_items, true, true)?
+    cache
+}
+
+/// Decodes and checksum-verifies any `QRZFLOK1` / `BLZFLOK1` buffer without asserting expected key/count.
+pub fn CrateCache.decode_inspect(data: [u8]) -> (Header, CrateCache) fails { FlowOkError } {
+    let zero: [u8; 32] = [0; 32]
+    decode_inner(data, zero, 0, false, true)?
+}
+
+/// Returns true iff `data` is a valid, uncorrupted `QRZFLOK1` cache matching `(expected_key, expected_items)`.
+pub fn CrateCache.verify(data: [u8], expected_key: [u8; 32], expected_items: u32) -> bool {
+    let r = try CrateCache.decode(data, expected_key, expected_items)
+    r.is_ok()
+}
+
+/// Atomically writes the bitmap to `<dir>/<file_name(key)>` if dirty. Returns the file path.
+pub fn CrateCache.save_to(mut c: CrateCache, dir: str) -> str needs { std.sys.Fs } fails { FlowOkError } {
+    let name = file_name(c.key)
+    let path = join_path(dir, name)
+    if !c.dirty {
+        return path
+    }
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => { fail .IoFailed }
+    }
+    let raw = c.encode()
+    std.sys.Fs.write_atomic(path, raw.view_of()) catch {
+        std.sys.IoError { .. } => { fail .IoFailed }
+    }
+    c.dirty = false
+    path
+}
+
+/// Opens an existing `QRZFLOK1` cache from `<dir>/<file_name(key)>`.
+/// Returns `(cache, true)` on verified hit, or `(empty_cache, false)` on miss/corruption/mismatch.
+pub fn CrateCache.open_from(dir: str, key: [u8; 32], item_count: u32) -> (CrateCache, bool) needs { std.sys.Fs } fails { FlowOkError } {
+    let empty = CrateCache.init(key, item_count)?
+    let path = join_path(dir, file_name(key))
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => { return (empty, false) }
+    }
+    let decoded = CrateCache.decode(raw.view_of(), key, item_count) catch {
+        FlowOkError.TooManyItems
+        | FlowOkError.TooShort
+        | FlowOkError.WrongSize
+        | FlowOkError.BadMagic
+        | FlowOkError.BadVersion
+        | FlowOkError.ItemCountMismatch
+        | FlowOkError.KeyMismatch
+        | FlowOkError.BadPad
+        | FlowOkError.BadChecksum
+        | FlowOkError.IoFailed => { return (empty, false) }
+    }
+    (decoded, true)
+}
+
+/// Multi-crate flow-verdict cache registry matching `flow_ok.Set`.
+pub struct FlowSet {
+    pub crates: Vec<Option<CrateCache>>
+    pub set_key: [u8; 32]
+}
+
+priv fn recompute_set_key(crates: Vec<Option<CrateCache>>) -> [u8; 32] {
+    let h = std.hash.Blake3.derive_key("quarz-flow-ok-set-1")
+    let ib = std.bytes.Bytes.with_capacity(40)
+    for i in 0..crates.len() {
+        if (crates[i] is .Some(ref_c)) {
+            ib.clear()
+            ib.push_u64_le(i)
+            push_key_bytes(mut ib, ref_c.key)
+            h.update(ib.view_of())
+        }
+    }
+    h.finish()
+}
+
+/// Allocates a `FlowSet` sized for `crate_count` crates.
+pub fn FlowSet.init(crate_count: u64) -> FlowSet {
+    let slots: Vec<Option<CrateCache>> = []
+    for _ in 0..crate_count {
+        slots.push(.None)
+    }
+    let zero: [u8; 32] = [0; 32]
+    FlowSet {
+        crates: slots
+        set_key: zero
+    }
+}
+
+/// Attaches `c` at `crate_id` and updates the aggregate BLAKE3 `set_key`.
+pub fn FlowSet.attach(mut s: FlowSet, crate_id: u64, move c: CrateCache) {
+    if crate_id >= s.crates.len() {
+        return
+    }
+    std.mem.replace(mut s.crates[crate_id], .Some(move c))
+    s.set_key = recompute_set_key(s.crates)
+}
+
+/// Checks whether `(crate_id, item)` is clean. Missing crates/items return false.
+pub fn FlowSet.has_clean(s: FlowSet, crate_id: u64, item: u32) -> bool {
+    if crate_id >= s.crates.len() {
+        return false
+    }
+    match s.crates[crate_id] {
+        .Some(c) => c.has_clean(item)
+        .None => false
+    }
+}
+
+/// Marks `(crate_id, item)` clean if that crate is attached.
+pub fn FlowSet.mark_clean(mut s: FlowSet, crate_id: u64, item: u32) {
+    if crate_id >= s.crates.len() {
+        return
+    }
+    let slot = std.mem.replace(mut s.crates[crate_id], .None)
+    match move slot {
+        .Some(c) => {
+            let _changed = c.mark_clean(item)
+            let _prev = std.mem.replace(mut s.crates[crate_id], .Some(move c))
+        }
+        .None => {}
+    }
+}
+
+/// Counts how many attached crates currently have unsaved dirty bits.
+pub fn FlowSet.dirty_count(s: FlowSet) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.crates.len() {
+        if (s.crates[i] is .Some(c)) {
+            if c.dirty {
+                n += 1
+            }
+        }
+    }
+    n
+}
+
+/// Atomically saves every dirty crate in the set to `dir`. Returns number of files written.
+pub fn FlowSet.save_all(mut s: FlowSet, dir: str) -> u64 needs { std.sys.Fs } fails { FlowOkError } {
+    let written: u64 = 0
+    for i in 0..s.crates.len() {
+        let slot = std.mem.replace(mut s.crates[i], .None)
+        match move slot {
+            .Some(c) => {
+                if c.dirty {
+                    let save_res = try c.save_to(dir)
+                    let _prev = std.mem.replace(mut s.crates[i], .Some(move c))
+                    let _path = save_res?
+                    written += 1
+                } else {
+                    let _prev = std.mem.replace(mut s.crates[i], .Some(move c))
+                }
+            }
+            .None => {}
+        }
+    }
+    written
+}
+
+// ---------- CLI & deterministic MB/s benchmark ----------
+
+priv fn write_stdout(s: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch {
+        std.sys.IoError { .. } => { return 1 }
+    }
+    0
+}
+
+priv fn smoke_verify() -> bool {
+    let seed_a: [u8; 32] = [0x11; 32]
+    let k = crate_key(seed_a, default_stage_digests(), KeyFlags {})
+    if file_name(k).len() != 32 {
+        return false
+    }
+    let c = CrateCache.init(k, 256) catch {
+        FlowOkError.TooManyItems
+        | FlowOkError.TooShort
+        | FlowOkError.WrongSize
+        | FlowOkError.BadMagic
+        | FlowOkError.BadVersion
+        | FlowOkError.ItemCountMismatch
+        | FlowOkError.KeyMismatch
+        | FlowOkError.BadPad
+        | FlowOkError.BadChecksum
+        | FlowOkError.IoFailed => { return false }
+    }
+    if !c.mark_clean(0) || !c.mark_clean(63) || !c.clear_clean(63) {
+        return false
+    }
+    let raw = c.encode()
+    if !CrateCache.verify(raw.view_of(), k, 256) {
+        return false
+    }
+    let dc = CrateCache.decode_compat(raw.view_of(), k, 256) catch {
+        FlowOkError.TooManyItems
+        | FlowOkError.TooShort
+        | FlowOkError.WrongSize
+        | FlowOkError.BadMagic
+        | FlowOkError.BadVersion
+        | FlowOkError.ItemCountMismatch
+        | FlowOkError.KeyMismatch
+        | FlowOkError.BadPad
+        | FlowOkError.BadChecksum
+        | FlowOkError.IoFailed => { return false }
+    }
+    if !dc.has_clean(0) {
+        return false
+    }
+    let (hdr, ins) = CrateCache.decode_inspect(raw.view_of()) catch {
+        FlowOkError.TooManyItems
+        | FlowOkError.TooShort
+        | FlowOkError.WrongSize
+        | FlowOkError.BadMagic
+        | FlowOkError.BadVersion
+        | FlowOkError.ItemCountMismatch
+        | FlowOkError.KeyMismatch
+        | FlowOkError.BadPad
+        | FlowOkError.BadChecksum
+        | FlowOkError.IoFailed => { return false }
+    }
+    if hdr.version != VERSION || ins.clean_count() != 1 {
+        return false
+    }
+    let set = FlowSet.init(2)
+    set.attach(0, move c)
+    set.mark_clean(0, 12)
+    if !set.has_clean(0, 12) || set.dirty_count() == 0 {
+        return false
+    }
+    !error_name(.BadChecksum).is_empty()
+}
+
+priv fn run_verify_file(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("quarz_flow_ok: cannot read '$path'")
+            return 2
+        }
+    }
+    let (hdr, cache) = CrateCache.decode_inspect(raw.view_of()) catch {
+        FlowOkError.TooManyItems => {
+            std.sys.Stdio.eprintln("quarz_flow_ok: too_many_items")
+            return 1
+        }
+        FlowOkError.TooShort => {
+            std.sys.Stdio.eprintln("quarz_flow_ok: too_short")
+            return 1
+        }
+        FlowOkError.WrongSize => {
+            std.sys.Stdio.eprintln("quarz_flow_ok: wrong_size")
+            return 1
+        }
+        FlowOkError.BadMagic => {
+            std.sys.Stdio.eprintln("quarz_flow_ok: bad_magic")
+            return 1
+        }
+        FlowOkError.BadVersion => {
+            std.sys.Stdio.eprintln("quarz_flow_ok: bad_version")
+            return 1
+        }
+        FlowOkError.ItemCountMismatch => {
+            std.sys.Stdio.eprintln("quarz_flow_ok: item_count_mismatch")
+            return 1
+        }
+        FlowOkError.KeyMismatch => {
+            std.sys.Stdio.eprintln("quarz_flow_ok: key_mismatch")
+            return 1
+        }
+        FlowOkError.BadPad => {
+            std.sys.Stdio.eprintln("quarz_flow_ok: bad_pad")
+            return 1
+        }
+        FlowOkError.BadChecksum => {
+            std.sys.Stdio.eprintln("quarz_flow_ok: bad_checksum")
+            return 1
+        }
+        FlowOkError.IoFailed => {
+            std.sys.Stdio.eprintln("quarz_flow_ok: io_failed")
+            return 1
+        }
+    }
+    let clean = cache.clean_count()
+    let name = file_name(hdr.key)
+    let magic_label = if hdr.is_legacy_magic { "BLZFLOK1" } else { "QRZFLOK1" }
+    write_stdout("ok magic=$magic_label version=${hdr.version} items=${hdr.item_count} clean=$clean key=$name\n")
+}
+
+priv fn run_save_demo(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let seed: [u8; 32] = [0x42; 32]
+    let k = crate_key(seed, default_stage_digests(), KeyFlags {})
+    let c = CrateCache.init(k, 128) catch {
+        FlowOkError.TooManyItems
+        | FlowOkError.TooShort
+        | FlowOkError.WrongSize
+        | FlowOkError.BadMagic
+        | FlowOkError.BadVersion
+        | FlowOkError.ItemCountMismatch
+        | FlowOkError.KeyMismatch
+        | FlowOkError.BadPad
+        | FlowOkError.BadChecksum
+        | FlowOkError.IoFailed => { return 1 }
+    }
+    if !c.mark_clean(7) {
+        return 1
+    }
+    let set = FlowSet.init(1)
+    set.attach(0, move c)
+    let written = set.save_all(dir) catch {
+        FlowOkError.TooManyItems
+        | FlowOkError.TooShort
+        | FlowOkError.WrongSize
+        | FlowOkError.BadMagic
+        | FlowOkError.BadVersion
+        | FlowOkError.ItemCountMismatch
+        | FlowOkError.KeyMismatch
+        | FlowOkError.BadPad
+        | FlowOkError.BadChecksum
+        | FlowOkError.IoFailed => { return 1 }
+    }
+    let (reopened, hit) = CrateCache.open_from(dir, k, 128) catch {
+        FlowOkError.TooManyItems
+        | FlowOkError.TooShort
+        | FlowOkError.WrongSize
+        | FlowOkError.BadMagic
+        | FlowOkError.BadVersion
+        | FlowOkError.ItemCountMismatch
+        | FlowOkError.KeyMismatch
+        | FlowOkError.BadPad
+        | FlowOkError.BadChecksum
+        | FlowOkError.IoFailed => { return 1 }
+    }
+    if !hit || !reopened.has_clean(7) {
+        return 1
+    }
+    write_stdout("saved=$written hit=true clean=${reopened.clean_count()}\n")
+}
+
+priv fn run_bench(item_count: u32, iters: u64) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    if !smoke_verify() {
+        std.sys.Stdio.eprintln("quarz_flow_ok: smoke verify failed")
+        return 1
+    }
+    let seed: [u8; 32] = [0xAB; 32]
+    let k = crate_key(seed, default_stage_digests(), KeyFlags {})
+    let cache = CrateCache.init(k, item_count) catch {
+        FlowOkError.TooManyItems
+        | FlowOkError.TooShort
+        | FlowOkError.WrongSize
+        | FlowOkError.BadMagic
+        | FlowOkError.BadVersion
+        | FlowOkError.ItemCountMismatch
+        | FlowOkError.KeyMismatch
+        | FlowOkError.BadPad
+        | FlowOkError.BadChecksum
+        | FlowOkError.IoFailed => { return 1 }
+    }
+    // Populate ~50% of bits deterministically.
+    for i in 0..cache.words.len() {
+        cache.words[i] = 0xA5A55A5AF0F00F0F ^ i
+    }
+    cache.dirty = true
+
+    let sample = cache.encode()
+    let frame_bytes = sample.len()
+    let total_bytes = frame_bytes * iters
+    let checksum: u64 = 0
+
+    let t0 = std.sys.Clock.now()
+    for _ in 0..iters {
+        let enc = cache.encode()
+        checksum += enc[16].to_u64()
+    }
+    let t1 = std.sys.Clock.now()
+    let enc_ns = if t1 > t0 { t1 - t0 } else { 1 }
+    let enc_mb_s = (total_bytes.to_f64() / 1_048_576.0) / (enc_ns.to_f64() / 1_000_000_000.0)
+
+    let t2 = std.sys.Clock.now()
+    for _ in 0..iters {
+        let dec = CrateCache.decode(sample.view_of(), k, item_count) catch {
+            FlowOkError.TooManyItems
+            | FlowOkError.TooShort
+            | FlowOkError.WrongSize
+            | FlowOkError.BadMagic
+            | FlowOkError.BadVersion
+            | FlowOkError.ItemCountMismatch
+            | FlowOkError.KeyMismatch
+            | FlowOkError.BadPad
+            | FlowOkError.BadChecksum
+            | FlowOkError.IoFailed => { return 1 }
+        }
+        checksum += dec.words[0] & 0xFF
+    }
+    let t3 = std.sys.Clock.now()
+    let dec_ns = if t3 > t2 { t3 - t2 } else { 1 }
+    let dec_mb_s = (total_bytes.to_f64() / 1_048_576.0) / (dec_ns.to_f64() / 1_000_000_000.0)
+
+    write_stdout("quarz_flow_ok bench: items=$item_count frame_bytes=$frame_bytes iters=$iters total_bytes=$total_bytes encode_mb_s=$enc_mb_s decode_mb_s=$dec_mb_s checksum=$checksum\n")
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() > 0 {
+        let cmd = args[0]
+        if cmd == "--help" || cmd == "-h" {
+            return write_stdout("usage: quarz_flow_ok [--bench] [verify FILE | save-demo DIR] (store: $STORE_SUBDIR)\n")
+        }
+        if cmd == "verify" && args.len() == 2 {
+            return run_verify_file(args[1])
+        }
+        if cmd == "save-demo" && args.len() == 2 {
+            return run_save_demo(args[1])
+        }
+        if cmd != "--bench" {
+            std.sys.Stdio.eprintln("quarz_flow_ok: unknown command '$cmd'")
+            return 2
+        }
+    }
+    // 1,048,576 items = 128 KiB bitmap (+64B header) x 1024 iterations ≈ 128 MiB per phase.
+    run_bench(1048576, 1024)
+}

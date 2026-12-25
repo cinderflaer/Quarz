@@ -1,0 +1,302 @@
+namespace quarz_replay
+
+// Pure Blood rewrite of `compiler/tools/merge_replay.zig`.
+//
+// Replays every merge commit reachable from all refs in a trusted Git repository
+// using `git merge-tree --write-tree --allow-unrelated-histories` and the
+// configured merge driver (default: `quarz merge-driver %O %A %B %P`).
+// Git writes unreachable objects but leaves refs, index, and checkout untouched.
+
+@derive(Copy, Eq, Show)
+pub enum ReplayOutcome {
+    Same
+    Conflict
+    Different
+}
+
+pub struct ReplayRow {
+    pub commit: str
+    pub expected_tree: str
+    pub parents: Vec<str>
+}
+
+@derive(Copy)
+pub struct ReplayStats {
+    pub same: u64 = 0
+    pub conflict: u64 = 0
+    pub different: u64 = 0
+}
+
+pub struct ReplayConfig {
+    pub repo_dir: str = ""
+    pub attributes_file: str = ".gitattributes"
+    pub driver_cmd: str = "quarz merge-driver %O %A %B %P"
+}
+
+pub struct ReplayMismatch {
+    pub commit: str
+    pub outcome: ReplayOutcome
+    pub paths: str
+}
+
+priv fn split_spaces(row: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let n = row.len()
+    loop (i: u64 = 0) {
+        if i >= n { break parts }
+        if row.byte(i) == ' ' || row.byte(i) == '\t' || row.byte(i) == '\r' {
+            continue(i + 1)
+        }
+        let end = scan_token_end(row, i)
+        let tok: view str = row[i..end]
+        parts.push(tok.to_owned())
+        continue(end)
+    }
+}
+
+priv fn scan_token_end(s: str, start: u64) -> u64 {
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' { return i }
+    }
+    s.len()
+}
+
+/// Parses one `git log --format=%H %T %P` row into commit, expected tree, and >=2 parents.
+priv fn parse_replay_row(row: str) -> Result<ReplayRow, str> {
+    let toks = split_spaces(row)
+    if toks.len() < 1 { return .Err("missing commit hash") }
+    if toks.len() < 2 { return .Err("missing expected tree hash") }
+    if toks.len() < 3 { return .Err("missing left parent hash") }
+    if toks.len() < 4 { return .Err("missing right parent hash") }
+    let commit = toks[0].clone()
+    let expected_tree = toks[1].clone()
+    let parents: Vec<str> = []
+    for i in 2..toks.len() {
+        parents.push(toks[i].clone())
+    }
+    .Ok(ReplayRow { commit, expected_tree, parents })
+}
+
+/// Extracts the resulting tree OID from the first non-empty line of `git merge-tree --write-tree`.
+priv fn parse_merge_tree_output(stdout: str) -> Option<str> {
+    for line in stdout.lines() {
+        let t = line.trim()
+        if !t.is_empty() { return .Some(t) }
+    }
+    .None
+}
+
+priv fn trim_end_newlines(s: str) -> str {
+    let end = loop (i: u64 = s.len()) {
+        if i == 0 { break 0 }
+        let b = s.byte(i - 1)
+        if b == '\n' || b == '\r' { continue(i - 1) }
+        break i
+    }
+    let head: view str = s[0..end]
+    head.to_owned()
+}
+
+priv fn record_outcome(mut stats: ReplayStats, outcome: ReplayOutcome) {
+    match outcome {
+        .Same => stats.same += 1,
+        .Conflict => stats.conflict += 1,
+        .Different => stats.different += 1,
+    }
+}
+
+priv fn format_mismatch(m: ReplayMismatch) -> str {
+    let label = match m.outcome {
+        .Conflict => "conflict",
+        .Different => "different",
+        .Same => "same",
+    }
+    if m.paths.is_empty() {
+        "${m.commit} $label\n"
+    } else {
+        "${m.commit} $label\n${m.paths}\n"
+    }
+}
+
+priv fn format_summary(stats: ReplayStats) -> str {
+    "same as committed ${stats.same}\nconflict ${stats.conflict}\ndifferent ${stats.different}\n"
+}
+
+priv fn run_git(repo: str, args: Vec<str>, allow_conflict: bool) -> std.sys.Output needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.in_dir(mut cmd, repo)
+    let out = std.sys.Process.run_status(cmd)?
+    if !out.stderr.is_empty() {
+        std.sys.Stdio.write_err_bytes(out.stderr)?
+    }
+    match out.status {
+        .Code { code } => {
+            if code != 0 && !(allow_conflict && code == 1) {
+                fail std.sys.io(std.sys.IoKind.Invalid, "git exited with code $code")
+            }
+        },
+        .Signal { number } => {
+            fail std.sys.io(std.sys.IoKind.Invalid, "git killed by signal $number")
+        },
+        .Unknown => {
+            fail std.sys.io(std.sys.IoKind.Invalid, "git exited abnormally")
+        },
+    }
+    out
+}
+
+priv fn replay_row(cfg: ReplayConfig, attr_path: str, row: ReplayRow) -> Result<ReplayOutcome, ReplayMismatch> needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let attr_cfg = "core.attributesFile=$attr_path"
+    let driver_cfg = "merge.quarz.driver=${cfg.driver_cmd}"
+    let left: str = row.parents[0].clone()
+    let np = row.parents.len()
+    loop (i: u64 = 1, cur_left: str = left) {
+        if i >= np {
+            fail std.sys.io(std.sys.IoKind.Invalid, "missing parent for ${row.commit}")
+        }
+        let right = row.parents[i].clone()
+        let merge_args: Vec<str> = [
+            "-c", attr_cfg.clone(),
+            "-c", driver_cfg.clone(),
+            "merge-tree", "--write-tree", "--allow-unrelated-histories",
+            cur_left.clone(), right.clone(),
+        ]
+        let res = run_git(cfg.repo_dir, merge_args, true)?
+        let tree = match parse_merge_tree_output(res.stdout) {
+            .Some(t) => t,
+            .None => fail std.sys.io(std.sys.IoKind.Invalid, "missing merge tree for ${row.commit}"),
+        }
+        let conflict = res.status is .Code { code } && code == 1
+        if !conflict && i + 1 < np {
+            // Preserve both parents for merge-base selection on the next leg of an octopus.
+            let commit_args: Vec<str> = [
+                "-c", "user.name=Replay",
+                "-c", "user.email=replay@localhost",
+                "commit-tree", tree,
+                "-p", cur_left,
+                "-p", right,
+                "-m", "Intermediate merge",
+            ]
+            let inter = run_git(cfg.repo_dir, commit_args, false)?
+            continue(i + 1, trim_end_newlines(inter.stdout))
+        }
+        if !conflict && tree == row.expected_tree {
+            break .Ok(.Same)
+        }
+        let diff_args: Vec<str> = [
+            "diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r",
+            row.expected_tree.clone(), tree,
+        ]
+        let diff_res = run_git(cfg.repo_dir, diff_args, false)?
+        let paths = trim_end_newlines(diff_res.stdout)
+        let outcome = if conflict { ReplayOutcome.Conflict } else { ReplayOutcome.Different }
+        break .Err(ReplayMismatch { commit: row.commit.clone(), outcome, paths })
+    }
+}
+
+priv fn parse_cli_args(args: Vec<str>) -> Result<ReplayConfig, str> {
+    let cfg = ReplayConfig {}
+    let n = args.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            if cfg.repo_dir.is_empty() { break .Err("usage: quarz-replay [--driver CMD] [--attributes FILE] REPOSITORY") }
+            break .Ok(cfg)
+        }
+        let a = args[i]
+        if a == "--driver" {
+            if i + 1 >= n { break .Err("--driver requires a command") }
+            cfg.driver_cmd = args[i + 1].clone()
+            continue(i + 2)
+        } else if a == "--attributes" {
+            if i + 1 >= n { break .Err("--attributes requires a path") }
+            cfg.attributes_file = args[i + 1].clone()
+            continue(i + 2)
+        } else if a == "-h" || a == "--help" {
+            break .Err("usage: quarz-replay [--driver CMD] [--attributes FILE] REPOSITORY")
+        } else if a.starts_with("-") {
+            break .Err("unknown flag: $a")
+        } else if cfg.repo_dir.is_empty() {
+            cfg.repo_dir = a.clone()
+            continue(i + 1)
+        } else {
+            break .Err("unexpected extra argument: $a")
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let cfg = match parse_cli_args(std.os.args()) {
+        .Ok(c) => c,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return if msg.starts_with("usage:") { 0 } else { 2 }
+        },
+    }
+    let attr_path = try {
+        std.sys.Fs.resolve(cfg.attributes_file)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("quarz-replay: $path: $kind")
+            return 2
+        },
+    }
+    let log_args: Vec<str> = [
+        "log", "--all", "--merges", "--no-show-signature", "--format=%H %T %P",
+    ]
+    let log_out = try {
+        run_git(cfg.repo_dir, log_args, false)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("quarz-replay: $path: $kind")
+            return 2
+        },
+    }
+    let stats = ReplayStats {}
+    let history = trim_end_newlines(log_out.stdout)
+    for line in history.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let row = match parse_replay_row(trimmed) {
+            .Ok(r) => r,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("quarz-replay: malformed row: $err")
+                return 2
+            },
+        }
+        let outcome = try {
+            replay_row(cfg, attr_path, row)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("quarz-replay: $path: $kind")
+                return 2
+            },
+        }
+        match outcome {
+            .Ok(o) => record_outcome(mut stats, o),
+            .Err(mismatch) => {
+                record_outcome(mut stats, mismatch.outcome)
+                try {
+                    std.sys.Stdio.write_out(format_mismatch(mismatch))?
+                } catch {
+                    std.sys.IoError { kind, path } => {
+                        std.sys.Stdio.eprintln("quarz-replay: $path: $kind")
+                        return 2
+                    },
+                }
+            },
+        }
+    }
+    try {
+        std.sys.Stdio.write_out(format_summary(stats))?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("quarz-replay: $path: $kind")
+            2
+        },
+    }
+}

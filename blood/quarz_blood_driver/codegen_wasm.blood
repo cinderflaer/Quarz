@@ -1,0 +1,2695 @@
+namespace quarz_blood_driver
+
+// Pure-Blood Rust-to-WebAssembly 1.0 compiler.
+// Validates syntax with `quarz_rust_parser.parse_edition(src, .Rust2021)` and compiles
+// multi-function Rust programs (recursion, locals, compound assignments, if/else if/else,
+// while/loop/break/continue/return, match, full operator precedence, structs & arrays
+// via linear memory bump allocation) into valid WASM 1.0 modules exporting `"main" -> i64`.
+
+priv struct WStructField {
+    name: str
+    offset: u32
+}
+
+priv struct WStructDef {
+    name: str
+    fields: Vec<WStructField>
+    byte_size: u32
+}
+
+priv struct WEnumVariant {
+    name: str
+    tag: i64
+    has_payload: bool
+}
+
+priv struct WEnumDef {
+    name: str
+    variants: Vec<WEnumVariant>
+}
+
+priv struct WFuncDef {
+    name: str
+    fn_idx: u32
+    param_count: u32
+    has_ret: bool
+    ret_ty: str
+}
+
+priv struct WConstDef {
+    name: str
+    val: i64
+}
+
+priv struct WLocal {
+    name: str
+    idx: u32
+    ty_name: str
+    is_boxed: bool
+    is_aggregate: bool
+}
+
+priv struct WStrEntry {
+    raw: str
+    offset: u32
+    bytes: Vec<u8>
+}
+
+@derive(Copy)
+priv struct WClosureJob {
+    fn_idx: u32
+    params_pos: u64
+    body_pos: u64
+    param_count: u32
+    is_block: bool
+}
+
+@derive(Copy)
+priv struct WDispatchDef {
+    arity: u32
+    fn_idx: u32
+}
+
+@derive(Copy)
+priv struct WLoopTarget {
+    break_depth: u32
+    cont_depth: u32
+}
+
+priv struct WCompiler {
+    src: str
+    toks: Vec<quarz_rust_parser.Token>
+    pos: u64
+    structs: Vec<WStructDef>
+    enums: Vec<WEnumDef>
+    consts: Vec<WConstDef>
+    funcs: Vec<WFuncDef>
+    locals: Vec<WLocal>
+    next_local: u32
+    ctrl_depth: u32
+    loops: Vec<WLoopTarget>
+    mem_used: bool
+    has_ret: bool
+    cur_impl_ty: str
+    str_entries: Vec<WStrEntry>
+    next_str_off: u32
+    addr_taken: Vec<str>
+    closure_jobs: Vec<WClosureJob>
+    dispatches: Vec<WDispatchDef>
+    fn_bodies: Vec<Vec<u8>>
+    next_closure_id: u32
+}
+
+priv fn wc_cur(c: WCompiler) -> quarz_rust_parser.Token {
+    let n = c.toks.len()
+    if c.pos < n { c.toks[c.pos] } else { c.toks[n - 1] }
+}
+
+priv fn wc_kind(c: WCompiler) -> quarz_rust_parser.TokenKind {
+    wc_cur(c).kind
+}
+
+priv fn wc_peek(c: WCompiler, off: u64) -> quarz_rust_parser.TokenKind {
+    let idx = c.pos + off
+    if idx < c.toks.len() { c.toks[idx].kind } else { .Eof }
+}
+
+priv fn wc_bump(mut c: WCompiler) -> quarz_rust_parser.Token {
+    let t = wc_cur(c)
+    if c.pos + 1 < c.toks.len() {
+        c.pos += 1
+    }
+    t
+}
+
+priv fn wc_eat(mut c: WCompiler, k: quarz_rust_parser.TokenKind) -> bool {
+    if wc_kind(c) == k {
+        let _ = wc_bump(mut c)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn wc_expect(mut c: WCompiler, k: quarz_rust_parser.TokenKind, msg: str) -> Result<(), str> {
+    if wc_kind(c) == k {
+        let _ = wc_bump(mut c)
+        .Ok(())
+    } else {
+        .Err(msg.clone())
+    }
+}
+
+priv fn wc_text(c: WCompiler, tok: quarz_rust_parser.Token) -> view str {
+    slice_safe(c.src, tok.start, tok.end)
+}
+
+priv fn wc_cur_text(c: WCompiler) -> view str {
+    wc_text(c, wc_cur(c))
+}
+
+priv fn parse_rust_int(raw: view str) -> Result<i64, str> {
+    let t = raw.trim_view()
+    if t.is_empty() { return .Err("empty integer literal") }
+    let neg = t.byte(0) == '-'
+    let i: u64 = if neg { 1 } else { 0 }
+    if i >= t.len() { return .Err("invalid integer literal") }
+
+    let base: u64 = 10
+    if i + 1 < t.len() && t.byte(i) == '0' {
+        let b1 = t.byte(i + 1)
+        if b1 == 'x' || b1 == 'X' {
+            base = 16
+            i += 2
+        } else if b1 == 'b' || b1 == 'B' {
+            base = 2
+            i += 2
+        } else if b1 == 'o' || b1 == 'O' {
+            base = 8
+            i += 2
+        }
+    }
+
+    let acc: u64 = 0
+    let digits: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == '_' {
+            i += 1
+            continue
+        }
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if base == 16 && b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10
+        } else if base == 16 && b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10
+        } else {
+            break // suffix like i64, u64, usize
+        }
+        if d >= base { break }
+        acc = acc * base + d
+        digits += 1
+        i += 1
+    }
+    if digits == 0 {
+        return .Err("invalid integer literal digits")
+    }
+    if neg {
+        .Ok(0i64 - acc.to_i64())
+    } else {
+        .Ok(acc.to_i64())
+    }
+}
+
+priv fn wc_find_struct(c: WCompiler, name: view str) -> Option<u64> {
+    for i in 0..c.structs.len() {
+        if c.structs[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn wc_find_field_offset(c: WCompiler, ty_name: str, field_name: view str) -> Result<u32, str> {
+    if !ty_name.is_empty() {
+        if wc_find_struct(c, ty_name) is .Some(si) {
+            let sd = c.structs[si]
+            for j in 0..sd.fields.len() {
+                if sd.fields[j].name == field_name {
+                    return .Ok(sd.fields[j].offset)
+                }
+            }
+            return .Err("unknown field on struct")
+        }
+    }
+    for i in 0..c.structs.len() {
+        let sd = c.structs[i]
+        for j in 0..sd.fields.len() {
+            if sd.fields[j].name == field_name {
+                return .Ok(sd.fields[j].offset)
+            }
+        }
+    }
+    .Err("unknown struct field '$field_name'")
+}
+
+priv fn wc_find_func(c: WCompiler, name: view str) -> Option<WFuncDef> {
+    for i in 0..c.funcs.len() {
+        if c.funcs[i].name == name {
+            return .Some(c.funcs[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn wc_find_enum(c: WCompiler, name: view str) -> Option<u64> {
+    for i in 0..c.enums.len() {
+        if c.enums[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn wc_find_enum_variant(c: WCompiler, enum_name: view str, var_name: view str) -> Option<(i64, bool)> {
+    if wc_find_enum(c, enum_name) is .Some(ei) {
+        let ed = c.enums[ei]
+        for j in 0..ed.variants.len() {
+            if ed.variants[j].name == var_name {
+                return .Some((ed.variants[j].tag, ed.variants[j].has_payload))
+            }
+        }
+    }
+    .None
+}
+
+priv fn wc_find_method(c: WCompiler, ty_name: view str, method_name: view str) -> Option<WFuncDef> {
+    if !ty_name.is_empty() {
+        let mangled = "$ty_name::$method_name"
+        if wc_find_func(c, mangled) is .Some(f) {
+            return .Some(f)
+        }
+    }
+    let suffix = "::$method_name"
+    for i in 0..c.funcs.len() {
+        if c.funcs[i].name.ends_with(suffix) {
+            return .Some(c.funcs[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn wc_resolve_ty(c: WCompiler, name: str) -> str {
+    if name == "Self" && !c.cur_impl_ty.is_empty() {
+        c.cur_impl_ty.clone()
+    } else {
+        name
+    }
+}
+
+priv fn wc_pos_kind(c: WCompiler, p: u64) -> quarz_rust_parser.TokenKind {
+    if p < c.toks.len() { c.toks[p].kind } else { .Eof }
+}
+
+priv fn wc_pos_text(c: WCompiler, p: u64) -> view str {
+    if p < c.toks.len() {
+        slice_safe(c.src, c.toks[p].start, c.toks[p].end)
+    } else {
+        ""
+    }
+}
+
+// Pure compile-time constant evaluator operating on a non-mutating token cursor `p`.
+priv fn wc_eval_const_primary(c: WCompiler, p: u64) -> Option<(i64, u64)> {
+    let k = wc_pos_kind(c, p)
+    if k == .IntLit {
+        let v = match parse_rust_int(wc_pos_text(c, p)) {
+            .Ok(n) => n,
+            .Err(_) => return .None,
+        }
+        return .Some((v, p + 1))
+    }
+    if k == .KwTrue {
+        return .Some((1, p + 1))
+    }
+    if k == .KwFalse {
+        return .Some((0, p + 1))
+    }
+    if k == .Minus {
+        let (v, np) = wc_eval_const_primary(c, p + 1)?
+        return .Some((0i64 - v, np))
+    }
+    if k == .Bang {
+        let (v, np) = wc_eval_const_primary(c, p + 1)?
+        return .Some((if v == 0 { 1 } else { 0 }, np))
+    }
+    if k == .LParen {
+        let (v, np) = wc_eval_const_bin(c, p + 1, 1)?
+        if wc_pos_kind(c, np) != .RParen { return .None }
+        return .Some((v, np + 1))
+    }
+    if k == .Ident {
+        let nm = wc_pos_text(c, p)
+        if wc_pos_kind(c, p + 1) == .ColonColon || wc_pos_kind(c, p + 1) == .LParen || wc_pos_kind(c, p + 1) == .LBrace || wc_pos_kind(c, p + 1) == .Bang || wc_pos_kind(c, p + 1) == .Dot || wc_pos_kind(c, p + 1) == .LBracket {
+            return .None
+        }
+        if wc_find_const(c, nm) is .Some(cv) {
+            return .Some((cv, p + 1))
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn wc_eval_const_unary(c: WCompiler, p: u64) -> Option<(i64, u64)> {
+    let (v, np) = wc_eval_const_primary(c, p)?
+    // Handle `as i64` / `as i32` / `as u32` / `as u64` in const expressions.
+    while wc_pos_kind(c, np) == .KwAs {
+        let tk = wc_pos_kind(c, np + 1)
+        if tk != .Ident { return .None }
+        let tname = wc_pos_text(c, np + 1)
+        if tname == "i32" {
+            v = v.to_i32().to_i64()
+        } else if tname == "u32" {
+            v = v.to_u32().to_u64().to_i64()
+        } else if tname == "i64" || tname == "u64" || tname == "isize" || tname == "usize" {
+            // keep 64-bit value
+        } else {
+            return .None
+        }
+        np += 2
+    }
+    // Reject postfix ops that are not pure constants.
+    let nk = wc_pos_kind(c, np)
+    if nk == .Dot || nk == .LBracket || nk == .LParen {
+        return .None
+    }
+    .Some((v, np))
+}
+
+priv fn wc_eval_const_bin(c: WCompiler, p: u64, min_prec: u32) -> Option<(i64, u64)> {
+    let (lhs, np) = wc_eval_const_unary(c, p)?
+    loop {
+        let op = wc_pos_kind(c, np)
+        let prec = wc_bin_prec(op)
+        if prec < min_prec || prec == 0 {
+            break
+        }
+        let (rhs, nnp) = wc_eval_const_bin(c, np + 1, prec + 1)?
+        let res: i64 = match op {
+            .Plus => lhs + rhs,
+            .Minus => lhs - rhs,
+            .Star => lhs * rhs,
+            .Slash => {
+                if rhs == 0 { return .None }
+                lhs / rhs
+            }
+            .Percent => {
+                if rhs == 0 { return .None }
+                lhs % rhs
+            }
+            .Amp => lhs & rhs,
+            .Pipe => lhs | rhs,
+            .Caret => lhs ^ rhs,
+            .Shl => lhs << (rhs & 63),
+            .Shr => lhs >> (rhs & 63),
+            .EqEq => if lhs == rhs { 1 } else { 0 },
+            .BangEq => if lhs != rhs { 1 } else { 0 },
+            .Lt => if lhs < rhs { 1 } else { 0 },
+            .LtEq => if lhs <= rhs { 1 } else { 0 },
+            .Gt => if lhs > rhs { 1 } else { 0 },
+            .GtEq => if lhs >= rhs { 1 } else { 0 },
+            .AndAnd => if lhs != 0 && rhs != 0 { 1 } else { 0 },
+            .OrOr => if lhs != 0 || rhs != 0 { 1 } else { 0 },
+            _ => return .None,
+        }
+        lhs = res
+        np = nnp
+    }
+    .Some((lhs, np))
+}
+
+priv fn wc_is_expr_end_for_fold(k: quarz_rust_parser.TokenKind) -> bool {
+    match k {
+        .Semi => true,
+        .Comma => true,
+        .RParen => true,
+        .RBracket => true,
+        .RBrace => true,
+        .FatArrow => true,
+        .DotDot => true,
+        .DotDotEq => true,
+        .Eof => true,
+        _ => false,
+    }
+}
+
+priv fn wc_find_const(c: WCompiler, name: view str) -> Option<i64> {
+    let i = c.consts.len()
+    while i > 0 {
+        i -= 1
+        if c.consts[i].name == name {
+            return .Some(c.consts[i].val)
+        }
+    }
+    .None
+}
+
+priv fn wc_find_local(c: WCompiler, name: view str) -> Option<WLocal> {
+    let i = c.locals.len()
+    while i > 0 {
+        i -= 1
+        if c.locals[i].name == name {
+            return .Some(c.locals[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn wc_alloc_local_ex(mut c: WCompiler, mut cb: quarz_wasm_emit.CodeBuilder, name: str, ty_name: str, is_boxed: bool, is_aggregate: bool) -> u32 {
+    let idx = c.next_local
+    c.next_local += 1
+    cb.add_locals(1, .I64)
+    c.locals.push(WLocal { name: name.clone(), idx: idx, ty_name: ty_name.clone(), is_boxed: is_boxed, is_aggregate: is_aggregate })
+    idx
+}
+
+priv fn wc_alloc_local(mut c: WCompiler, mut cb: quarz_wasm_emit.CodeBuilder, name: str, ty_name: str) -> u32 {
+    wc_alloc_local_ex(mut c, mut cb, name, ty_name, false, false)
+}
+
+priv fn wc_alloc_temp(mut c: WCompiler, mut cb: quarz_wasm_emit.CodeBuilder) -> u32 {
+    wc_alloc_local_ex(mut c, mut cb, "", "", false, false)
+}
+
+priv fn wc_is_addr_taken(c: WCompiler, name: view str) -> bool {
+    if name.is_empty() || name == "_" { return false }
+    for i in 0..c.addr_taken.len() {
+        if c.addr_taken[i] == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wc_scan_addr_taken(mut c: WCompiler, body_start: u64) {
+    c.addr_taken.clear()
+    let p = body_start
+    let depth: u32 = 0
+    while p < c.toks.len() {
+        let k = wc_pos_kind(c, p)
+        if k == .LBrace {
+            depth += 1
+        } else if k == .RBrace {
+            if depth <= 1 { break }
+            depth -= 1
+        } else if k == .Amp {
+            let np = p + 1
+            if wc_pos_kind(c, np) == .KwMut {
+                np += 1
+            }
+            if wc_pos_kind(c, np) == .Ident {
+                let after = wc_pos_kind(c, np + 1)
+                // `&arr[i]` takes element address, does not box `arr` itself.
+                if after != .LBracket {
+                    let nm = wc_pos_text(c, np).to_owned()
+                    if !wc_is_addr_taken(c, nm) {
+                        c.addr_taken.push(nm)
+                    }
+                }
+            }
+        }
+        p += 1
+    }
+}
+
+priv fn wc_emit_load_local(mut cb: quarz_wasm_emit.CodeBuilder, loc: WLocal) {
+    cb.local_get(loc.idx)
+    if loc.is_boxed {
+        cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+        cb.i64_load(3, 0)
+    }
+}
+
+priv fn wc_emit_store_local_begin(mut cb: quarz_wasm_emit.CodeBuilder, loc: WLocal) {
+    if loc.is_boxed {
+        cb.local_get(loc.idx)
+        cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+    }
+}
+
+priv fn wc_emit_store_local_end(mut cb: quarz_wasm_emit.CodeBuilder, loc: WLocal) {
+    if loc.is_boxed {
+        cb.i64_store(3, 0)
+    } else {
+        cb.local_set(loc.idx)
+    }
+}
+
+priv fn wc_hex_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        b - '0'
+    } else if b >= 'a' && b <= 'f' {
+        b - 'a' + 10
+    } else if b >= 'A' && b <= 'F' {
+        b - 'A' + 10
+    } else {
+        0
+    }
+}
+
+priv fn wc_unescape_rust_str(raw: view str) -> Vec<u8> {
+    let n = raw.len()
+    let out: Vec<u8> = []
+    if n < 2 { return out }
+    // Handle raw strings r"..." / r#"..."#
+    if raw.byte(0) == 'r' {
+        let i: u64 = 1
+        let hashes: u64 = 0
+        while i < n && raw.byte(i) == '#' {
+            hashes += 1
+            i += 1
+        }
+        if i < n && raw.byte(i) == '"' {
+            let start = i + 1
+            let end = if n > hashes + 1 { n - 1 - hashes } else { start }
+            for j in start..end {
+                out.push(raw.byte(j))
+            }
+            return out
+        }
+    }
+    let start: u64 = 0
+    if raw.byte(0) == '"' { start = 1 }
+    let end: u64 = n
+    if end > start && raw.byte(end - 1) == '"' { end -= 1 }
+    let i = start
+    while i < end {
+        let b = raw.byte(i)
+        if b == '\\' && i + 1 < end {
+            let e = raw.byte(i + 1)
+            if e == 'n' {
+                out.push('\n')
+                i += 2
+            } else if e == 'r' {
+                out.push('\r')
+                i += 2
+            } else if e == 't' {
+                out.push('\t')
+                i += 2
+            } else if e == '\\' {
+                out.push('\\')
+                i += 2
+            } else if e == '"' {
+                out.push('"')
+                i += 2
+            } else if e == '\'' {
+                out.push('\'')
+                i += 2
+            } else if e == '0' {
+                out.push(0u8)
+                i += 2
+            } else if e == 'x' && i + 3 < end {
+                let hi = wc_hex_val(raw.byte(i + 2))
+                let lo = wc_hex_val(raw.byte(i + 3))
+                out.push((hi << 4) | lo)
+                i += 4
+            } else {
+                out.push(e)
+                i += 2
+            }
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn wc_intern_str(mut c: WCompiler, raw_tok: view str) -> u32 {
+    for i in 0..c.str_entries.len() {
+        if c.str_entries[i].raw == raw_tok {
+            return c.str_entries[i].offset
+        }
+    }
+    let decoded = wc_unescape_rust_str(raw_tok)
+    let slen = decoded.len()
+    // Align offset up to 8 bytes.
+    let off = (c.next_str_off + 7) & (0xFFFF_FFF8u32)
+    // Segment layout: [len: i64 LE (8B)] [utf8 bytes (slen)] [zero pad (8B)]
+    let seg: Vec<u8> = []
+    let len_u64 = slen
+    for bi in 0..8u64 {
+        seg.push(((len_u64 >> (bi * 8)) & 0xFF).to_u8())
+    }
+    for bi in 0..slen {
+        seg.push(decoded[bi])
+    }
+    for _ in 0..8u64 {
+        seg.push(0u8)
+    }
+    c.next_str_off = off + seg.len().to_u32()
+    c.str_entries.push(WStrEntry { raw: raw_tok.to_owned(), offset: off, bytes: move seg })
+    c.mem_used = true
+    off
+}
+
+priv fn wc_set_fn_body(mut c: WCompiler, fn_idx: u32, move body: Vec<u8>) {
+    let idx = fn_idx.to_u64()
+    if c.fn_bodies.len() <= idx {
+        let need = idx + 1
+        c.fn_bodies.reserve(need - c.fn_bodies.len())
+        while c.fn_bodies.len() < need {
+            c.fn_bodies.push([])
+        }
+    }
+    c.fn_bodies[idx] = move body
+}
+
+priv fn wc_alloc_fn_slot(mut c: WCompiler, mut m: quarz_wasm_emit.WasmModule, pcount: u32) -> u32 {
+    let params: Vec<quarz_wasm_emit.ValType> = Vec.filled(pcount.to_u64(), .I64)
+    let ty_idx = m.add_type(params.view_of(), [.I64])
+    let fn_idx = m.add_func(ty_idx)
+    if c.fn_bodies.len() <= fn_idx.to_u64() {
+        let need = fn_idx.to_u64() + 1
+        c.fn_bodies.reserve(need - c.fn_bodies.len())
+        while c.fn_bodies.len() < need {
+            c.fn_bodies.push([])
+        }
+    }
+    fn_idx
+}
+
+priv fn wc_ensure_dispatch(mut c: WCompiler, mut m: quarz_wasm_emit.WasmModule, arity: u32) -> u32 {
+    for i in 0..c.dispatches.len() {
+        if c.dispatches[i].arity == arity {
+            return c.dispatches[i].fn_idx
+        }
+    }
+    // Dispatch signature: (fn_id: i64, a0: i64, ..., a_{arity-1}: i64) -> i64
+    let fn_idx = wc_alloc_fn_slot(mut c, mut m, arity + 1)
+    c.dispatches.push(WDispatchDef { arity: arity, fn_idx: fn_idx })
+    fn_idx
+}
+
+priv fn wc_skip_closure_expr(mut c: WCompiler) {
+    let paren: u32 = 0
+    let brack: u32 = 0
+    let brace: u32 = 0
+    while wc_kind(c) != .Eof {
+        let k = wc_kind(c)
+        if k == .LParen {
+            paren += 1
+        } else if k == .RParen {
+            if paren == 0 && brack == 0 && brace == 0 { return }
+            if paren > 0 { paren -= 1 }
+        } else if k == .LBracket {
+            brack += 1
+        } else if k == .RBracket {
+            if paren == 0 && brack == 0 && brace == 0 { return }
+            if brack > 0 { brack -= 1 }
+        } else if k == .LBrace {
+            brace += 1
+        } else if k == .RBrace {
+            if paren == 0 && brack == 0 && brace == 0 { return }
+            if brace > 0 { brace -= 1 }
+        } else if paren == 0 && brack == 0 && brace == 0 && (k == .Comma || k == .Semi) {
+            return
+        }
+        let _ = wc_bump(mut c)
+    }
+}
+
+priv fn wc_type_is_aggregate(c: WCompiler, ty_name: view str) -> bool {
+    if ty_name == "__str" || ty_name == "__bytes" || ty_name == "__array" || ty_name == "__tuple" {
+        return true
+    }
+    if !ty_name.is_empty() && ty_name != "__ref" && ty_name != "__fn" {
+        if wc_find_struct(c, ty_name).is_some() || wc_find_enum(c, ty_name).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn wc_skip_balanced(mut c: WCompiler, open: quarz_rust_parser.TokenKind, close: quarz_rust_parser.TokenKind) {
+    let depth: u32 = 0
+    while wc_kind(c) != .Eof {
+        let k = wc_kind(c)
+        let _ = wc_bump(mut c)
+        if k == open {
+            depth += 1
+        } else if k == close {
+            if depth <= 1 { return }
+            depth -= 1
+        }
+    }
+}
+
+priv fn wc_skip_type(mut c: WCompiler) {
+    let is_fn = wc_kind(c) == .KwFn
+    if is_fn {
+        let _ = wc_bump(mut c)
+        if wc_kind(c) == .LParen {
+            wc_skip_balanced(mut c, .LParen, .RParen)
+        }
+        if wc_eat(mut c, .Arrow) {
+            wc_skip_type(mut c)
+        }
+        return
+    }
+    let angle: u32 = 0
+    while wc_kind(c) != .Eof {
+        let k = wc_kind(c)
+        if k == .Lt {
+            angle += 1
+            let _ = wc_bump(mut c)
+        } else if k == .Gt {
+            if angle == 0 { return }
+            angle -= 1
+            let _ = wc_bump(mut c)
+        } else if k == .Shr {
+            if angle == 0 { return }
+            if angle >= 2 { angle -= 2 } else { angle = 0 }
+            let _ = wc_bump(mut c)
+        } else if k == .LBracket {
+            wc_skip_balanced(mut c, .LBracket, .RBracket)
+        } else if k == .LParen {
+            wc_skip_balanced(mut c, .LParen, .RParen)
+        } else if angle == 0 && (k == .Comma || k == .Eq || k == .Semi || k == .RParen || k == .LBrace || k == .RBrace || k == .Arrow || k == .Pipe) {
+            return
+        } else {
+            let _ = wc_bump(mut c)
+        }
+    }
+}
+
+priv fn wc_read_type_info(mut c: WCompiler) -> (str, bool) {
+    let had_amp = false
+    if wc_kind(c) == .Amp {
+        had_amp = true
+        let _ = wc_bump(mut c)
+        let _ = wc_eat(mut c, .KwMut)
+    }
+    if wc_kind(c) == .KwFn {
+        wc_skip_type(mut c)
+        return ("__fn", false)
+    }
+    if wc_kind(c) == .LBracket {
+        wc_skip_balanced(mut c, .LBracket, .RBracket)
+        return ("__array", true)
+    }
+    if wc_kind(c) == .LParen {
+        wc_skip_balanced(mut c, .LParen, .RParen)
+        return ("__tuple", true)
+    }
+    let ty_name = ""
+    if wc_kind(c) == .Ident {
+        ty_name = wc_cur_text(c).to_owned()
+    } else if wc_kind(c) == .KwSelfUpper {
+        ty_name = wc_resolve_ty(c, "Self")
+    }
+    wc_skip_type(mut c)
+    if ty_name == "str" {
+        return ("__str", true)
+    }
+    if ty_name == "i64" || ty_name == "u64" || ty_name == "i32" || ty_name == "u32" || ty_name == "i16" || ty_name == "u16" || ty_name == "i8" || ty_name == "u8" || ty_name == "bool" || ty_name == "isize" || ty_name == "usize" || ty_name == "char" {
+        if had_amp {
+            return ("__ref", false)
+        }
+        return ("", false)
+    }
+    let is_agg = wc_type_is_aggregate(c, ty_name)
+    (ty_name, is_agg)
+}
+
+priv fn wc_read_simple_type_name(mut c: WCompiler) -> str {
+    let (ty, _) = wc_read_type_info(mut c)
+    ty
+}
+
+priv fn wc_emit_bump_alloc(mut c: WCompiler, mut cb: quarz_wasm_emit.CodeBuilder, byte_size: u32) {
+    c.mem_used = true
+    // Push old global 0 (i32) extended to i64 as base pointer; advance global 0 by byte_size.
+    cb.global_get(0)
+    cb.op(quarz_wasm_emit.OP_I64_EXTEND_I32_U)
+    cb.global_get(0)
+    cb.i32_const(byte_size.to_i32())
+    cb.op(quarz_wasm_emit.OP_I32_ADD)
+    cb.global_set(0)
+}
+
+priv fn wc_emit_bool_i64(mut cb: quarz_wasm_emit.CodeBuilder) {
+    cb.op(quarz_wasm_emit.OP_I64_EXTEND_I32_U)
+}
+
+priv fn wc_emit_cond_i32(mut cb: quarz_wasm_emit.CodeBuilder) {
+    cb.i64_const(0)
+    cb.op(quarz_wasm_emit.OP_I64_NE)
+}
+
+priv fn wc_collect_fn_sig(mut c: WCompiler, mut m: quarz_wasm_emit.WasmModule, name_prefix: str) -> Result<(), str> {
+    if wc_kind(c) != .Ident { return .Err("expected function name") }
+    let fname = wc_bump(mut c)
+    let raw_name = wc_text(c, fname).to_owned()
+    let full_name = if name_prefix.is_empty() { raw_name } else { "$name_prefix::$raw_name" }
+    if wc_kind(c) == .Lt {
+        wc_skip_balanced(mut c, .Lt, .Gt)
+    }
+    wc_expect(mut c, .LParen, "expected '(' after fn name")?
+    let pcount: u32 = 0
+    while wc_kind(c) != .RParen && wc_kind(c) != .Eof {
+        let _ = wc_eat(mut c, .Amp)
+        let _ = wc_eat(mut c, .KwMut)
+        if wc_kind(c) == .Ident || wc_kind(c) == .KwSelfLower {
+            let _ = wc_bump(mut c)
+        }
+        if wc_eat(mut c, .Colon) {
+            wc_skip_type(mut c)
+        }
+        pcount += 1
+        if !wc_eat(mut c, .Comma) { break }
+    }
+    wc_expect(mut c, .RParen, "expected ')' after params")?
+    let has_ret = false
+    let ret_ty = ""
+    if wc_eat(mut c, .Arrow) {
+        if wc_kind(c) == .LParen && wc_peek(c, 1) == .RParen {
+            let _ = wc_bump(mut c)
+            let _ = wc_bump(mut c)
+        } else {
+            has_ret = true
+            let raw_ret = wc_read_simple_type_name(mut c)
+            if raw_ret == "Self" && !name_prefix.is_empty() {
+                ret_ty = name_prefix.clone()
+            } else {
+                ret_ty = raw_ret
+            }
+        }
+    }
+    let fn_idx = wc_alloc_fn_slot(mut c, mut m, pcount)
+    c.funcs.push(WFuncDef { name: full_name, fn_idx: fn_idx, param_count: pcount, has_ret: has_ret, ret_ty: ret_ty })
+    if wc_kind(c) == .LBrace {
+        wc_skip_balanced(mut c, .LBrace, .RBrace)
+    } else {
+        let _ = wc_eat(mut c, .Semi)
+    }
+    .Ok(())
+}
+
+// Pass 1: collect struct/enum definitions, consts, impl methods, and function signatures.
+priv fn wc_collect_items(mut c: WCompiler, mut m: quarz_wasm_emit.WasmModule) -> Result<(), str> {
+    c.pos = 0
+    while wc_kind(c) != .Eof {
+        // Skip attributes #[...]
+        while wc_kind(c) == .Pound {
+            let _ = wc_bump(mut c)
+            if wc_kind(c) == .LBracket {
+                wc_skip_balanced(mut c, .LBracket, .RBracket)
+            }
+        }
+        let _ = wc_eat(mut c, .KwPub)
+        if wc_kind(c) == .LParen {
+            wc_skip_balanced(mut c, .LParen, .RParen)
+        }
+        if wc_eat(mut c, .KwStruct) {
+            if wc_kind(c) != .Ident { return .Err("expected struct name") }
+            let sname = wc_bump(mut c)
+            let sname_str = wc_text(c, sname).to_owned()
+            let fields: Vec<WStructField> = []
+            let off: u32 = 0
+            if wc_eat(mut c, .LBrace) {
+                while wc_kind(c) != .RBrace && wc_kind(c) != .Eof {
+                    let _ = wc_eat(mut c, .KwPub)
+                    if wc_kind(c) == .Ident {
+                        let fname = wc_bump(mut c)
+                        let _ = wc_eat(mut c, .Colon)
+                        wc_skip_type(mut c)
+                        fields.push(WStructField { name: wc_text(c, fname).to_owned(), offset: off })
+                        off += 8
+                    } else {
+                        let _ = wc_bump(mut c)
+                    }
+                    let _ = wc_eat(mut c, .Comma)
+                }
+                let _ = wc_eat(mut c, .RBrace)
+            } else {
+                while wc_kind(c) != .Semi && wc_kind(c) != .Eof {
+                    let _ = wc_bump(mut c)
+                }
+                let _ = wc_eat(mut c, .Semi)
+            }
+            c.structs.push(WStructDef { name: sname_str, fields: move fields, byte_size: off })
+        } else if wc_eat(mut c, .KwEnum) {
+            if wc_kind(c) != .Ident { return .Err("expected enum name") }
+            let ename = wc_bump(mut c)
+            let ename_str = wc_text(c, ename).to_owned()
+            let variants: Vec<WEnumVariant> = []
+            let next_tag: i64 = 0
+            if wc_eat(mut c, .LBrace) {
+                while wc_kind(c) != .RBrace && wc_kind(c) != .Eof {
+                    while wc_kind(c) == .Pound {
+                        let _ = wc_bump(mut c)
+                        if wc_kind(c) == .LBracket {
+                            wc_skip_balanced(mut c, .LBracket, .RBracket)
+                        }
+                    }
+                    if wc_kind(c) != .Ident {
+                        let _ = wc_bump(mut c)
+                        continue
+                    }
+                    let vname = wc_bump(mut c)
+                    let vname_str = wc_text(c, vname).to_owned()
+                    let has_payload = false
+                    if wc_kind(c) == .LParen {
+                        has_payload = true
+                        wc_skip_balanced(mut c, .LParen, .RParen)
+                    } else if wc_kind(c) == .LBrace {
+                        has_payload = true
+                        wc_skip_balanced(mut c, .LBrace, .RBrace)
+                    }
+                    let tag = next_tag
+                    if wc_eat(mut c, .Eq) {
+                        if wc_eval_const_bin(c, c.pos, 1) is .Some((cv, np)) {
+                            tag = cv
+                            c.pos = np
+                        }
+                    }
+                    next_tag = tag + 1
+                    variants.push(WEnumVariant { name: vname_str, tag: tag, has_payload: has_payload })
+                    let _ = wc_eat(mut c, .Comma)
+                }
+                let _ = wc_eat(mut c, .RBrace)
+            }
+            c.enums.push(WEnumDef { name: ename_str, variants: move variants })
+        } else if wc_eat(mut c, .KwImpl) {
+            if wc_kind(c) == .Lt {
+                wc_skip_balanced(mut c, .Lt, .Gt)
+            }
+            if wc_kind(c) != .Ident { return .Err("expected type name after impl") }
+            let impl_ty = wc_text(c, wc_bump(mut c)).to_owned()
+            if wc_kind(c) == .Lt {
+                wc_skip_balanced(mut c, .Lt, .Gt)
+            }
+            // Handle `impl Trait for Type`.
+            if wc_eat(mut c, .KwFor) {
+                if wc_kind(c) == .Ident {
+                    impl_ty = wc_text(c, wc_bump(mut c)).to_owned()
+                    if wc_kind(c) == .Lt {
+                        wc_skip_balanced(mut c, .Lt, .Gt)
+                    }
+                }
+            }
+            if wc_eat(mut c, .LBrace) {
+                while wc_kind(c) != .RBrace && wc_kind(c) != .Eof {
+                    while wc_kind(c) == .Pound {
+                        let _ = wc_bump(mut c)
+                        if wc_kind(c) == .LBracket {
+                            wc_skip_balanced(mut c, .LBracket, .RBracket)
+                        }
+                    }
+                    let _ = wc_eat(mut c, .KwPub)
+                    if wc_eat(mut c, .KwFn) {
+                        wc_collect_fn_sig(mut c, mut m, impl_ty)?
+                    } else if wc_eat(mut c, .KwConst) {
+                        if wc_kind(c) == .Ident {
+                            let cname = wc_text(c, wc_bump(mut c)).to_owned()
+                            if wc_eat(mut c, .Colon) { wc_skip_type(mut c) }
+                            if wc_eat(mut c, .Eq) {
+                                if wc_eval_const_bin(c, c.pos, 1) is .Some((cv, np)) {
+                                    c.consts.push(WConstDef { name: "$impl_ty::$cname", val: cv })
+                                    c.pos = np
+                                }
+                            }
+                        }
+                        while wc_kind(c) != .Semi && wc_kind(c) != .Eof { let _ = wc_bump(mut c) }
+                        let _ = wc_eat(mut c, .Semi)
+                    } else if wc_kind(c) == .LBrace {
+                        wc_skip_balanced(mut c, .LBrace, .RBrace)
+                    } else {
+                        let _ = wc_bump(mut c)
+                    }
+                }
+                let _ = wc_eat(mut c, .RBrace)
+            }
+        } else if wc_eat(mut c, .KwConst) {
+            if wc_kind(c) == .Ident {
+                let cname = wc_bump(mut c)
+                let cname_str = wc_text(c, cname).to_owned()
+                if wc_eat(mut c, .Colon) {
+                    wc_skip_type(mut c)
+                }
+                if wc_eat(mut c, .Eq) {
+                    if wc_eval_const_bin(c, c.pos, 1) is .Some((cv, np)) {
+                        c.consts.push(WConstDef { name: cname_str, val: cv })
+                        c.pos = np
+                    }
+                }
+            }
+            while wc_kind(c) != .Semi && wc_kind(c) != .Eof {
+                let _ = wc_bump(mut c)
+            }
+            let _ = wc_eat(mut c, .Semi)
+        } else if wc_eat(mut c, .KwFn) {
+            wc_collect_fn_sig(mut c, mut m, "")?
+        } else if wc_kind(c) == .LBrace {
+            wc_skip_balanced(mut c, .LBrace, .RBrace)
+        } else {
+            let _ = wc_bump(mut c)
+        }
+    }
+    .Ok(())
+}
+
+priv fn wc_bin_prec(k: quarz_rust_parser.TokenKind) -> u32 {
+    match k {
+        .OrOr => 1,
+        .AndAnd => 2,
+        .Pipe => 3,
+        .Caret => 4,
+        .Amp => 5,
+        .EqEq => 6,
+        .BangEq => 6,
+        .Lt => 7,
+        .Gt => 7,
+        .LtEq => 7,
+        .GtEq => 7,
+        .Shl => 8,
+        .Shr => 8,
+        .Plus => 9,
+        .Minus => 9,
+        .Star => 10,
+        .Slash => 10,
+        .Percent => 10,
+        _ => 0,
+    }
+}
+
+priv fn wc_emit_if(mut c: WCompiler, mut m: quarz_wasm_emit.WasmModule, mut cb: quarz_wasm_emit.CodeBuilder, need_val: bool) -> Result<(), str> {
+    wc_emit_expr(mut c, mut m, mut cb, 1)?
+    wc_emit_cond_i32(mut cb)
+    let bt: u8 = if need_val { quarz_wasm_emit.BLOCK_I64 } else { quarz_wasm_emit.BLOCK_VOID }
+    cb.op_block(quarz_wasm_emit.OP_IF, bt)
+    c.ctrl_depth += 1
+    wc_emit_block(mut c, mut m, mut cb, need_val)?
+    if wc_eat(mut c, .KwElse) {
+        cb.op(quarz_wasm_emit.OP_ELSE)
+        if wc_eat(mut c, .KwIf) {
+            wc_emit_if(mut c, mut m, mut cb, need_val)?
+        } else {
+            wc_emit_block(mut c, mut m, mut cb, need_val)?
+        }
+    } else if need_val {
+        cb.op(quarz_wasm_emit.OP_ELSE)
+        cb.i64_const(0)
+    }
+    cb.op(quarz_wasm_emit.OP_END)
+    c.ctrl_depth -= 1
+    .Ok(())
+}
+
+priv fn wc_emit_match(mut c: WCompiler, mut m: quarz_wasm_emit.WasmModule, mut cb: quarz_wasm_emit.CodeBuilder, need_val: bool) -> Result<(), str> {
+    wc_emit_expr(mut c, mut m, mut cb, 1)?
+    let scrut = wc_alloc_temp(mut c, mut cb)
+    cb.local_set(scrut)
+    wc_expect(mut c, .LBrace, "expected '{' in match")?
+
+    let open_ifs: u32 = 0
+    let has_default = false
+    let bt: u8 = if need_val { quarz_wasm_emit.BLOCK_I64 } else { quarz_wasm_emit.BLOCK_VOID }
+
+    while wc_kind(c) != .RBrace && wc_kind(c) != .Eof {
+        let is_wild = false
+        let pat_vals: Vec<i64> = []
+        let enum_tags: Vec<i64> = []
+        let payload_binder = ""
+
+        loop {
+            if wc_cur_text(c) == "_" {
+                let _ = wc_bump(mut c)
+                is_wild = true
+            } else if wc_eat(mut c, .Minus) {
+                if wc_kind(c) == .IntLit {
+                    let lit = wc_bump(mut c)
+                    let v = parse_rust_int(wc_text(c, lit))?
+                    pat_vals.push(0i64 - v)
+                } else {
+                    return .Err("expected integer pattern after '-'")
+                }
+            } else if wc_kind(c) == .IntLit {
+                let lit = wc_bump(mut c)
+                pat_vals.push(parse_rust_int(wc_text(c, lit))?)
+            } else if wc_eat(mut c, .KwTrue) {
+                pat_vals.push(1)
+            } else if wc_eat(mut c, .KwFalse) {
+                pat_vals.push(0)
+            } else if (wc_kind(c) == .Ident || wc_kind(c) == .KwSelfUpper) && wc_peek(c, 1) == .ColonColon {
+                let raw_en = wc_text(c, wc_bump(mut c)).to_owned()
+                let en = wc_resolve_ty(c, raw_en)
+                let _ = wc_bump(mut c) // '::'
+                if wc_kind(c) != .Ident { return .Err("expected variant name after '::' in match pattern") }
+                let vn = wc_text(c, wc_bump(mut c)).to_owned()
+                match wc_find_enum_variant(c, en, vn) {
+                    .Some((tag, _has_pay)) => {
+                        enum_tags.push(tag)
+                        if wc_eat(mut c, .LParen) {
+                            if wc_kind(c) == .Ident {
+                                let bn = wc_text(c, wc_bump(mut c))
+                                if bn != "_" {
+                                    payload_binder = bn.to_owned()
+                                }
+                            } else if wc_cur_text(c) == "_" {
+                                let _ = wc_bump(mut c)
+                            }
+                            let _ = wc_eat(mut c, .RParen)
+                        }
+                    }
+                    .None => {
+                        let mangled = "$en::$vn"
+                        if wc_find_const(c, mangled) is .Some(cv) {
+                            pat_vals.push(cv)
+                        } else {
+                            return .Err("unknown enum variant '$en::$vn' in match pattern")
+                        }
+                    }
+                }
+            } else if wc_kind(c) == .Ident {
+                let nm = wc_cur_text(c)
+                if wc_find_const(c, nm) is .Some(cv) {
+                    let _ = wc_bump(mut c)
+                    pat_vals.push(cv)
+                } else {
+                    let _ = wc_bump(mut c)
+                    is_wild = true
+                }
+            } else {
+                let bad = wc_cur_text(c)
+                return .Err("unsupported match pattern: '$bad'")
+            }
+            if !wc_eat(mut c, .Pipe) { break }
+        }
+        wc_expect(mut c, .FatArrow, "expected '=>' in match arm")?
+
+        if is_wild {
+            has_default = true
+            if wc_kind(c) == .LBrace {
+                wc_emit_block(mut c, mut m, mut cb, need_val)?
+            } else {
+                wc_emit_expr(mut c, mut m, mut cb, 1)?
+                if !need_val { cb.op(quarz_wasm_emit.OP_DROP) }
+            }
+            let _ = wc_eat(mut c, .Comma)
+            break
+        }
+
+        // Emit condition across literal pat_vals and enum_tags.
+        let emitted_cond = false
+        for pi in 0..pat_vals.len() {
+            cb.local_get(scrut)
+            cb.i64_const(pat_vals[pi])
+            cb.op(quarz_wasm_emit.OP_I64_EQ)
+            if emitted_cond {
+                cb.op(quarz_wasm_emit.OP_I32_OR)
+            }
+            emitted_cond = true
+        }
+        for ti in 0..enum_tags.len() {
+            cb.local_get(scrut)
+            cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+            cb.i64_load(3, 0)
+            cb.i64_const(enum_tags[ti])
+            cb.op(quarz_wasm_emit.OP_I64_EQ)
+            if emitted_cond {
+                cb.op(quarz_wasm_emit.OP_I32_OR)
+            }
+            emitted_cond = true
+        }
+        if !emitted_cond {
+            cb.i32_const(0)
+        }
+        cb.op_block(quarz_wasm_emit.OP_IF, bt)
+        c.ctrl_depth += 1
+        open_ifs += 1
+        let saved_arm_locals = c.locals.len()
+        if !payload_binder.is_empty() {
+            let b_idx = wc_alloc_local(mut c, mut cb, payload_binder, "")
+            cb.local_get(scrut)
+            cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+            cb.i64_load(3, 8)
+            cb.local_set(b_idx)
+        }
+        if wc_kind(c) == .LBrace {
+            wc_emit_block(mut c, mut m, mut cb, need_val)?
+        } else {
+            wc_emit_expr(mut c, mut m, mut cb, 1)?
+            if !need_val { cb.op(quarz_wasm_emit.OP_DROP) }
+        }
+        while c.locals.len() > saved_arm_locals {
+            let _ = c.locals.pop() catch { NotFound {} => return .Err("local stack underflow") }
+        }
+        cb.op(quarz_wasm_emit.OP_ELSE)
+        let _ = wc_eat(mut c, .Comma)
+    }
+
+    if !has_default && need_val {
+        cb.i64_const(0)
+    }
+    for _ in 0..open_ifs {
+        cb.op(quarz_wasm_emit.OP_END)
+        c.ctrl_depth -= 1
+    }
+    // Skip any trailing unreachable arms after wildcard.
+    while wc_kind(c) != .RBrace && wc_kind(c) != .Eof {
+        if wc_kind(c) == .LBrace {
+            wc_skip_balanced(mut c, .LBrace, .RBrace)
+        } else {
+            let _ = wc_bump(mut c)
+        }
+    }
+    wc_expect(mut c, .RBrace, "expected '}' closing match")?
+    .Ok(())
+}
+
+priv fn wc_emit_for(mut c: WCompiler, mut m: quarz_wasm_emit.WasmModule, mut cb: quarz_wasm_emit.CodeBuilder) -> Result<(), str> {
+    let saved_locals = c.locals.len()
+    let var_name = ""
+    if wc_cur_text(c) == "_" {
+        let _ = wc_bump(mut c)
+    } else if wc_kind(c) == .Ident {
+        var_name = wc_text(c, wc_bump(mut c)).to_owned()
+    } else {
+        return .Err("expected loop variable name in for loop")
+    }
+    wc_expect(mut c, .KwIn, "expected 'in' in for loop")?
+    let i_loc = wc_alloc_local(mut c, mut cb, var_name, "")
+    wc_emit_expr(mut c, mut m, mut cb, 1)?
+    cb.local_set(i_loc)
+
+    let inclusive = false
+    if wc_eat(mut c, .DotDotEq) {
+        inclusive = true
+    } else if wc_eat(mut c, .DotDot) {
+        inclusive = false
+    } else {
+        return .Err("expected '..' or '..=' in for loop range")
+    }
+    let end_loc = wc_alloc_temp(mut c, mut cb)
+    wc_emit_expr(mut c, mut m, mut cb, 1)?
+    cb.local_set(end_loc)
+
+    // block $break
+    //   loop $loop
+    //     if i >= end (or i > end) { br $break }
+    //     block $cont
+    //       <body>  (break -> $break, continue -> $cont)
+    //     end
+    //     i += 1
+    //     br $loop
+    //   end
+    // end
+    cb.op_block(quarz_wasm_emit.OP_BLOCK, quarz_wasm_emit.BLOCK_VOID)
+    c.ctrl_depth += 1
+    let break_d = c.ctrl_depth
+    cb.op_block(quarz_wasm_emit.OP_LOOP, quarz_wasm_emit.BLOCK_VOID)
+    c.ctrl_depth += 1
+    let loop_d = c.ctrl_depth
+
+    cb.local_get(i_loc)
+    cb.local_get(end_loc)
+    if inclusive {
+        cb.op(quarz_wasm_emit.OP_I64_GT_S)
+    } else {
+        cb.op(quarz_wasm_emit.OP_I64_GE_S)
+    }
+    cb.br_if(c.ctrl_depth - break_d)
+
+    cb.op_block(quarz_wasm_emit.OP_BLOCK, quarz_wasm_emit.BLOCK_VOID)
+    c.ctrl_depth += 1
+    let cont_d = c.ctrl_depth
+    c.loops.push(WLoopTarget { break_depth: break_d, cont_depth: cont_d })
+
+    wc_emit_block(mut c, mut m, mut cb, false)?
+
+    let _ = c.loops.pop() catch { _ => return .Err("loop stack underflow") }
+    cb.op(quarz_wasm_emit.OP_END)
+    c.ctrl_depth -= 1
+
+    cb.local_get(i_loc)
+    cb.i64_const(1)
+    cb.op(quarz_wasm_emit.OP_I64_ADD)
+    cb.local_set(i_loc)
+    cb.br(c.ctrl_depth - loop_d)
+
+    cb.op(quarz_wasm_emit.OP_END)
+    c.ctrl_depth -= 1
+    cb.op(quarz_wasm_emit.OP_END)
+    c.ctrl_depth -= 1
+
+    while c.locals.len() > saved_locals {
+        let _ = c.locals.pop() catch { NotFound {} => return .Err("local stack underflow") }
+    }
+    .Ok(())
+}
+
+priv fn wc_emit_while(mut c: WCompiler, mut m: quarz_wasm_emit.WasmModule, mut cb: quarz_wasm_emit.CodeBuilder) -> Result<(), str> {
+    cb.op_block(quarz_wasm_emit.OP_BLOCK, quarz_wasm_emit.BLOCK_VOID)
+    c.ctrl_depth += 1
+    let break_d = c.ctrl_depth
+    cb.op_block(quarz_wasm_emit.OP_LOOP, quarz_wasm_emit.BLOCK_VOID)
+    c.ctrl_depth += 1
+    let cont_d = c.ctrl_depth
+    c.loops.push(WLoopTarget { break_depth: break_d, cont_depth: cont_d })
+
+    wc_emit_expr(mut c, mut m, mut cb, 1)?
+    cb.op(quarz_wasm_emit.OP_I64_EQZ)
+    cb.br_if(1)
+    wc_emit_block(mut c, mut m, mut cb, false)?
+    cb.br(0)
+
+    let _ = c.loops.pop() catch { _ => return .Err("loop stack underflow") }
+    cb.op(quarz_wasm_emit.OP_END)
+    c.ctrl_depth -= 1
+    cb.op(quarz_wasm_emit.OP_END)
+    c.ctrl_depth -= 1
+    .Ok(())
+}
+
+priv fn wc_emit_loop(mut c: WCompiler, mut m: quarz_wasm_emit.WasmModule, mut cb: quarz_wasm_emit.CodeBuilder) -> Result<(), str> {
+    cb.op_block(quarz_wasm_emit.OP_BLOCK, quarz_wasm_emit.BLOCK_VOID)
+    c.ctrl_depth += 1
+    let break_d = c.ctrl_depth
+    cb.op_block(quarz_wasm_emit.OP_LOOP, quarz_wasm_emit.BLOCK_VOID)
+    c.ctrl_depth += 1
+    let cont_d = c.ctrl_depth
+    c.loops.push(WLoopTarget { break_depth: break_d, cont_depth: cont_d })
+
+    wc_emit_block(mut c, mut m, mut cb, false)?
+    cb.br(0)
+
+    let _ = c.loops.pop() catch { _ => return .Err("loop stack underflow") }
+    cb.op(quarz_wasm_emit.OP_END)
+    c.ctrl_depth -= 1
+    cb.op(quarz_wasm_emit.OP_END)
+    c.ctrl_depth -= 1
+    .Ok(())
+}
+
+priv fn wc_emit_primary(mut c: WCompiler, mut m: quarz_wasm_emit.WasmModule, mut cb: quarz_wasm_emit.CodeBuilder) -> Result<str, str> {
+    let k = wc_kind(c)
+    if k == .IntLit {
+        let tok = wc_bump(mut c)
+        let v = parse_rust_int(wc_text(c, tok))?
+        cb.i64_const(v)
+        return .Ok("")
+    }
+    if wc_eat(mut c, .KwTrue) {
+        cb.i64_const(1)
+        return .Ok("")
+    }
+    if wc_eat(mut c, .KwFalse) {
+        cb.i64_const(0)
+        return .Ok("")
+    }
+    if k == .Pipe || k == .OrOr {
+        let params_pos = c.pos
+        let pcount: u32 = 0
+        if wc_eat(mut c, .OrOr) {
+            pcount = 0
+        } else {
+            let _ = wc_bump(mut c) // '|'
+            while wc_kind(c) != .Pipe && wc_kind(c) != .Eof {
+                let _ = wc_eat(mut c, .Amp)
+                let _ = wc_eat(mut c, .KwMut)
+                if wc_kind(c) == .Ident {
+                    let _ = wc_bump(mut c)
+                }
+                if wc_eat(mut c, .Colon) {
+                    wc_skip_type(mut c)
+                }
+                pcount += 1
+                if !wc_eat(mut c, .Comma) { break }
+            }
+            wc_expect(mut c, .Pipe, "expected '|' closing closure params")?
+        }
+        if wc_eat(mut c, .Arrow) {
+            wc_skip_type(mut c)
+        }
+        let body_pos = c.pos
+        let is_block = wc_kind(c) == .LBrace
+        if is_block {
+            wc_skip_balanced(mut c, .LBrace, .RBrace)
+        } else {
+            wc_skip_closure_expr(mut c)
+        }
+        let cid = c.next_closure_id
+        c.next_closure_id += 1
+        let cname = "__closure_$cid"
+        let fn_idx = wc_alloc_fn_slot(mut c, mut m, pcount)
+        c.funcs.push(WFuncDef { name: cname, fn_idx: fn_idx, param_count: pcount, has_ret: true, ret_ty: "" })
+        c.closure_jobs.push(WClosureJob { fn_idx: fn_idx, params_pos: params_pos, body_pos: body_pos, param_count: pcount, is_block: is_block })
+        cb.i64_const(fn_idx.to_i64())
+        return .Ok("__fn")
+    }
+    if wc_eat(mut c, .LParen) {
+        if wc_eat(mut c, .RParen) {
+            cb.i64_const(0)
+            return .Ok("")
+        }
+        let first_tmp = wc_alloc_temp(mut c, mut cb)
+        wc_emit_expr(mut c, mut m, mut cb, 1)?
+        if wc_eat(mut c, .Comma) {
+            cb.local_set(first_tmp)
+            let elems: Vec<u32> = [first_tmp]
+            while wc_kind(c) != .RParen && wc_kind(c) != .Eof {
+                let et = wc_alloc_temp(mut c, mut cb)
+                wc_emit_expr(mut c, mut m, mut cb, 1)?
+                cb.local_set(et)
+                elems.push(et)
+                if !wc_eat(mut c, .Comma) { break }
+            }
+            wc_expect(mut c, .RParen, "expected ')' closing tuple")?
+            let base = wc_alloc_temp(mut c, mut cb)
+            wc_emit_bump_alloc(mut c, mut cb, elems.len().to_u32() * 8)
+            cb.local_set(base)
+            for i in 0..elems.len() {
+                cb.local_get(base)
+                cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+                cb.local_get(elems[i])
+                cb.i64_store(3, (i * 8).to_u32())
+            }
+            cb.local_get(base)
+            return .Ok("__tuple")
+        }
+        wc_expect(mut c, .RParen, "expected ')'")?
+        return .Ok("")
+    }
+    if wc_eat(mut c, .Minus) {
+        cb.i64_const(0)
+        let _ = wc_emit_unary(mut c, mut m, mut cb)?
+        cb.op(quarz_wasm_emit.OP_I64_SUB)
+        return .Ok("")
+    }
+    if wc_eat(mut c, .Bang) {
+        let _ = wc_emit_unary(mut c, mut m, mut cb)?
+        cb.op(quarz_wasm_emit.OP_I64_EQZ)
+        wc_emit_bool_i64(mut cb)
+        return .Ok("")
+    }
+    if wc_eat(mut c, .Amp) {
+        let _ = wc_eat(mut c, .KwMut)
+        if wc_kind(c) == .Ident && wc_peek(c, 1) == .LBracket {
+            let name_tok = wc_bump(mut c)
+            let name = wc_text(c, name_tok)
+            let loc = match wc_find_local(c, name) {
+                .Some(l) => l,
+                .None => return .Err("unknown array '$name' in reference"),
+            }
+            let _ = wc_bump(mut c) // '['
+            wc_emit_load_local(mut cb, loc)
+            wc_emit_expr(mut c, mut m, mut cb, 1)?
+            cb.i64_const(8)
+            cb.op(quarz_wasm_emit.OP_I64_MUL)
+            cb.op(quarz_wasm_emit.OP_I64_ADD)
+            wc_expect(mut c, .RBracket, "expected ']' after index in ref")?
+            return .Ok("__ref")
+        }
+        if wc_kind(c) == .Ident {
+            if wc_find_local(c, wc_cur_text(c)) is .Some(loc) {
+                let _ = wc_bump(mut c)
+                cb.local_get(loc.idx)
+                if loc.is_aggregate {
+                    return .Ok(loc.ty_name)
+                }
+                return .Ok("__ref")
+            }
+        }
+        return wc_emit_unary(mut c, mut m, mut cb)
+    }
+    if wc_eat(mut c, .Star) {
+        let ty = wc_emit_unary(mut c, mut m, mut cb)?
+        if ty == "__ref" || ty.is_empty() {
+            cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+            cb.i64_load(3, 0)
+            return .Ok("")
+        }
+        return .Ok(ty)
+    }
+    if wc_eat(mut c, .KwIf) {
+        wc_emit_if(mut c, mut m, mut cb, true)?
+        return .Ok("")
+    }
+    if wc_eat(mut c, .KwMatch) {
+        wc_emit_match(mut c, mut m, mut cb, true)?
+        return .Ok("")
+    }
+    if k == .LBrace {
+        wc_emit_block(mut c, mut m, mut cb, true)?
+        return .Ok("")
+    }
+    if wc_eat(mut c, .LBracket) {
+        // Array literal `[e0, e1, ...]` or repeat `[init; count]`.
+        if wc_eat(mut c, .RBracket) {
+            cb.i64_const(0)
+            return .Ok("__array")
+        }
+        let first_val = wc_alloc_temp(mut c, mut cb)
+        wc_emit_expr(mut c, mut m, mut cb, 1)?
+        cb.local_set(first_val)
+        if wc_eat(mut c, .Semi) {
+            let count: i64 = if wc_eval_const_bin(c, c.pos, 1) is .Some((cv, np)) {
+                c.pos = np
+                cv
+            } else {
+                let count_tok = wc_bump(mut c)
+                parse_rust_int(wc_text(c, count_tok))?
+            }
+            if count < 0 { return .Err("negative array length") }
+            wc_expect(mut c, .RBracket, "expected ']' in repeat array")?
+            let base = wc_alloc_temp(mut c, mut cb)
+            wc_emit_bump_alloc(mut c, mut cb, (count.to_u32()) * 8)
+            cb.local_set(base)
+            for i in 0..count.to_u64() {
+                cb.local_get(base)
+                cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+                cb.local_get(first_val)
+                cb.i64_store(3, (i * 8).to_u32())
+            }
+            cb.local_get(base)
+            return .Ok("__array")
+        }
+        let elem_temps: Vec<u32> = [first_val]
+        while wc_eat(mut c, .Comma) {
+            if wc_kind(c) == .RBracket { break }
+            let et = wc_alloc_temp(mut c, mut cb)
+            wc_emit_expr(mut c, mut m, mut cb, 1)?
+            cb.local_set(et)
+            elem_temps.push(et)
+        }
+        wc_expect(mut c, .RBracket, "expected ']' closing array literal")?
+        let base = wc_alloc_temp(mut c, mut cb)
+        wc_emit_bump_alloc(mut c, mut cb, (elem_temps.len().to_u32()) * 8)
+        cb.local_set(base)
+        for i in 0..elem_temps.len() {
+            cb.local_get(base)
+            cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+            cb.local_get(elem_temps[i])
+            cb.i64_store(3, (i * 8).to_u32())
+        }
+        cb.local_get(base)
+        return .Ok("__array")
+    }
+    if k == .StrLit {
+        let tok = wc_bump(mut c)
+        let raw = wc_text(c, tok).to_owned()
+        let off = wc_intern_str(mut c, raw)
+        cb.i64_const(off.to_i64())
+        return .Ok("__str")
+    }
+    if k == .Ident || k == .KwSelfLower || k == .KwSelfUpper {
+        let name_tok = wc_bump(mut c)
+        let raw_name = wc_text(c, name_tok).to_owned()
+        let name = wc_resolve_ty(c, raw_name)
+
+        // Path expression `Type::assoc(...)`, `Enum::Unit`, `Enum::Pay(expr)`, or `Type::CONST`.
+        if wc_eat(mut c, .ColonColon) {
+            if wc_kind(c) != .Ident { return .Err("expected identifier after '::'") }
+            let member = wc_text(c, wc_bump(mut c)).to_owned()
+            let mangled = "$name::$member"
+
+            if wc_find_enum_variant(c, name, member) is .Some((tag, has_pay)) {
+                let pay_tmp = wc_alloc_temp(mut c, mut cb)
+                if has_pay && wc_eat(mut c, .LParen) {
+                    wc_emit_expr(mut c, mut m, mut cb, 1)?
+                    wc_expect(mut c, .RParen, "expected ')' closing enum payload")?
+                    cb.local_set(pay_tmp)
+                } else {
+                    if wc_eat(mut c, .LParen) {
+                        if wc_kind(c) != .RParen {
+                            wc_emit_expr(mut c, mut m, mut cb, 1)?
+                            cb.local_set(pay_tmp)
+                        } else {
+                            cb.i64_const(0)
+                            cb.local_set(pay_tmp)
+                        }
+                        wc_expect(mut c, .RParen, "expected ')'")?
+                    } else {
+                        cb.i64_const(0)
+                        cb.local_set(pay_tmp)
+                    }
+                }
+                let base = wc_alloc_temp(mut c, mut cb)
+                wc_emit_bump_alloc(mut c, mut cb, 16)
+                cb.local_set(base)
+                cb.local_get(base)
+                cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+                cb.i64_const(tag)
+                cb.i64_store(3, 0)
+                cb.local_get(base)
+                cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+                cb.local_get(pay_tmp)
+                cb.i64_store(3, 8)
+                cb.local_get(base)
+                return .Ok(name)
+            }
+
+            if wc_eat(mut c, .LParen) {
+                let fd = match wc_find_func(c, mangled) {
+                    .Some(f) => f,
+                    .None => return .Err("unknown associated function '$mangled'"),
+                }
+                while wc_kind(c) != .RParen && wc_kind(c) != .Eof {
+                    wc_emit_expr(mut c, mut m, mut cb, 1)?
+                    if !wc_eat(mut c, .Comma) { break }
+                }
+                wc_expect(mut c, .RParen, "expected ')' after associated call args")?
+                cb.call(fd.fn_idx)
+                return .Ok(fd.ret_ty)
+            }
+
+            if wc_find_const(c, mangled) is .Some(cv) {
+                cb.i64_const(cv)
+                return .Ok("")
+            }
+            return .Err("unknown path '$mangled'")
+        }
+
+        // Macro call like println!(...) / print!(...) / eprintln!(...) / dbg!(...) -> no-op returning 0.
+        if wc_eat(mut c, .Bang) {
+            if wc_kind(c) == .LParen {
+                wc_skip_balanced(mut c, .LParen, .RParen)
+            } else if wc_kind(c) == .LBracket {
+                wc_skip_balanced(mut c, .LBracket, .RBracket)
+            } else if wc_kind(c) == .LBrace {
+                wc_skip_balanced(mut c, .LBrace, .RBrace)
+            }
+            cb.i64_const(0)
+            return .Ok("")
+        }
+
+        // Function call `foo(a, b, ...)` or indirect fn-ptr / closure call `f(a, b, ...)`.
+        if wc_eat(mut c, .LParen) {
+            if name == "print_i64" || name == "println_i64" {
+                while wc_kind(c) != .RParen && wc_kind(c) != .Eof {
+                    wc_emit_expr(mut c, mut m, mut cb, 1)?
+                    cb.op(quarz_wasm_emit.OP_DROP)
+                    if !wc_eat(mut c, .Comma) { break }
+                }
+                wc_expect(mut c, .RParen, "expected ')'")?
+                cb.i64_const(0)
+                return .Ok("")
+            }
+            if wc_find_local(c, name) is .Some(loc) {
+                wc_emit_load_local(mut cb, loc)
+                let argc: u32 = 0
+                while wc_kind(c) != .RParen && wc_kind(c) != .Eof {
+                    wc_emit_expr(mut c, mut m, mut cb, 1)?
+                    argc += 1
+                    if !wc_eat(mut c, .Comma) { break }
+                }
+                wc_expect(mut c, .RParen, "expected ')' after indirect call args")?
+                let disp_idx = wc_ensure_dispatch(mut c, mut m, argc)
+                cb.call(disp_idx)
+                return .Ok("")
+            }
+            let fd = match wc_find_func(c, name) {
+                .Some(f) => f,
+                .None => return .Err("unknown function '$name'"),
+            }
+            while wc_kind(c) != .RParen && wc_kind(c) != .Eof {
+                wc_emit_expr(mut c, mut m, mut cb, 1)?
+                if !wc_eat(mut c, .Comma) { break }
+            }
+            wc_expect(mut c, .RParen, "expected ')' after call args")?
+            cb.call(fd.fn_idx)
+            return .Ok(fd.ret_ty)
+        }
+
+        // Struct literal `Point { x: 1, y: 2 }`.
+        if wc_kind(c) == .LBrace && wc_find_struct(c, name) is .Some(si) {
+            let _ = wc_bump(mut c)
+            let byte_size = c.structs[si].byte_size
+            let base = wc_alloc_temp(mut c, mut cb)
+            wc_emit_bump_alloc(mut c, mut cb, byte_size)
+            cb.local_set(base)
+            while wc_kind(c) != .RBrace && wc_kind(c) != .Eof {
+                if wc_kind(c) != .Ident { return .Err("expected struct field name") }
+                let ft = wc_bump(mut c)
+                let fname = wc_text(c, ft).to_owned()
+                let foff = wc_find_field_offset(c, name, fname)?
+                let val_tmp = wc_alloc_temp(mut c, mut cb)
+                if wc_eat(mut c, .Colon) {
+                    wc_emit_expr(mut c, mut m, mut cb, 1)?
+                } else {
+                    match wc_find_local(c, fname) {
+                        .Some(l) => wc_emit_load_local(mut cb, l),
+                        .None => return .Err("unknown shorthand field '$fname'"),
+                    }
+                }
+                cb.local_set(val_tmp)
+                cb.local_get(base)
+                cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+                cb.local_get(val_tmp)
+                cb.i64_store(3, foff)
+                if !wc_eat(mut c, .Comma) { break }
+            }
+            wc_expect(mut c, .RBrace, "expected '}' closing struct literal")?
+            cb.local_get(base)
+            return .Ok(name)
+        }
+
+        // Local variable, const, or named function pointer value.
+        if wc_find_local(c, name) is .Some(loc) {
+            wc_emit_load_local(mut cb, loc)
+            return .Ok(loc.ty_name)
+        }
+        if wc_find_const(c, name) is .Some(cv) {
+            cb.i64_const(cv)
+            return .Ok("")
+        }
+        if wc_find_func(c, name) is .Some(fd) {
+            cb.i64_const(fd.fn_idx.to_i64())
+            return .Ok("__fn")
+        }
+        return .Err("unknown identifier '$name'")
+    }
+    .Err("unexpected token in expression")
+}
+
+priv fn wc_emit_unary(mut c: WCompiler, mut m: quarz_wasm_emit.WasmModule, mut cb: quarz_wasm_emit.CodeBuilder) -> Result<str, str> {
+    let ty_name = wc_emit_primary(mut c, mut m, mut cb)?
+    loop {
+        if wc_eat(mut c, .Dot) {
+            if wc_kind(c) == .IntLit {
+                let idx_tok = wc_bump(mut c)
+                let tidx = parse_rust_int(wc_text(c, idx_tok))?
+                if tidx < 0 { return .Err("negative tuple index") }
+                cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+                cb.i64_load(3, (tidx * 8).to_u32())
+                ty_name = ""
+                continue
+            }
+            if wc_kind(c) == .FloatLit {
+                // Handle nested tuple index `t.0.1` lexed as `.` + `FloatLit("0.1")`.
+                let ftok = wc_bump(mut c)
+                let ftxt = wc_text(c, ftok)
+                let dot_at: u64 = 0
+                let found_dot = for si in 0..ftxt.len() {
+                    if ftxt.byte(si) == '.' {
+                        dot_at = si
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !found_dot { return .Err("invalid tuple index literal") }
+                let i0 = parse_rust_int(ftxt[0..dot_at])?
+                let i1 = parse_rust_int(ftxt[(dot_at + 1)..ftxt.len()])?
+                cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+                cb.i64_load(3, (i0 * 8).to_u32())
+                cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+                cb.i64_load(3, (i1 * 8).to_u32())
+                ty_name = ""
+                continue
+            }
+            if wc_kind(c) != .Ident { return .Err("expected field or method name after '.'") }
+            let ft = wc_bump(mut c)
+            let fname = wc_text(c, ft).to_owned()
+            if wc_eat(mut c, .LParen) {
+                if fname == "len" && (ty_name == "__str" || ty_name == "__bytes" || ty_name.is_empty()) {
+                    if wc_find_method(c, ty_name, fname).is_none() {
+                        wc_expect(mut c, .RParen, "expected ')' after len()")?
+                        cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+                        cb.i64_load(3, 0)
+                        ty_name = ""
+                        continue
+                    }
+                }
+                if fname == "as_bytes" && (ty_name == "__str" || ty_name.is_empty()) {
+                    if wc_find_method(c, ty_name, fname).is_none() {
+                        wc_expect(mut c, .RParen, "expected ')' after as_bytes()")?
+                        ty_name = "__bytes"
+                        continue
+                    }
+                }
+                // Method call: receiver is already on stack as argument 0 (`self`).
+                let fd = match wc_find_method(c, ty_name, fname) {
+                    .Some(f) => f,
+                    .None => return .Err("unknown method '$fname'"),
+                }
+                while wc_kind(c) != .RParen && wc_kind(c) != .Eof {
+                    wc_emit_expr(mut c, mut m, mut cb, 1)?
+                    if !wc_eat(mut c, .Comma) { break }
+                }
+                wc_expect(mut c, .RParen, "expected ')' after method call args")?
+                cb.call(fd.fn_idx)
+                ty_name = fd.ret_ty
+            } else {
+                let foff = wc_find_field_offset(c, ty_name, fname)?
+                cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+                cb.i64_load(3, foff)
+                ty_name = ""
+            }
+        } else if wc_eat(mut c, .LBracket) {
+            let base_tmp = wc_alloc_temp(mut c, mut cb)
+            cb.local_set(base_tmp)
+            if ty_name == "__str" || ty_name == "__bytes" {
+                wc_emit_expr(mut c, mut m, mut cb, 1)?
+                cb.local_get(base_tmp)
+                cb.op(quarz_wasm_emit.OP_I64_ADD)
+                cb.i64_const(8)
+                cb.op(quarz_wasm_emit.OP_I64_ADD)
+                cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+                cb.i64_load(0, 0)
+                cb.i64_const(0xFF)
+                cb.op(quarz_wasm_emit.OP_I64_AND)
+                wc_expect(mut c, .RBracket, "expected ']' after byte index")?
+                ty_name = ""
+            } else {
+                wc_emit_expr(mut c, mut m, mut cb, 1)?
+                cb.i64_const(8)
+                cb.op(quarz_wasm_emit.OP_I64_MUL)
+                cb.local_get(base_tmp)
+                cb.op(quarz_wasm_emit.OP_I64_ADD)
+                cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+                cb.i64_load(3, 0)
+                wc_expect(mut c, .RBracket, "expected ']' after index")?
+                ty_name = ""
+            }
+        } else if wc_eat(mut c, .KwAs) {
+            let cast_ty = wc_read_simple_type_name(mut c)
+            if cast_ty == "i32" || cast_ty == "u32" {
+                cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+                if cast_ty == "i32" {
+                    cb.op(quarz_wasm_emit.OP_I64_EXTEND_I32_S)
+                } else {
+                    cb.op(quarz_wasm_emit.OP_I64_EXTEND_I32_U)
+                }
+            }
+            ty_name = ""
+        } else {
+            break
+        }
+    }
+    .Ok(ty_name)
+}
+
+priv fn wc_emit_expr(mut c: WCompiler, mut m: quarz_wasm_emit.WasmModule, mut cb: quarz_wasm_emit.CodeBuilder, min_prec: u32) -> Result<(), str> {
+    if min_prec == 1 {
+        if wc_eval_const_bin(c, c.pos, 1) is .Some((cv, np)) {
+            if wc_is_expr_end_for_fold(wc_pos_kind(c, np)) {
+                c.pos = np
+                cb.i64_const(cv)
+                return .Ok(())
+            }
+        }
+    }
+    let _ = wc_emit_unary(mut c, mut m, mut cb)?
+    loop {
+        let k = wc_kind(c)
+        let prec = wc_bin_prec(k)
+        if prec < min_prec || prec == 0 {
+            break
+        }
+        let _ = wc_bump(mut c)
+        if k == .AndAnd {
+            // Short-circuit lhs && rhs -> i64 (0 or 1).
+            wc_emit_cond_i32(mut cb)
+            cb.op_block(quarz_wasm_emit.OP_IF, quarz_wasm_emit.BLOCK_I64)
+            c.ctrl_depth += 1
+            wc_emit_expr(mut c, mut m, mut cb, prec + 1)?
+            wc_emit_cond_i32(mut cb)
+            wc_emit_bool_i64(mut cb)
+            cb.op(quarz_wasm_emit.OP_ELSE)
+            cb.i64_const(0)
+            cb.op(quarz_wasm_emit.OP_END)
+            c.ctrl_depth -= 1
+        } else if k == .OrOr {
+            // Short-circuit lhs || rhs -> i64 (0 or 1).
+            wc_emit_cond_i32(mut cb)
+            cb.op_block(quarz_wasm_emit.OP_IF, quarz_wasm_emit.BLOCK_I64)
+            c.ctrl_depth += 1
+            cb.i64_const(1)
+            cb.op(quarz_wasm_emit.OP_ELSE)
+            wc_emit_expr(mut c, mut m, mut cb, prec + 1)?
+            wc_emit_cond_i32(mut cb)
+            wc_emit_bool_i64(mut cb)
+            cb.op(quarz_wasm_emit.OP_END)
+            c.ctrl_depth -= 1
+        } else {
+            wc_emit_expr(mut c, mut m, mut cb, prec + 1)?
+            match k {
+                .Plus => cb.op(quarz_wasm_emit.OP_I64_ADD),
+                .Minus => cb.op(quarz_wasm_emit.OP_I64_SUB),
+                .Star => cb.op(quarz_wasm_emit.OP_I64_MUL),
+                .Slash => cb.op(quarz_wasm_emit.OP_I64_DIV_S),
+                .Percent => cb.op(quarz_wasm_emit.OP_I64_REM_S),
+                .Amp => cb.op(quarz_wasm_emit.OP_I64_AND),
+                .Pipe => cb.op(quarz_wasm_emit.OP_I64_OR),
+                .Caret => cb.op(quarz_wasm_emit.OP_I64_XOR),
+                .Shl => cb.op(quarz_wasm_emit.OP_I64_SHL),
+                .Shr => cb.op(quarz_wasm_emit.OP_I64_SHR_S),
+                .EqEq => { cb.op(quarz_wasm_emit.OP_I64_EQ); wc_emit_bool_i64(mut cb) },
+                .BangEq => { cb.op(quarz_wasm_emit.OP_I64_NE); wc_emit_bool_i64(mut cb) },
+                .Lt => { cb.op(quarz_wasm_emit.OP_I64_LT_S); wc_emit_bool_i64(mut cb) },
+                .LtEq => { cb.op(quarz_wasm_emit.OP_I64_LE_S); wc_emit_bool_i64(mut cb) },
+                .Gt => { cb.op(quarz_wasm_emit.OP_I64_GT_S); wc_emit_bool_i64(mut cb) },
+                .GtEq => { cb.op(quarz_wasm_emit.OP_I64_GE_S); wc_emit_bool_i64(mut cb) },
+                _ => return .Err("unsupported binary operator"),
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn wc_apply_compound_op(mut cb: quarz_wasm_emit.CodeBuilder, op: quarz_rust_parser.TokenKind) -> Result<(), str> {
+    match op {
+        .PlusEq => cb.op(quarz_wasm_emit.OP_I64_ADD),
+        .MinusEq => cb.op(quarz_wasm_emit.OP_I64_SUB),
+        .StarEq => cb.op(quarz_wasm_emit.OP_I64_MUL),
+        .SlashEq => cb.op(quarz_wasm_emit.OP_I64_DIV_S),
+        .PercentEq => cb.op(quarz_wasm_emit.OP_I64_REM_S),
+        .AmpEq => cb.op(quarz_wasm_emit.OP_I64_AND),
+        .PipeEq => cb.op(quarz_wasm_emit.OP_I64_OR),
+        .CaretEq => cb.op(quarz_wasm_emit.OP_I64_XOR),
+        .ShlEq => cb.op(quarz_wasm_emit.OP_I64_SHL),
+        .ShrEq => cb.op(quarz_wasm_emit.OP_I64_SHR_S),
+        _ => return .Err("unsupported compound assignment operator"),
+    }
+    .Ok(())
+}
+
+priv fn wc_is_assign_op(k: quarz_rust_parser.TokenKind) -> bool {
+    match k {
+        .Eq => true,
+        .PlusEq => true,
+        .MinusEq => true,
+        .StarEq => true,
+        .SlashEq => true,
+        .PercentEq => true,
+        .AmpEq => true,
+        .PipeEq => true,
+        .CaretEq => true,
+        .ShlEq => true,
+        .ShrEq => true,
+        _ => false,
+    }
+}
+
+priv fn wc_emit_block(mut c: WCompiler, mut m: quarz_wasm_emit.WasmModule, mut cb: quarz_wasm_emit.CodeBuilder, need_val: bool) -> Result<(), str> {
+    wc_expect(mut c, .LBrace, "expected '{'")?
+    let saved_locals = c.locals.len()
+    let saved_consts = c.consts.len()
+    let produced_val = false
+
+    while wc_kind(c) != .RBrace && wc_kind(c) != .Eof {
+        if wc_eat(mut c, .Semi) {
+            continue
+        }
+        if wc_eat(mut c, .KwConst) {
+            if wc_kind(c) != .Ident { return .Err("expected const name") }
+            let cname = wc_text(c, wc_bump(mut c)).to_owned()
+            if wc_eat(mut c, .Colon) { wc_skip_type(mut c) }
+            wc_expect(mut c, .Eq, "expected '=' in const declaration")?
+            if wc_eval_const_bin(c, c.pos, 1) is .Some((cv, np)) {
+                c.consts.push(WConstDef { name: cname, val: cv })
+                c.pos = np
+            } else {
+                return .Err("const initializer '$cname' is not a constant expression")
+            }
+            let _ = wc_eat(mut c, .Semi)
+            continue
+        }
+        if wc_eat(mut c, .KwLet) {
+            // Tuple destructuring: `let (x, y) = expr;`
+            if wc_kind(c) == .LParen {
+                let _ = wc_bump(mut c)
+                let binders: Vec<str> = []
+                while wc_kind(c) != .RParen && wc_kind(c) != .Eof {
+                    let _ = wc_eat(mut c, .KwMut)
+                    if wc_kind(c) == .Ident {
+                        binders.push(wc_text(c, wc_bump(mut c)).to_owned())
+                    } else if wc_cur_text(c) == "_" {
+                        let _ = wc_bump(mut c)
+                        binders.push("_")
+                    } else {
+                        return .Err("expected identifier in tuple destructuring")
+                    }
+                    if !wc_eat(mut c, .Comma) { break }
+                }
+                wc_expect(mut c, .RParen, "expected ')' in tuple destructuring")?
+                if wc_eat(mut c, .Colon) {
+                    wc_skip_type(mut c)
+                }
+                wc_expect(mut c, .Eq, "expected '=' in tuple destructuring")?
+                let tup_tmp = wc_alloc_temp(mut c, mut cb)
+                wc_emit_expr(mut c, mut m, mut cb, 1)?
+                cb.local_set(tup_tmp)
+                for bi in 0..binders.len() {
+                    let bname = binders[bi].clone()
+                    if bname != "_" {
+                        let boxed = wc_is_addr_taken(c, bname)
+                        let bidx = wc_alloc_local_ex(mut c, mut cb, bname, "", boxed, false)
+                        if boxed {
+                            wc_emit_bump_alloc(mut c, mut cb, 8)
+                            cb.local_set(bidx)
+                            cb.local_get(bidx)
+                            cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+                            cb.local_get(tup_tmp)
+                            cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+                            cb.i64_load(3, (bi * 8).to_u32())
+                            cb.i64_store(3, 0)
+                        } else {
+                            cb.local_get(tup_tmp)
+                            cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+                            cb.i64_load(3, (bi * 8).to_u32())
+                            cb.local_set(bidx)
+                        }
+                    }
+                }
+                let _ = wc_eat(mut c, .Semi)
+                continue
+            }
+            let _ = wc_eat(mut c, .KwMut)
+            if wc_kind(c) != .Ident { return .Err("expected local variable name") }
+            let name_tok = wc_bump(mut c)
+            let name = wc_text(c, name_tok).to_owned()
+            let ty_name = ""
+            let is_agg = false
+            if wc_eat(mut c, .Colon) {
+                let (ti, ia) = wc_read_type_info(mut c)
+                ty_name = ti
+                is_agg = ia
+            }
+            let has_init = wc_eat(mut c, .Eq)
+            if has_init {
+                // Infer struct/enum/str/array/tuple/fn type from RHS initializer.
+                let rk = wc_kind(c)
+                if rk == .StrLit {
+                    ty_name = "__str"
+                    is_agg = true
+                } else if rk == .LBracket {
+                    ty_name = "__array"
+                    is_agg = true
+                } else if rk == .Pipe || rk == .OrOr {
+                    ty_name = "__fn"
+                } else if rk == .LParen {
+                    // Check if tuple literal (has top-level comma before matching ')').
+                    let scan = c.pos + 1
+                    let pd: u32 = 1
+                    while scan < c.toks.len() && pd > 0 {
+                        let sk = wc_pos_kind(c, scan)
+                        if sk == .LParen { pd += 1 }
+                        else if sk == .RParen { pd -= 1 }
+                        else if sk == .Comma && pd == 1 {
+                            ty_name = "__tuple"
+                            is_agg = true
+                            break
+                        }
+                        scan += 1
+                    }
+                } else if rk == .Ident || rk == .KwSelfUpper {
+                    let cand = wc_resolve_ty(c, wc_cur_text(c).to_owned())
+                    let pk1 = wc_peek(c, 1)
+                    if pk1 == .LBrace && wc_find_struct(c, cand).is_some() {
+                        ty_name = cand
+                        is_agg = true
+                    } else if pk1 == .ColonColon {
+                        if wc_find_enum(c, cand).is_some() {
+                            ty_name = cand
+                            is_agg = true
+                        } else if wc_peek(c, 2) == .Ident {
+                            let m_name = wc_pos_text(c, c.pos + 2)
+                            if wc_find_func(c, "$cand::$m_name") is .Some(fd) {
+                                if !fd.ret_ty.is_empty() {
+                                    ty_name = fd.ret_ty
+                                    is_agg = wc_type_is_aggregate(c, ty_name)
+                                }
+                            }
+                        }
+                    } else if pk1 == .Semi || pk1 == .RBrace {
+                        if wc_find_local(c, cand) is .Some(rl) {
+                            if ty_name.is_empty() {
+                                ty_name = rl.ty_name
+                                is_agg = rl.is_aggregate
+                            }
+                        } else if wc_find_func(c, cand).is_some() {
+                            ty_name = "__fn"
+                        }
+                    }
+                }
+            }
+            let boxed = !is_agg && wc_is_addr_taken(c, name)
+            if boxed {
+                let init_tmp = wc_alloc_temp(mut c, mut cb)
+                if has_init {
+                    wc_emit_expr(mut c, mut m, mut cb, 1)?
+                } else {
+                    cb.i64_const(0)
+                }
+                cb.local_set(init_tmp)
+                let idx = wc_alloc_local_ex(mut c, mut cb, name, ty_name, true, is_agg)
+                wc_emit_bump_alloc(mut c, mut cb, 8)
+                cb.local_set(idx)
+                cb.local_get(idx)
+                cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+                cb.local_get(init_tmp)
+                cb.i64_store(3, 0)
+            } else {
+                if has_init {
+                    wc_emit_expr(mut c, mut m, mut cb, 1)?
+                } else {
+                    cb.i64_const(0)
+                }
+                let idx = wc_alloc_local_ex(mut c, mut cb, name, ty_name, false, is_agg)
+                cb.local_set(idx)
+            }
+            let _ = wc_eat(mut c, .Semi)
+            continue
+        }
+        if wc_eat(mut c, .KwReturn) {
+            if wc_kind(c) == .Semi || wc_kind(c) == .RBrace {
+                cb.i64_const(0)
+            } else {
+                wc_emit_expr(mut c, mut m, mut cb, 1)?
+            }
+            cb.op(quarz_wasm_emit.OP_RETURN)
+            let _ = wc_eat(mut c, .Semi)
+            produced_val = true
+            continue
+        }
+        if wc_eat(mut c, .KwBreak) {
+            if c.loops.is_empty() { return .Err("break outside loop") }
+            let target = c.loops[c.loops.len() - 1]
+            cb.br(c.ctrl_depth - target.break_depth)
+            let _ = wc_eat(mut c, .Semi)
+            continue
+        }
+        if wc_eat(mut c, .KwContinue) {
+            if c.loops.is_empty() { return .Err("continue outside loop") }
+            let target = c.loops[c.loops.len() - 1]
+            cb.br(c.ctrl_depth - target.cont_depth)
+            let _ = wc_eat(mut c, .Semi)
+            continue
+        }
+        if wc_eat(mut c, .KwFor) {
+            wc_emit_for(mut c, mut m, mut cb)?
+            continue
+        }
+        if wc_eat(mut c, .KwWhile) {
+            wc_emit_while(mut c, mut m, mut cb)?
+            continue
+        }
+        if wc_eat(mut c, .KwLoop) {
+            wc_emit_loop(mut c, mut m, mut cb)?
+            continue
+        }
+        if wc_eat(mut c, .KwIf) {
+            let save_pos = c.pos
+            let is_tail_val = need_val && {
+                // Peek: if followed by `;` or not immediately before `}`, treat as void.
+                let _ = save_pos
+                false
+            }
+            let _ = is_tail_val
+            wc_emit_if(mut c, mut m, mut cb, need_val)?
+            if wc_kind(c) == .RBrace {
+                if need_val { produced_val = true }
+            } else {
+                if need_val { cb.op(quarz_wasm_emit.OP_DROP) }
+                let _ = wc_eat(mut c, .Semi)
+            }
+            continue
+        }
+        if wc_eat(mut c, .KwMatch) {
+            wc_emit_match(mut c, mut m, mut cb, need_val)?
+            if wc_kind(c) == .RBrace {
+                if need_val { produced_val = true }
+            } else {
+                if need_val { cb.op(quarz_wasm_emit.OP_DROP) }
+                let _ = wc_eat(mut c, .Semi)
+            }
+            continue
+        }
+
+        // Handle dereference assignment: `*p = e`, `*p += e`.
+        if wc_kind(c) == .Star && wc_peek(c, 1) == .Ident && wc_is_assign_op(wc_peek(c, 2)) {
+            let _ = wc_bump(mut c) // '*'
+            let name_tok = wc_bump(mut c)
+            let name = wc_text(c, name_tok)
+            let loc = match wc_find_local(c, name) {
+                .Some(l) => l,
+                .None => return .Err("unknown pointer local '$name' in deref write"),
+            }
+            let op = wc_bump(mut c).kind
+            wc_emit_load_local(mut cb, loc)
+            cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+            if op == .Eq {
+                wc_emit_expr(mut c, mut m, mut cb, 1)?
+            } else {
+                wc_emit_load_local(mut cb, loc)
+                cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+                cb.i64_load(3, 0)
+                wc_emit_expr(mut c, mut m, mut cb, 1)?
+                wc_apply_compound_op(mut cb, op)?
+            }
+            cb.i64_store(3, 0)
+            let _ = wc_eat(mut c, .Semi)
+            continue
+        }
+
+        // Handle assignments: `x = e`, `x += e`, `p.x = e`, `t.0 = e`, `a[i] = e`.
+        if wc_kind(c) == .Ident && wc_is_assign_op(wc_peek(c, 1)) {
+            let name_tok = wc_bump(mut c)
+            let name = wc_text(c, name_tok)
+            let loc = match wc_find_local(c, name) {
+                .Some(l) => l,
+                .None => return .Err("unknown local '$name' in assignment"),
+            }
+            let op = wc_bump(mut c).kind
+            wc_emit_store_local_begin(mut cb, loc)
+            if op == .Eq {
+                wc_emit_expr(mut c, mut m, mut cb, 1)?
+            } else {
+                wc_emit_load_local(mut cb, loc)
+                wc_emit_expr(mut c, mut m, mut cb, 1)?
+                wc_apply_compound_op(mut cb, op)?
+            }
+            wc_emit_store_local_end(mut cb, loc)
+            let _ = wc_eat(mut c, .Semi)
+            continue
+        }
+        if wc_kind(c) == .Ident && wc_peek(c, 1) == .Dot && wc_peek(c, 2) == .IntLit && wc_is_assign_op(wc_peek(c, 3)) {
+            let name_tok = wc_bump(mut c)
+            let name = wc_text(c, name_tok)
+            let loc = match wc_find_local(c, name) {
+                .Some(l) => l,
+                .None => return .Err("unknown tuple '$name' in element write"),
+            }
+            let _ = wc_bump(mut c) // '.'
+            let it = wc_bump(mut c)
+            let tidx = parse_rust_int(wc_text(c, it))?
+            if tidx < 0 { return .Err("negative tuple index in write") }
+            let foff = (tidx * 8).to_u32()
+            let op = wc_bump(mut c).kind
+            wc_emit_load_local(mut cb, loc)
+            cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+            if op == .Eq {
+                wc_emit_expr(mut c, mut m, mut cb, 1)?
+            } else {
+                wc_emit_load_local(mut cb, loc)
+                cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+                cb.i64_load(3, foff)
+                wc_emit_expr(mut c, mut m, mut cb, 1)?
+                wc_apply_compound_op(mut cb, op)?
+            }
+            cb.i64_store(3, foff)
+            let _ = wc_eat(mut c, .Semi)
+            continue
+        }
+        if wc_kind(c) == .Ident && wc_peek(c, 1) == .Dot && wc_peek(c, 2) == .Ident && wc_is_assign_op(wc_peek(c, 3)) {
+            let name_tok = wc_bump(mut c)
+            let name = wc_text(c, name_tok)
+            let loc = match wc_find_local(c, name) {
+                .Some(l) => l,
+                .None => return .Err("unknown local '$name' in field write"),
+            }
+            let _ = wc_bump(mut c) // '.'
+            let ft = wc_bump(mut c)
+            let foff = wc_find_field_offset(c, loc.ty_name, wc_text(c, ft))?
+            let op = wc_bump(mut c).kind
+            wc_emit_load_local(mut cb, loc)
+            cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+            if op == .Eq {
+                wc_emit_expr(mut c, mut m, mut cb, 1)?
+            } else {
+                wc_emit_load_local(mut cb, loc)
+                cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+                cb.i64_load(3, foff)
+                wc_emit_expr(mut c, mut m, mut cb, 1)?
+                wc_apply_compound_op(mut cb, op)?
+            }
+            cb.i64_store(3, foff)
+            let _ = wc_eat(mut c, .Semi)
+            continue
+        }
+        if wc_kind(c) == .Ident && wc_peek(c, 1) == .LBracket {
+            let saved_p = c.pos
+            let name_tok = wc_bump(mut c)
+            let _ = wc_bump(mut c) // '['
+            // Skip balanced brackets to check if followed by assignment operator.
+            let depth: u32 = 1
+            while wc_kind(c) != .Eof && depth > 0 {
+                let kk = wc_bump(mut c).kind
+                if kk == .LBracket { depth += 1 } else if kk == .RBracket { depth -= 1 }
+            }
+            if wc_is_assign_op(wc_kind(c)) {
+                let name = wc_text(c, name_tok)
+                let loc = match wc_find_local(c, name) {
+                    .Some(l) => l,
+                    .None => return .Err("unknown array '$name' in index write"),
+                }
+                let assign_pos = c.pos
+                let op = wc_kind(c)
+                c.pos = saved_p + 2
+                let addr_tmp = wc_alloc_temp(mut c, mut cb)
+                wc_emit_load_local(mut cb, loc)
+                wc_emit_expr(mut c, mut m, mut cb, 1)?
+                cb.i64_const(8)
+                cb.op(quarz_wasm_emit.OP_I64_MUL)
+                cb.op(quarz_wasm_emit.OP_I64_ADD)
+                cb.local_set(addr_tmp)
+                c.pos = assign_pos + 1
+                cb.local_get(addr_tmp)
+                cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+                if op == .Eq {
+                    wc_emit_expr(mut c, mut m, mut cb, 1)?
+                } else {
+                    cb.local_get(addr_tmp)
+                    cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+                    cb.i64_load(3, 0)
+                    wc_emit_expr(mut c, mut m, mut cb, 1)?
+                    wc_apply_compound_op(mut cb, op)?
+                }
+                cb.i64_store(3, 0)
+                let _ = wc_eat(mut c, .Semi)
+                continue
+            } else {
+                c.pos = saved_p
+            }
+        }
+
+        // General expression statement or trailing expression.
+        wc_emit_expr(mut c, mut m, mut cb, 1)?
+        if wc_eat(mut c, .Semi) {
+            cb.op(quarz_wasm_emit.OP_DROP)
+        } else if wc_kind(c) == .RBrace && need_val {
+            produced_val = true
+        } else {
+            cb.op(quarz_wasm_emit.OP_DROP)
+        }
+    }
+
+    wc_expect(mut c, .RBrace, "expected '}'")?
+    while c.locals.len() > saved_locals {
+        let _ = c.locals.pop() catch { NotFound {} => return .Err("local stack underflow") }
+    }
+    while c.consts.len() > saved_consts {
+        let _ = c.consts.pop() catch { NotFound {} => return .Err("const stack underflow") }
+    }
+    if need_val && !produced_val {
+        cb.i64_const(0)
+    }
+    .Ok(())
+}
+
+priv fn wc_compile_one_fn(mut c: WCompiler, mut m: quarz_wasm_emit.WasmModule, impl_ty: str) -> Result<(), str> {
+    let fname_tok = wc_bump(mut c)
+    let raw_name = wc_text(c, fname_tok).to_owned()
+    let fname = if impl_ty.is_empty() { raw_name } else { "$impl_ty::$raw_name" }
+    if wc_kind(c) == .Lt {
+        wc_skip_balanced(mut c, .Lt, .Gt)
+    }
+    wc_expect(mut c, .LParen, "expected '('")?
+    c.locals.clear()
+    c.loops.clear()
+    c.ctrl_depth = 0
+    c.cur_impl_ty = impl_ty.clone()
+    let p_idx: u32 = 0
+    while wc_kind(c) != .RParen && wc_kind(c) != .Eof {
+        let _ = wc_eat(mut c, .Amp)
+        let _ = wc_eat(mut c, .KwMut)
+        let pname = if wc_kind(c) == .Ident || wc_kind(c) == .KwSelfLower {
+            wc_text(c, wc_bump(mut c)).to_owned()
+        } else {
+            ""
+        }
+        let pty = if pname == "self" { impl_ty.clone() } else { "" }
+        let p_agg = pname == "self" && !impl_ty.is_empty()
+        if wc_eat(mut c, .Colon) {
+            let (ti, ia) = wc_read_type_info(mut c)
+            pty = ti
+            p_agg = ia
+        }
+        c.locals.push(WLocal { name: pname, idx: p_idx, ty_name: pty, is_boxed: false, is_aggregate: p_agg })
+        p_idx += 1
+        if !wc_eat(mut c, .Comma) { break }
+    }
+    c.next_local = p_idx
+    wc_expect(mut c, .RParen, "expected ')'")?
+    let has_ret = false
+    if wc_eat(mut c, .Arrow) {
+        if wc_kind(c) == .LParen && wc_peek(c, 1) == .RParen {
+            let _ = wc_bump(mut c)
+            let _ = wc_bump(mut c)
+        } else {
+            has_ret = true
+            wc_skip_type(mut c)
+        }
+    }
+    c.has_ret = has_ret
+    wc_scan_addr_taken(mut c, c.pos)
+    let cb = quarz_wasm_emit.CodeBuilder.new()
+    // Box any scalar parameter whose address is taken in this function body.
+    let n_params = c.locals.len()
+    for pi in 0..n_params {
+        if !c.locals[pi].is_aggregate && wc_is_addr_taken(c, c.locals[pi].name) {
+            let raw_idx = c.locals[pi].idx
+            let slot_idx = wc_alloc_temp(mut c, mut cb)
+            wc_emit_bump_alloc(mut c, mut cb, 8)
+            cb.local_set(slot_idx)
+            cb.local_get(slot_idx)
+            cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+            cb.local_get(raw_idx)
+            cb.i64_store(3, 0)
+            c.locals[pi].idx = slot_idx
+            c.locals[pi].is_boxed = true
+        }
+    }
+    wc_emit_block(mut c, mut m, mut cb, true)?
+    if wc_find_func(c, fname) is .Some(fd) {
+        wc_set_fn_body(mut c, fd.fn_idx, cb.finish_bytes())
+        if impl_ty.is_empty() && fname == "main" {
+            m.add_export("main", quarz_wasm_emit.KIND_FUNC, fd.fn_idx)
+        }
+    } else {
+        return .Err("internal error: missing WFuncDef for '$fname'")
+    }
+    c.cur_impl_ty = ""
+    .Ok(())
+}
+
+priv fn wc_compile_closures(mut c: WCompiler, mut m: quarz_wasm_emit.WasmModule) -> Result<(), str> {
+    let i: u64 = 0
+    while i < c.closure_jobs.len() {
+        let job = c.closure_jobs[i]
+        i += 1
+        c.locals.clear()
+        c.loops.clear()
+        c.ctrl_depth = 0
+        c.cur_impl_ty = ""
+        c.pos = job.params_pos
+        let p_idx: u32 = 0
+        if wc_eat(mut c, .OrOr) {
+            // 0 params
+        } else if wc_eat(mut c, .Pipe) {
+            while wc_kind(c) != .Pipe && wc_kind(c) != .Eof {
+                let _ = wc_eat(mut c, .Amp)
+                let _ = wc_eat(mut c, .KwMut)
+                let pname = if wc_kind(c) == .Ident {
+                    wc_text(c, wc_bump(mut c)).to_owned()
+                } else {
+                    ""
+                }
+                let pty = ""
+                let p_agg = false
+                if wc_eat(mut c, .Colon) {
+                    let (ti, ia) = wc_read_type_info(mut c)
+                    pty = ti
+                    p_agg = ia
+                }
+                c.locals.push(WLocal { name: pname, idx: p_idx, ty_name: pty, is_boxed: false, is_aggregate: p_agg })
+                p_idx += 1
+                if !wc_eat(mut c, .Comma) { break }
+            }
+            let _ = wc_eat(mut c, .Pipe)
+        }
+        c.next_local = p_idx
+        c.pos = job.body_pos
+        if job.is_block {
+            wc_scan_addr_taken(mut c, c.pos)
+        } else {
+            c.addr_taken.clear()
+        }
+        let cb = quarz_wasm_emit.CodeBuilder.new()
+        let n_params = c.locals.len()
+        for pi in 0..n_params {
+            if !c.locals[pi].is_aggregate && wc_is_addr_taken(c, c.locals[pi].name) {
+                let raw_idx = c.locals[pi].idx
+                let slot_idx = wc_alloc_temp(mut c, mut cb)
+                wc_emit_bump_alloc(mut c, mut cb, 8)
+                cb.local_set(slot_idx)
+                cb.local_get(slot_idx)
+                cb.op(quarz_wasm_emit.OP_I32_WRAP_I64)
+                cb.local_get(raw_idx)
+                cb.i64_store(3, 0)
+                c.locals[pi].idx = slot_idx
+                c.locals[pi].is_boxed = true
+            }
+        }
+        if job.is_block {
+            wc_emit_block(mut c, mut m, mut cb, true)?
+        } else {
+            wc_emit_expr(mut c, mut m, mut cb, 1)?
+        }
+        wc_set_fn_body(mut c, job.fn_idx, cb.finish_bytes())
+    }
+    .Ok(())
+}
+
+priv fn wc_emit_dispatches(mut c: WCompiler) {
+    for di in 0..c.dispatches.len() {
+        let d = c.dispatches[di]
+        let cb = quarz_wasm_emit.CodeBuilder.new()
+        let open_ifs: u32 = 0
+        for fi in 0..c.funcs.len() {
+            let f = c.funcs[fi]
+            if f.param_count == d.arity {
+                cb.local_get(0) // fn_id
+                cb.i64_const(f.fn_idx.to_i64())
+                cb.op(quarz_wasm_emit.OP_I64_EQ)
+                cb.op_block(quarz_wasm_emit.OP_IF, quarz_wasm_emit.BLOCK_I64)
+                for ai in 0..d.arity {
+                    cb.local_get(ai + 1)
+                }
+                cb.call(f.fn_idx)
+                cb.op(quarz_wasm_emit.OP_ELSE)
+                open_ifs += 1
+            }
+        }
+        cb.i64_const(0)
+        for _ in 0..open_ifs {
+            cb.op(quarz_wasm_emit.OP_END)
+        }
+        wc_set_fn_body(mut c, d.fn_idx, cb.finish_bytes())
+    }
+}
+
+priv fn wc_compile_funcs(mut c: WCompiler, mut m: quarz_wasm_emit.WasmModule) -> Result<(), str> {
+    c.pos = 0
+    while wc_kind(c) != .Eof {
+        while wc_kind(c) == .Pound {
+            let _ = wc_bump(mut c)
+            if wc_kind(c) == .LBracket {
+                wc_skip_balanced(mut c, .LBracket, .RBracket)
+            }
+        }
+        let _ = wc_eat(mut c, .KwPub)
+        if wc_kind(c) == .LParen {
+            wc_skip_balanced(mut c, .LParen, .RParen)
+        }
+        if wc_eat(mut c, .KwStruct) {
+            if wc_kind(c) == .Ident { let _ = wc_bump(mut c) }
+            if wc_kind(c) == .LBrace {
+                wc_skip_balanced(mut c, .LBrace, .RBrace)
+            } else {
+                while wc_kind(c) != .Semi && wc_kind(c) != .Eof { let _ = wc_bump(mut c) }
+                let _ = wc_eat(mut c, .Semi)
+            }
+        } else if wc_eat(mut c, .KwEnum) {
+            if wc_kind(c) == .Ident { let _ = wc_bump(mut c) }
+            if wc_kind(c) == .LBrace {
+                wc_skip_balanced(mut c, .LBrace, .RBrace)
+            }
+        } else if wc_eat(mut c, .KwImpl) {
+            if wc_kind(c) == .Lt {
+                wc_skip_balanced(mut c, .Lt, .Gt)
+            }
+            if wc_kind(c) != .Ident { return .Err("expected type name after impl") }
+            let impl_ty = wc_text(c, wc_bump(mut c)).to_owned()
+            if wc_kind(c) == .Lt {
+                wc_skip_balanced(mut c, .Lt, .Gt)
+            }
+            if wc_eat(mut c, .KwFor) {
+                if wc_kind(c) == .Ident {
+                    impl_ty = wc_text(c, wc_bump(mut c)).to_owned()
+                    if wc_kind(c) == .Lt {
+                        wc_skip_balanced(mut c, .Lt, .Gt)
+                    }
+                }
+            }
+            if wc_eat(mut c, .LBrace) {
+                while wc_kind(c) != .RBrace && wc_kind(c) != .Eof {
+                    while wc_kind(c) == .Pound {
+                        let _ = wc_bump(mut c)
+                        if wc_kind(c) == .LBracket {
+                            wc_skip_balanced(mut c, .LBracket, .RBracket)
+                        }
+                    }
+                    let _ = wc_eat(mut c, .KwPub)
+                    if wc_eat(mut c, .KwFn) {
+                        wc_compile_one_fn(mut c, mut m, impl_ty)?
+                    } else if wc_eat(mut c, .KwConst) {
+                        while wc_kind(c) != .Semi && wc_kind(c) != .Eof { let _ = wc_bump(mut c) }
+                        let _ = wc_eat(mut c, .Semi)
+                    } else if wc_kind(c) == .LBrace {
+                        wc_skip_balanced(mut c, .LBrace, .RBrace)
+                    } else {
+                        let _ = wc_bump(mut c)
+                    }
+                }
+                let _ = wc_eat(mut c, .RBrace)
+            }
+        } else if wc_eat(mut c, .KwConst) {
+            while wc_kind(c) != .Semi && wc_kind(c) != .Eof { let _ = wc_bump(mut c) }
+            let _ = wc_eat(mut c, .Semi)
+        } else if wc_eat(mut c, .KwFn) {
+            wc_compile_one_fn(mut c, mut m, "")?
+        } else if wc_kind(c) == .LBrace {
+            wc_skip_balanced(mut c, .LBrace, .RBrace)
+        } else {
+            let _ = wc_bump(mut c)
+        }
+    }
+    .Ok(())
+}
+
+pub fn compile_rust_to_wasm(src: str) -> Result<Vec<u8>, str> {
+    let ast = quarz_rust_parser.parse_edition(src, .Rust2021)
+    if !ast.errors.is_empty() {
+        return .Err(ast.errors[0].msg.clone())
+    }
+    let toks = quarz_rust_parser.lex(src, .Rust2021)
+    let m = quarz_wasm_emit.WasmModule.new()
+
+    let c = WCompiler {
+        src: src.clone(),
+        toks: move toks,
+        pos: 0,
+        structs: [],
+        enums: [],
+        consts: [],
+        funcs: [],
+        locals: [],
+        next_local: 0,
+        ctrl_depth: 0,
+        loops: [],
+        mem_used: false,
+        has_ret: false,
+        cur_impl_ty: "",
+        str_entries: [],
+        next_str_off: 16,
+        addr_taken: [],
+        closure_jobs: [],
+        dispatches: [],
+        fn_bodies: [],
+        next_closure_id: 0,
+    }
+    wc_collect_items(mut c, mut m)?
+    if wc_find_func(c, "main").is_none() {
+        return .Err("missing `fn main` in Rust source")
+    }
+    wc_compile_funcs(mut c, mut m)?
+    wc_compile_closures(mut c, mut m)?
+    wc_emit_dispatches(mut c)
+    for fi in 0..c.fn_bodies.len() {
+        m.add_code_bytes(c.fn_bodies[fi].clone())
+    }
+    // Global 0: mutable i32 linear-memory bump allocator starting past interned string data.
+    let heap_start: u32 = (c.next_str_off + 15) & (0xFFFF_FFF8u32)
+    if heap_start < 1024 {
+        heap_start = 1024
+    }
+    let min_pages: u32 = (heap_start / 65536) + 1
+    let max_pages: u32 = if min_pages + 15 > 16 { min_pages + 15 } else { 16 }
+    let _mem = m.add_memory(min_pages, .Some(max_pages))
+    let _heap_ptr = m.add_global(.I32, .Mut, heap_start.to_i32())
+    for si in 0..c.str_entries.len() {
+        m.add_data(0, c.str_entries[si].offset, c.str_entries[si].bytes.view_of())
+    }
+    let bytes = m.emit()
+    match quarz_wasm_emit.validate_wasm(bytes.view_of()) {
+        .Ok(_) => .Ok(bytes),
+        .Err(_) => .Err("emitted WASM module failed structural validation"),
+    }
+}

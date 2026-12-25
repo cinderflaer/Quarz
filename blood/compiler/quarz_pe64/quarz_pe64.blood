@@ -1,0 +1,949 @@
+namespace quarz_pe64
+
+// Zero-panic, bounds-checked PE/COFF 64-bit (PE32+) reader covering DOS/COFF/
+// Optional64 headers, data directories, section headers, RVA->offset mapping,
+// export tables (named, ordinal-only, forwarded), and import tables (ILT/IAT,
+// hint/name, ordinal-by-bit-63).
+
+pub const DOS_MAGIC_MZ: u16 = 0x5a4du16
+pub const PE_SIGNATURE: u32 = 0x00004550u32
+pub const PE32_PLUS_MAGIC: u16 = 0x020bu16
+
+pub const MACHINE_AMD64: u16 = 0x8664u16
+pub const MACHINE_ARM64: u16 = 0xaa64u16
+pub const MACHINE_I386: u16 = 0x014cu16
+
+pub const SCN_CNT_CODE: u32 = 0x00000020u32
+pub const SCN_CNT_INIT_DATA: u32 = 0x00000040u32
+pub const SCN_MEM_EXECUTE: u32 = 0x20000000u32
+pub const SCN_MEM_READ: u32 = 0x40000000u32
+pub const SCN_MEM_WRITE: u32 = 0x80000000u32
+
+pub const DIR_EXPORT: u64 = 0
+pub const DIR_IMPORT: u64 = 1
+pub const DIR_IAT: u64 = 12
+
+pub const MAX_SECTIONS: u64 = 4096
+pub const MAX_DATA_DIRS: u64 = 16
+pub const MAX_EXPORTS: u64 = 65536
+pub const MAX_IMPORTS: u64 = 4096
+pub const MAX_THUNKS: u64 = 65536
+pub const MAX_NAME_LEN: u64 = 4096
+
+// ---------------------------------------------------------------------------
+// Error type
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PeError {
+    Truncated { offset: u64, need: u64, total: u64 }
+    BadDosMagic { found: u16 }
+    BadPeSignature { found: u32 }
+    UnsupportedMachine { machine: u16 }
+    NotPe32Plus { magic: u16 }
+    InvalidHeaderSize { size: u64 }
+    AlignmentViolation { section_align: u32, file_align: u32 }
+    TooManySections { count: u64 }
+    TooManyDirectories { count: u64 }
+    InvalidSectionOffset { section: u64, offset: u64, size: u64, total: u64 }
+    InvalidRva { rva: u32 }
+    TooManyEntries { count: u64 }
+    InvalidCString { offset: u64 }
+    InvalidUtf8 { offset: u64 }
+    InvalidOrdinalBase
+}
+
+// ---------------------------------------------------------------------------
+// Safe LE readers
+// ---------------------------------------------------------------------------
+
+priv fn check_range(total: u64, off: u64, need: u64) fails { PeError } {
+    if (off > total || need > total - off) {
+        fail PeError.Truncated { offset: off, need: need, total: total }
+    }
+}
+
+priv fn read_u16_le(data: [u8], off: u64) -> u16 fails { PeError } {
+    check_range(data.len(), off, 2)?
+    data[off].to_u16() | (data[off + 1].to_u16() << 8)
+}
+
+priv fn read_u32_le(data: [u8], off: u64) -> u32 fails { PeError } {
+    check_range(data.len(), off, 4)?
+    data[off].to_u32()
+        | (data[off + 1].to_u32() << 8)
+        | (data[off + 2].to_u32() << 16)
+        | (data[off + 3].to_u32() << 24)
+}
+
+priv fn read_u64_le(data: [u8], off: u64) -> u64 fails { PeError } {
+    check_range(data.len(), off, 8)?
+    let lo = read_u32_le(data, off)?.to_u64()
+    let hi = read_u32_le(data, off + 4)?.to_u64()
+    lo | (hi << 32)
+}
+
+priv fn read_cstr(data: [u8], off: u64, max_len: u64) -> str fails { PeError } {
+    if (off >= data.len()) {
+        fail PeError.Truncated { offset: off, need: 1, total: data.len() }
+    }
+    let avail = data.len() - off
+    let limit = if (avail < max_len) { avail } else { max_len }
+    let end: u64 = 0
+    let found = false
+    while (end < limit) {
+        if (data[off + end] == 0u8) {
+            found = true
+            break
+        }
+        end += 1
+    }
+    if (!found) {
+        fail PeError.InvalidCString { offset: off }
+    }
+    std.text.from_utf8_slice(data[off..off + end]) catch {
+        Malformed { at } => fail PeError.InvalidUtf8 { offset: off + at }
+    }
+}
+
+priv fn read_section_name(data: [u8], off: u64) -> str fails { PeError } {
+    check_range(data.len(), off, 8)?
+    let end: u64 = 0
+    while (end < 8 && data[off + end] != 0u8) {
+        end += 1
+    }
+    std.text.from_utf8_slice(data[off..off + end]) catch {
+        Malformed { at } => fail PeError.InvalidUtf8 { offset: off + at }
+    }
+}
+
+priv fn is_pow2_u32(v: u32) -> bool {
+    v != 0u32 && (v & (v - 1u32)) == 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Data types
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show)
+pub struct CoffHeader {
+    pub machine: u16
+    pub num_sections: u16
+    pub timestamp: u32
+    pub symtab_ptr: u32
+    pub num_symbols: u32
+    pub opt_header_size: u16
+    pub characteristics: u16
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct DataDirectory {
+    pub rva: u32
+    pub size: u32
+}
+
+pub struct OptionalHeader64 {
+    pub magic: u16
+    pub major_linker: u8
+    pub minor_linker: u8
+    pub size_of_code: u32
+    pub size_of_init_data: u32
+    pub size_of_uninit_data: u32
+    pub entry_point_rva: u32
+    pub base_of_code: u32
+    pub image_base: u64
+    pub section_alignment: u32
+    pub file_alignment: u32
+    pub size_of_image: u32
+    pub size_of_headers: u32
+    pub checksum: u32
+    pub subsystem: u16
+    pub dll_characteristics: u16
+    pub num_rva_and_sizes: u32
+    pub dirs: Vec<DataDirectory>
+}
+
+pub struct SectionHeader {
+    pub name: str
+    pub virtual_size: u32
+    pub virtual_addr: u32
+    pub size_of_raw_data: u32
+    pub ptr_to_raw_data: u32
+    pub ptr_to_relocs: u32
+    pub num_relocs: u16
+    pub characteristics: u32
+}
+
+pub struct ExportSymbol {
+    pub ordinal: u32
+    pub name: Option<str>
+    pub rva: u32
+    pub forwarder: Option<str>
+}
+
+pub struct ExportTable {
+    pub dll_name: str
+    pub ordinal_base: u32
+    pub num_functions: u32
+    pub num_names: u32
+    pub exports: Vec<ExportSymbol>
+}
+
+pub struct ImportThunk {
+    pub by_ordinal: bool
+    pub ordinal: u16
+    pub hint: u16
+    pub name: str
+    pub iat_rva: u32
+}
+
+pub struct ImportModule {
+    pub dll_name: str
+    pub ilt_rva: u32
+    pub iat_rva: u32
+    pub timestamp: u32
+    pub forwarder_chain: u32
+    pub thunks: Vec<ImportThunk>
+}
+
+pub struct Pe64Image {
+    pub pe_offset: u32
+    pub coff: CoffHeader
+    pub opt: OptionalHeader64
+    pub sections: Vec<SectionHeader>
+    pub exports: Option<ExportTable>
+    pub imports: Vec<ImportModule>
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct PeSummary {
+    pub machine: u16
+    pub sections: u64
+    pub entry_point_rva: u32
+    pub image_base: u64
+    pub export_count: u64
+    pub import_modules: u64
+    pub import_thunks: u64
+}
+
+// ---------------------------------------------------------------------------
+// RVA translation & lookups
+// ---------------------------------------------------------------------------
+
+pub fn rva_to_offset(sections: [SectionHeader], rva: u32, need: u32) -> u64 fails { PeError } {
+    let r = rva.to_u64()
+    let n = need.to_u64()
+    for i in 0u64..sections.len() {
+        let s = sections[i]
+        let va = s.virtual_addr.to_u64()
+        let span = if (s.virtual_size > s.size_of_raw_data) {
+            s.virtual_size.to_u64()
+        } else {
+            s.size_of_raw_data.to_u64()
+        }
+        if (r >= va && r - va < span) {
+            let rel = r - va
+            let raw_sz = s.size_of_raw_data.to_u64()
+            if (rel > raw_sz || n > raw_sz - rel) {
+                fail PeError.InvalidRva { rva: rva }
+            }
+            return s.ptr_to_raw_data.to_u64() + rel
+        }
+    }
+    fail PeError.InvalidRva { rva: rva }
+}
+
+pub fn find_section(img: Pe64Image, name: str) -> Option<u64> {
+    for i in 0u64..img.sections.len() {
+        if (img.sections[i].name == name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn data_dir(opt: OptionalHeader64, idx: u64) -> Option<DataDirectory> {
+    if (idx >= opt.dirs.len()) {
+        return .None
+    }
+    let d = opt.dirs[idx]
+    if (d.rva == 0u32 || d.size == 0u32) {
+        return .None
+    }
+    .Some(d)
+}
+
+// ---------------------------------------------------------------------------
+// Export & Import table parsers
+// ---------------------------------------------------------------------------
+
+priv fn parse_exports(data: [u8], sections: [SectionHeader], dir: DataDirectory) -> ExportTable fails { PeError } {
+    if (dir.size < 40u32) {
+        fail PeError.InvalidHeaderSize { size: dir.size.to_u64() }
+    }
+    let base = rva_to_offset(sections, dir.rva, 40)?
+    let name_rva = read_u32_le(data, base + 12)?
+    let ord_base = read_u32_le(data, base + 16)?
+    let num_funcs = read_u32_le(data, base + 20)?
+    let num_names = read_u32_le(data, base + 24)?
+    let eat_rva = read_u32_le(data, base + 28)?
+    let ent_rva = read_u32_le(data, base + 32)?
+    let eot_rva = read_u32_le(data, base + 36)?
+
+    if (ord_base == 0u32) {
+        fail PeError.InvalidOrdinalBase
+    }
+    if (num_funcs.to_u64() > MAX_EXPORTS || num_names.to_u64() > MAX_EXPORTS) {
+        fail PeError.TooManyEntries { count: num_funcs.to_u64() }
+    }
+    let dll_off = rva_to_offset(sections, name_rva, 1)?
+    let dll_name = read_cstr(data, dll_off, MAX_NAME_LEN)?
+
+    let eat_off = if (num_funcs > 0u32) {
+        rva_to_offset(sections, eat_rva, num_funcs * 4u32)?
+    } else {
+        0
+    }
+    let ent_off = if (num_names > 0u32) {
+        rva_to_offset(sections, ent_rva, num_names * 4u32)?
+    } else {
+        0
+    }
+    let eot_off = if (num_names > 0u32) {
+        rva_to_offset(sections, eot_rva, num_names * 2u32)?
+    } else {
+        0
+    }
+
+    // Build reverse ordinal-index -> name mapping
+    let name_by_idx: Vec<Option<str>> = []
+    for _ in 0u64..num_funcs.to_u64() {
+        name_by_idx.push(.None)
+    }
+    for i in 0u64..num_names.to_u64() {
+        let nrva = read_u32_le(data, ent_off + i * 4)?
+        let noff = rva_to_offset(sections, nrva, 1)?
+        let ename = read_cstr(data, noff, MAX_NAME_LEN)?
+        let ord_idx = read_u16_le(data, eot_off + i * 2)?.to_u64()
+        if (ord_idx >= num_funcs.to_u64()) {
+            fail PeError.TooManyEntries { count: ord_idx + 1 }
+        }
+        name_by_idx[ord_idx] = .Some(ename)
+    }
+
+    let dir_start = dir.rva.to_u64()
+    let dir_end = dir_start + dir.size.to_u64()
+    let exports: Vec<ExportSymbol> = []
+    for i in 0u64..num_funcs.to_u64() {
+        let fn_rva = read_u32_le(data, eat_off + i * 4)?
+        if (fn_rva == 0u32) {
+            continue
+        }
+        let fwd: Option<str> = .None
+        let fr = fn_rva.to_u64()
+        if (fr >= dir_start && fr < dir_end) {
+            let foff = rva_to_offset(sections, fn_rva, 1)?
+            fwd = .Some(read_cstr(data, foff, MAX_NAME_LEN)?)
+        }
+        let nm = std.mem.replace(mut name_by_idx[i], .None)
+        exports.push(ExportSymbol {
+            ordinal: ord_base + i.to_u32()
+            name: nm
+            rva: fn_rva
+            forwarder: fwd
+        })
+    }
+    ExportTable {
+        dll_name: dll_name
+        ordinal_base: ord_base
+        num_functions: num_funcs
+        num_names: num_names
+        exports: move exports
+    }
+}
+
+priv fn parse_imports(data: [u8], sections: [SectionHeader], dir: DataDirectory) -> Vec<ImportModule> fails { PeError } {
+    if (dir.size < 20u32) {
+        fail PeError.InvalidHeaderSize { size: dir.size.to_u64() }
+    }
+    let desc_off = rva_to_offset(sections, dir.rva, 20)?
+    let modules: Vec<ImportModule> = []
+    let max_desc = dir.size.to_u64() / 20
+    let cap = if (max_desc < MAX_IMPORTS) { max_desc } else { MAX_IMPORTS }
+
+    for i in 0u64..cap {
+        let o = desc_off + i * 20
+        check_range(data.len(), o, 20)?
+        let ilt_rva = read_u32_le(data, o)?
+        let timestamp = read_u32_le(data, o + 4)?
+        let fwd_chain = read_u32_le(data, o + 8)?
+        let name_rva = read_u32_le(data, o + 12)?
+        let iat_rva = read_u32_le(data, o + 16)?
+        if (ilt_rva == 0u32 && timestamp == 0u32 && fwd_chain == 0u32 && name_rva == 0u32 && iat_rva == 0u32) {
+            break
+        }
+        let dll_off = rva_to_offset(sections, name_rva, 1)?
+        let dll_name = read_cstr(data, dll_off, MAX_NAME_LEN)?
+        let lookup_rva = if (ilt_rva != 0u32) { ilt_rva } else { iat_rva }
+        let thunks: Vec<ImportThunk> = []
+        if (lookup_rva != 0u32) {
+            let t_idx: u64 = 0
+            while (t_idx < MAX_THUNKS) {
+                let trva = lookup_rva + (t_idx * 8).to_u32()
+                let toff = rva_to_offset(sections, trva, 8)?
+                let entry = read_u64_le(data, toff)?
+                if (entry == 0u64) {
+                    break
+                }
+                let slot_iat = iat_rva + (t_idx * 8).to_u32()
+                if ((entry & (1u64 << 63)) != 0u64) {
+                    thunks.push(ImportThunk {
+                        by_ordinal: true
+                        ordinal: (entry & 0xffffu64).to_u16()
+                        hint: 0
+                        name: ""
+                        iat_rva: slot_iat
+                    })
+                } else {
+                    let hn_rva = (entry & 0x7fffffffu64).to_u32()
+                    let hn_off = rva_to_offset(sections, hn_rva, 3)?
+                    let hint = read_u16_le(data, hn_off)?
+                    let sym_name = read_cstr(data, hn_off + 2, MAX_NAME_LEN)?
+                    thunks.push(ImportThunk {
+                        by_ordinal: false
+                        ordinal: 0
+                        hint: hint
+                        name: sym_name
+                        iat_rva: slot_iat
+                    })
+                }
+                t_idx += 1
+            }
+        }
+        modules.push(ImportModule {
+            dll_name: dll_name
+            ilt_rva: ilt_rva
+            iat_rva: iat_rva
+            timestamp: timestamp
+            forwarder_chain: fwd_chain
+            thunks: move thunks
+        })
+    }
+    modules
+}
+
+// ---------------------------------------------------------------------------
+// Top-level PE32+ parser
+// ---------------------------------------------------------------------------
+
+pub fn parse_pe64(data: [u8]) -> Pe64Image fails { PeError } {
+    if (data.len() < 64) {
+        fail PeError.Truncated { offset: 0, need: 64, total: data.len() }
+    }
+    let mz = read_u16_le(data, 0)?
+    if (mz != DOS_MAGIC_MZ) {
+        fail PeError.BadDosMagic { found: mz }
+    }
+    let pe_off = read_u32_le(data, 60)?
+    let pe_off_u64 = pe_off.to_u64()
+    check_range(data.len(), pe_off_u64, 24)?
+    let sig = read_u32_le(data, pe_off_u64)?
+    if (sig != PE_SIGNATURE) {
+        fail PeError.BadPeSignature { found: sig }
+    }
+    let coff_off = pe_off_u64 + 4
+    let machine = read_u16_le(data, coff_off)?
+    if (machine != MACHINE_AMD64 && machine != MACHINE_ARM64) {
+        fail PeError.UnsupportedMachine { machine: machine }
+    }
+    let num_sec = read_u16_le(data, coff_off + 2)?
+    if (num_sec.to_u64() > MAX_SECTIONS) {
+        fail PeError.TooManySections { count: num_sec.to_u64() }
+    }
+    let timestamp = read_u32_le(data, coff_off + 4)?
+    let symtab_ptr = read_u32_le(data, coff_off + 8)?
+    let num_syms = read_u32_le(data, coff_off + 12)?
+    let opt_size = read_u16_le(data, coff_off + 16)?
+    let chars = read_u16_le(data, coff_off + 18)?
+    let coff = CoffHeader {
+        machine: machine
+        num_sections: num_sec
+        timestamp: timestamp
+        symtab_ptr: symtab_ptr
+        num_symbols: num_syms
+        opt_header_size: opt_size
+        characteristics: chars
+    }
+
+    let opt_off = coff_off + 20
+    let opt_sz = opt_size.to_u64()
+    if (opt_sz < 112) {
+        fail PeError.InvalidHeaderSize { size: opt_sz }
+    }
+    check_range(data.len(), opt_off, opt_sz)?
+    let opt_magic = read_u16_le(data, opt_off)?
+    if (opt_magic != PE32_PLUS_MAGIC) {
+        fail PeError.NotPe32Plus { magic: opt_magic }
+    }
+    let sec_align = read_u32_le(data, opt_off + 32)?
+    let file_align = read_u32_le(data, opt_off + 36)?
+    if (!is_pow2_u32(sec_align) || !is_pow2_u32(file_align) || sec_align < file_align) {
+        fail PeError.AlignmentViolation { section_align: sec_align, file_align: file_align }
+    }
+    let size_of_headers = read_u32_le(data, opt_off + 60)?
+    if (size_of_headers.to_u64() > data.len()) {
+        fail PeError.InvalidHeaderSize { size: size_of_headers.to_u64() }
+    }
+    let num_dirs = read_u32_le(data, opt_off + 108)?
+    if (num_dirs.to_u64() > MAX_DATA_DIRS) {
+        fail PeError.TooManyDirectories { count: num_dirs.to_u64() }
+    }
+    let dirs_off = opt_off + 112
+    check_range(opt_off + opt_sz, dirs_off, num_dirs.to_u64() * 8)?
+    let dirs: Vec<DataDirectory> = []
+    for i in 0u64..num_dirs.to_u64() {
+        dirs.push(DataDirectory {
+            rva: read_u32_le(data, dirs_off + i * 8)?
+            size: read_u32_le(data, dirs_off + i * 8 + 4)?
+        })
+    }
+    let opt = OptionalHeader64 {
+        magic: opt_magic
+        major_linker: data[opt_off + 2]
+        minor_linker: data[opt_off + 3]
+        size_of_code: read_u32_le(data, opt_off + 4)?
+        size_of_init_data: read_u32_le(data, opt_off + 8)?
+        size_of_uninit_data: read_u32_le(data, opt_off + 12)?
+        entry_point_rva: read_u32_le(data, opt_off + 16)?
+        base_of_code: read_u32_le(data, opt_off + 20)?
+        image_base: read_u64_le(data, opt_off + 24)?
+        section_alignment: sec_align
+        file_alignment: file_align
+        size_of_image: read_u32_le(data, opt_off + 56)?
+        size_of_headers: size_of_headers
+        checksum: read_u32_le(data, opt_off + 64)?
+        subsystem: read_u16_le(data, opt_off + 68)?
+        dll_characteristics: read_u16_le(data, opt_off + 70)?
+        num_rva_and_sizes: num_dirs
+        dirs: move dirs
+    }
+
+    let sec_table_off = opt_off + opt_sz
+    check_range(data.len(), sec_table_off, num_sec.to_u64() * 40)?
+    let sections: Vec<SectionHeader> = []
+    for i in 0u64..num_sec.to_u64() {
+        let so = sec_table_off + i * 40
+        let name = read_section_name(data, so)?
+        let vsize = read_u32_le(data, so + 8)?
+        let vaddr = read_u32_le(data, so + 12)?
+        let raw_sz = read_u32_le(data, so + 16)?
+        let raw_ptr = read_u32_le(data, so + 20)?
+        let rel_ptr = read_u32_le(data, so + 24)?
+        let num_rel = read_u16_le(data, so + 32)?
+        let s_chars = read_u32_le(data, so + 36)?
+        if (raw_sz > 0u32) {
+            let rp = raw_ptr.to_u64()
+            let rs = raw_sz.to_u64()
+            if (rp > data.len() || rs > data.len() - rp) {
+                fail PeError.InvalidSectionOffset { section: i, offset: rp, size: rs, total: data.len() }
+            }
+        }
+        sections.push(SectionHeader {
+            name: name
+            virtual_size: vsize
+            virtual_addr: vaddr
+            size_of_raw_data: raw_sz
+            ptr_to_raw_data: raw_ptr
+            ptr_to_relocs: rel_ptr
+            num_relocs: num_rel
+            characteristics: s_chars
+        })
+    }
+
+    let exports: Option<ExportTable> = if (data_dir(opt, DIR_EXPORT) is .Some(ed)) {
+        .Some(parse_exports(data, sections.view_of(), ed)?)
+    } else {
+        .None
+    }
+    let imports: Vec<ImportModule> = if (data_dir(opt, DIR_IMPORT) is .Some(id)) {
+        parse_imports(data, sections.view_of(), id)?
+    } else {
+        []
+    }
+
+    Pe64Image {
+        pe_offset: pe_off
+        coff: coff
+        opt: move opt
+        sections: move sections
+        exports: move exports
+        imports: move imports
+    }
+}
+
+pub fn summarize_pe64(img: Pe64Image) -> PeSummary {
+    let exp_n: u64 = match (img.exports) {
+        .Some(et) => et.exports.len()
+        .None => 0
+    }
+    let thunks: u64 = 0
+    for i in 0u64..img.imports.len() {
+        thunks += img.imports[i].thunks.len()
+    }
+    PeSummary {
+        machine: img.coff.machine
+        sections: img.sections.len()
+        entry_point_rva: img.opt.entry_point_rva
+        image_base: img.opt.image_base
+        export_count: exp_n
+        import_modules: img.imports.len()
+        import_thunks: thunks
+    }
+}
+
+pub fn format_pe64_report(img: Pe64Image) -> str {
+    let out = "PE32+ machine=0x"
+    let mach_s = if (img.coff.machine == MACHINE_AMD64) { "8664 (AMD64)" } else { "aa64 (ARM64)" }
+    out.push(mach_s)
+    out.push(" sections=")
+    std.text.push_u64(mut out, img.sections.len())
+    out.push(" entry_rva=")
+    std.text.push_u64(mut out, img.opt.entry_point_rva.to_u64())
+    out.push("\n")
+    for i in 0u64..img.sections.len() {
+        let s = img.sections[i]
+        out.push("  sec ")
+        out.push(s.name)
+        out.push(" va=")
+        std.text.push_u64(mut out, s.virtual_addr.to_u64())
+        out.push(" raw=")
+        std.text.push_u64(mut out, s.ptr_to_raw_data.to_u64())
+        out.push(" size=")
+        std.text.push_u64(mut out, s.size_of_raw_data.to_u64())
+        out.push("\n")
+    }
+    if (img.exports is .Some(et)) {
+        out.push("  exports(")
+        out.push(et.dll_name)
+        out.push("): ")
+        std.text.push_u64(mut out, et.exports.len())
+        out.push("\n")
+    }
+    for i in 0u64..img.imports.len() {
+        let im = img.imports[i]
+        out.push("  import ")
+        out.push(im.dll_name)
+        out.push(": ")
+        std.text.push_u64(mut out, im.thunks.len())
+        out.push("\n")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic PE32+ image builder (tests + benchmarks)
+// ---------------------------------------------------------------------------
+
+priv fn put_u16_at(mut b: Vec<u8>, off: u64, v: u16) {
+    b[off] = (v & 0xffu16).to_u8()
+    b[off + 1] = ((v >> 8) & 0xffu16).to_u8()
+}
+
+priv fn put_u32_at(mut b: Vec<u8>, off: u64, v: u32) {
+    b[off] = (v & 0xffu32).to_u8()
+    b[off + 1] = ((v >> 8) & 0xffu32).to_u8()
+    b[off + 2] = ((v >> 16) & 0xffu32).to_u8()
+    b[off + 3] = ((v >> 24) & 0xffu32).to_u8()
+}
+
+priv fn put_u64_at(mut b: Vec<u8>, off: u64, v: u64) {
+    put_u32_at(mut b, off, (v & 0xffffffffu64).to_u32())
+    put_u32_at(mut b, off + 4, (v >> 32).to_u32())
+}
+
+priv fn put_str_at(mut b: Vec<u8>, off: u64, s: str) {
+    for i in 0u64..s.len() {
+        b[off + i] = s.byte(i)
+    }
+}
+
+priv fn align_up(v: u64, a: u64) -> u64 {
+    ((v + a - 1) / a) * a
+}
+
+pub fn build_synthetic_pe64(
+    machine: u16
+    dll_name: str
+    export_names: [str]
+    import_dll: str
+    import_names: [str]
+) -> Vec<u8> {
+    let sec_align: u64 = 0x1000
+    let file_align: u64 = 0x200
+    let text_va: u64 = 0x1000
+    let text_raw: u64 = 0x200
+    let text_sz: u64 = 0x200
+
+    let edata_va: u64 = 0x2000
+    let edata_raw: u64 = 0x400
+    // Layout .edata: 40B dir + EAT + ENT + EOT + dll_name + export names
+    let exp_n = export_names.len()
+    let eat_rel: u64 = 40
+    let ent_rel: u64 = eat_rel + exp_n * 4
+    let eot_rel: u64 = ent_rel + exp_n * 4
+    let strs_rel: u64 = eot_rel + exp_n * 2
+    let e_cur: u64 = strs_rel + dll_name.len() + 1
+    for i in 0u64..exp_n {
+        e_cur += export_names[i].len() + 1
+    }
+    let edata_raw_sz = align_up(e_cur, file_align)
+
+    let idata_va: u64 = edata_va + align_up(edata_raw_sz, sec_align)
+    let idata_raw: u64 = edata_raw + edata_raw_sz
+    // Layout .idata: 2 descriptors (40B) + ILT + IAT + dll_name + hint/name entries
+    let imp_n = import_names.len()
+    let ilt_rel: u64 = 40
+    let iat_rel: u64 = ilt_rel + (imp_n + 1) * 8
+    let i_dll_rel: u64 = iat_rel + (imp_n + 1) * 8
+    let i_cur: u64 = i_dll_rel + import_dll.len() + 1
+    for i in 0u64..imp_n {
+        i_cur = align_up(i_cur, 2)
+        i_cur += 2 + import_names[i].len() + 1
+    }
+    let idata_raw_sz = align_up(i_cur, file_align)
+
+    let total_file = idata_raw + idata_raw_sz
+    let img_size = idata_va + align_up(idata_raw_sz, sec_align)
+    let out = Vec.filled<u8>(total_file, 0u8)
+
+    // DOS header
+    put_u16_at(mut out, 0, DOS_MAGIC_MZ)
+    put_u32_at(mut out, 60, 0x80u32)
+
+    // PE signature + COFF header (at 0x80)
+    put_u32_at(mut out, 0x80, PE_SIGNATURE)
+    put_u16_at(mut out, 0x84, machine)
+    put_u16_at(mut out, 0x86, 3u16) // 3 sections
+    put_u32_at(mut out, 0x88, 0x67000000u32)
+    put_u16_at(mut out, 0x94, 240u16) // PE32+ opt header size (112 + 16*8)
+    put_u16_at(mut out, 0x96, 0x2022u16)
+
+    // Optional header PE32+ (at 0x98)
+    let opt = 0x98u64
+    put_u16_at(mut out, opt, PE32_PLUS_MAGIC)
+    out[opt + 2] = 14u8
+    put_u32_at(mut out, opt + 4, text_sz.to_u32())
+    put_u32_at(mut out, opt + 16, text_va.to_u32())
+    put_u32_at(mut out, opt + 20, text_va.to_u32())
+    put_u64_at(mut out, opt + 24, 0x140000000u64)
+    put_u32_at(mut out, opt + 32, sec_align.to_u32())
+    put_u32_at(mut out, opt + 36, file_align.to_u32())
+    put_u32_at(mut out, opt + 56, img_size.to_u32())
+    put_u32_at(mut out, opt + 60, 0x200u32)
+    put_u16_at(mut out, opt + 68, 3u16) // console
+    put_u32_at(mut out, opt + 108, 16u32)
+    // Export directory
+    put_u32_at(mut out, opt + 112, edata_va.to_u32())
+    put_u32_at(mut out, opt + 116, e_cur.to_u32())
+    // Import directory
+    put_u32_at(mut out, opt + 120, idata_va.to_u32())
+    put_u32_at(mut out, opt + 124, i_cur.to_u32())
+
+    // Section headers (at 0x98 + 240 = 0x188)
+    let s0 = opt + 240
+    put_str_at(mut out, s0, ".text")
+    put_u32_at(mut out, s0 + 8, text_sz.to_u32())
+    put_u32_at(mut out, s0 + 12, text_va.to_u32())
+    put_u32_at(mut out, s0 + 16, text_sz.to_u32())
+    put_u32_at(mut out, s0 + 20, text_raw.to_u32())
+    put_u32_at(mut out, s0 + 36, SCN_CNT_CODE | SCN_MEM_EXECUTE | SCN_MEM_READ)
+
+    let s1 = s0 + 40
+    put_str_at(mut out, s1, ".edata")
+    put_u32_at(mut out, s1 + 8, e_cur.to_u32())
+    put_u32_at(mut out, s1 + 12, edata_va.to_u32())
+    put_u32_at(mut out, s1 + 16, edata_raw_sz.to_u32())
+    put_u32_at(mut out, s1 + 20, edata_raw.to_u32())
+    put_u32_at(mut out, s1 + 36, SCN_CNT_INIT_DATA | SCN_MEM_READ)
+
+    let s2 = s1 + 40
+    put_str_at(mut out, s2, ".idata")
+    put_u32_at(mut out, s2 + 8, i_cur.to_u32())
+    put_u32_at(mut out, s2 + 12, idata_va.to_u32())
+    put_u32_at(mut out, s2 + 16, idata_raw_sz.to_u32())
+    put_u32_at(mut out, s2 + 20, idata_raw.to_u32())
+    put_u32_at(mut out, s2 + 36, SCN_CNT_INIT_DATA | SCN_MEM_READ | SCN_MEM_WRITE)
+
+    // .text: single ret (0xc3)
+    out[text_raw] = 0xc3u8
+
+    // .edata
+    put_u32_at(mut out, edata_raw + 12, (edata_va + strs_rel).to_u32())
+    put_u32_at(mut out, edata_raw + 16, 1u32) // ordinal base
+    put_u32_at(mut out, edata_raw + 20, exp_n.to_u32())
+    put_u32_at(mut out, edata_raw + 24, exp_n.to_u32())
+    put_u32_at(mut out, edata_raw + 28, (edata_va + eat_rel).to_u32())
+    put_u32_at(mut out, edata_raw + 32, (edata_va + ent_rel).to_u32())
+    put_u32_at(mut out, edata_raw + 36, (edata_va + eot_rel).to_u32())
+    put_str_at(mut out, edata_raw + strs_rel, dll_name)
+    let ep: u64 = strs_rel + dll_name.len() + 1
+    for i in 0u64..exp_n {
+        put_u32_at(mut out, edata_raw + eat_rel + i * 4, (text_va + i * 4).to_u32())
+        put_u32_at(mut out, edata_raw + ent_rel + i * 4, (edata_va + ep).to_u32())
+        put_u16_at(mut out, edata_raw + eot_rel + i * 2, i.to_u16())
+        put_str_at(mut out, edata_raw + ep, export_names[i])
+        ep += export_names[i].len() + 1
+    }
+
+    // .idata
+    put_u32_at(mut out, idata_raw, (idata_va + ilt_rel).to_u32())
+    put_u32_at(mut out, idata_raw + 12, (idata_va + i_dll_rel).to_u32())
+    put_u32_at(mut out, idata_raw + 16, (idata_va + iat_rel).to_u32())
+    put_str_at(mut out, idata_raw + i_dll_rel, import_dll)
+    let ip: u64 = i_dll_rel + import_dll.len() + 1
+    for i in 0u64..imp_n {
+        ip = align_up(ip, 2)
+        put_u64_at(mut out, idata_raw + ilt_rel + i * 8, idata_va + ip)
+        put_u64_at(mut out, idata_raw + iat_rel + i * 8, idata_va + ip)
+        put_u16_at(mut out, idata_raw + ip, i.to_u16())
+        put_str_at(mut out, idata_raw + ip + 2, import_names[i])
+        ip += 2 + import_names[i].len() + 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Self-check & benchmark entrypoint
+// ---------------------------------------------------------------------------
+
+priv fn self_check() -> bool {
+    let img_bytes = build_synthetic_pe64(
+        MACHINE_AMD64
+        "quarz_rt.dll"
+        ["quarz_init", "quarz_compile", "quarz_shutdown"]
+        "kernel32.dll"
+        ["ExitProcess", "GetStdHandle", "WriteFile"]
+    )
+    let img = parse_pe64(img_bytes.view_of()) catch {
+        PeError.Truncated { .. }
+        | PeError.BadDosMagic { .. }
+        | PeError.BadPeSignature { .. }
+        | PeError.UnsupportedMachine { .. }
+        | PeError.NotPe32Plus { .. }
+        | PeError.InvalidHeaderSize { .. }
+        | PeError.AlignmentViolation { .. }
+        | PeError.TooManySections { .. }
+        | PeError.TooManyDirectories { .. }
+        | PeError.InvalidSectionOffset { .. }
+        | PeError.InvalidRva { .. }
+        | PeError.TooManyEntries { .. }
+        | PeError.InvalidCString { .. }
+        | PeError.InvalidUtf8 { .. }
+        | PeError.InvalidOrdinalBase => return false
+    }
+    let sum = summarize_pe64(img)
+    if (sum.sections != 3 || sum.export_count != 3 || sum.import_modules != 1 || sum.import_thunks != 3) {
+        return false
+    }
+    if (find_section(img, ".text").is_none()) {
+        return false
+    }
+    let rep = format_pe64_report(img)
+    if !(rep.contains("AMD64") && rep.contains("quarz_rt.dll") && rep.contains("kernel32.dll")) {
+        return false
+    }
+    let pb = PeBuilder.new(MACHINE_AMD64)
+    pb.set_text([0xC3u8])
+    pb.set_rdata([0x6Fu8, 0x00u8])
+    pb.set_data([0x01u8])
+    pb.add_import("kernel32.dll", ["ExitProcess"])
+    let pe_raw = pb.finish()
+    let pe_ok = try {
+        let _ = parse_pe64(pe_raw.view_of())?
+        true
+    } catch {
+        err => {
+            let _ = err
+            false
+        },
+    }
+    if !pe_ok {
+        return false
+    }
+    let cb = CoffObjBuilder.new(MACHINE_AMD64)
+    let cs = cb.add_section(".text", [0xC3u8], SCN_CNT_CODE | SCN_MEM_EXECUTE | SCN_MEM_READ)
+    let sym = cb.add_symbol("main", 0u32, cs, IMAGE_SYM_TYPE_FUNC, IMAGE_SYM_CLASS_EXTERNAL)
+    cb.add_reloc(cs, CoffReloc { virtual_addr: 0u32, sym_index: sym, rtype: IMAGE_REL_AMD64_REL32 })
+    let coff_raw = cb.finish()
+    try {
+        let _ = validate_coff_obj(coff_raw.view_of())?
+        true
+    } catch {
+        err => {
+            let _ = err
+            false
+        },
+    }
+}
+
+priv fn fmt_mbs(bytes: u64, ns: u64) -> str {
+    let denom = if (ns == 0) { 1 } else { ns }
+    let tenths = bytes * 10000 / denom
+    "${tenths / 10}.${tenths % 10}"
+}
+
+/// CLI entrypoint: self-check + PE32+ parser throughput benchmark.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        if (!self_check()) {
+            std.sys.Stdio.eprintln("quarz_pe64: self-check failed")
+            return 1
+        }
+        let exps: Vec<str> = []
+        let imps: Vec<str> = []
+        for i in 0u64..64 {
+            let e = "export_sym_"
+            std.text.push_u64(mut e, i)
+            exps.push(e)
+            let im = "import_fn_"
+            std.text.push_u64(mut im, i)
+            imps.push(im)
+        }
+        let sample = build_synthetic_pe64(MACHINE_AMD64, "quarz_core.dll", exps.view_of(), "ntdll.dll", imps.view_of())
+        let iters: u64 = 10000
+        let sink: u64 = 0
+        let t0 = std.sys.Clock.now()
+        for _ in 0u64..iters {
+            let parsed = parse_pe64(sample.view_of()) catch {
+                PeError.Truncated { .. }
+                | PeError.BadDosMagic { .. }
+                | PeError.BadPeSignature { .. }
+                | PeError.UnsupportedMachine { .. }
+                | PeError.NotPe32Plus { .. }
+                | PeError.InvalidHeaderSize { .. }
+                | PeError.AlignmentViolation { .. }
+                | PeError.TooManySections { .. }
+                | PeError.TooManyDirectories { .. }
+                | PeError.InvalidSectionOffset { .. }
+                | PeError.InvalidRva { .. }
+                | PeError.TooManyEntries { .. }
+                | PeError.InvalidCString { .. }
+                | PeError.InvalidUtf8 { .. }
+                | PeError.InvalidOrdinalBase => {
+                    std.sys.Stdio.eprintln("quarz_pe64: bench parse failed")
+                    return 1
+                }
+            }
+            let s = summarize_pe64(parsed)
+            sink += s.export_count + s.import_thunks
+        }
+        let dt = std.sys.Clock.now() - t0
+        let total_bytes = sample.len() * iters
+        let per_s = iters * 1000000000 / (if (dt == 0) { 1 } else { dt })
+        let report = "quarz_pe64 ok: img=${sample.len()}B iters=$iters sink=$sink rate=${per_s} imgs/s (${fmt_mbs(total_bytes, dt)} MB/s, ${dt / 1000} us)\n"
+        std.sys.Stdio.write_out(std.bytes.of_str(report).view_of()) catch {
+            std.sys.IoError { .. } => return 1
+        }
+        0
+    }
+}

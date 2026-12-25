@@ -1,0 +1,1120 @@
+namespace quarz_json_patch
+
+// RFC 6901 JSON Pointer + RFC 6902 JSON Patch evaluator, patch codec, and
+// diff generator built on top of `std.json` formatting/escaping primitives.
+
+pub const MAX_DEPTH: u64 = 128
+
+// ---------------------------------------------------------------------------
+// Error type
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PatchError {
+    BadJson { offset: u64 }
+    DepthExceeded
+    BadPointer { offset: u64 }
+    PathNotFound
+    InvalidArrayIndex
+    CannotRemoveRoot
+    MoveIntoDescendant
+    TestFailed
+    InvalidOp
+    MissingField
+}
+
+// ---------------------------------------------------------------------------
+// Flat-arena JSON document (preserves object order, zero boxed recursion)
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq)
+pub struct JsonMember {
+    pub key: str
+    pub val: u32
+}
+
+pub enum JsonNode {
+    Null
+    Bool { val: bool }
+    Num { raw: str, fval: f64 }
+    Str { val: str }
+    Arr { items: Vec<u32> }
+    Obj { members: Vec<JsonMember> }
+}
+
+pub struct JsonDoc {
+    pub nodes: Vec<JsonNode>
+    pub root: u32
+}
+
+pub fn JsonDoc.new_null() -> JsonDoc {
+    let nodes: Vec<JsonNode> = []
+    nodes.push(.Null)
+    JsonDoc { nodes: move nodes, root: 0u32 }
+}
+
+pub fn JsonDoc.add_null(mut d: JsonDoc) -> u32 {
+    let id = d.nodes.len().to_u32()
+    d.nodes.push(.Null)
+    id
+}
+
+pub fn JsonDoc.add_bool(mut d: JsonDoc, val: bool) -> u32 {
+    let id = d.nodes.len().to_u32()
+    d.nodes.push(.Bool { val: val })
+    id
+}
+
+pub fn JsonDoc.add_num(mut d: JsonDoc, raw: str, fval: f64) -> u32 {
+    let id = d.nodes.len().to_u32()
+    d.nodes.push(.Num { raw: raw.clone(), fval: fval })
+    id
+}
+
+pub fn JsonDoc.add_str(mut d: JsonDoc, val: str) -> u32 {
+    let id = d.nodes.len().to_u32()
+    d.nodes.push(.Str { val: val.clone() })
+    id
+}
+
+pub fn JsonDoc.add_arr(mut d: JsonDoc, move items: Vec<u32>) -> u32 {
+    let id = d.nodes.len().to_u32()
+    d.nodes.push(.Arr { items: move items })
+    id
+}
+
+pub fn JsonDoc.add_obj(mut d: JsonDoc, move members: Vec<JsonMember>) -> u32 {
+    let id = d.nodes.len().to_u32()
+    d.nodes.push(.Obj { members: move members })
+    id
+}
+
+// ---------------------------------------------------------------------------
+// Strict RFC 8259 JSON parser
+// ---------------------------------------------------------------------------
+
+priv struct Parser {
+    src: str
+    pos: u64
+    depth: u64
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn skip_ws(mut p: Parser) {
+    while (p.pos < p.src.len() && is_ws(p.src.byte(p.pos))) {
+        p.pos += 1
+    }
+}
+
+priv fn hex_val(b: u8) -> i64 {
+    if (b >= 48u8 && b <= 57u8) { return (b - 48u8).to_i64() }
+    if (b >= 65u8 && b <= 70u8) { return (b - 55u8).to_i64() }
+    if (b >= 97u8 && b <= 102u8) { return (b - 87u8).to_i64() }
+    -1
+}
+
+priv fn parse_hex4(mut p: Parser) -> u32 fails { PatchError } {
+    if (p.pos + 4 > p.src.len()) {
+        fail PatchError.BadJson { offset: p.pos }
+    }
+    let acc: i64 = 0
+    for _ in 0u64..4 {
+        let d = hex_val(p.src.byte(p.pos))
+        if (d < 0) {
+            fail PatchError.BadJson { offset: p.pos }
+        }
+        acc = (acc << 4) | d
+        p.pos += 1
+    }
+    acc.to_u64().to_u32()
+}
+
+priv fn push_utf8_cp(mut b: std.bytes.Bytes, cp: u32) {
+    if (cp <= 0x7fu32) {
+        b.push_byte(cp.to_u8())
+    } else if (cp <= 0x7ffu32) {
+        b.push_byte((0xc0u32 | (cp >> 6)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if (cp <= 0xffffu32) {
+        b.push_byte((0xe0u32 | (cp >> 12)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6) & 0x3fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else {
+        b.push_byte((0xf0u32 | (cp >> 18)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 12) & 0x3fu32)).to_u8())
+        b.push_byte((0x80u32 | ((cp >> 6) & 0x3fu32)).to_u8())
+        b.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+priv fn parse_json_str(mut p: Parser) -> str fails { PatchError } {
+    if (p.pos >= p.src.len() || p.src.byte(p.pos) != 34u8) {
+        fail PatchError.BadJson { offset: p.pos }
+    }
+    p.pos += 1
+    let out = std.bytes.Bytes.new()
+    while (p.pos < p.src.len()) {
+        let ch = p.src.byte(p.pos)
+        if (ch == 34u8) {
+            p.pos += 1
+            return out.to_str() catch {
+                Malformed { at } => fail PatchError.BadJson { offset: at }
+            }
+        }
+        if (ch < 0x20u8) {
+            fail PatchError.BadJson { offset: p.pos }
+        }
+        if (ch == 92u8) {
+            p.pos += 1
+            if (p.pos >= p.src.len()) {
+                fail PatchError.BadJson { offset: p.pos }
+            }
+            let esc = p.src.byte(p.pos)
+            p.pos += 1
+            match (esc) {
+                34u8 => out.push_byte(34u8)
+                92u8 => out.push_byte(92u8)
+                47u8 => out.push_byte(47u8)
+                98u8 => out.push_byte(8u8)
+                102u8 => out.push_byte(12u8)
+                110u8 => out.push_byte(10u8)
+                114u8 => out.push_byte(13u8)
+                116u8 => out.push_byte(9u8)
+                117u8 => {
+                    let hi = parse_hex4(mut p)?
+                    if (hi >= 0xd800u32 && hi <= 0xdbffu32) {
+                        if (p.pos + 2 > p.src.len() || p.src.byte(p.pos) != 92u8 || p.src.byte(p.pos + 1) != 117u8) {
+                            fail PatchError.BadJson { offset: p.pos }
+                        }
+                        p.pos += 2
+                        let lo = parse_hex4(mut p)?
+                        if (lo < 0xdc00u32 || lo > 0xdfffu32) {
+                            fail PatchError.BadJson { offset: p.pos }
+                        }
+                        let cp = 0x10000u32 + (((hi - 0xd800u32) << 10) | (lo - 0xdc00u32))
+                        push_utf8_cp(mut out, cp)
+                    } else if (hi >= 0xdc00u32 && hi <= 0xdfffu32) {
+                        fail PatchError.BadJson { offset: p.pos }
+                    } else {
+                        push_utf8_cp(mut out, hi)
+                    }
+                }
+                _ => fail PatchError.BadJson { offset: p.pos - 1 }
+            }
+        } else {
+            out.push_byte(ch)
+            p.pos += 1
+        }
+    }
+    fail PatchError.BadJson { offset: p.pos }
+}
+
+priv fn parse_json_num(mut p: Parser, mut d: JsonDoc) -> u32 fails { PatchError } {
+    let start = p.pos
+    if (p.pos < p.src.len() && p.src.byte(p.pos) == 45u8) {
+        p.pos += 1
+    }
+    if (p.pos >= p.src.len()) {
+        fail PatchError.BadJson { offset: p.pos }
+    }
+    if (p.src.byte(p.pos) == 48u8) {
+        p.pos += 1
+    } else if (is_digit(p.src.byte(p.pos))) {
+        while (p.pos < p.src.len() && is_digit(p.src.byte(p.pos))) {
+            p.pos += 1
+        }
+    } else {
+        fail PatchError.BadJson { offset: p.pos }
+    }
+    if (p.pos < p.src.len() && p.src.byte(p.pos) == 46u8) {
+        p.pos += 1
+        if (p.pos >= p.src.len() || !is_digit(p.src.byte(p.pos))) {
+            fail PatchError.BadJson { offset: p.pos }
+        }
+        while (p.pos < p.src.len() && is_digit(p.src.byte(p.pos))) {
+            p.pos += 1
+        }
+    }
+    if (p.pos < p.src.len() && (p.src.byte(p.pos) == 101u8 || p.src.byte(p.pos) == 69u8)) {
+        p.pos += 1
+        if (p.pos < p.src.len() && (p.src.byte(p.pos) == 43u8 || p.src.byte(p.pos) == 45u8)) {
+            p.pos += 1
+        }
+        if (p.pos >= p.src.len() || !is_digit(p.src.byte(p.pos))) {
+            fail PatchError.BadJson { offset: p.pos }
+        }
+        while (p.pos < p.src.len() && is_digit(p.src.byte(p.pos))) {
+            p.pos += 1
+        }
+    }
+    let rb = std.bytes.Bytes.with_capacity(p.pos - start)
+    for i in start..p.pos {
+        rb.push_byte(p.src.byte(i))
+    }
+    let raw = rb.to_str() catch {
+        Malformed { at } => fail PatchError.BadJson { offset: start + at }
+    }
+    let fv = std.num.parse_f64(raw) catch {
+        Malformed { .. } => fail PatchError.BadJson { offset: start }
+    }
+    d.add_num(raw, fv)
+}
+
+priv fn match_lit(mut p: Parser, lit: str) -> bool {
+    if (p.pos + lit.len() > p.src.len()) { return false }
+    for i in 0u64..lit.len() {
+        if (p.src.byte(p.pos + i) != lit.byte(i)) {
+            return false
+        }
+    }
+    p.pos += lit.len()
+    true
+}
+
+priv fn parse_value(mut p: Parser, mut d: JsonDoc) -> u32 fails { PatchError } {
+    skip_ws(mut p)
+    if (p.pos >= p.src.len()) {
+        fail PatchError.BadJson { offset: p.pos }
+    }
+    let b = p.src.byte(p.pos)
+    if (b == 110u8) {
+        if (!match_lit(mut p, "null")) { fail PatchError.BadJson { offset: p.pos } }
+        return d.add_null()
+    }
+    if (b == 116u8) {
+        if (!match_lit(mut p, "true")) { fail PatchError.BadJson { offset: p.pos } }
+        return d.add_bool(true)
+    }
+    if (b == 102u8) {
+        if (!match_lit(mut p, "false")) { fail PatchError.BadJson { offset: p.pos } }
+        return d.add_bool(false)
+    }
+    if (b == 34u8) {
+        let s = parse_json_str(mut p)?
+        return d.add_str(s)
+    }
+    if (b == 91u8) {
+        p.depth += 1
+        if (p.depth > MAX_DEPTH) { fail PatchError.DepthExceeded }
+        p.pos += 1
+        skip_ws(mut p)
+        let items: Vec<u32> = []
+        if (p.pos < p.src.len() && p.src.byte(p.pos) == 93u8) {
+            p.pos += 1
+            p.depth -= 1
+            return d.add_arr(move items)
+        }
+        loop (_n: u64 = 0) {
+            let elem = parse_value(mut p, mut d)?
+            items.push(elem)
+            skip_ws(mut p)
+            if (p.pos >= p.src.len()) { fail PatchError.BadJson { offset: p.pos } }
+            let sep = p.src.byte(p.pos)
+            if (sep == 93u8) {
+                p.pos += 1
+                p.depth -= 1
+                break d.add_arr(move items)
+            }
+            if (sep != 44u8) { fail PatchError.BadJson { offset: p.pos } }
+            p.pos += 1
+            continue(0)
+        }
+    } else if (b == 123u8) {
+        p.depth += 1
+        if (p.depth > MAX_DEPTH) { fail PatchError.DepthExceeded }
+        p.pos += 1
+        skip_ws(mut p)
+        let members: Vec<JsonMember> = []
+        if (p.pos < p.src.len() && p.src.byte(p.pos) == 125u8) {
+            p.pos += 1
+            p.depth -= 1
+            return d.add_obj(move members)
+        }
+        loop (_n: u64 = 0) {
+            skip_ws(mut p)
+            let key = parse_json_str(mut p)?
+            skip_ws(mut p)
+            if (p.pos >= p.src.len() || p.src.byte(p.pos) != 58u8) {
+                fail PatchError.BadJson { offset: p.pos }
+            }
+            p.pos += 1
+            let val = parse_value(mut p, mut d)?
+            members.push(JsonMember { key: key, val: val })
+            skip_ws(mut p)
+            if (p.pos >= p.src.len()) { fail PatchError.BadJson { offset: p.pos } }
+            let sep = p.src.byte(p.pos)
+            if (sep == 125u8) {
+                p.pos += 1
+                p.depth -= 1
+                break d.add_obj(move members)
+            }
+            if (sep != 44u8) { fail PatchError.BadJson { offset: p.pos } }
+            p.pos += 1
+            continue(0)
+        }
+    } else if (b == 45u8 || is_digit(b)) {
+        parse_json_num(mut p, mut d)?
+    } else {
+        fail PatchError.BadJson { offset: p.pos }
+    }
+}
+
+pub fn parse_json(text: str) -> JsonDoc fails { PatchError } {
+    let p = Parser { src: text.clone(), pos: 0, depth: 0 }
+    let d = JsonDoc { nodes: [], root: 0u32 }
+    let root = parse_value(mut p, mut d)?
+    skip_ws(mut p)
+    if (p.pos != p.src.len()) {
+        fail PatchError.BadJson { offset: p.pos }
+    }
+    d.root = root
+    d
+}
+
+// ---------------------------------------------------------------------------
+// Serializer (uses std.json.push_str_with & std.json.format_pretty)
+// ---------------------------------------------------------------------------
+
+priv fn emit_node(d: JsonDoc, id: u32, mut b: std.bytes.Bytes) {
+    match (d.nodes[id.to_u64()]) {
+        .Null => b.push_str("null")
+        .Bool { val } => b.push_str(if (val) { "true" } else { "false" })
+        .Num { raw, fval } => {
+            let _ = fval
+            b.push_str(raw)
+        }
+        .Str { val } => {
+            std.json.push_str_with(mut b, val, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+        }
+        .Arr { items } => {
+            b.push_byte(91u8)
+            for i in 0u64..items.len() {
+                if (i > 0) { b.push_byte(44u8) }
+                emit_node(d, items[i], mut b)
+            }
+            b.push_byte(93u8)
+        }
+        .Obj { members } => {
+            b.push_byte(123u8)
+            for i in 0u64..members.len() {
+                if (i > 0) { b.push_byte(44u8) }
+                std.json.push_str_with(mut b, members[i].key, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+                b.push_byte(58u8)
+                emit_node(d, members[i].val, mut b)
+            }
+            b.push_byte(125u8)
+        }
+    }
+}
+
+pub fn serialize_json(d: JsonDoc) -> str {
+    let b = std.bytes.Bytes.new()
+    emit_node(d, d.root, mut b)
+    b.to_str() catch {
+        Malformed { .. } => "null"
+    }
+}
+
+pub fn serialize_pretty(d: JsonDoc) -> str {
+    let raw = serialize_json(d)
+    std.json.format_pretty(raw) catch {
+        std.json.Bad { .. } => raw
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deep clone & structural equality (RFC 6902 §4.6)
+// ---------------------------------------------------------------------------
+
+pub fn clone_subtree(src: JsonDoc, id: u32, mut dst: JsonDoc) -> u32 {
+    match (src.nodes[id.to_u64()]) {
+        .Null => dst.add_null()
+        .Bool { val } => dst.add_bool(val)
+        .Num { raw, fval } => dst.add_num(raw, fval)
+        .Str { val } => dst.add_str(val)
+        .Arr { items } => {
+            let new_items: Vec<u32> = []
+            for i in 0u64..items.len() {
+                new_items.push(clone_subtree(src, items[i], mut dst))
+            }
+            dst.add_arr(move new_items)
+        }
+        .Obj { members } => {
+            let new_m: Vec<JsonMember> = []
+            for i in 0u64..members.len() {
+                let cv = clone_subtree(src, members[i].val, mut dst)
+                new_m.push(JsonMember { key: members[i].key.clone(), val: cv })
+            }
+            dst.add_obj(move new_m)
+        }
+    }
+}
+
+pub fn clone_doc(src: JsonDoc) -> JsonDoc {
+    let dst = JsonDoc { nodes: [], root: 0u32 }
+    dst.root = clone_subtree(src, src.root, mut dst)
+    dst
+}
+
+priv fn obj_find(members: [JsonMember], key: str) -> Option<u64> {
+    for i in 0u64..members.len() {
+        if (members[i].key == key) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn values_equal(a: JsonDoc, aid: u32, b: JsonDoc, bid: u32) -> bool {
+    match (a.nodes[aid.to_u64()]) {
+        .Null => b.nodes[bid.to_u64()] is .Null
+        .Bool { val } => {
+            let av = val
+            if (b.nodes[bid.to_u64()] is .Bool { val }) { av == val } else { false }
+        }
+        .Num { raw, fval } => {
+            let _ = raw
+            let af = fval
+            if (b.nodes[bid.to_u64()] is .Num { raw, fval }) {
+                let _ = raw
+                af == fval
+            } else {
+                false
+            }
+        }
+        .Str { val } => {
+            let av = val
+            if (b.nodes[bid.to_u64()] is .Str { val }) { av == val } else { false }
+        }
+        .Arr { items } => {
+            let ai = items
+            if (b.nodes[bid.to_u64()] is .Arr { items }) {
+                if (ai.len() != items.len()) { return false }
+                for i in 0u64..ai.len() {
+                    if (!values_equal(a, ai[i], b, items[i])) { return false }
+                }
+                true
+            } else {
+                false
+            }
+        }
+        .Obj { members } => {
+            let am = members
+            if (b.nodes[bid.to_u64()] is .Obj { members }) {
+                if (am.len() != members.len()) { return false }
+                for i in 0u64..am.len() {
+                    let .Some(j) = obj_find(members.view_of(), am[i].key) else { return false }
+                    if (!values_equal(a, am[i].val, b, members[j].val)) { return false }
+                }
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+pub fn docs_equal(a: JsonDoc, b: JsonDoc) -> bool {
+    values_equal(a, a.root, b, b.root)
+}
+
+// ---------------------------------------------------------------------------
+// RFC 6901 JSON Pointer
+// ---------------------------------------------------------------------------
+
+pub fn parse_pointer(ptr: str) -> Vec<str> fails { PatchError } {
+    let tokens: Vec<str> = []
+    if (ptr.len() == 0) {
+        return tokens
+    }
+    if (ptr.byte(0) != 47u8) {
+        fail PatchError.BadPointer { offset: 0 }
+    }
+    let i: u64 = 1
+    let buf = std.bytes.Bytes.new()
+    while (i <= ptr.len()) {
+        if (i == ptr.len() || ptr.byte(i) == 47u8) {
+            let tok = buf.to_str() catch {
+                Malformed { at } => fail PatchError.BadPointer { offset: at }
+            }
+            tokens.push(tok)
+            buf.clear()
+            i += 1
+            continue
+        }
+        let ch = ptr.byte(i)
+        if (ch == 126u8) {
+            if (i + 1 >= ptr.len()) {
+                fail PatchError.BadPointer { offset: i }
+            }
+            let nxt = ptr.byte(i + 1)
+            if (nxt == 48u8) {
+                buf.push_byte(126u8)
+            } else if (nxt == 49u8) {
+                buf.push_byte(47u8)
+            } else {
+                fail PatchError.BadPointer { offset: i }
+            }
+            i += 2
+        } else {
+            buf.push_byte(ch)
+            i += 1
+        }
+    }
+    tokens
+}
+
+pub fn format_pointer(tokens: [str]) -> str {
+    let out: str = ""
+    for i in 0u64..tokens.len() {
+        out.push("/")
+        let t = tokens[i]
+        for j in 0u64..t.len() {
+            let ch = t.byte(j)
+            if (ch == 126u8) {
+                out.push("~0")
+            } else if (ch == 47u8) {
+                out.push("~1")
+            } else {
+                let s: view str = t[j..j + 1]
+                out.push(s)
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_arr_index(tok: str) -> u64 fails { PatchError } {
+    if (tok.len() == 0) {
+        fail PatchError.InvalidArrayIndex
+    }
+    if (tok == "0") {
+        return 0
+    }
+    if (tok.byte(0) == 48u8) {
+        fail PatchError.InvalidArrayIndex
+    }
+    std.num.parse_u64(tok) catch {
+        Malformed { .. } => fail PatchError.InvalidArrayIndex
+        std.Overflow { .. } => fail PatchError.InvalidArrayIndex
+    }
+}
+
+pub fn resolve_pointer(d: JsonDoc, ptr: str) -> u32 fails { PatchError } {
+    let toks = parse_pointer(ptr)?
+    let cur = d.root
+    for i in 0u64..toks.len() {
+        let tok = toks[i]
+        match (d.nodes[cur.to_u64()]) {
+            .Obj { members } => {
+                let .Some(idx) = obj_find(members.view_of(), tok) else {
+                    fail PatchError.PathNotFound
+                }
+                cur = members[idx].val
+            }
+            .Arr { items } => {
+                let idx = parse_arr_index(tok)?
+                if (idx >= items.len()) {
+                    fail PatchError.PathNotFound
+                }
+                cur = items[idx]
+            }
+            .Null | .Bool | .Num | .Str => {
+                fail PatchError.PathNotFound
+            }
+        }
+    }
+    cur
+}
+
+// ---------------------------------------------------------------------------
+// RFC 6902 JSON Patch operations & evaluator
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Show)
+pub enum OpKind {
+    Add
+    Remove
+    Replace
+    Move
+    Copy
+    Test
+}
+
+pub struct PatchOp {
+    pub kind: OpKind
+    pub path: str
+    pub from: str = ""
+    pub value: Option<JsonDoc> = .None
+}
+
+priv fn resolve_parent(d: JsonDoc, toks: [str]) -> u32 fails { PatchError } {
+    let cur = d.root
+    let last = toks.len() - 1
+    for i in 0u64..last {
+        let tok = toks[i]
+        match (d.nodes[cur.to_u64()]) {
+            .Obj { members } => {
+                let .Some(idx) = obj_find(members.view_of(), tok) else {
+                    fail PatchError.PathNotFound
+                }
+                cur = members[idx].val
+            }
+            .Arr { items } => {
+                let idx = parse_arr_index(tok)?
+                if (idx >= items.len()) {
+                    fail PatchError.PathNotFound
+                }
+                cur = items[idx]
+            }
+            .Null | .Bool | .Num | .Str => {
+                fail PatchError.PathNotFound
+            }
+        }
+    }
+    cur
+}
+
+priv fn is_proper_prefix(prefix: [str], full: [str]) -> bool {
+    if (prefix.len() >= full.len()) { return false }
+    for i in 0u64..prefix.len() {
+        if (prefix[i] != full[i]) { return false }
+    }
+    true
+}
+
+priv fn set_at(mut d: JsonDoc, toks: [str], val_id: u32, must_exist: bool) fails { PatchError } {
+    if (toks.len() == 0) {
+        d.root = val_id
+        return
+    }
+    let parent = resolve_parent(d, toks)?
+    let key = toks[toks.len() - 1]
+    let node = std.mem.replace(mut d.nodes[parent.to_u64()], .Null)
+    match move (node) {
+        .Obj { members } => {
+            if (obj_find(members.view_of(), key) is .Some(idx)) {
+                members[idx] = JsonMember { key: key.clone(), val: val_id }
+            } else {
+                if (must_exist) {
+                    d.nodes[parent.to_u64()] = .Obj { members: move members }
+                    fail PatchError.PathNotFound
+                }
+                members.push(JsonMember { key: key.clone(), val: val_id })
+            }
+            d.nodes[parent.to_u64()] = .Obj { members: move members }
+        }
+        .Arr { items } => {
+            if (key == "-") {
+                if (must_exist) {
+                    d.nodes[parent.to_u64()] = .Arr { items: move items }
+                    fail PatchError.PathNotFound
+                }
+                items.push(val_id)
+                d.nodes[parent.to_u64()] = .Arr { items: move items }
+                return
+            }
+            let idx = parse_arr_index(key) catch {
+                e => {
+                    d.nodes[parent.to_u64()] = .Arr { items: move items }
+                    fail e
+                }
+            }
+            if (must_exist) {
+                if (idx >= items.len()) {
+                    d.nodes[parent.to_u64()] = .Arr { items: move items }
+                    fail PatchError.PathNotFound
+                }
+                items[idx] = val_id
+            } else {
+                if (idx > items.len()) {
+                    d.nodes[parent.to_u64()] = .Arr { items: move items }
+                    fail PatchError.PathNotFound
+                }
+                items.push(val_id)
+                let cur = items.len() - 1
+                while (cur > idx) {
+                    items[cur] = items[cur - 1]
+                    cur -= 1
+                }
+                items[idx] = val_id
+            }
+            d.nodes[parent.to_u64()] = .Arr { items: move items }
+        }
+        other => {
+            d.nodes[parent.to_u64()] = move other
+            fail PatchError.PathNotFound
+        }
+    }
+}
+
+priv fn remove_at(mut d: JsonDoc, toks: [str]) -> u32 fails { PatchError } {
+    if (toks.len() == 0) {
+        fail PatchError.CannotRemoveRoot
+    }
+    let parent = resolve_parent(d, toks)?
+    let key = toks[toks.len() - 1]
+    let node = std.mem.replace(mut d.nodes[parent.to_u64()], .Null)
+    match move (node) {
+        .Obj { members } => {
+            let .Some(idx) = obj_find(members.view_of(), key) else {
+                d.nodes[parent.to_u64()] = .Obj { members: move members }
+                fail PatchError.PathNotFound
+            }
+            let removed = members[idx].val
+            let n = members.len()
+            for i in idx..(n - 1) {
+                let nxt = members[i + 1]
+                members[i] = JsonMember { key: nxt.key.clone(), val: nxt.val }
+            }
+            members.truncate(n - 1)
+            d.nodes[parent.to_u64()] = .Obj { members: move members }
+            removed
+        }
+        .Arr { items } => {
+            let idx = parse_arr_index(key) catch {
+                e => {
+                    d.nodes[parent.to_u64()] = .Arr { items: move items }
+                    fail e
+                }
+            }
+            if (idx >= items.len()) {
+                d.nodes[parent.to_u64()] = .Arr { items: move items }
+                fail PatchError.PathNotFound
+            }
+            let removed = items[idx]
+            let n = items.len()
+            for i in idx..(n - 1) {
+                items[i] = items[i + 1]
+            }
+            items.truncate(n - 1)
+            d.nodes[parent.to_u64()] = .Arr { items: move items }
+            removed
+        }
+        other => {
+            d.nodes[parent.to_u64()] = move other
+            fail PatchError.PathNotFound
+        }
+    }
+}
+
+pub fn apply_patch(src: JsonDoc, ops: [PatchOp]) -> JsonDoc fails { PatchError } {
+    let d = clone_doc(src)
+    for i in 0u64..ops.len() {
+        let op = ops[i]
+        let ptoks = parse_pointer(op.path)?
+        match (op.kind) {
+            .Add => {
+                let .Some(val_doc) = op.value else { fail PatchError.MissingField }
+                let vid = clone_subtree(val_doc, val_doc.root, mut d)
+                set_at(mut d, ptoks.view_of(), vid, false)?
+            }
+            .Replace => {
+                let .Some(val_doc) = op.value else { fail PatchError.MissingField }
+                let vid = clone_subtree(val_doc, val_doc.root, mut d)
+                set_at(mut d, ptoks.view_of(), vid, true)?
+            }
+            .Remove => {
+                let _ = remove_at(mut d, ptoks.view_of())?
+            }
+            .Move => {
+                let ftoks = parse_pointer(op.from)?
+                if (is_proper_prefix(ftoks.view_of(), ptoks.view_of())) {
+                    fail PatchError.MoveIntoDescendant
+                }
+                let removed = remove_at(mut d, ftoks.view_of())?
+                set_at(mut d, ptoks.view_of(), removed, false)?
+            }
+            .Copy => {
+                let src_id = resolve_pointer(d, op.from)?
+                let copied = subdoc(d, src_id)
+                let vid = clone_subtree(copied, copied.root, mut d)
+                set_at(mut d, ptoks.view_of(), vid, false)?
+            }
+            .Test => {
+                let .Some(val_doc) = op.value else { fail PatchError.MissingField }
+                let actual_id = resolve_pointer(d, op.path)?
+                if (!values_equal(d, actual_id, val_doc, val_doc.root)) {
+                    fail PatchError.TestFailed
+                }
+            }
+        }
+    }
+    d
+}
+
+// ---------------------------------------------------------------------------
+// Diff generator (produces minimal RFC 6902 patch transforming a -> b)
+// ---------------------------------------------------------------------------
+
+priv fn subdoc(src: JsonDoc, id: u32) -> JsonDoc {
+    let dst = JsonDoc { nodes: [], root: 0u32 }
+    dst.root = clone_subtree(src, id, mut dst)
+    dst
+}
+
+priv fn diff_nodes(a: JsonDoc, aid: u32, b: JsonDoc, bid: u32, mut path: Vec<str>, mut ops: Vec<PatchOp>) {
+    if (values_equal(a, aid, b, bid)) {
+        return
+    }
+    match (a.nodes[aid.to_u64()]) {
+        .Obj { members } => {
+            let am = members
+            if (b.nodes[bid.to_u64()] is .Obj { members }) {
+                let bm = members
+                // Remove keys present in a but not in b
+                for i in 0u64..am.len() {
+                    if (obj_find(bm.view_of(), am[i].key).is_none()) {
+                        path.push(am[i].key.clone())
+                        ops.push(PatchOp { kind: .Remove, path: format_pointer(path.view_of()) })
+                        path.truncate(path.len() - 1)
+                    }
+                }
+                // Add or diff keys in b
+                for i in 0u64..bm.len() {
+                    path.push(bm[i].key.clone())
+                    if (obj_find(am.view_of(), bm[i].key) is .Some(ai)) {
+                        diff_nodes(a, am[ai].val, b, bm[i].val, mut path, mut ops)
+                    } else {
+                        ops.push(PatchOp {
+                            kind: .Add
+                            path: format_pointer(path.view_of())
+                            value: .Some(subdoc(b, bm[i].val))
+                        })
+                    }
+                    path.truncate(path.len() - 1)
+                }
+                return
+            }
+        }
+        .Arr { items } => {
+            let ai = items
+            if (b.nodes[bid.to_u64()] is .Arr { items }) {
+                let bi = items
+                let shared = if (ai.len() < bi.len()) { ai.len() } else { bi.len() }
+                for i in 0u64..shared {
+                    let idx_s: str = ""
+                    std.text.push_u64(mut idx_s, i)
+                    path.push(idx_s)
+                    diff_nodes(a, ai[i], b, bi[i], mut path, mut ops)
+                    path.truncate(path.len() - 1)
+                }
+                if (bi.len() > ai.len()) {
+                    for i in shared..bi.len() {
+                        path.push("-")
+                        ops.push(PatchOp {
+                            kind: .Add
+                            path: format_pointer(path.view_of())
+                            value: .Some(subdoc(b, bi[i]))
+                        })
+                        path.truncate(path.len() - 1)
+                    }
+                } else if (ai.len() > bi.len()) {
+                    // Remove trailing elements from highest index downward
+                    let rem = ai.len() - bi.len()
+                    for k in 0u64..rem {
+                        let idx = ai.len() - 1 - k
+                        let idx_s: str = ""
+                        std.text.push_u64(mut idx_s, idx)
+                        path.push(idx_s)
+                        ops.push(PatchOp { kind: .Remove, path: format_pointer(path.view_of()) })
+                        path.truncate(path.len() - 1)
+                    }
+                }
+                return
+            }
+        }
+        .Null | .Bool | .Num | .Str => {}
+    }
+    ops.push(PatchOp {
+        kind: .Replace
+        path: format_pointer(path.view_of())
+        value: .Some(subdoc(b, bid))
+    })
+}
+
+pub fn diff_docs(a: JsonDoc, b: JsonDoc) -> Vec<PatchOp> {
+    let ops: Vec<PatchOp> = []
+    let path: Vec<str> = []
+    diff_nodes(a, a.root, b, b.root, mut path, mut ops)
+    ops
+}
+
+// ---------------------------------------------------------------------------
+// Patch JSON encode / decode
+// ---------------------------------------------------------------------------
+
+priv fn op_kind_name(k: OpKind) -> str {
+    match (k) {
+        .Add => "add"
+        .Remove => "remove"
+        .Replace => "replace"
+        .Move => "move"
+        .Copy => "copy"
+        .Test => "test"
+    }
+}
+
+priv fn parse_op_kind(s: str) -> OpKind fails { PatchError } {
+    if (s == "add") { return .Add }
+    if (s == "remove") { return .Remove }
+    if (s == "replace") { return .Replace }
+    if (s == "move") { return .Move }
+    if (s == "copy") { return .Copy }
+    if (s == "test") { return .Test }
+    fail PatchError.InvalidOp
+}
+
+pub fn encode_patch(ops: [PatchOp]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(91u8)
+    for i in 0u64..ops.len() {
+        if (i > 0) { b.push_byte(44u8) }
+        let op = ops[i]
+        b.push_str("{\"op\":\"")
+        b.push_str(op_kind_name(op.kind))
+        b.push_str("\",\"path\":")
+        std.json.push_str_with(mut b, op.path, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+        if (op.kind == .Move || op.kind == .Copy) {
+            b.push_str(",\"from\":")
+            std.json.push_str_with(mut b, op.from, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+        }
+        if (op.value is .Some(vd)) {
+            b.push_str(",\"value\":")
+            emit_node(vd, vd.root, mut b)
+        }
+        b.push_byte(125u8)
+    }
+    b.push_byte(93u8)
+    b.to_str() catch {
+        Malformed { .. } => "[]"
+    }
+}
+
+pub fn decode_patch(text: str) -> Vec<PatchOp> fails { PatchError } {
+    let doc = parse_json(text)?
+    let ops: Vec<PatchOp> = []
+    match (doc.nodes[doc.root.to_u64()]) {
+        .Arr { items } => {
+            for i in 0u64..items.len() {
+                match (doc.nodes[items[i].to_u64()]) {
+                    .Obj { members } => {
+                        let .Some(op_i) = obj_find(members.view_of(), "op") else { fail PatchError.MissingField }
+                        let .Some(path_i) = obj_find(members.view_of(), "path") else { fail PatchError.MissingField }
+                        let kind = match (doc.nodes[members[op_i].val.to_u64()]) {
+                            .Str { val } => parse_op_kind(val)?
+                            _ => fail PatchError.InvalidOp
+                        }
+                        let path = match (doc.nodes[members[path_i].val.to_u64()]) {
+                            .Str { val } => val.clone()
+                            _ => fail PatchError.BadPointer { offset: 0 }
+                        }
+                        let from_s: str = ""
+                        if (obj_find(members.view_of(), "from") is .Some(fi)) {
+                            match (doc.nodes[members[fi].val.to_u64()]) {
+                                .Str { val } => { from_s = val.clone() }
+                                _ => fail PatchError.BadPointer { offset: 0 }
+                            }
+                        }
+                        let val_opt: Option<JsonDoc> = if (obj_find(members.view_of(), "value") is .Some(vi)) {
+                            .Some(subdoc(doc, members[vi].val))
+                        } else {
+                            .None
+                        }
+                        ops.push(PatchOp { kind: kind, path: path, from: from_s, value: val_opt })
+                    }
+                    _ => fail PatchError.InvalidOp
+                }
+            }
+        }
+        _ => fail PatchError.InvalidOp
+    }
+    ops
+}
+
+// ---------------------------------------------------------------------------
+// Self-check & benchmark entrypoint
+// ---------------------------------------------------------------------------
+
+priv fn self_check() -> bool {
+    let ok = try {
+        let a = parse_json("{\"name\":\"quarz\",\"ver\":1,\"tags\":[\"fast\",\"safe\"]}")?
+        let b = parse_json("{\"name\":\"quarz\",\"ver\":2,\"tags\":[\"fast\",\"pure\",\"blood\"],\"ok\":true}")?
+        let patch = diff_docs(a, b)
+        let enc = encode_patch(patch.view_of())
+        let dec = decode_patch(enc)?
+        let out = apply_patch(a, dec.view_of())?
+        if (!docs_equal(out, b)) { return false }
+        let _ = serialize_pretty(out)
+        let _ = JsonDoc.new_null()
+        let _ = resolve_pointer(out, "/tags/1")?
+        true
+    }
+    match (ok) {
+        .Ok(v) => v
+        .Err(_) => false
+    }
+}
+
+priv fn fmt_rate(count: u64, ns: u64) -> str {
+    let denom = if (ns == 0) { 1 } else { ns }
+    let out: str = ""
+    std.text.push_u64(mut out, count * 1000000000 / denom)
+    out
+}
+
+priv fn run_bench() -> str needs { std.sys.Clock } fails { PatchError } {
+    let s_a = "{\"pkg\":\"quarz_core\",\"version\":\"0.1.0\",\"edition\":2024,\"features\":[\"fast\",\"cache\",\"daemon\"],\"meta\":{\"os\":\"linux\",\"arch\":\"x86_64\",\"opt\":3}}"
+    let s_b = "{\"pkg\":\"quarz_core\",\"version\":\"0.2.0\",\"edition\":2024,\"features\":[\"fast\",\"cache\",\"blood\",\"wasm\"],\"meta\":{\"os\":\"linux\",\"arch\":\"x86_64\",\"opt\":3,\"lto\":true}}"
+    let da = parse_json(s_a)?
+    let db = parse_json(s_b)?
+    let patch = diff_docs(da, db)
+
+    let iters: u64 = 5000
+    let sink: u64 = 0
+    let t0 = std.sys.Clock.now()
+    for _ in 0u64..iters {
+        let applied = apply_patch(da, patch.view_of())?
+        if (!docs_equal(applied, db)) {
+            fail PatchError.TestFailed
+        }
+        sink += applied.nodes.len()
+    }
+    let dt = std.sys.Clock.now() - t0
+    let t1 = std.sys.Clock.now()
+    for _ in 0u64..iters {
+        let p = diff_docs(da, db)
+        sink += p.len()
+    }
+    let diff_dt = std.sys.Clock.now() - t1
+
+    "quarz_json_patch ok: patch_ops=${patch.len()} iters=$iters sink=$sink\n  apply: ${fmt_rate(iters, dt)} patches/s (${dt / 1000} us)\n  diff:  ${fmt_rate(iters, diff_dt)} diffs/s (${diff_dt / 1000} us)\n"
+}
+
+/// CLI entrypoint: self-check + JSON parse/diff/patch throughput benchmark.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        if (!self_check()) {
+            std.sys.Stdio.eprintln("quarz_json_patch: self-check failed")
+            return 1
+        }
+        let report = match (try { run_bench()? }) {
+            .Ok(r) => r
+            .Err(_) => {
+                std.sys.Stdio.eprintln("quarz_json_patch: bench failed")
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str(report).view_of()) catch {
+            std.sys.IoError { .. } => return 1
+        }
+        0
+    }
+}

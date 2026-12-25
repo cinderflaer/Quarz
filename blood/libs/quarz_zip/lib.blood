@@ -1,0 +1,696 @@
+namespace quarz_zip
+
+// Pure-Blood ZIP archive reader and store-mode writer with IEEE CRC-32 verification
+// and strict zip-slip path-traversal defense.
+
+pub const SIG_LOCAL: u32 = 0x04034B50
+pub const SIG_CENTRAL: u32 = 0x02014B50
+pub const SIG_EOCD: u32 = 0x06054B50
+pub const LOCAL_HDR_SIZE: u64 = 30
+pub const CENTRAL_HDR_SIZE: u64 = 46
+pub const EOCD_SIZE: u64 = 22
+pub const MAX_COMMENT_LEN: u64 = 65535
+pub const METHOD_STORE: u16 = 0
+pub const FLAG_ENCRYPTED: u16 = 0x0001
+pub const FLAG_UTF8: u16 = 0x0800
+pub const MAX_ENTRIES: u64 = 65535
+pub const MAX_ARCHIVE_BYTES: u64 = 268435456
+
+/// Errors returned while creating, inspecting, verifying, or extracting ZIP archives.
+@derive(Copy, Eq)
+pub enum ZipError {
+    TooShort
+    MissingEocd
+    BadSignature
+    UnsupportedMethod
+    CorruptCentralDir
+    CorruptLocalHeader
+    EntryCountMismatch
+    CrcMismatch
+    SizeMismatch
+    UnsafePath
+    DuplicateEntry
+    TooManyEntries
+    ArchiveTooLarge
+    EncryptedEntry
+    NotFound
+    Overflow
+    IoFailed
+}
+
+/// Returns a short diagnostic string for `err`.
+pub fn error_name(err: ZipError) -> str {
+    match err {
+        .TooShort => "too_short"
+        .MissingEocd => "missing_eocd"
+        .BadSignature => "bad_signature"
+        .UnsupportedMethod => "unsupported_method"
+        .CorruptCentralDir => "corrupt_central_dir"
+        .CorruptLocalHeader => "corrupt_local_header"
+        .EntryCountMismatch => "entry_count_mismatch"
+        .CrcMismatch => "crc_mismatch"
+        .SizeMismatch => "size_mismatch"
+        .UnsafePath => "unsafe_path"
+        .DuplicateEntry => "duplicate_entry"
+        .TooManyEntries => "too_many_entries"
+        .ArchiveTooLarge => "archive_too_large"
+        .EncryptedEntry => "encrypted_entry"
+        .NotFound => "not_found"
+        .Overflow => "overflow"
+        .IoFailed => "io_failed"
+    }
+}
+
+/// Extracted file entry owned by the caller.
+pub struct ZipEntry {
+    pub name: str
+    pub data: Vec<u8>
+    pub crc32: u32
+}
+
+/// Central-directory metadata for one archive entry.
+pub struct ZipEntryMeta {
+    pub name: str
+    pub method: u16
+    pub crc32: u32
+    pub comp_size: u32
+    pub uncomp_size: u32
+    pub local_offset: u32
+    pub flags: u16
+    pub is_dir: bool
+}
+
+// ---------- Fast IEEE 802.3 CRC-32 (poly 0xEDB88320) ----------
+
+@overflow(wrap)
+pub fn make_crc32_table() -> [u32; 256] {
+    let table: [u32; 256] = [0; 256]
+    for i in 0..256 {
+        let c: u32 = i.to_u32()
+        for _ in 0..8 {
+            if (c & 1) != 0 {
+                c = 0xEDB88320 ^ (c >> 1)
+            } else {
+                c = c >> 1
+            }
+        }
+        table[i] = c
+    }
+    table
+}
+
+@overflow(wrap)
+pub fn crc32_with_table(data: [u8], table: [u32; 256]) -> u32 {
+    let c: u32 = 0xFFFFFFFF
+    for i in 0..data.len() {
+        let idx = ((c ^ data[i].to_u32()) & 0xFF).to_u64()
+        c = table[idx] ^ (c >> 8)
+    }
+    c ^ 0xFFFFFFFF
+}
+
+/// Computes IEEE CRC-32 checksum over `data`.
+pub fn crc32(data: [u8]) -> u32 {
+    crc32_with_table(data, make_crc32_table())
+}
+
+// ---------- Bounds-checked LE helpers ----------
+
+priv fn rd_u16_le(data: [u8], off: u64) -> u16 {
+    data[off].to_u16() | (data[off + 1].to_u16() << 8)
+}
+
+priv fn rd_u32_le(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1].to_u32() << 8)
+        | (data[off + 2].to_u32() << 16)
+        | (data[off + 3].to_u32() << 24)
+}
+
+priv fn check_span(data: [u8], off: u64, len: u64) -> u64 fails { ZipError } {
+    let n = data.len()
+    if off > n || len > n - off {
+        fail .TooShort
+    }
+    off + len
+}
+
+priv fn checked_add(a: u64, b: u64) -> u64 fails { ZipError } {
+    if a > std.u64.MAX - b {
+        fail .Overflow
+    }
+    a + b
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// Validates that a ZIP entry path cannot escape an extraction root (zip-slip defense).
+/// Rejects empty paths, leading slashes, Windows drive letters, backslashes, control/NUL bytes,
+/// `.` / `..` segments, and empty segments (`//`).
+pub fn validate_entry_path(path: str) fails { ZipError } {
+    let n = path.len()
+    if n == 0 {
+        fail .UnsafePath
+    }
+    let first = path.byte(0)
+    if first == '/' || first == '\\' {
+        fail .UnsafePath
+    }
+    if n >= 2 && is_ascii_alpha(first) && path.byte(1) == ':' {
+        fail .UnsafePath
+    }
+    let seg_start: u64 = 0
+    for i in 0..n {
+        let b = path.byte(i)
+        if b < 0x20 || b == 0x7F || b == '\\' {
+            fail .UnsafePath
+        }
+        if b == '/' {
+            let seg_len = i - seg_start
+            if seg_len == 0 {
+                fail .UnsafePath
+            }
+            let seg: view str = path[seg_start..i]
+            if seg == "." || seg == ".." {
+                fail .UnsafePath
+            }
+            seg_start = i + 1
+        }
+    }
+    let tail_len = n - seg_start
+    if tail_len == 0 {
+        fail .UnsafePath
+    }
+    let tail: view str = path[seg_start..n]
+    if tail == "." || tail == ".." {
+        fail .UnsafePath
+    }
+}
+
+priv fn decode_entry_name(bytes: [u8]) -> str fails { ZipError } {
+    std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => { fail .UnsafePath }
+    }
+}
+
+@derive(Copy)
+priv struct Eocd {
+    pub entry_count: u64
+    pub cd_size: u64
+    pub cd_offset: u64
+}
+
+priv fn find_eocd(archive: [u8]) -> Eocd fails { ZipError } {
+    let n = archive.len()
+    if n < EOCD_SIZE {
+        fail .TooShort
+    }
+    let max_scan = std.num.min(n - EOCD_SIZE, MAX_COMMENT_LEN)
+    let found_off: Option<u64> = .None
+    for back in 0..=max_scan {
+        let pos = n - EOCD_SIZE - back
+        if rd_u32_le(archive, pos) == SIG_EOCD {
+            let comment_len = rd_u16_le(archive, pos + 20).to_u64()
+            if pos + EOCD_SIZE + comment_len == n {
+                found_off = .Some(pos)
+                break
+            }
+        }
+    }
+    let .Some(off) = found_off else {
+        fail .MissingEocd
+    }
+    let disk = rd_u16_le(archive, off + 4)
+    let cd_disk = rd_u16_le(archive, off + 6)
+    let entries_disk = rd_u16_le(archive, off + 8).to_u64()
+    let entries_total = rd_u16_le(archive, off + 10).to_u64()
+    if disk != 0 || cd_disk != 0 || entries_disk != entries_total {
+        fail .EntryCountMismatch
+    }
+    let cd_size = rd_u32_le(archive, off + 12).to_u64()
+    let cd_offset = rd_u32_le(archive, off + 16).to_u64()
+    if cd_offset > off || cd_size > off - cd_offset {
+        fail .CorruptCentralDir
+    }
+    Eocd {
+        entry_count: entries_total
+        cd_size: cd_size
+        cd_offset: cd_offset
+    }
+}
+
+priv fn parse_central_dir(archive: [u8]) -> Vec<ZipEntryMeta> fails { ZipError } {
+    if archive.len() > MAX_ARCHIVE_BYTES {
+        fail .ArchiveTooLarge
+    }
+    let eocd = find_eocd(archive)?
+    if eocd.entry_count > MAX_ENTRIES {
+        fail .TooManyEntries
+    }
+    let out: Vec<ZipEntryMeta> = Vec.with_capacity(eocd.entry_count)
+    let seen: Set<str> = Set.new()
+    let cd_end = checked_add(eocd.cd_offset, eocd.cd_size)?
+    let cursor = eocd.cd_offset
+
+    for _ in 0..eocd.entry_count {
+        let _hdr_end = check_span(archive, cursor, CENTRAL_HDR_SIZE)?
+        if cursor + CENTRAL_HDR_SIZE > cd_end {
+            fail .CorruptCentralDir
+        }
+        if rd_u32_le(archive, cursor) != SIG_CENTRAL {
+            fail .BadSignature
+        }
+        let flags = rd_u16_le(archive, cursor + 8)
+        let method = rd_u16_le(archive, cursor + 10)
+        let crc = rd_u32_le(archive, cursor + 16)
+        let comp_size = rd_u32_le(archive, cursor + 20)
+        let uncomp_size = rd_u32_le(archive, cursor + 24)
+        let name_len = rd_u16_le(archive, cursor + 28).to_u64()
+        let extra_len = rd_u16_le(archive, cursor + 30).to_u64()
+        let comment_len = rd_u16_le(archive, cursor + 32).to_u64()
+        let local_offset = rd_u32_le(archive, cursor + 42)
+
+        let name_off = cursor + CENTRAL_HDR_SIZE
+        let name_end = check_span(archive, name_off, name_len)?
+        let next_cursor = check_span(archive, name_end, checked_add(extra_len, comment_len)?)?
+        if next_cursor > cd_end {
+            fail .CorruptCentralDir
+        }
+
+        if (flags & FLAG_ENCRYPTED) != 0 {
+            fail .EncryptedEntry
+        }
+        if method != METHOD_STORE {
+            fail .UnsupportedMethod
+        }
+        if comp_size != uncomp_size {
+            fail .SizeMismatch
+        }
+
+        let name = decode_entry_name(archive[name_off..name_end])?
+        let is_dir = name.ends_with("/")
+        if is_dir {
+            let trimmed: view str = name[0..name.len() - 1]
+            validate_entry_path(trimmed.clone())?
+        } else {
+            validate_entry_path(name)?
+        }
+        if seen.contains(name) {
+            fail .DuplicateEntry
+        }
+        seen.insert(name.clone())
+
+        out.push(ZipEntryMeta {
+            name: name
+            method: method
+            crc32: crc
+            comp_size: comp_size
+            uncomp_size: uncomp_size
+            local_offset: local_offset
+            flags: flags
+            is_dir: is_dir
+        })
+        cursor = next_cursor
+    }
+    if cursor != cd_end {
+        fail .CorruptCentralDir
+    }
+    out
+}
+
+priv fn resolve_local_data_span(archive: [u8], meta: ZipEntryMeta) -> (u64, u64) fails { ZipError } {
+    let off = meta.local_offset.to_u64()
+    let _hdr_end = check_span(archive, off, LOCAL_HDR_SIZE)?
+    if rd_u32_le(archive, off) != SIG_LOCAL {
+        fail .CorruptLocalHeader
+    }
+    let l_flags = rd_u16_le(archive, off + 6)
+    let l_method = rd_u16_le(archive, off + 8)
+    let l_name_len = rd_u16_le(archive, off + 26).to_u64()
+    let l_extra_len = rd_u16_le(archive, off + 28).to_u64()
+    if (l_flags & FLAG_ENCRYPTED) != 0 {
+        fail .EncryptedEntry
+    }
+    if l_method != meta.method {
+        fail .CorruptLocalHeader
+    }
+    let name_off = off + LOCAL_HDR_SIZE
+    let name_end = check_span(archive, name_off, l_name_len)?
+    let l_name = decode_entry_name(archive[name_off..name_end])?
+    if l_name != meta.name {
+        fail .CorruptLocalHeader
+    }
+    let data_off = check_span(archive, name_end, l_extra_len)?
+    let data_end = check_span(archive, data_off, meta.comp_size.to_u64())?
+    (data_off, data_end)
+}
+
+/// Lists and validates all central-directory entries in `archive`.
+pub fn list_entries(archive: [u8]) -> Vec<ZipEntryMeta> fails { ZipError } {
+    parse_central_dir(archive)?
+}
+
+/// Reads and CRC-32 verifies a single named entry from `archive`.
+pub fn read_entry(archive: [u8], target_name: str) -> Vec<u8> fails { ZipError } {
+    let metas = parse_central_dir(archive)?
+    for i in 0..metas.len() {
+        if metas[i].name == target_name {
+            let (start, end) = resolve_local_data_span(archive, metas[i])?
+            let slice = archive[start..end]
+            if crc32(slice) != metas[i].crc32 {
+                fail .CrcMismatch
+            }
+            let out: Vec<u8> = Vec.filled(slice.len(), 0u8)
+            for j in 0..slice.len() {
+                out[j] = slice[j]
+            }
+            return out
+        }
+    }
+    fail .NotFound
+}
+
+/// Verifies every entry header, path, size, and CRC-32 in `archive`.
+/// Returns the number of verified entries.
+pub fn verify_archive(archive: [u8]) -> u64 fails { ZipError } {
+    let metas = parse_central_dir(archive)?
+    let table = make_crc32_table()
+    for i in 0..metas.len() {
+        let (start, end) = resolve_local_data_span(archive, metas[i])?
+        if crc32_with_table(archive[start..end], table) != metas[i].crc32 {
+            fail .CrcMismatch
+        }
+    }
+    metas.len()
+}
+
+/// Validates and extracts all entries from `archive`.
+pub fn extract_all(archive: [u8]) -> Vec<ZipEntry> fails { ZipError } {
+    let metas = parse_central_dir(archive)?
+    let table = make_crc32_table()
+    let out: Vec<ZipEntry> = Vec.with_capacity(metas.len())
+    for i in 0..metas.len() {
+        let m = metas[i]
+        let (start, end) = resolve_local_data_span(archive, m)?
+        let slice = archive[start..end]
+        let actual_crc = crc32_with_table(slice, table)
+        if actual_crc != m.crc32 {
+            fail .CrcMismatch
+        }
+        let buf: Vec<u8> = Vec.filled(slice.len(), 0u8)
+        for j in 0..slice.len() {
+            buf[j] = slice[j]
+        }
+        out.push(ZipEntry {
+            name: m.name.clone()
+            data: buf
+            crc32: actual_crc
+        })
+    }
+    out
+}
+
+// ---------- Store-mode ZIP writer ----------
+
+/// Deterministic store-mode (method 0) ZIP archive writer.
+pub struct ZipWriter {
+    pub entries: Vec<ZipEntry>
+    pub seen: Set<str>
+    pub crc_table: [u32; 256]
+}
+
+/// Creates a new empty `ZipWriter`.
+pub fn ZipWriter.new() -> ZipWriter {
+    ZipWriter {
+        entries: []
+        seen: Set.new()
+        crc_table: make_crc32_table()
+    }
+}
+
+/// Adds a file entry with strict zip-slip and duplicate checks.
+pub fn ZipWriter.add_file(mut w: ZipWriter, name: str, data: [u8]) fails { ZipError } {
+    validate_entry_path(name)?
+    if w.seen.contains(name) {
+        fail .DuplicateEntry
+    }
+    if w.entries.len() >= MAX_ENTRIES {
+        fail .TooManyEntries
+    }
+    if data.len() > std.u32.MAX.to_u64() {
+        fail .ArchiveTooLarge
+    }
+    let c = crc32_with_table(data, w.crc_table)
+    let copy: Vec<u8> = Vec.filled(data.len(), 0u8)
+    for i in 0..data.len() {
+        copy[i] = data[i]
+    }
+    w.seen.insert(name.clone())
+    w.entries.push(ZipEntry {
+        name: name.clone()
+        data: copy
+        crc32: c
+    })
+}
+
+/// Convenience helper adding a UTF-8 text entry.
+pub fn ZipWriter.add_file_str(mut w: ZipWriter, name: str, text: str) fails { ZipError } {
+    let raw = std.bytes.of_str(text)
+    w.add_file(name, raw.view_of())?
+}
+
+/// Serializes all added entries into a valid ZIP archive byte vector.
+pub fn ZipWriter.finish(w: ZipWriter) -> Vec<u8> fails { ZipError } {
+    let total_est: u64 = EOCD_SIZE
+    for i in 0..w.entries.len() {
+        let e = w.entries[i]
+        total_est = checked_add(total_est, LOCAL_HDR_SIZE + CENTRAL_HDR_SIZE + e.name.len() * 2 + e.data.len())?
+    }
+    if total_est > MAX_ARCHIVE_BYTES {
+        fail .ArchiveTooLarge
+    }
+    let out = std.bytes.Bytes.with_capacity(total_est)
+    let offsets: Vec<u32> = Vec.with_capacity(w.entries.len())
+
+    // Write local file headers + raw payloads.
+    for i in 0..w.entries.len() {
+        let e = w.entries[i]
+        if out.len() > std.u32.MAX.to_u64() {
+            fail .ArchiveTooLarge
+        }
+        offsets.push(out.len().to_u32())
+        let name_b = std.bytes.of_str(e.name)
+        let sz = e.data.len().to_u32()
+
+        out.push_u32_le(SIG_LOCAL)
+        out.push_u16_le(20)
+        out.push_u16_le(FLAG_UTF8)
+        out.push_u16_le(METHOD_STORE)
+        out.push_u16_le(0)
+        out.push_u16_le(0x0021)
+        out.push_u32_le(e.crc32)
+        out.push_u32_le(sz)
+        out.push_u32_le(sz)
+        out.push_u16_le(name_b.len().to_u16())
+        out.push_u16_le(0)
+        out.push_bytes(name_b.view_of())
+        out.push_bytes(e.data.view_of())
+    }
+
+    // Write central directory records.
+    let cd_offset = out.len()
+    if cd_offset > std.u32.MAX.to_u64() {
+        fail .ArchiveTooLarge
+    }
+    for i in 0..w.entries.len() {
+        let e = w.entries[i]
+        let name_b = std.bytes.of_str(e.name)
+        let sz = e.data.len().to_u32()
+
+        out.push_u32_le(SIG_CENTRAL)
+        out.push_u16_le(20)
+        out.push_u16_le(20)
+        out.push_u16_le(FLAG_UTF8)
+        out.push_u16_le(METHOD_STORE)
+        out.push_u16_le(0)
+        out.push_u16_le(0x0021)
+        out.push_u32_le(e.crc32)
+        out.push_u32_le(sz)
+        out.push_u32_le(sz)
+        out.push_u16_le(name_b.len().to_u16())
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u32_le(0)
+        out.push_u32_le(offsets[i])
+        out.push_bytes(name_b.view_of())
+    }
+
+    let cd_size = out.len() - cd_offset
+    let count_u16 = w.entries.len().to_u16()
+    out.push_u32_le(SIG_EOCD)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(count_u16)
+    out.push_u16_le(count_u16)
+    out.push_u32_le(cd_size.to_u32())
+    out.push_u32_le(cd_offset.to_u32())
+    out.push_u16_le(0)
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------- CLI & deterministic MB/s benchmark ----------
+
+priv fn write_stdout(s: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch {
+        std.sys.IoError { .. } => { return 1 }
+    }
+    0
+}
+
+priv fn make_entry_name(idx: u64) -> str {
+    let s: str = "dir/file_"
+    std.text.push_u64(mut s, idx)
+    s.push(".bin")
+    s
+}
+
+priv fn run_bench(entry_count: u64, entry_bytes: u64) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let payload: Vec<u8> = Vec.filled(entry_bytes, 0u8)
+    for i in 0..entry_bytes {
+        payload[i] = ((i * 73 + 19) & 0xFF).to_u8()
+    }
+    let total_raw = entry_count * entry_bytes
+
+    // Pack benchmark.
+    let t0 = std.sys.Clock.now()
+    let writer = ZipWriter.new()
+    for i in 0..entry_count {
+        writer.add_file(make_entry_name(i), payload.view_of()) catch {
+            e => {
+                std.sys.Stdio.eprintln("quarz_zip: ${error_name(e)}")
+                return 1
+            }
+        }
+    }
+    let archive = writer.finish() catch {
+        e => {
+            std.sys.Stdio.eprintln("quarz_zip: ${error_name(e)}")
+            return 1
+        }
+    }
+    let t1 = std.sys.Clock.now()
+    let pack_ns = if t1 > t0 { t1 - t0 } else { 1 }
+    let pack_mb_s = (total_raw.to_f64() / 1_048_576.0) / (pack_ns.to_f64() / 1_000_000_000.0)
+
+    // Verify benchmark (CRC-32 + header integrity over entire archive).
+    let t2 = std.sys.Clock.now()
+    let verified = verify_archive(archive.view_of()) catch {
+        e => {
+            std.sys.Stdio.eprintln("quarz_zip: ${error_name(e)}")
+            return 1
+        }
+    }
+    let t3 = std.sys.Clock.now()
+    let verify_ns = if t3 > t2 { t3 - t2 } else { 1 }
+    let verify_mb_s = (total_raw.to_f64() / 1_048_576.0) / (verify_ns.to_f64() / 1_000_000_000.0)
+
+    // Extract benchmark.
+    let t4 = std.sys.Clock.now()
+    let extracted = extract_all(archive.view_of()) catch {
+        e => {
+            std.sys.Stdio.eprintln("quarz_zip: ${error_name(e)}")
+            return 1
+        }
+    }
+    let t5 = std.sys.Clock.now()
+    let extract_ns = if t5 > t4 { t5 - t4 } else { 1 }
+    let extract_mb_s = (total_raw.to_f64() / 1_048_576.0) / (extract_ns.to_f64() / 1_000_000_000.0)
+
+    // Smoke exercise remaining public helpers.
+    let sw = ZipWriter.new()
+    sw.add_file_str("hello.txt", "quarz") catch {
+        e => {
+            std.sys.Stdio.eprintln("quarz_zip: ${error_name(e)}")
+            return 1
+        }
+    }
+    let small = sw.finish() catch {
+        e => {
+            std.sys.Stdio.eprintln("quarz_zip: ${error_name(e)}")
+            return 1
+        }
+    }
+    let metas = list_entries(small.view_of()) catch {
+        e => {
+            std.sys.Stdio.eprintln("quarz_zip: ${error_name(e)}")
+            return 1
+        }
+    }
+    let one = read_entry(small.view_of(), "hello.txt") catch {
+        e => {
+            std.sys.Stdio.eprintln("quarz_zip: ${error_name(e)}")
+            return 1
+        }
+    }
+    if metas.len() != 1 || crc32(one.view_of()) != metas[0].crc32 {
+        return 1
+    }
+    let sum: u64 = verified + extracted.len() + archive.len()
+    write_stdout("quarz_zip bench: entries=$entry_count raw_bytes=$total_raw archive_bytes=${archive.len()} pack_mb_s=$pack_mb_s verify_mb_s=$verify_mb_s extract_mb_s=$extract_mb_s checksum=$sum\n")
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 0 || (args.len() == 1 && args[0] == "--bench") {
+        // 128 x 128 KiB = 16 MiB store-mode ZIP pack/verify/extract bench.
+        return run_bench(128, 131072)
+    }
+    let cmd = args[0]
+    if cmd == "--help" || cmd == "-h" {
+        return write_stdout("usage: quarz_zip [--bench | list FILE | verify FILE]\n")
+    }
+    if cmd == "list" && args.len() == 2 {
+        let raw = std.sys.Fs.read(args[1]) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("quarz_zip: cannot read '${args[1]}'")
+                return 2
+            }
+        }
+        let metas = list_entries(raw.view_of()) catch {
+            e => {
+                std.sys.Stdio.eprintln("quarz_zip: ${error_name(e)}")
+                return 1
+            }
+        }
+        let out: str = ""
+        for i in 0..metas.len() {
+            std.text.push_u64(mut out, metas[i].uncomp_size.to_u64())
+            out.push("  ")
+            out.push(metas[i].name)
+            out.push("\n")
+        }
+        return write_stdout(out)
+    }
+    if cmd == "verify" && args.len() == 2 {
+        let raw = std.sys.Fs.read(args[1]) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("quarz_zip: cannot read '${args[1]}'")
+                return 2
+            }
+        }
+        let count = verify_archive(raw.view_of()) catch {
+            e => {
+                std.sys.Stdio.eprintln("quarz_zip: ${error_name(e)}")
+                return 1
+            }
+        }
+        return write_stdout("ok entries=$count\n")
+    }
+    std.sys.Stdio.eprintln("quarz_zip: unknown command '$cmd'")
+    2
+}

@@ -1,0 +1,359 @@
+namespace quarz_x86_64
+
+// SysV AMD64 ABI lowering, peephole strength reduction, and ELF64 ET_REL
+// relocation + symbol table recording for quarz_x86_64.
+
+/// ELF64 x86-64 relocation type.
+@derive(Copy, Eq, Hash)
+pub enum RelocKind {
+    R_X86_64_64
+    R_X86_64_PC32
+    R_X86_64_PLT32
+    R_X86_64_32
+    R_X86_64_32S
+    R_X86_64_PC64
+}
+
+/// Standard ELF64 numeric relocation type code (`r_type`).
+pub fn reloc_type_code(kind: RelocKind) -> u32 {
+    match kind {
+        .R_X86_64_64 => 1
+        .R_X86_64_PC32 => 2
+        .R_X86_64_PLT32 => 4
+        .R_X86_64_32 => 10
+        .R_X86_64_32S => 11
+        .R_X86_64_PC64 => 24
+    }
+}
+
+/// Symbol table entry recorded for `ET_REL` object emission.
+pub struct ObjSymbol {
+    pub name: str
+    pub offset: u64
+    pub size: u64
+    pub is_global: bool
+    pub is_defined: bool
+    pub section: str
+}
+
+/// Relocation entry pointing at a patch site within emitted `.text` bytes.
+pub struct Reloc {
+    pub offset: u64
+    pub symbol_index: u32
+    pub symbol: str
+    pub kind: RelocKind
+    pub addend: i64
+}
+
+/// Finalized code buffer paired with its symbol and relocation tables.
+pub struct ObjectCode {
+    pub code: Vec<u8>
+    pub relocs: Vec<Reloc>
+    pub symbols: Vec<ObjSymbol>
+}
+
+/// SysV AMD64 stack frame descriptor.
+pub struct SysvFrame {
+    pub used_callee_saved: Vec<Reg>
+    pub spill_bytes: u64
+    pub alloc_bytes: u64
+    pub stack_args_count: u64
+}
+
+/// Returns the 6 integer argument registers in SysV AMD64 ABI order.
+pub fn sysv_arg_regs() -> Vec<Reg> {
+    [.Rdi, .Rsi, .Rdx, .Rcx, .R8, .R9]
+}
+
+/// Returns the callee-saved GPRs in SysV AMD64 ABI order.
+pub fn sysv_callee_saved_regs() -> Vec<Reg> {
+    [.Rbx, .Rbp, .R12, .R13, .R14, .R15]
+}
+
+/// Returns the caller-saved GPRs in SysV AMD64 ABI.
+pub fn sysv_caller_saved_regs() -> Vec<Reg> {
+    [.Rax, .Rcx, .Rdx, .Rsi, .Rdi, .R8, .R9, .R10, .R11]
+}
+
+/// Returns true if `r` must be preserved by the callee under SysV AMD64 ABI.
+pub fn is_sysv_callee_saved(r: Reg) -> bool {
+    match r {
+        .Rbx | .Rbp | .R12 | .R13 | .R14 | .R15 => true
+        _ => false
+    }
+}
+
+/// Compute `sub rsp, alloc` byte count so `rsp` is 16-byte aligned after
+/// pushing `rbp` (8 bytes) plus `num_callee_saved` registers (8 bytes each).
+/// On function entry `rsp % 16 == 8` (because `call` pushed return address).
+pub fn sysv_frame_alloc(num_callee_saved: u64, spill_bytes: u64) -> u64 {
+    let pushed = (1 + num_callee_saved) * 8
+    let total = pushed + spill_bytes
+    let rem = total % 16
+    let pad: u64 = if rem == 0 { 0 } else { 16 - rem }
+    spill_bytes + pad
+}
+
+/// Construct a normalized `SysvFrame` (filtering to callee-saved regs excluding `Rbp`,
+/// since `Rbp` is always pushed as the frame pointer).
+pub fn sysv_frame_new(callee_saved: [Reg], spill_bytes: u64, stack_args_count: u64) -> SysvFrame {
+    let saved: Vec<Reg> = []
+    for i in 0..callee_saved.len() {
+        let r = callee_saved[i]
+        if is_sysv_callee_saved(r) && r != .Rbp && !saved.contains(r) {
+            saved.push(r)
+        }
+    }
+    let alloc = sysv_frame_alloc(saved.len(), spill_bytes)
+    SysvFrame {
+        used_callee_saved: saved
+        spill_bytes: spill_bytes
+        alloc_bytes: alloc
+        stack_args_count: stack_args_count
+    }
+}
+
+/// Emit SysV AMD64 prologue (`push rbp; mov rbp, rsp; push callee-saved...; sub rsp, alloc`).
+/// Returns the immediate byte offset if `alloc_bytes > 0` (`None` otherwise).
+pub fn Asm.emit_sysv_prologue(mut a: Asm, frame: SysvFrame) -> Option<u64> {
+    a.push_r(.Rbp)
+    a.mov_rr(.Rbp, .Rsp)
+    for i in 0..frame.used_callee_saved.len() {
+        a.push_r(frame.used_callee_saved[i])
+    }
+    if frame.alloc_bytes > 0 {
+        let imm_off = a.sub_rsp_imm32_placeholder()
+        a.patch_i32_at(imm_off, frame.alloc_bytes.to_i32())
+        .Some(imm_off)
+    } else {
+        .None
+    }
+}
+
+/// Emit SysV AMD64 epilogue (`add rsp, alloc; pop callee-saved (reverse); pop rbp; ret`).
+pub fn Asm.emit_sysv_epilogue(mut a: Asm, frame: SysvFrame) {
+    if frame.alloc_bytes > 0 {
+        a.alu_ri32(.Add, .Rsp, frame.alloc_bytes.to_i32())
+    }
+    let n = frame.used_callee_saved.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        a.pop_r(frame.used_callee_saved[i])
+    }
+    a.pop_r(.Rbp)
+    a.ret()
+}
+
+/// Load incoming SysV AMD64 argument `arg_index` into `dst`.
+/// Args 0..5 come from `rdi, rsi, rdx, rcx, r8, r9`; args >= 6 come from `[rbp + 16 + (i - 6) * 8]`.
+pub fn Asm.emit_sysv_load_arg(mut a: Asm, dst: Reg, arg_index: u64) fails { AsmError } {
+    if arg_index < 6 {
+        let src: Reg = match arg_index {
+            0 => .Rdi
+            1 => .Rsi
+            2 => .Rdx
+            3 => .Rcx
+            4 => .R8
+            _ => .R9
+        }
+        if dst != src {
+            a.mov_rr(dst, src)
+        }
+    } else {
+        let disp: i32 = (16 + (arg_index - 6) * 8).to_i32()
+        a.mov_rm(dst, .BaseDisp { base: .Rbp, disp: disp })?
+    }
+}
+
+/// Strength-reduced multiplication of `dst` by a compile-time constant `imm`
+/// using `xor`, `shl`, or `lea` when cheaper than `imul`.
+pub fn Asm.emit_mul_const_opt(mut a: Asm, dst: Reg, imm: i64) fails { AsmError } {
+    if imm == 0 {
+        a.mov_ri64(dst, 0)
+        if a.peephole_enabled { a.peephole_saved += 5 }
+    } else if imm == 1 {
+        if a.peephole_enabled { a.peephole_saved += 4 }
+    } else if imm == 2 {
+        a.lea(dst, .IndexDisp { base: dst, index: dst, scale: 1, disp: 0 })?
+        if a.peephole_enabled { a.peephole_saved += 3 }
+    } else if imm == 3 {
+        a.lea(dst, .IndexDisp { base: dst, index: dst, scale: 2, disp: 0 })?
+        if a.peephole_enabled { a.peephole_saved += 3 }
+    } else if imm == 4 {
+        a.shl_ri(dst, 2)
+        if a.peephole_enabled { a.peephole_saved += 3 }
+    } else if imm == 5 {
+        a.lea(dst, .IndexDisp { base: dst, index: dst, scale: 4, disp: 0 })?
+        if a.peephole_enabled { a.peephole_saved += 3 }
+    } else if imm == 8 {
+        a.shl_ri(dst, 3)
+        if a.peephole_enabled { a.peephole_saved += 3 }
+    } else if imm == 9 {
+        a.lea(dst, .IndexDisp { base: dst, index: dst, scale: 8, disp: 0 })?
+        if a.peephole_enabled { a.peephole_saved += 3 }
+    } else if imm == 16 {
+        a.shl_ri(dst, 4)
+        if a.peephole_enabled { a.peephole_saved += 3 }
+    } else {
+        a.mov_ri64(.R11, imm)
+        a.imul_rr(dst, .R11)
+    }
+}
+
+/// Find or append an external/undefined symbol entry and return its index.
+pub fn Asm.ensure_symbol(mut a: Asm, name: str, is_global: bool) -> u32 {
+    for i in 0..a.symbols.len() {
+        if a.symbols[i].name == name {
+            return i.to_u32()
+        }
+    }
+    let idx = a.symbols.len().to_u32()
+    a.symbols.push(ObjSymbol {
+        name: name.clone()
+        offset: 0
+        size: 0
+        is_global: is_global
+        is_defined: false
+        section: ""
+    })
+    idx
+}
+
+/// Define a symbol at the current emitted offset in `.text` (or specified section).
+pub fn Asm.define_symbol(mut a: Asm, name: str, is_global: bool, section: str) -> u32 {
+    let off = a.code.len()
+    for i in 0..a.symbols.len() {
+        if a.symbols[i].name == name {
+            a.symbols[i].offset = off
+            a.symbols[i].is_global = is_global
+            a.symbols[i].is_defined = true
+            a.symbols[i].section = section.clone()
+            return i.to_u32()
+        }
+    }
+    let idx = a.symbols.len().to_u32()
+    a.symbols.push(ObjSymbol {
+        name: name.clone()
+        offset: off
+        size: 0
+        is_global: is_global
+        is_defined: true
+        section: section.clone()
+    })
+    idx
+}
+
+/// Record a relocation entry at byte offset `offset` against `symbol`.
+pub fn Asm.record_reloc(mut a: Asm, offset: u64, symbol: str, kind: RelocKind, addend: i64) -> u32 {
+    let sym_idx = a.ensure_symbol(symbol, true)
+    a.relocs.push(Reloc {
+        offset: offset
+        symbol_index: sym_idx
+        symbol: symbol.clone()
+        kind: kind
+        addend: addend
+    })
+    sym_idx
+}
+
+/// Emit `call sym` with `R_X86_64_PLT32` relocation (addend `-4`).
+pub fn Asm.call_sym(mut a: Asm, symbol: str) -> u64 {
+    clear_peephole(mut a)
+    emit_u8(mut a, 0xE8)
+    let patch_off = a.code.len()
+    emit_i32_le(mut a, 0)
+    let _ = a.record_reloc(patch_off, symbol, .R_X86_64_PLT32, -4)
+    patch_off
+}
+
+/// Emit `jmp sym` with `R_X86_64_PLT32` relocation (addend `-4`).
+pub fn Asm.jmp_sym(mut a: Asm, symbol: str) -> u64 {
+    clear_peephole(mut a)
+    emit_u8(mut a, 0xE9)
+    let patch_off = a.code.len()
+    emit_i32_le(mut a, 0)
+    let _ = a.record_reloc(patch_off, symbol, .R_X86_64_PLT32, -4)
+    patch_off
+}
+
+/// Emit `lea dst, [rip + sym + addend_extra]` with `R_X86_64_PC32` relocation (addend `-4 + addend_extra`).
+pub fn Asm.lea_rip_sym(mut a: Asm, dst: Reg, symbol: str, addend_extra: i64) -> u64 {
+    clear_peephole(mut a)
+    emit_rex(mut a, 1, reg_hi(dst), 0, 0)
+    emit_u8(mut a, 0x8D)
+    emit_u8(mut a, modrm(0, reg_lo(dst), 5))
+    let patch_off = a.code.len()
+    emit_i32_le(mut a, 0)
+    let _ = a.record_reloc(patch_off, symbol, .R_X86_64_PC32, -4 + addend_extra)
+    patch_off
+}
+
+/// Emit `movabs dst, imm64` with `R_X86_64_64` relocation.
+pub fn Asm.mov_ri64_sym(mut a: Asm, dst: Reg, symbol: str, addend: i64) -> u64 {
+    let patch_off = a.mov_ri64_placeholder(dst)
+    let _ = a.record_reloc(patch_off, symbol, .R_X86_64_64, addend)
+    patch_off
+}
+
+/// Emit `mov dst, sign_ext(imm32)` with `R_X86_64_32S` relocation.
+pub fn Asm.mov_ri32s_sym(mut a: Asm, dst: Reg, symbol: str, addend: i64) -> u64 {
+    clear_peephole(mut a)
+    emit_rex(mut a, 1, 0, 0, reg_hi(dst))
+    emit_u8(mut a, 0xC7)
+    emit_u8(mut a, modrm(3, 0, reg_lo(dst)))
+    let patch_off = a.code.len()
+    emit_i32_le(mut a, 0)
+    let _ = a.record_reloc(patch_off, symbol, .R_X86_64_32S, addend)
+    patch_off
+}
+
+/// Emit `mov dst32, imm32` (zero-extended) with `R_X86_64_32` relocation.
+pub fn Asm.mov_ri32_sym(mut a: Asm, dst: Reg, symbol: str, addend: i64) -> u64 {
+    clear_peephole(mut a)
+    emit_rex(mut a, 0, 0, 0, reg_hi(dst))
+    emit_u8(mut a, 0xB8 | reg_lo(dst))
+    let patch_off = a.code.len()
+    emit_u32_le(mut a, 0)
+    let _ = a.record_reloc(patch_off, symbol, .R_X86_64_32, addend)
+    patch_off
+}
+
+/// Emit an 8-byte PC-relative slot with `R_X86_64_PC64` relocation.
+pub fn Asm.emit_pc64_sym(mut a: Asm, symbol: str, addend: i64) -> u64 {
+    clear_peephole(mut a)
+    let patch_off = a.code.len()
+    emit_u64_le(mut a, 0)
+    let _ = a.record_reloc(patch_off, symbol, .R_X86_64_PC64, addend)
+    patch_off
+}
+
+/// View recorded relocations.
+pub fn Asm.relocs_view(a: Asm) -> [Reloc] {
+    a.relocs.view_of()
+}
+
+/// View recorded object symbols.
+pub fn Asm.symbols_view(a: Asm) -> [ObjSymbol] {
+    a.symbols.view_of()
+}
+
+/// Patch internal label fixups and return finalized code alongside symbols and relocations.
+pub fn Asm.finalize_object(move a: Asm) -> ObjectCode fails { AsmError } {
+    let relocs = a.relocs
+    let symbols = a.symbols
+    let code = a.code
+    for i in 0..a.fixups.len() {
+        let fx = a.fixups[i]
+        let li = fx.label.raw.to_u64()
+        if li >= a.labels.len() { fail .InvalidLabel { id: fx.label.raw } }
+        let target = a.labels[li]
+        if target == UNBOUND { fail .UnboundLabel { id: fx.label.raw } }
+        let disp: i64 = target.to_u64().to_i64() - fx.next_ip.to_i64()
+        if disp < -2147483648i64 || disp > 2147483647i64 {
+            fail .RelOutOfRange { disp: disp }
+        }
+        patch_i32_le(mut code, fx.patch_offset, disp.to_i32())
+    }
+    ObjectCode { code: code, relocs: relocs, symbols: symbols }
+}

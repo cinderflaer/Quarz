@@ -1,0 +1,1306 @@
+namespace quarz_rust_opt
+
+// Lightweight SSA-like IR optimization pipeline for Quarz compiler tooling:
+// constant folding, algebraic & strength reduction, GVN/CSE, copy propagation,
+// dead-code elimination, CFG simplification, and inlining cost model.
+
+pub const PARAM_BASE: u32 = 0x80000000u32
+const NONE_U32: u32 = 0xffffffffu32
+
+/// SSA value identifier. Values >= `PARAM_BASE` refer to function parameters.
+@derive(Copy, Eq, Hash, Show)
+pub struct ValId {
+    pub raw: u32
+}
+
+/// Basic block identifier inside a `Function`.
+@derive(Copy, Eq, Hash, Show)
+pub struct BlockId {
+    pub raw: u32
+}
+
+/// IR instruction opcode.
+@derive(Copy, Eq)
+pub enum OpKind {
+    ConstInt { val: i64 }
+    Copy
+    Add
+    Sub
+    Mul
+    SDiv
+    SRem
+    And
+    Or
+    Xor
+    Shl
+    Shr
+    Neg
+    Not
+    Eq
+    Lt
+    Gt
+    Call { callee: u32 }
+    TailCall { callee: u32 }
+    Phi { id: u32 }
+    Nop
+}
+
+/// Incoming edge for a `Phi` instruction.
+@derive(Copy, Eq)
+pub struct PhiArg {
+    pub pred: BlockId
+    pub val: ValId
+}
+
+/// Slice metadata into `Function.phi_args` for a `Phi` instruction.
+@derive(Copy, Eq)
+pub struct PhiNode {
+    pub start: u32
+    pub len: u32
+}
+
+/// Basic block terminator.
+@derive(Copy, Eq)
+pub enum TermKind {
+    Ret { val: ValId }
+    Jump { target: BlockId }
+    Branch { cond: ValId, then_bb: BlockId, else_bb: BlockId }
+    Unreachable
+}
+
+/// Single IR instruction producing SSA value `ValId { raw: inst_index }`.
+@derive(Copy, Eq)
+pub struct Inst {
+    pub op: OpKind
+    pub lhs: ValId
+    pub rhs: ValId
+}
+
+/// Basic block holding instruction indices and a terminator.
+pub struct BasicBlock {
+    pub id: BlockId
+    pub insts: Vec<u32>
+    pub term: TermKind
+    pub reachable: bool
+}
+
+/// Optimizable IR function.
+pub struct Function {
+    pub id: u32
+    pub num_params: u32
+    pub insts: Vec<Inst>
+    pub blocks: Vec<BasicBlock>
+    pub entry: BlockId
+    pub cold_hint: bool
+    pub phi_nodes: Vec<PhiNode>
+    pub phi_args: Vec<PhiArg>
+}
+
+/// Counters reported by individual passes and `optimize_function`.
+@derive(Copy, Eq)
+pub struct PassStats {
+    pub folded: u32
+    pub strength_reduced: u32
+    pub gvn_deduped: u32
+    pub copies_prop: u32
+    pub dce_removed: u32
+    pub branches_folded: u32
+    pub blocks_removed: u32
+    pub blocks_merged: u32
+    pub rounds: u32
+}
+
+/// Configuration for the inlining cost model.
+@derive(Copy, Eq)
+pub struct InlineConfig {
+    pub base_threshold: u32
+    pub call_penalty: u32
+    pub branch_penalty: u32
+    pub single_caller_bonus: u32
+}
+
+/// Reason a call site was rejected by the inlining cost model.
+@derive(Copy, Eq)
+pub enum InlineRejectReason {
+    TooLarge
+    Recursive
+    ColdHint
+}
+
+/// Result of querying the inlining cost model.
+@derive(Copy, Eq)
+pub enum InlineDecision {
+    Inline { cost: u32, threshold: u32 }
+    Reject { reason: InlineRejectReason, cost: u32, threshold: u32 }
+}
+
+/// Errors returned by IR construction helpers.
+@derive(Copy, Eq)
+pub enum OptError {
+    InvalidBlock { id: u32 }
+    InvalidVal { id: u32 }
+}
+
+@derive(Copy, Eq)
+priv struct GvnKey {
+    op_tag: u32
+    lhs: u32
+    rhs: u32
+}
+
+priv fn set_u32(mut v: Vec<u32>, idx: u64, val: u32) {
+    let s = v.items.slice_mut(idx, idx + 1)
+    s[0] = val
+}
+
+priv fn set_inst(mut v: Vec<Inst>, idx: u64, val: Inst) {
+    let s = v.items.slice_mut(idx, idx + 1)
+    s[0] = val
+}
+
+priv fn set_gvn_key(mut v: Vec<GvnKey>, idx: u64, val: GvnKey) {
+    let s = v.items.slice_mut(idx, idx + 1)
+    s[0] = val
+}
+
+@overflow(wrap)
+priv fn mix64(x: u64) -> u64 {
+    let z = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9u64
+    let z2 = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    z2 ^ (z2 >> 31)
+}
+
+@overflow(wrap)
+priv fn hash_gvn(k: GvnKey) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    let h1 = (h ^ k.op_tag.to_u64()) * 0x100000001b3u64
+    let h2 = (h1 ^ k.lhs.to_u64()) * 0x100000001b3u64
+    mix64((h2 ^ k.rhs.to_u64()) * 0x100000001b3u64)
+}
+
+/// Construct a parameter value handle `p[index]`.
+pub fn param_val(index: u32) -> ValId {
+    ValId { raw: PARAM_BASE + index }
+}
+
+/// Construct a zero/unused placeholder value handle.
+pub fn no_val() -> ValId {
+    ValId { raw: NONE_U32 }
+}
+
+/// Return true if `v` refers to a function parameter rather than an instruction.
+pub fn is_param(v: ValId) -> bool {
+    v.raw != NONE_U32 && v.raw >= PARAM_BASE
+}
+
+/// Create an empty `Function` with `num_params` parameters.
+pub fn Function.new(id: u32, num_params: u32) -> Function {
+    Function {
+        id: id
+        num_params: num_params
+        insts: []
+        blocks: []
+        entry: BlockId { raw: 0 }
+        cold_hint: false
+        phi_nodes: []
+        phi_args: []
+    }
+}
+
+/// Append a `Phi` instruction to `bb` and return its SSA `ValId`.
+pub fn Function.emit_phi(mut f: Function, bb: BlockId, args: Vec<PhiArg>) -> ValId fails { OptError } {
+    let bi = bb.raw.to_u64()
+    if bi >= f.blocks.len() { fail .InvalidBlock { id: bb.raw } }
+    let start = f.phi_args.len().to_u32()
+    let len = args.len().to_u32()
+    for a in args {
+        f.phi_args.push(a)
+    }
+    let phi_id = f.phi_nodes.len().to_u32()
+    f.phi_nodes.push(PhiNode { start: start, len: len })
+    let vid = f.insts.len().to_u32()
+    f.insts.push(Inst { op: .Phi { id: phi_id }, lhs: no_val(), rhs: no_val() })
+    f.blocks[bi].insts.push(vid)
+    ValId { raw: vid }
+}
+
+/// Add a new basic block and return its `BlockId`.
+pub fn Function.add_block(mut f: Function) -> BlockId {
+    let id = BlockId { raw: f.blocks.len().to_u32() }
+    f.blocks.push(BasicBlock {
+        id: id
+        insts: []
+        term: .Unreachable
+        reachable: true
+    })
+    id
+}
+
+/// Append an instruction to `bb` and return its SSA `ValId`.
+pub fn Function.emit(mut f: Function, bb: BlockId, op: OpKind, lhs: ValId, rhs: ValId) -> ValId fails { OptError } {
+    let bi = bb.raw.to_u64()
+    if bi >= f.blocks.len() { fail .InvalidBlock { id: bb.raw } }
+    let vid = f.insts.len().to_u32()
+    f.insts.push(Inst { op: op, lhs: lhs, rhs: rhs })
+    f.blocks[bi].insts.push(vid)
+    ValId { raw: vid }
+}
+
+/// Set the terminator of basic block `bb`.
+pub fn Function.set_term(mut f: Function, bb: BlockId, term: TermKind) fails { OptError } {
+    let bi = bb.raw.to_u64()
+    if bi >= f.blocks.len() { fail .InvalidBlock { id: bb.raw } }
+    f.blocks[bi].term = term
+}
+
+/// Return the count of non-`Nop` instructions across reachable blocks.
+pub fn Function.live_inst_count(f: Function) -> u64 {
+    let count: u64 = 0
+    for bi in 0..f.blocks.len() {
+        if !f.blocks[bi].reachable { continue }
+        let ilen = f.blocks[bi].insts.len()
+        for j in 0..ilen {
+            let iid = f.blocks[bi].insts[j].to_u64()
+            if !(f.insts[iid].op is .Nop) {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+priv fn get_const_int(f: Function, v: ValId) -> Option<i64> {
+    if v.raw == NONE_U32 || v.raw >= PARAM_BASE { return .None }
+    let idx = v.raw.to_u64()
+    if idx >= f.insts.len() { return .None }
+    if f.insts[idx].op is .ConstInt { val } {
+        .Some(val)
+    } else {
+        .None
+    }
+}
+
+priv fn is_pow2_pos(x: i64) -> Option<i64> {
+    if x <= 0 { return .None }
+    let u = x.to_u64()
+    if (u & (u - 1)) != 0 { return .None }
+    loop (cur: u64 = u, s: i64 = 0) {
+        if cur == 1 { break .Some(s) }
+        continue(cur >> 1, s + 1)
+    }
+}
+
+priv fn op_is_commutative(op: OpKind) -> bool {
+    match op {
+        .Add => true
+        .Mul => true
+        .And => true
+        .Or => true
+        .Xor => true
+        .Eq => true
+        .ConstInt { .. } => false
+        .Copy => false
+        .Sub => false
+        .SDiv => false
+        .SRem => false
+        .Shl => false
+        .Shr => false
+        .Neg => false
+        .Not => false
+        .Lt => false
+        .Gt => false
+        .Call { .. } => false
+        .TailCall { .. } => false
+        .Phi { .. } => false
+        .Nop => false
+    }
+}
+
+priv fn op_is_pure(op: OpKind) -> bool {
+    match op {
+        .Call { .. } => false
+        .TailCall { .. } => false
+        .Phi { .. } => false
+        .Nop => false
+        .ConstInt { .. } => true
+        .Copy => true
+        .Add => true
+        .Sub => true
+        .Mul => true
+        .SDiv => true
+        .SRem => true
+        .And => true
+        .Or => true
+        .Xor => true
+        .Shl => true
+        .Shr => true
+        .Neg => true
+        .Not => true
+        .Eq => true
+        .Lt => true
+        .Gt => true
+    }
+}
+
+priv fn op_tag(op: OpKind) -> u32 {
+    match op {
+        .ConstInt { .. } => 1
+        .Copy => 2
+        .Add => 3
+        .Sub => 4
+        .Mul => 5
+        .SDiv => 6
+        .SRem => 7
+        .And => 8
+        .Or => 9
+        .Xor => 10
+        .Shl => 11
+        .Shr => 12
+        .Neg => 13
+        .Not => 14
+        .Eq => 15
+        .Lt => 16
+        .Gt => 17
+        .Call { .. } => 18
+        .TailCall { .. } => 19
+        .Phi { .. } => 20
+        .Nop => 0
+    }
+}
+
+@overflow(wrap)
+priv fn fold_binop(op: OpKind, a: i64, b: i64) -> Option<i64> {
+    match op {
+        .Add => .Some(a + b)
+        .Sub => .Some(a - b)
+        .Mul => .Some(a * b)
+        .SDiv => {
+            if b == 0 || (a == std.i64.MIN && b == -1) { .None } else { .Some(a / b) }
+        }
+        .SRem => {
+            if b == 0 || (a == std.i64.MIN && b == -1) { .None } else { .Some(a % b) }
+        }
+        .And => .Some(a & b)
+        .Or => .Some(a | b)
+        .Xor => .Some(a ^ b)
+        .Shl => {
+            if b >= 0 && b < 64 { .Some(a << b) } else { .None }
+        }
+        .Shr => {
+            if b >= 0 && b < 64 { .Some(a >> b) } else { .None }
+        }
+        .Eq => .Some(if a == b { 1 } else { 0 })
+        .Lt => .Some(if a < b { 1 } else { 0 })
+        .Gt => .Some(if a > b { 1 } else { 0 })
+        .ConstInt { .. } => .None
+        .Copy => .None
+        .Neg => .None
+        .Not => .None
+        .Call { .. } => .None
+        .TailCall { .. } => .None
+        .Phi { .. } => .None
+        .Nop => .None
+    }
+}
+
+@overflow(wrap)
+priv fn fold_unop(op: OpKind, a: i64) -> Option<i64> {
+    match op {
+        .Neg => .Some(-a)
+        .Not => .Some(~a)
+        .ConstInt { .. } => .None
+        .Copy => .None
+        .Add => .None
+        .Sub => .None
+        .Mul => .None
+        .SDiv => .None
+        .SRem => .None
+        .And => .None
+        .Or => .None
+        .Xor => .None
+        .Shl => .None
+        .Shr => .None
+        .Eq => .None
+        .Lt => .None
+        .Gt => .None
+        .Call { .. } => .None
+        .TailCall { .. } => .None
+        .Phi { .. } => .None
+        .Nop => .None
+    }
+}
+
+/// Run constant folding and algebraic identities across all reachable blocks.
+pub fn constant_fold(mut f: Function) -> u32 {
+    let folded: u32 = 0
+    let nv = no_val()
+    for bi in 0..f.blocks.len() {
+        if !f.blocks[bi].reachable { continue }
+        let ilen = f.blocks[bi].insts.len()
+        for j in 0..ilen {
+            let iid = f.blocks[bi].insts[j].to_u64()
+            let inst = f.insts[iid]
+            let lc = get_const_int(f, inst.lhs)
+            let rc = get_const_int(f, inst.rhs)
+            if inst.op is .Neg | .Not {
+                if lc is .Some(a) {
+                    if fold_unop(inst.op, a) is .Some(res) {
+                        set_inst(mut f.insts, iid, Inst { op: .ConstInt { val: res }, lhs: nv, rhs: nv })
+                        folded += 1
+                    }
+                }
+                continue
+            }
+            if lc is .Some(a) && rc is .Some(b) {
+                if fold_binop(inst.op, a, b) is .Some(res) {
+                    set_inst(mut f.insts, iid, Inst { op: .ConstInt { val: res }, lhs: nv, rhs: nv })
+                    folded += 1
+                    continue
+                }
+            }
+            // Algebraic identities when one operand is constant or both match.
+            match inst.op {
+                .Add => {
+                    if rc is .Some(0) {
+                        set_inst(mut f.insts, iid, Inst { op: .Copy, lhs: inst.lhs, rhs: nv })
+                        folded += 1
+                    } else if lc is .Some(0) {
+                        set_inst(mut f.insts, iid, Inst { op: .Copy, lhs: inst.rhs, rhs: nv })
+                        folded += 1
+                    }
+                }
+                .Sub => {
+                    if rc is .Some(0) {
+                        set_inst(mut f.insts, iid, Inst { op: .Copy, lhs: inst.lhs, rhs: nv })
+                        folded += 1
+                    } else if inst.lhs == inst.rhs {
+                        set_inst(mut f.insts, iid, Inst { op: .ConstInt { val: 0 }, lhs: nv, rhs: nv })
+                        folded += 1
+                    }
+                }
+                .Mul => {
+                    if rc is .Some(0) || lc is .Some(0) {
+                        set_inst(mut f.insts, iid, Inst { op: .ConstInt { val: 0 }, lhs: nv, rhs: nv })
+                        folded += 1
+                    } else if rc is .Some(1) {
+                        set_inst(mut f.insts, iid, Inst { op: .Copy, lhs: inst.lhs, rhs: nv })
+                        folded += 1
+                    } else if lc is .Some(1) {
+                        set_inst(mut f.insts, iid, Inst { op: .Copy, lhs: inst.rhs, rhs: nv })
+                        folded += 1
+                    }
+                }
+                .SDiv => {
+                    if rc is .Some(1) {
+                        set_inst(mut f.insts, iid, Inst { op: .Copy, lhs: inst.lhs, rhs: nv })
+                        folded += 1
+                    }
+                }
+                .And => {
+                    if rc is .Some(0) || lc is .Some(0) {
+                        set_inst(mut f.insts, iid, Inst { op: .ConstInt { val: 0 }, lhs: nv, rhs: nv })
+                        folded += 1
+                    } else if rc is .Some(-1) {
+                        set_inst(mut f.insts, iid, Inst { op: .Copy, lhs: inst.lhs, rhs: nv })
+                        folded += 1
+                    } else if lc is .Some(-1) {
+                        set_inst(mut f.insts, iid, Inst { op: .Copy, lhs: inst.rhs, rhs: nv })
+                        folded += 1
+                    } else if inst.lhs == inst.rhs {
+                        set_inst(mut f.insts, iid, Inst { op: .Copy, lhs: inst.lhs, rhs: nv })
+                        folded += 1
+                    }
+                }
+                .Or => {
+                    if rc is .Some(-1) || lc is .Some(-1) {
+                        set_inst(mut f.insts, iid, Inst { op: .ConstInt { val: -1 }, lhs: nv, rhs: nv })
+                        folded += 1
+                    } else if rc is .Some(0) {
+                        set_inst(mut f.insts, iid, Inst { op: .Copy, lhs: inst.lhs, rhs: nv })
+                        folded += 1
+                    } else if lc is .Some(0) {
+                        set_inst(mut f.insts, iid, Inst { op: .Copy, lhs: inst.rhs, rhs: nv })
+                        folded += 1
+                    } else if inst.lhs == inst.rhs {
+                        set_inst(mut f.insts, iid, Inst { op: .Copy, lhs: inst.lhs, rhs: nv })
+                        folded += 1
+                    }
+                }
+                .Xor => {
+                    if rc is .Some(0) {
+                        set_inst(mut f.insts, iid, Inst { op: .Copy, lhs: inst.lhs, rhs: nv })
+                        folded += 1
+                    } else if lc is .Some(0) {
+                        set_inst(mut f.insts, iid, Inst { op: .Copy, lhs: inst.rhs, rhs: nv })
+                        folded += 1
+                    } else if inst.lhs == inst.rhs {
+                        set_inst(mut f.insts, iid, Inst { op: .ConstInt { val: 0 }, lhs: nv, rhs: nv })
+                        folded += 1
+                    }
+                }
+                .Shl => {
+                    if rc is .Some(0) {
+                        set_inst(mut f.insts, iid, Inst { op: .Copy, lhs: inst.lhs, rhs: nv })
+                        folded += 1
+                    }
+                }
+                .Shr => {
+                    if rc is .Some(0) {
+                        set_inst(mut f.insts, iid, Inst { op: .Copy, lhs: inst.lhs, rhs: nv })
+                        folded += 1
+                    }
+                }
+                .Eq => {
+                    if inst.lhs == inst.rhs {
+                        set_inst(mut f.insts, iid, Inst { op: .ConstInt { val: 1 }, lhs: nv, rhs: nv })
+                        folded += 1
+                    }
+                }
+                .Lt => {
+                    if inst.lhs == inst.rhs {
+                        set_inst(mut f.insts, iid, Inst { op: .ConstInt { val: 0 }, lhs: nv, rhs: nv })
+                        folded += 1
+                    }
+                }
+                .Gt => {
+                    if inst.lhs == inst.rhs {
+                        set_inst(mut f.insts, iid, Inst { op: .ConstInt { val: 0 }, lhs: nv, rhs: nv })
+                        folded += 1
+                    }
+                }
+                .ConstInt { .. } => {}
+                .Copy => {}
+                .SRem => {}
+                .Neg => {}
+                .Not => {}
+                .Call { .. } => {}
+                .TailCall { .. } => {}
+                .Phi { .. } => {}
+                .Nop => {}
+            }
+        }
+    }
+    folded
+}
+
+priv fn ensure_const_val(mut f: Function, bb_idx: u64, val: i64) -> ValId {
+    let vid = f.insts.len().to_u32()
+    f.insts.push(Inst { op: .ConstInt { val: val }, lhs: no_val(), rhs: no_val() })
+    // Caller inserts `vid` into block ordering if needed; keep compact for rewrite.
+    let _ = bb_idx
+    ValId { raw: vid }
+}
+
+/// Strength-reduce multiplies by powers of two and self-adds (`x + x`) into shifts.
+pub fn strength_reduce(mut f: Function) -> u32 {
+    let reduced: u32 = 0
+    for bi in 0..f.blocks.len() {
+        if !f.blocks[bi].reachable { continue }
+        let ilen = f.blocks[bi].insts.len()
+        let rebuilt: Vec<u32> = Vec.with_capacity<u32>(ilen)
+        for j in 0..ilen {
+            let iid_u32 = f.blocks[bi].insts[j]
+            let iid = iid_u32.to_u64()
+            let inst = f.insts[iid]
+            let replaced = false
+            if inst.op is .Mul {
+                if get_const_int(f, inst.rhs) is .Some(rv) {
+                    if is_pow2_pos(rv) is .Some(sh) {
+                        if sh > 0 {
+                            let c = ensure_const_val(mut f, bi, sh)
+                            rebuilt.push(c.raw)
+                            set_inst(mut f.insts, iid, Inst { op: .Shl, lhs: inst.lhs, rhs: c })
+                            reduced += 1
+                            replaced = true
+                        }
+                    }
+                }
+                if !replaced {
+                    if get_const_int(f, inst.lhs) is .Some(lv) {
+                        if is_pow2_pos(lv) is .Some(sh) {
+                            if sh > 0 {
+                                let c = ensure_const_val(mut f, bi, sh)
+                                rebuilt.push(c.raw)
+                                set_inst(mut f.insts, iid, Inst { op: .Shl, lhs: inst.rhs, rhs: c })
+                                reduced += 1
+                                replaced = true
+                            }
+                        }
+                    }
+                }
+            } else if inst.op is .Add && inst.lhs == inst.rhs {
+                let c = ensure_const_val(mut f, bi, 1)
+                rebuilt.push(c.raw)
+                set_inst(mut f.insts, iid, Inst { op: .Shl, lhs: inst.lhs, rhs: c })
+                reduced += 1
+                replaced = true
+            }
+            rebuilt.push(iid_u32)
+        }
+        f.blocks[bi].insts = rebuilt
+    }
+    reduced
+}
+
+/// Run local GVN/CSE per basic block, deduplicating pure instructions with identical keys.
+pub fn gvn_cse(mut f: Function) -> u32 {
+    let deduped: u32 = 0
+    let nv = no_val()
+    for bi in 0..f.blocks.len() {
+        if !f.blocks[bi].reachable { continue }
+        let ilen = f.blocks[bi].insts.len()
+        if ilen < 2 { continue }
+        let cap: u64 = loop (c: u64 = 32) {
+            if c >= ilen * 2 { break c }
+            continue(c * 2)
+        }
+        let mask = cap - 1
+        let keys = Vec.filled<GvnKey>(cap, GvnKey { op_tag: 0, lhs: 0, rhs: 0 })
+        let vals = Vec.filled<u32>(cap, 0)
+        let used = Vec.filled<u32>(cap, 0)
+
+        for j in 0..ilen {
+            let iid_u32 = f.blocks[bi].insts[j]
+            let iid = iid_u32.to_u64()
+            let inst = f.insts[iid]
+            if !op_is_pure(inst.op) || (inst.op is .Copy) { continue }
+            let key = if inst.op is .ConstInt { val } {
+                let lo = (val.to_u64() & 0xffffffffu64).to_u32()
+                let hi = (val.to_u64() >> 32).to_u32()
+                GvnKey { op_tag: 1, lhs: lo, rhs: hi }
+            } else {
+                let a = inst.lhs.raw
+                let b = inst.rhs.raw
+                if op_is_commutative(inst.op) && b < a {
+                    GvnKey { op_tag: op_tag(inst.op), lhs: b, rhs: a }
+                } else {
+                    GvnKey { op_tag: op_tag(inst.op), lhs: a, rhs: b }
+                }
+            }
+            let slot = loop (s: u64 = hash_gvn(key) & mask) {
+                if used[s] == 0 { break s }
+                if keys[s] == key { break s }
+                continue((s + 1) & mask)
+            }
+            if used[slot] != 0 {
+                let leader = vals[slot]
+                set_inst(mut f.insts, iid, Inst { op: .Copy, lhs: ValId { raw: leader }, rhs: nv })
+                deduped += 1
+            } else {
+                set_gvn_key(mut keys, slot, key)
+                set_u32(mut vals, slot, iid_u32)
+                set_u32(mut used, slot, 1)
+            }
+        }
+    }
+    deduped
+}
+
+priv fn resolve_copy(f: Function, v: ValId) -> ValId {
+    loop (cur: ValId = v, steps: u32 = 0) {
+        if steps > 64 || cur.raw == NONE_U32 || cur.raw >= PARAM_BASE { break cur }
+        let idx = cur.raw.to_u64()
+        if idx >= f.insts.len() { break cur }
+        if f.insts[idx].op is .Copy {
+            continue(f.insts[idx].lhs, steps + 1)
+        }
+        break cur
+    }
+}
+
+priv fn trivial_phi_val(f: Function, phi_id: u32, self_vid: ValId) -> Option<ValId> {
+    let pn = f.phi_nodes[phi_id.to_u64()]
+    let start = pn.start.to_u64()
+    let len = pn.len.to_u64()
+    if len == 0 { return .None }
+    let same = no_val()
+    let has_same = false
+    for k in 0..len {
+        let raw_v = f.phi_args[start + k].val
+        let v = resolve_copy(f, raw_v)
+        if v == self_vid { continue }
+        if !has_same {
+            same = v
+            has_same = true
+        } else if v != same {
+            return .None
+        }
+    }
+    if has_same { .Some(same) } else { .None }
+}
+
+/// Propagate `Copy` chains and trivial `Phi` nodes across instructions and terminators.
+pub fn copy_propagate(mut f: Function) -> u32 {
+    let prop: u32 = 0
+    let nv = no_val()
+    let iter: u32 = 0
+    let changed = true
+    while changed && iter < 8 {
+        changed = false
+        iter += 1
+        for bi in 0..f.blocks.len() {
+            if !f.blocks[bi].reachable { continue }
+            let ilen = f.blocks[bi].insts.len()
+            for j in 0..ilen {
+                let iid_u32 = f.blocks[bi].insts[j]
+                let iid = iid_u32.to_u64()
+                let inst = f.insts[iid]
+                if inst.op is .ConstInt { .. } | .Nop { continue }
+                if inst.op is .Phi { id: pid } {
+                    let pn = f.phi_nodes[pid.to_u64()]
+                    let start = pn.start.to_u64()
+                    let len = pn.len.to_u64()
+                    for k in 0..len {
+                        let old_v = f.phi_args[start + k].val
+                        let new_v = resolve_copy(f, old_v)
+                        if new_v != old_v {
+                            f.phi_args[start + k].val = new_v
+                            prop += 1
+                            changed = true
+                        }
+                    }
+                    if trivial_phi_val(f, pid, ValId { raw: iid_u32 }) is .Some(target) {
+                        set_inst(mut f.insts, iid, Inst { op: .Copy, lhs: target, rhs: nv })
+                        prop += 1
+                        changed = true
+                    }
+                    continue
+                }
+                let nl = resolve_copy(f, inst.lhs)
+                let nr = resolve_copy(f, inst.rhs)
+                if nl != inst.lhs || nr != inst.rhs {
+                    set_inst(mut f.insts, iid, Inst { op: inst.op, lhs: nl, rhs: nr })
+                    prop += 1
+                    changed = true
+                }
+            }
+            let term = f.blocks[bi].term
+            match term {
+                .Ret { val } => {
+                    let rv = resolve_copy(f, val)
+                    if rv != val {
+                        f.blocks[bi].term = .Ret { val: rv }
+                        prop += 1
+                        changed = true
+                    }
+                }
+                .Branch { cond, then_bb, else_bb } => {
+                    let rc = resolve_copy(f, cond)
+                    if rc != cond {
+                        f.blocks[bi].term = .Branch { cond: rc, then_bb: then_bb, else_bb: else_bb }
+                        prop += 1
+                        changed = true
+                    }
+                }
+                .Jump { .. } => {}
+                .Unreachable => {}
+            }
+        }
+    }
+    prop
+}
+
+priv fn mark_live(f: Function, v: ValId, mut live: Vec<u32>, mut work: Vec<u32>) {
+    if v.raw == NONE_U32 || v.raw >= PARAM_BASE { return }
+    let idx = v.raw.to_u64()
+    if idx >= f.insts.len() { return }
+    if live[idx] != 0 { return }
+    set_u32(mut live, idx, 1)
+    work.push(v.raw)
+}
+
+/// Remove dead pure instructions unreachable from terminators or calls.
+pub fn dead_code_elim(mut f: Function) -> u32 {
+    let n = f.insts.len()
+    if n == 0 { return 0 }
+    let live = Vec.filled<u32>(n, 0)
+    let work: Vec<u32> = []
+    for bi in 0..f.blocks.len() {
+        if !f.blocks[bi].reachable { continue }
+        match f.blocks[bi].term {
+            .Ret { val } => mark_live(f, val, mut live, mut work)
+            .Branch { cond, .. } => mark_live(f, cond, mut live, mut work)
+            .Jump { .. } => {}
+            .Unreachable => {}
+        }
+        let ilen = f.blocks[bi].insts.len()
+        for j in 0..ilen {
+            let iid = f.blocks[bi].insts[j]
+            let op = f.insts[iid.to_u64()].op
+            if op is .Call { .. } | .TailCall { .. } {
+                mark_live(f, ValId { raw: iid }, mut live, mut work)
+            }
+        }
+    }
+    while work.len() > 0 {
+        let last = work.len() - 1
+        let cur = work[last].to_u64()
+        work.truncate(last)
+        let inst = f.insts[cur]
+        if inst.op is .Phi { id: pid } {
+            let pn = f.phi_nodes[pid.to_u64()]
+            let start = pn.start.to_u64()
+            let len = pn.len.to_u64()
+            for k in 0..len {
+                mark_live(f, f.phi_args[start + k].val, mut live, mut work)
+            }
+        } else {
+            mark_live(f, inst.lhs, mut live, mut work)
+            mark_live(f, inst.rhs, mut live, mut work)
+        }
+    }
+    let removed: u32 = 0
+    let nv = no_val()
+    for bi in 0..f.blocks.len() {
+        if !f.blocks[bi].reachable { continue }
+        let kept: Vec<u32> = []
+        let ilen = f.blocks[bi].insts.len()
+        for j in 0..ilen {
+            let iid_u32 = f.blocks[bi].insts[j]
+            let iid = iid_u32.to_u64()
+            if live[iid] != 0 {
+                kept.push(iid_u32)
+            } else if !(f.insts[iid].op is .Nop) {
+                set_inst(mut f.insts, iid, Inst { op: .Nop, lhs: nv, rhs: nv })
+                removed += 1
+            }
+        }
+        f.blocks[bi].insts = kept
+    }
+    removed
+}
+
+priv fn block_has_phi(f: Function, bi: u64) -> bool {
+    let ilen = f.blocks[bi].insts.len()
+    for j in 0..ilen {
+        let iid = f.blocks[bi].insts[j].to_u64()
+        if f.insts[iid].op is .Phi { .. } { return true }
+    }
+    false
+}
+
+priv fn follow_empty_jump(f: Function, start: BlockId) -> BlockId {
+    loop (cur: BlockId = start, steps: u32 = 0) {
+        if steps > 32 { break cur }
+        let bi = cur.raw.to_u64()
+        if bi >= f.blocks.len() { break cur }
+        if f.blocks[bi].insts.len() == 0 {
+            if f.blocks[bi].term is .Jump { target } {
+                let ti = target.raw.to_u64()
+                if target != cur && ti < f.blocks.len() && !block_has_phi(f, ti) {
+                    continue(target, steps + 1)
+                }
+            }
+        }
+        break cur
+    }
+}
+
+/// Fold constant branches, thread empty jumps, prune unreachable blocks, and merge chains.
+pub fn simplify_cfg(mut f: Function) -> (u32, u32, u32) {
+    let nb = f.blocks.len()
+    if nb == 0 { return (0, 0, 0) }
+    let branches_folded: u32 = 0
+    for bi in 0..nb {
+        if !f.blocks[bi].reachable { continue }
+        match f.blocks[bi].term {
+            .Branch { cond, then_bb, else_bb } => {
+                if get_const_int(f, cond) is .Some(c) {
+                    let target = if c != 0 { then_bb } else { else_bb }
+                    f.blocks[bi].term = .Jump { target: follow_empty_jump(f, target) }
+                    branches_folded += 1
+                } else {
+                    let nt = follow_empty_jump(f, then_bb)
+                    let ne = follow_empty_jump(f, else_bb)
+                    if nt == ne {
+                        f.blocks[bi].term = .Jump { target: nt }
+                        branches_folded += 1
+                    } else if nt != then_bb || ne != else_bb {
+                        f.blocks[bi].term = .Branch { cond: cond, then_bb: nt, else_bb: ne }
+                    }
+                }
+            }
+            .Jump { target } => {
+                let nt = follow_empty_jump(f, target)
+                if nt != target {
+                    f.blocks[bi].term = .Jump { target: nt }
+                }
+            }
+            .Ret { .. } => {}
+            .Unreachable => {}
+        }
+    }
+
+    // BFS reachability from entry.
+    let seen = Vec.filled<u32>(nb, 0)
+    let queue: Vec<u32> = []
+    let entry_i = f.entry.raw.to_u64()
+    if entry_i < nb {
+        set_u32(mut seen, entry_i, 1)
+        queue.push(f.entry.raw)
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head].to_u64()
+        head += 1
+        match f.blocks[cur].term {
+            .Jump { target } => {
+                let ti = target.raw.to_u64()
+                if ti < nb && seen[ti] == 0 {
+                    set_u32(mut seen, ti, 1)
+                    queue.push(target.raw)
+                }
+            }
+            .Branch { then_bb, else_bb, .. } => {
+                let t1 = then_bb.raw.to_u64()
+                let t2 = else_bb.raw.to_u64()
+                if t1 < nb && seen[t1] == 0 {
+                    set_u32(mut seen, t1, 1)
+                    queue.push(then_bb.raw)
+                }
+                if t2 < nb && seen[t2] == 0 {
+                    set_u32(mut seen, t2, 1)
+                    queue.push(else_bb.raw)
+                }
+            }
+            .Ret { .. } => {}
+            .Unreachable => {}
+        }
+    }
+    let blocks_removed: u32 = 0
+    for bi in 0..nb {
+        if f.blocks[bi].reachable && seen[bi] == 0 {
+            f.blocks[bi].reachable = false
+            f.blocks[bi].insts = []
+            f.blocks[bi].term = .Unreachable
+            blocks_removed += 1
+        }
+    }
+
+    // Merge single-predecessor jump chains.
+    let preds = Vec.filled<u32>(nb, 0)
+    for bi in 0..nb {
+        if !f.blocks[bi].reachable { continue }
+        match f.blocks[bi].term {
+            .Jump { target } => {
+                let ti = target.raw.to_u64()
+                if ti < nb { set_u32(mut preds, ti, preds[ti] + 1) }
+            }
+            .Branch { then_bb, else_bb, .. } => {
+                let t1 = then_bb.raw.to_u64()
+                let t2 = else_bb.raw.to_u64()
+                if t1 < nb { set_u32(mut preds, t1, preds[t1] + 1) }
+                if t2 < nb { set_u32(mut preds, t2, preds[t2] + 1) }
+            }
+            .Ret { .. } => {}
+            .Unreachable => {}
+        }
+    }
+    let blocks_merged: u32 = 0
+    for bi in 0..nb {
+        if !f.blocks[bi].reachable { continue }
+        while f.blocks[bi].term is .Jump { target } {
+            let ti = target.raw.to_u64()
+            if ti != bi && ti < nb && ti != entry_i && f.blocks[ti].reachable && preds[ti] == 1 && !block_has_phi(f, ti) {
+                let tail_len = f.blocks[ti].insts.len()
+                let tail = Vec.with_capacity<u32>(tail_len)
+                for j in 0..tail_len {
+                    tail.push(f.blocks[ti].insts[j])
+                }
+                for j in 0..tail_len {
+                    f.blocks[bi].insts.push(tail[j])
+                }
+                let new_term = f.blocks[ti].term
+                f.blocks[bi].term = new_term
+                let succs: Vec<BlockId> = match new_term {
+                    .Jump { target: st } => [st]
+                    .Branch { then_bb: st, else_bb: se, .. } => [st, se]
+                    .Ret { .. } => []
+                    .Unreachable => []
+                }
+                for sc in succs {
+                    let si = sc.raw.to_u64()
+                    if si >= nb { continue }
+                    for sj in 0..f.blocks[si].insts.len() {
+                        let siid = f.blocks[si].insts[sj].to_u64()
+                        if f.insts[siid].op is .Phi { id: pid } {
+                            let pn = f.phi_nodes[pid.to_u64()]
+                            let ps = pn.start.to_u64()
+                            let pl = pn.len.to_u64()
+                            for pk in 0..pl {
+                                if f.phi_args[ps + pk].pred == target {
+                                    f.phi_args[ps + pk].pred = f.blocks[bi].id
+                                }
+                            }
+                        }
+                    }
+                }
+                f.blocks[ti].reachable = false
+                f.blocks[ti].insts = []
+                f.blocks[ti].term = .Unreachable
+                set_u32(mut preds, ti, 0)
+                blocks_merged += 1
+            } else {
+                break
+            }
+        }
+    }
+    (branches_folded, blocks_removed, blocks_merged)
+}
+
+/// Run the full optimization pipeline until fixed point or `max_rounds`.
+pub fn optimize_function(mut f: Function, max_rounds: u32) -> PassStats {
+    let stats = PassStats {
+        folded: 0
+        strength_reduced: 0
+        gvn_deduped: 0
+        copies_prop: 0
+        dce_removed: 0
+        branches_folded: 0
+        blocks_removed: 0
+        blocks_merged: 0
+        rounds: 0
+    }
+    for _r in 0..max_rounds {
+        let cf = constant_fold(mut f)
+        let sr = strength_reduce(mut f)
+        let gv = gvn_cse(mut f)
+        let cp = copy_propagate(mut f)
+        let (bf, br, bm) = simplify_cfg(mut f)
+        let dc = dead_code_elim(mut f)
+        stats.folded += cf
+        stats.strength_reduced += sr
+        stats.gvn_deduped += gv
+        stats.copies_prop += cp
+        stats.branches_folded += bf
+        stats.blocks_removed += br
+        stats.blocks_merged += bm
+        stats.dce_removed += dc
+        stats.rounds += 1
+        if cf + sr + gv + cp + bf + br + bm + dc == 0 {
+            break
+        }
+    }
+    stats
+}
+
+/// Compute structural inline cost for `callee`.
+pub fn compute_inline_cost(callee: Function, cfg: InlineConfig) -> u32 {
+    let cost: u32 = 0
+    for bi in 0..callee.blocks.len() {
+        if !callee.blocks[bi].reachable { continue }
+        let ilen = callee.blocks[bi].insts.len()
+        for j in 0..ilen {
+            let iid = callee.blocks[bi].insts[j].to_u64()
+            match callee.insts[iid].op {
+                .Nop => {}
+                .ConstInt { .. } => {}
+                .Copy => {}
+                .Phi { .. } => {}
+                .Call { .. } => cost += cfg.call_penalty
+                .TailCall { .. } => cost += cfg.call_penalty
+                .Add => cost += 1
+                .Sub => cost += 1
+                .Mul => cost += 2
+                .SDiv => cost += 6
+                .SRem => cost += 6
+                .And => cost += 1
+                .Or => cost += 1
+                .Xor => cost += 1
+                .Shl => cost += 1
+                .Shr => cost += 1
+                .Neg => cost += 1
+                .Not => cost += 1
+                .Eq => cost += 1
+                .Lt => cost += 1
+                .Gt => cost += 1
+            }
+        }
+        if callee.blocks[bi].term is .Branch { .. } {
+            cost += cfg.branch_penalty
+        }
+    }
+    cost
+}
+
+priv fn is_self_recursive(callee: Function) -> bool {
+    for bi in 0..callee.blocks.len() {
+        if !callee.blocks[bi].reachable { continue }
+        let ilen = callee.blocks[bi].insts.len()
+        for j in 0..ilen {
+            let iid = callee.blocks[bi].insts[j].to_u64()
+            if callee.insts[iid].op is .Call { callee: cid } {
+                if cid == callee.id { return true }
+            } else if callee.insts[iid].op is .TailCall { callee: cid } {
+                if cid == callee.id { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Decide whether `callee` should be inlined given `cfg` and its call-site count.
+pub fn inline_decision(callee: Function, cfg: InlineConfig, call_sites: u32) -> InlineDecision {
+    let cost = compute_inline_cost(callee, cfg)
+    let threshold = if call_sites == 1 {
+        cfg.base_threshold + cfg.single_caller_bonus
+    } else {
+        cfg.base_threshold
+    }
+    if callee.cold_hint {
+        return .Reject { reason: .ColdHint, cost: cost, threshold: threshold }
+    }
+    if is_self_recursive(callee) {
+        return .Reject { reason: .Recursive, cost: cost, threshold: threshold }
+    }
+    if cost <= threshold {
+        .Inline { cost: cost, threshold: threshold }
+    } else {
+        .Reject { reason: .TooLarge, cost: cost, threshold: threshold }
+    }
+}
+
+priv fn build_sample_fn(id: u32) -> Function fails { OptError } {
+    let f = Function.new(id, 2)
+    let bb0 = f.add_block()
+    let bb1 = f.add_block()
+    let bb2 = f.add_block()
+    let bb3 = f.add_block()
+    let p0 = param_val(0)
+    let p1 = param_val(1)
+    let _ = is_param(p0)
+    let c2 = f.emit(bb0, .ConstInt { val: 2 }, no_val(), no_val())?
+    let c8 = f.emit(bb0, .ConstInt { val: 8 }, no_val(), no_val())?
+    let c10 = f.emit(bb0, .Add, c2, c8)?
+    let cond = f.emit(bb0, .Gt, c10, c2)?
+    f.set_term(bb0, .Branch { cond: cond, then_bb: bb1, else_bb: bb2 })?
+
+    let s1 = f.emit(bb1, .Mul, p0, c8)?
+    let s2 = f.emit(bb1, .Add, p1, p0)?
+    let s3 = f.emit(bb1, .Add, p0, p1)?
+    let _ = f.emit(bb1, .Sub, p0, p1)?
+    let sum = f.emit(bb1, .Add, s1, s2)?
+    let sum2 = f.emit(bb1, .Add, sum, s3)?
+    f.set_term(bb1, .Jump { target: bb3 })?
+
+    let _ = f.emit(bb2, .Mul, p0, p1)?
+    f.set_term(bb2, .Ret { val: c2 })?
+
+    f.set_term(bb3, .Ret { val: sum2 })?
+    f
+}
+
+priv fn self_check() -> u64 fails { OptError } {
+    let f = build_sample_fn(1)?
+    let stats = optimize_function(mut f, 6)
+    let live = f.live_inst_count()
+    let cfg = InlineConfig {
+        base_threshold: 25
+        call_penalty: 10
+        branch_penalty: 5
+        single_caller_bonus: 15
+    }
+    let dec = inline_decision(f, cfg, 1)
+    let _dt = compute_cfg_dom(f)
+    let _ = dom_dominates(_dt, 0, 0)
+    let phi_f = Function.new(99, 1)
+    let pb0 = phi_f.add_block()
+    let pb1 = phi_f.add_block()
+    let pb2 = phi_f.add_block()
+    let pc = phi_f.emit(pb0, .ConstInt { val: 1 }, no_val(), no_val())?
+    phi_f.set_term(pb0, .Branch { cond: pc, then_bb: pb1, else_bb: pb2 })?
+    let pv1 = phi_f.emit(pb1, .ConstInt { val: 42 }, no_val(), no_val())?
+    phi_f.set_term(pb1, .Jump { target: pb2 })?
+    let pnode = phi_f.emit_phi(pb2, [PhiArg { pred: pb1, val: pv1 }])?
+    phi_f.set_term(pb2, .Ret { val: pnode })?
+    let _ = sccp(mut phi_f)
+    let _ = global_gvn_cse(mut phi_f)
+    let _ = licm(mut phi_f)
+    let _ = detect_tail_calls(mut phi_f)
+    let _ = count_tail_calls(phi_f)
+    let _ = count_self_tail_calls(phi_f)
+    let _ = optimize_with_level(mut phi_f, .O2)
+    let _ = eval_function(phi_f, [0i64], 64) ?? 0i64
+    let mod_chk = Module.new()
+    let _ = mod_chk.add_func(move phi_f)
+    let _ = optimize_module(mut mod_chk, .O2)
+    let _ = eval_module(mod_chk.funcs, 99, [0i64], 64) ?? 0i64
+    let ok: u64 = if dec is .Inline { .. } && live < 10 && stats.blocks_removed == 1 { 1 } else { 0 }
+    ok | (stats.folded.to_u64() << 4) | (stats.gvn_deduped.to_u64() << 8) | (stats.strength_reduced.to_u64() << 12) | (live << 16)
+}
+
+priv fn run_bench(iters: u64) -> str needs { std.sys.Clock } fails { OptError } {
+    let t0 = std.sys.Clock.now()
+    let total_folded: u64 = 0
+    let total_gvn: u64 = 0
+    let total_dce: u64 = 0
+    let total_live: u64 = 0
+    for i in 0..iters {
+        let f = build_sample_fn(i.to_u32())?
+        let s = optimize_function(mut f, 6)
+        total_folded += s.folded.to_u64()
+        total_gvn += s.gvn_deduped.to_u64()
+        total_dce += s.dce_removed.to_u64()
+        total_live += f.live_inst_count()
+    }
+    let dt_ns = std.sys.Clock.now() - t0
+    let ms = dt_ns / 1000000
+    let ns_per_fn = if iters > 0 { dt_ns / iters } else { 0 }
+    "quarz_rust_opt bench (iters=$iters)\n  pipeline: $iters funcs in $ms ms ($ns_per_fn ns/fn, folded=$total_folded, gvn=$total_gvn, dce=$total_dce, live=$total_live)\n"
+}
+
+priv fn usage() -> str {
+    "usage: quarz_rust_opt [ITERS]\n"
+}
+
+/// CLI entrypoint executing deterministic self-check and optimization pipeline benchmark.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() > 0 && (args[0] == "-h" || args[0] == "--help") {
+            std.sys.Stdio.write_out(std.bytes.of_str(usage()).view_of()) catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        let iters: u64 = if args.len() > 0 {
+            std.num.parse_u64(args[0]) catch {
+                Malformed { .. } => {
+                    std.sys.Stdio.eprintln("quarz_rust_opt: invalid ITERS")
+                    return 2
+                }
+                std.Overflow { .. } => {
+                    std.sys.Stdio.eprintln("quarz_rust_opt: ITERS overflow")
+                    return 2
+                }
+            }
+        } else {
+            5000
+        }
+        if iters == 0 || iters > 1000000 {
+            std.sys.Stdio.eprintln("quarz_rust_opt: ITERS must be 1..1000000")
+            return 2
+        }
+        let chk = self_check() catch {
+            OptError.InvalidBlock { .. } => {
+                std.sys.Stdio.eprintln("quarz_rust_opt: self-check invalid block")
+                return 1
+            }
+            OptError.InvalidVal { .. } => {
+                std.sys.Stdio.eprintln("quarz_rust_opt: self-check invalid val")
+                return 1
+            }
+        }
+        let report = run_bench(iters) catch {
+            OptError.InvalidBlock { .. } => {
+                std.sys.Stdio.eprintln("quarz_rust_opt: bench invalid block")
+                return 1
+            }
+            OptError.InvalidVal { .. } => {
+                std.sys.Stdio.eprintln("quarz_rust_opt: bench invalid val")
+                return 1
+            }
+        }
+        let out = "quarz_rust_opt: ok (self_check=$chk)\n$report"
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of()) catch { std.sys.IoError { .. } => return 1 }
+        0
+    }
+}

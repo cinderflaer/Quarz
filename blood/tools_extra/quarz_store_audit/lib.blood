@@ -1,0 +1,578 @@
+namespace quarz_store_audit
+
+/// Per-namespace disk usage summary for a `.quarz`/`.blaze` cache store.
+@derive(std.Json, std.Eq, std.Show)
+pub struct NamespaceStat {
+    pub name: str
+    pub bytes: u64
+    pub files: u64
+    pub pinned_bytes: u64 = 0
+    pub superseded_bytes: u64 = 0
+    pub eligible: bool = true
+}
+
+/// One deterministic garbage-collection action in a GC plan.
+@derive(std.Json, std.Eq, std.Show)
+pub struct PlanAction {
+    pub r#namespace: str
+    pub action: str
+    pub bytes: u64
+    pub reason: str
+}
+
+/// Complete audit report and GC plan emitted as text or JSON.
+@derive(std.Json, std.Eq, std.Show)
+pub struct AuditReport {
+    pub store_path: str
+    pub budget_bytes: u64
+    pub high_water_bytes: u64
+    pub low_water_bytes: u64
+    pub total_bytes: u64
+    pub total_files: u64
+    pub reclaimable_bytes: u64
+    pub over_budget: bool
+    pub truncated: bool
+    pub namespaces: Vec<NamespaceStat>
+    pub plan: Vec<PlanAction>
+}
+
+/// Parsed CLI options for `quarz-store-audit`.
+pub struct Config {
+    pub store_path: Option<str>
+    pub budget_bytes: Option<u64>
+    pub json: bool
+    pub plan_only: bool
+    pub help: bool
+}
+
+/// Maximum directory entries scanned before setting `truncated = true`.
+pub const MAX_SCAN_ENTRIES: u64 = 250000
+
+/// Maximum directory nesting depth scanned iteratively.
+pub const MAX_SCAN_DEPTH: u64 = 32
+
+/// Default hard cache budget (4 GiB).
+pub const DEFAULT_BUDGET_BYTES: u64 = 4294967296
+
+/// Returns `true` for legacy cache namespaces safe to reclaim unconditionally.
+pub fn is_legacy_namespace(name: str) -> bool {
+    name == "f6s3"
+}
+
+/// Returns `true` when `name` is managed by blind budget GC.
+/// `host` uses reachability GC and must never be blindly LRU-evicted.
+pub fn is_eligible_for_gc(name: str) -> bool {
+    if (name == "host") {
+        return false
+    }
+    if (name == "CACHEDIR.TAG" || name == "gc.lock" || name == ".gc-leases") {
+        return false
+    }
+    true
+}
+
+/// Returns `true` for recognized Quarz/Blaze store namespace names.
+pub fn is_known_namespace(name: str) -> bool {
+    match name {
+        "images-1" => true
+        "bodies-1" => true
+        "instances-1" => true
+        "native-1" => true
+        "host" => true
+        "checked-bodies-1" => true
+        "checked-crates-1" => true
+        "settled-1" => true
+        "hashes-1" => true
+        "test-images-2" => true
+        "f6s3" => true
+        "opt-1" => true
+        "cache" => true
+        "items" => true
+        "registry" => true
+        "certs" => true
+        "jit" => true
+        _ => false
+    }
+}
+
+priv fn checked_mul(a: u64, b: u64) -> u64 fails { std.Overflow } {
+    if (b != 0 && a > std.u64.MAX / b) {
+        fail std.Overflow {}
+    }
+    a * b
+}
+
+/// Failure raised when parsing CLI flags or human byte sizes.
+pub struct BadInput {
+    pub reason: str
+}
+
+/// Parses a human byte size such as `"4G"`, `"512MiB"`, `"128K"`, or `"4096"`.
+pub fn parse_bytes(raw: str) -> u64 fails { BadInput } {
+    let s = raw.trim()
+    if (s.is_empty()) {
+        fail BadInput { reason: "empty byte size" }
+    }
+    let split_at: u64 = 0
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if (ch >= 48 && ch <= 57) {
+            split_at = i + 1
+        } else {
+            break
+        }
+    }
+    if (split_at == 0) {
+        fail BadInput { reason: "missing numeric prefix" }
+    }
+    let num_str = s[0..split_at]
+    let unit = s[split_at..s.len()].trim()
+    let base = std.num.parse_u64(num_str) catch {
+        Malformed { .. } => fail BadInput { reason: "invalid integer" }
+        std.Overflow { .. } => fail BadInput { reason: "integer overflow" }
+    }
+    let mult: u64 = match unit {
+        "" => 1
+        "B" => 1
+        "b" => 1
+        "K" => 1024
+        "k" => 1024
+        "KB" => 1000
+        "KiB" => 1024
+        "M" => 1048576
+        "m" => 1048576
+        "MB" => 1000000
+        "MiB" => 1048576
+        "G" => 1073741824
+        "g" => 1073741824
+        "GB" => 1000000000
+        "GiB" => 1073741824
+        "T" => 1099511627776
+        "t" => 1099511627776
+        "TB" => 1000000000000
+        "TiB" => 1099511627776
+        _ => fail BadInput { reason: "unknown byte unit" }
+    }
+    checked_mul(base, mult) catch {
+        std.Overflow { .. } => fail BadInput { reason: "byte size overflow" }
+    }
+}
+
+/// Formats a byte count with binary units (B, KiB, MiB, GiB, TiB).
+pub fn format_bytes(b: u64) -> str {
+    let kib: u64 = 1024
+    let mib: u64 = 1048576
+    let gib: u64 = 1073741824
+    let tib: u64 = 1099511627776
+    if (b >= tib) {
+        let whole = b / tib
+        let tenth = ((b % tib) * 10) / tib
+        return "$whole.$tenth TiB"
+    }
+    if (b >= gib) {
+        let whole = b / gib
+        let tenth = ((b % gib) * 10) / gib
+        return "$whole.$tenth GiB"
+    }
+    if (b >= mib) {
+        let whole = b / mib
+        let tenth = ((b % mib) * 10) / mib
+        return "$whole.$tenth MiB"
+    }
+    if (b >= kib) {
+        let whole = b / kib
+        let tenth = ((b % kib) * 10) / kib
+        return "$whole.$tenth KiB"
+    }
+    "$b B"
+}
+
+/// Builds a deterministic GC plan without mutating disk state.
+/// Order: (1) legacy namespaces (`f6s3`), (2) superseded bytes, (3) eligible largest-first trim to 75% low water.
+pub fn plan_gc(store_path: str, input: [NamespaceStat], budget_bytes: u64) -> AuditReport {
+    let high_water = (budget_bytes / 10) * 9 + ((budget_bytes % 10) * 9) / 10
+    let low_water = (budget_bytes / 4) * 3 + ((budget_bytes % 4) * 3) / 4
+    let stats: Vec<NamespaceStat> = []
+    let total_bytes: u64 = 0
+    let total_files: u64 = 0
+    for i in 0..input.len() {
+        let st = input[i]
+        stats.push(NamespaceStat {
+            name: st.name.clone()
+            bytes: st.bytes
+            files: st.files
+            pinned_bytes: st.pinned_bytes
+            superseded_bytes: st.superseded_bytes
+            eligible: st.eligible
+        })
+        total_bytes = total_bytes + st.bytes
+        total_files = total_files + st.files
+    }
+    stats.sort_by { a, b =>
+        if (a.bytes > b.bytes) { Ordering.Less }
+        else if (a.bytes < b.bytes) { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+
+    let plan: Vec<PlanAction> = []
+    let remaining_bytes = total_bytes
+    let reclaimable: u64 = 0
+    let over_budget = total_bytes > high_water
+
+    // Pass 1: legacy namespaces (e.g. f6s3).
+    for i in 0..stats.len() {
+        let st = stats[i]
+        if (is_legacy_namespace(st.name) && st.bytes > 0) {
+            plan.push(PlanAction {
+                r#namespace: st.name.clone()
+                action: "evict_legacy"
+                bytes: st.bytes
+                reason: "orphaned legacy format"
+            })
+            reclaimable = reclaimable + st.bytes
+            if (remaining_bytes >= st.bytes) {
+                remaining_bytes = remaining_bytes - st.bytes
+            } else {
+                remaining_bytes = 0
+            }
+        }
+    }
+
+    // Pass 2: superseded compiler-digest bytes.
+    for i in 0..stats.len() {
+        let st = stats[i]
+        if (!is_legacy_namespace(st.name) && st.eligible && st.superseded_bytes > 0) {
+            let take = std.num.min(st.superseded_bytes, st.bytes)
+            plan.push(PlanAction {
+                r#namespace: st.name.clone()
+                action: "evict_superseded"
+                bytes: take
+                reason: "superseded compiler digest"
+            })
+            reclaimable = reclaimable + take
+            if (remaining_bytes >= take) {
+                remaining_bytes = remaining_bytes - take
+            } else {
+                remaining_bytes = 0
+            }
+        }
+    }
+
+    // Pass 3: if still over high water, trim eligible namespaces down to low water.
+    if (remaining_bytes > high_water) {
+        let need = remaining_bytes - low_water
+        for i in 0..stats.len() {
+            if (need == 0) {
+                break
+            }
+            let st = stats[i]
+            if (is_legacy_namespace(st.name) || !st.eligible) {
+                continue
+            }
+            let protected = st.pinned_bytes + st.superseded_bytes
+            if (st.bytes <= protected) {
+                continue
+            }
+            let avail = st.bytes - protected
+            let take = std.num.min(avail, need)
+            if (take > 0) {
+                plan.push(PlanAction {
+                    r#namespace: st.name.clone()
+                    action: "lru_trim"
+                    bytes: take
+                    reason: "trim cache to low-water target"
+                })
+                reclaimable = reclaimable + take
+                need = need - take
+            }
+        }
+    }
+
+    AuditReport {
+        store_path: store_path.clone()
+        budget_bytes: budget_bytes
+        high_water_bytes: high_water
+        low_water_bytes: low_water
+        total_bytes: total_bytes
+        total_files: total_files
+        reclaimable_bytes: reclaimable
+        over_budget: over_budget
+        truncated: false
+        namespaces: stats
+        plan: plan
+    }
+}
+
+priv struct WalkItem {
+    path: str
+    depth: u64
+}
+
+@derive(Copy)
+priv struct ScanTotals {
+    bytes: u64
+    files: u64
+    truncated: bool
+}
+
+priv fn walk_namespace(root: str, budget_left: u64) -> ScanTotals needs { std.sys.Fs } {
+    let stack: Vec<WalkItem> = [WalkItem { path: root.clone(), depth: 0 }]
+    let bytes: u64 = 0
+    let files: u64 = 0
+    let seen: u64 = 0
+    let truncated = false
+
+    while (!stack.is_empty()) {
+        let item = stack.pop() catch { NotFound { .. } => break }
+        let entries = std.sys.Fs.list(item.path) catch { std.sys.IoError { .. } => continue }
+        for i in 0..entries.len() {
+            if (seen >= budget_left) {
+                truncated = true
+                return ScanTotals { bytes: bytes, files: files, truncated: truncated }
+            }
+            seen = seen + 1
+            let entry = entries[i]
+            let child = std.path.join(item.path, entry.name)
+            match entry.kind {
+                std.sys.FileKind.Dir => {
+                    if (item.depth < MAX_SCAN_DEPTH) {
+                        stack.push(WalkItem { path: child, depth: item.depth + 1 })
+                    } else {
+                        truncated = true
+                    }
+                }
+                std.sys.FileKind.File => {
+                    let st = std.sys.Fs.lstat(child) catch { std.sys.IoError { .. } => continue }
+                    bytes = bytes + st.len
+                    files = files + 1
+                }
+                _ => ()
+            }
+        }
+    }
+    ScanTotals { bytes: bytes, files: files, truncated: truncated }
+}
+
+/// Scans a `.quarz`/`.blaze` store directory and returns its audit report + GC plan.
+pub fn scan_store(store_path: str, budget_bytes: u64) -> AuditReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    let top = std.sys.Fs.list(store_path)?
+    let stats: Vec<NamespaceStat> = []
+    let remaining_entries: u64 = MAX_SCAN_ENTRIES
+    let truncated = false
+
+    for i in 0..top.len() {
+        let entry = top[i]
+        let child = std.path.join(store_path, entry.name)
+        match entry.kind {
+            std.sys.FileKind.Dir => {
+                if (remaining_entries == 0) {
+                    truncated = true
+                    continue
+                }
+                let totals = walk_namespace(child, remaining_entries)
+                if (totals.truncated) {
+                    truncated = true
+                }
+                let used = totals.files
+                if (used >= remaining_entries) {
+                    remaining_entries = 0
+                } else {
+                    remaining_entries = remaining_entries - used
+                }
+                stats.push(NamespaceStat {
+                    name: entry.name.clone()
+                    bytes: totals.bytes
+                    files: totals.files
+                    pinned_bytes: if (entry.name == "host") { totals.bytes } else { 0 }
+                    superseded_bytes: 0
+                    eligible: is_eligible_for_gc(entry.name)
+                })
+            }
+            std.sys.FileKind.File => {
+                let st = std.sys.Fs.lstat(child) catch { std.sys.IoError { .. } => continue }
+                stats.push(NamespaceStat {
+                    name: entry.name.clone()
+                    bytes: st.len
+                    files: 1
+                    pinned_bytes: st.len
+                    superseded_bytes: 0
+                    eligible: false
+                })
+            }
+            _ => ()
+        }
+    }
+
+    let report = plan_gc(store_path, stats.view_of(), budget_bytes)
+    report.truncated = truncated
+    report
+}
+
+/// Serializes an audit report as pretty JSON.
+pub fn render_json(report: AuditReport) -> str {
+    let raw = std.json.encode(report)
+    std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
+}
+
+/// Renders a human-readable table summarizing store usage and GC plan.
+pub fn render_text(report: AuditReport) -> str {
+    let out = ""
+    let tot = format_bytes(report.total_bytes)
+    let bud = format_bytes(report.budget_bytes)
+    let rec = format_bytes(report.reclaimable_bytes)
+    out.push("Store: ${report.store_path}\n")
+    out.push("Total: $tot (${report.total_files} files) | Budget: $bud | Over budget: ${report.over_budget}\n")
+    if (report.truncated) {
+        out.push("Warning: scan truncated at safety limit\n")
+    }
+    for i in 0..report.namespaces.len() {
+        let st = report.namespaces[i]
+        let sz = format_bytes(st.bytes)
+        let tag = if (is_legacy_namespace(st.name)) { "legacy" }
+            else if (!st.eligible) { "pinned" }
+            else if (!is_known_namespace(st.name)) { "unknown" }
+            else { "gc" }
+        out.push("  ${st.name}: $sz (${st.files} files) [$tag]\n")
+    }
+    if (report.plan.is_empty()) {
+        out.push("GC Plan: nothing to reclaim\n")
+    } else {
+        out.push("GC Plan: reclaim $rec across ${report.plan.len()} actions\n")
+        for i in 0..report.plan.len() {
+            let a = report.plan[i]
+            let sz = format_bytes(a.bytes)
+            out.push("  - ${a.action} ${a.r#namespace}: $sz (${a.reason})\n")
+        }
+    }
+    out
+}
+
+/// Parses CLI arguments for `quarz-store-audit`.
+pub fn parse_args(args: [str]) -> Config fails { BadInput } {
+    let cfg = Config {
+        store_path: .None
+        budget_bytes: .None
+        json: false
+        plan_only: false
+        help: false
+    }
+    let i: u64 = 0
+    while (i < args.len()) {
+        let arg = args[i]
+        if (arg == "--help" || arg == "-h") {
+            cfg.help = true
+            i = i + 1
+        } else if (arg == "--json") {
+            cfg.json = true
+            i = i + 1
+        } else if (arg == "--plan") {
+            cfg.plan_only = true
+            i = i + 1
+        } else if (arg == "--budget") {
+            if (i + 1 >= args.len()) {
+                fail BadInput { reason: "missing value for --budget" }
+            }
+            let b = parse_bytes(args[i + 1])?
+            cfg.budget_bytes = .Some(b)
+            i = i + 2
+        } else if (arg.starts_with("--budget=")) {
+            let val = arg[9..arg.len()]
+            let b = parse_bytes(val)?
+            cfg.budget_bytes = .Some(b)
+            i = i + 1
+        } else if (arg.starts_with("-")) {
+            fail BadInput { reason: "unknown flag" }
+        } else {
+            cfg.store_path = .Some(arg.clone())
+            i = i + 1
+        }
+    }
+    cfg
+}
+
+priv fn usage_text() -> str {
+    "usage: quarz-store-audit [PATH] [--budget SIZE] [--json] [--plan] [--help]\n"
+}
+
+priv fn resolve_budget(cfg_budget: Option<u64>) -> u64 needs { std.sys.Env, std.sys.Stdio } {
+    match cfg_budget {
+        .Some(b) => return b
+        .None => ()
+    }
+    match std.sys.Env.var("QUARZ_CACHE_MAX") {
+        .Some(v) => {
+            match (try { parse_bytes(v)? }) {
+                .Ok(b) => return b
+                .Err(e) => std.sys.Stdio.eprintln("quarz-store-audit: ignoring QUARZ_CACHE_MAX: ${e.reason}")
+            }
+        }
+        .None => ()
+    }
+    match std.sys.Env.var("BLAZE_CACHE_MAX") {
+        .Some(v) => {
+            match (try { parse_bytes(v)? }) {
+                .Ok(b) => return b
+                .Err(e) => std.sys.Stdio.eprintln("quarz-store-audit: ignoring BLAZE_CACHE_MAX: ${e.reason}")
+            }
+        }
+        .None => ()
+    }
+    DEFAULT_BUDGET_BYTES
+}
+
+priv fn resolve_store_path(cfg_path: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { NotFound } {
+    match cfg_path {
+        .Some(p) => return p.clone()
+        .None => ()
+    }
+    let home = std.sys.Env.var("HOME") ?? (fail NotFound {})
+    let quarz = std.path.join(home, ".quarz/store")
+    let has_quarz = std.sys.Fs.exists(quarz) catch { std.sys.IoError { .. } => false }
+    if (has_quarz) {
+        return quarz
+    }
+    std.path.join(home, ".blaze/store")
+}
+
+/// CLI entrypoint for `quarz-store-audit`.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cfg = parse_args(args.view_of()) catch {
+            BadInput { reason } => {
+                std.sys.Stdio.eprintln("quarz-store-audit: $reason")
+                std.sys.Stdio.eprintln(usage_text())
+                return 2
+            }
+        }
+        if (cfg.help) {
+            std.sys.Stdio.write_out(std.bytes.of_str(usage_text()).view_of()) catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        let store_path = resolve_store_path(cfg.store_path) catch {
+            NotFound { .. } => {
+                std.sys.Stdio.eprintln("quarz-store-audit: HOME is not set and no store path was given")
+                return 2
+            }
+        }
+        let budget = resolve_budget(cfg.budget_bytes)
+        let report = scan_store(store_path, budget) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("quarz-store-audit: failed to scan store: $store_path")
+                return 1
+            }
+        }
+        let text = if (cfg.json) {
+            let j = render_json(report)
+            j.push("\n")
+            j
+        } else {
+            render_text(report)
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) catch { std.sys.IoError { .. } => return 1 }
+        if (cfg.plan_only && report.over_budget) {
+            return 1
+        }
+        0
+    }
+}

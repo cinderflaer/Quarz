@@ -1,0 +1,674 @@
+namespace quarz_lock
+
+/// Error returned when parsing a `quarz.lock` / `Cargo.lock` v3/v4 file.
+@derive(Copy, Eq, Show)
+pub enum LockError {
+    Empty
+    UnsupportedVersion
+    InvalidLine
+    InvalidString
+    UnclosedArray
+    MissingField
+    TooManyPackages
+}
+
+/// One `[[package]]` entry in a lockfile.
+@derive(Eq, Show)
+pub struct LockPackage {
+    pub name: str
+    pub version: str
+    pub source: Option<str>
+    pub checksum: Option<str>
+    pub dependencies: Vec<str>
+}
+
+/// Parsed `quarz.lock` / `Cargo.lock` document.
+@derive(Eq, Show)
+pub struct Lockfile {
+    pub version: u64
+    pub packages: Vec<LockPackage>
+}
+
+/// Integrity issue reported by `verify_lock`.
+@derive(Eq, Show)
+pub struct LockIssue {
+    pub kind: str
+    pub pkg: str
+    pub detail: str
+}
+
+/// Structural diff between two lockfiles.
+@derive(Eq, Show)
+pub struct LockDiff {
+    pub added: Vec<str>
+    pub removed: Vec<str>
+    pub changed: Vec<str>
+}
+
+priv fn max_packages() -> u64 { 65536 }
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_hex_lower(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+}
+
+priv fn is_valid_sha256_hex(s: str) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    for i in 0..64 {
+        if !is_hex_lower(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_quoted_str(s: str, start: u64) -> (str, u64) fails { LockError } {
+    let n = s.len()
+    if start >= n || s.byte(start) != '"' {
+        fail .InvalidString
+    }
+    let i = start + 1
+    let out = ""
+    while i < n {
+        let b = s.byte(i)
+        if b == '"' {
+            return (out, i + 1)
+        }
+        if b == '\\' {
+            i += 1
+            if i >= n {
+                fail .InvalidString
+            }
+            let esc = s.byte(i)
+            i += 1
+            if esc == '"' {
+                out.push("\"")
+            } else if esc == '\\' {
+                out.push("\\")
+            } else if esc == 'n' {
+                out.push("\n")
+            } else if esc == 'r' {
+                out.push("\r")
+            } else if esc == 't' {
+                out.push("\t")
+            } else {
+                fail .InvalidString
+            }
+            continue
+        }
+        let chunk = i
+        while i < n && s.byte(i) != '"' && s.byte(i) != '\\' {
+            i += 1
+        }
+        out.push(s[chunk..i])
+    }
+    fail .InvalidString
+}
+
+priv fn skip_inline_ws(s: str, pos: u64) -> u64 {
+    let i = pos
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r') {
+        i += 1
+    }
+    i
+}
+
+priv fn strip_comment(line: str) -> str {
+    let n = line.len()
+    let in_str = false
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if in_str {
+            if b == '\\' && i + 1 < n {
+                i += 2
+                continue
+            }
+            if b == '"' {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            i += 1
+            continue
+        }
+        if b == '#' {
+            return line[0..i].trim()
+        }
+        i += 1
+    }
+    line.trim()
+}
+
+priv fn parse_u64_strict(s: str) -> u64 fails { LockError } {
+    if s.is_empty() {
+        fail .InvalidLine
+    }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            fail .InvalidLine
+        }
+        let d: u64 = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10 {
+            fail .UnsupportedVersion
+        }
+        acc = acc * 10 + d
+    }
+    acc
+}
+
+priv fn parse_deps_array(lines: [str], start_line: u64, rest_first: str) -> (Vec<str>, u64) fails { LockError } {
+    let deps: Vec<str> = []
+    let li = start_line
+    let cur_line = rest_first.clone()
+    let pos = skip_inline_ws(cur_line, 0)
+    if pos >= cur_line.len() || cur_line.byte(pos) != '[' {
+        fail .InvalidLine
+    }
+    pos += 1
+    while true {
+        while pos < cur_line.len() && is_ws(cur_line.byte(pos)) {
+            pos += 1
+        }
+        if pos >= cur_line.len() {
+            li += 1
+            if li >= lines.len() {
+                fail .UnclosedArray
+            }
+            cur_line = strip_comment(lines[li])
+            pos = 0
+            continue
+        }
+        let b = cur_line.byte(pos)
+        if b == ']' {
+            return (deps, li)
+        }
+        if b == ',' {
+            pos += 1
+            continue
+        }
+        let (dep, next_pos) = parse_quoted_str(cur_line, pos)?
+        deps.push(dep)
+        pos = next_pos
+    }
+    (deps, li)
+}
+
+priv fn split_kv(line: str) -> (str, str) fails { LockError } {
+    let eq = line.find("=") catch {
+        NotFound => fail .InvalidLine
+    }
+    let k = line[0..eq].trim()
+    let v = line[(eq + 1)..line.len()].trim()
+    if k.is_empty() || v.is_empty() {
+        fail .InvalidLine
+    }
+    (k, v)
+}
+
+priv fn finalize_package(
+    packages: [LockPackage],
+    name: str,
+    version: str,
+    source: Option<str>,
+    checksum: Option<str>,
+    move deps: Vec<str>,
+) -> LockPackage fails { LockError } {
+    let _ = packages.len()
+    if name.is_empty() || version.is_empty() {
+        fail .MissingField
+    }
+    LockPackage {
+        name: name.clone(),
+        version: version.clone(),
+        source: source.clone(),
+        checksum: checksum.clone(),
+        dependencies: deps,
+    }
+}
+
+/// Parses a `quarz.lock` / `Cargo.lock` v3 or v4 document.
+pub fn parse_lock(raw: str) -> Lockfile fails { LockError } {
+    if raw.trim().is_empty() {
+        fail .Empty
+    }
+    let lines = raw.lines()
+    let version: u64 = 0
+    let packages: Vec<LockPackage> = []
+    let in_pkg = false
+    let skip_section = false
+    let cur_name = ""
+    let cur_ver = ""
+    let cur_src: Option<str> = .None
+    let cur_csum: Option<str> = .None
+    let cur_deps: Vec<str> = []
+
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = strip_comment(lines[i])
+        if line.is_empty() {
+            i += 1
+            continue
+        }
+        if line == "[[package]]" {
+            if in_pkg {
+                if packages.len() >= max_packages() {
+                    fail .TooManyPackages
+                }
+                let pkg = finalize_package(packages.view_of(), cur_name, cur_ver, cur_src, cur_csum, move cur_deps)?
+                packages.push(move pkg)
+            }
+            in_pkg = true
+            skip_section = false
+            cur_name = ""
+            cur_ver = ""
+            cur_src = .None
+            cur_csum = .None
+            cur_deps = []
+            i += 1
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            if in_pkg {
+                if packages.len() >= max_packages() {
+                    fail .TooManyPackages
+                }
+                let pkg = finalize_package(packages.view_of(), cur_name, cur_ver, cur_src, cur_csum, move cur_deps)?
+                packages.push(move pkg)
+                in_pkg = false
+                cur_deps = []
+            }
+            skip_section = true
+            i += 1
+            continue
+        }
+        if skip_section {
+            i += 1
+            continue
+        }
+        if !in_pkg {
+            let (k, v) = split_kv(line)?
+            if k == "version" {
+                let ver_num = parse_u64_strict(v)?
+                if ver_num != 3 && ver_num != 4 {
+                    fail .UnsupportedVersion
+                }
+                version = ver_num
+            }
+            i += 1
+            continue
+        }
+        let (k, v) = split_kv(line)?
+        if k == "name" {
+            let (s, end_pos) = parse_quoted_str(v, 0)?
+            if end_pos != v.len() {
+                fail .InvalidLine
+            }
+            cur_name = s
+            i += 1
+            continue
+        }
+        if k == "version" {
+            let (s, end_pos) = parse_quoted_str(v, 0)?
+            if end_pos != v.len() {
+                fail .InvalidLine
+            }
+            cur_ver = s
+            i += 1
+            continue
+        }
+        if k == "source" {
+            let (s, end_pos) = parse_quoted_str(v, 0)?
+            if end_pos != v.len() {
+                fail .InvalidLine
+            }
+            cur_src = .Some(s)
+            i += 1
+            continue
+        }
+        if k == "checksum" {
+            let (s, end_pos) = parse_quoted_str(v, 0)?
+            if end_pos != v.len() {
+                fail .InvalidLine
+            }
+            cur_csum = .Some(s)
+            i += 1
+            continue
+        }
+        if k == "dependencies" {
+            let (deps, last_li) = parse_deps_array(lines.view_of(), i, v)?
+            cur_deps = deps
+            i = last_li + 1
+            continue
+        }
+        i += 1
+    }
+    if in_pkg {
+        if packages.len() >= max_packages() {
+            fail .TooManyPackages
+        }
+        let pkg = finalize_package(packages.view_of(), cur_name, cur_ver, cur_src, cur_csum, move cur_deps)?
+        packages.push(move pkg)
+    }
+    if version == 0 {
+        // Default missing header version to 3 only if at least one package exists?
+        // Reject explicitly so corrupt lockfiles never pass silently.
+        fail .UnsupportedVersion
+    }
+    Lockfile { version: version, packages: packages }
+}
+
+priv fn push_quoted(mut out: str, s: str) {
+    out.push("\"")
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else {
+            out.push(s[i..(i + 1)])
+        }
+    }
+    out.push("\"")
+}
+
+/// Formats `lf` in canonical byte-identical `Cargo.lock` v3/v4 format.
+pub fn format_lock(lf: Lockfile) -> str {
+    let out = "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = "
+    std.text.push_u64(mut out, lf.version)
+    out.push("\n")
+    for i in 0..lf.packages.len() {
+        let p = lf.packages[i]
+        out.push("\n[[package]]\nname = ")
+        push_quoted(mut out, p.name)
+        out.push("\nversion = ")
+        push_quoted(mut out, p.version)
+        out.push("\n")
+        if p.source is .Some(src) {
+            out.push("source = ")
+            push_quoted(mut out, src)
+            out.push("\n")
+        }
+        if p.checksum is .Some(cs) {
+            out.push("checksum = ")
+            push_quoted(mut out, cs)
+            out.push("\n")
+        }
+        if !p.dependencies.is_empty() {
+            out.push("dependencies = [\n")
+            for j in 0..p.dependencies.len() {
+                out.push(" ")
+                push_quoted(mut out, p.dependencies[j])
+                out.push(",\n")
+            }
+            out.push("]\n")
+        }
+    }
+    out
+}
+
+priv fn pkg_key(p: LockPackage) -> str {
+    let k = p.name.clone()
+    k.push(" ")
+    k.push(p.version)
+    if p.source is .Some(src) {
+        k.push(" (")
+        k.push(src)
+        k.push(")")
+    }
+    k
+}
+
+priv fn pkg_id(p: LockPackage) -> str {
+    let k = p.name.clone()
+    k.push(" ")
+    k.push(p.version)
+    k
+}
+
+priv fn dep_name_part(dep: str) -> str {
+    let sp = dep.find(" ") catch {
+        NotFound => return dep.clone()
+    }
+    dep[0..sp].clone()
+}
+
+/// Validates package uniqueness, SHA-256 checksum hex format, and dependency closure.
+pub fn verify_lock(lf: Lockfile) -> Vec<LockIssue> {
+    let issues: Vec<LockIssue> = []
+    let seen_keys: Set<str> = Set.new()
+    let names: Set<str> = Set.new()
+    for i in 0..lf.packages.len() {
+        let p = lf.packages[i]
+        let k = pkg_key(p)
+        if !seen_keys.insert(k.clone()) {
+            issues.push(LockIssue { kind: "duplicate", pkg: pkg_id(p), detail: "duplicate package entry" })
+        }
+        let _ = names.insert(p.name.clone())
+        if p.checksum is .Some(cs) {
+            if !is_valid_sha256_hex(cs) {
+                issues.push(LockIssue { kind: "bad_checksum", pkg: pkg_id(p), detail: "checksum must be 64 lowercase hex digits" })
+            }
+        }
+    }
+    for i in 0..lf.packages.len() {
+        let p = lf.packages[i]
+        for j in 0..p.dependencies.len() {
+            let d = p.dependencies[j]
+            let dn = dep_name_part(d)
+            if !names.contains(dn) {
+                issues.push(LockIssue { kind: "missing_dep", pkg: pkg_id(p), detail: "unresolved dependency '$d'" })
+            }
+        }
+    }
+    issues
+}
+
+/// Computes added, removed, and changed packages between `old` and `new`.
+pub fn diff_locks(old: Lockfile, new: Lockfile) -> LockDiff {
+    let old_map: Map<str, LockPackage> = Map.new()
+    for i in 0..old.packages.len() {
+        let p = old.packages[i]
+        old_map.insert(pkg_key(p), p.clone())
+    }
+    let new_map: Map<str, LockPackage> = Map.new()
+    for i in 0..new.packages.len() {
+        let p = new.packages[i]
+        new_map.insert(pkg_key(p), p.clone())
+    }
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    let changed: Vec<str> = []
+    for i in 0..new.packages.len() {
+        let p = new.packages[i]
+        let k = pkg_key(p)
+        let prev_opt = old_map.lookup(k)
+        if prev_opt is .Some(prev) {
+            if prev.checksum != p.checksum || prev.dependencies != p.dependencies {
+                changed.push(pkg_id(p))
+            }
+        } else {
+            added.push(pkg_id(p))
+        }
+    }
+    for i in 0..old.packages.len() {
+        let p = old.packages[i]
+        if !new_map.contains(pkg_key(p)) {
+            removed.push(pkg_id(p))
+        }
+    }
+    added.sort()
+    removed.sort()
+    changed.sort()
+    LockDiff { added: added, removed: removed, changed: changed }
+}
+
+priv fn make_synthetic_lock(n_pkgs: u64) -> str {
+    let out = "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n"
+    for i in 0..n_pkgs {
+        out.push("\n[[package]]\nname = \"pkg_")
+        std.text.push_u64(mut out, i)
+        out.push("\"\nversion = \"1.0.")
+        std.text.push_u64(mut out, i % 100)
+        out.push("\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n")
+        out.push("checksum = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n")
+        if i > 0 {
+            out.push("dependencies = [\n \"pkg_")
+            std.text.push_u64(mut out, i - 1)
+            out.push("\",\n]\n")
+        }
+    }
+    out
+}
+
+priv fn run_bench(n_pkgs: u64, iters: u64) needs { std.sys.Clock, std.sys.Stdio } fails { LockError, std.sys.IoError } {
+    let doc = make_synthetic_lock(n_pkgs)
+    let t0 = std.sys.Clock.now()
+    let total_issues: u64 = 0
+    for _ in 0..iters {
+        let lf = parse_lock(doc)?
+        let issues = verify_lock(lf)
+        total_issues += issues.len()
+    }
+    let t1 = std.sys.Clock.now()
+    let ns = if t1 > t0 { t1 - t0 } else { 1 }
+    let total_bytes = doc.len() * iters
+    let mbs = (total_bytes * 1000) / ns
+    std.sys.Stdio.write_out("pkgs=$n_pkgs bytes=${doc.len()} iters=$iters issues=$total_issues rate=${mbs} MB/s\n")?
+}
+
+priv fn write_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("usage:\n  quarz_lock check <LOCKFILE>\n  quarz_lock fmt <LOCKFILE>\n  quarz_lock diff <OLD> <NEW>\n  quarz_lock list <LOCKFILE>\n  quarz_lock bench [PKGS] [ITERS]\n")?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 || args[0] == "--help" || args[0] == "-h" {
+            write_usage()?
+            return 0
+        }
+        let cmd = args[0]
+        if cmd == "bench" {
+            let n_pkgs: u64 = if args.len() >= 2 { std.num.parse_u64(args[1])? } else { 200 }
+            let iters: u64 = if args.len() >= 3 { std.num.parse_u64(args[2])? } else { 50 }
+            try {
+                run_bench(n_pkgs, iters)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("error: bench io error")
+                    return 2
+                }
+                LockError.Empty => return 2
+                LockError.UnsupportedVersion => return 2
+                LockError.InvalidLine => return 2
+                LockError.InvalidString => return 2
+                LockError.UnclosedArray => return 2
+                LockError.MissingField => return 2
+                LockError.TooManyPackages => return 2
+            }
+            return 0
+        }
+        if cmd == "check" || cmd == "fmt" || cmd == "list" {
+            if args.len() != 2 {
+                std.sys.Stdio.eprintln("error: $cmd requires <LOCKFILE>")
+                return 2
+            }
+            let text = std.sys.Fs.read_text(args[1])?
+            let lf = parse_lock(text) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: parse failed: ${e}")
+                    return 2
+                }
+            }
+            if cmd == "fmt" {
+                std.sys.Stdio.write_out(format_lock(lf))?
+                return 0
+            }
+            if cmd == "list" {
+                let out = ""
+                for i in 0..lf.packages.len() {
+                    let p = lf.packages[i]
+                    out.push(p.name)
+                    out.push(" ")
+                    out.push(p.version)
+                    out.push("\n")
+                }
+                std.sys.Stdio.write_out(out)?
+                return 0
+            }
+            let issues = verify_lock(lf)
+            if issues.is_empty() {
+                std.sys.Stdio.write_out("ok: ${lf.packages.len()} packages (v${lf.version})\n")?
+                return 0
+            }
+            for i in 0..issues.len() {
+                let it = issues[i]
+                std.sys.Stdio.eprintln("${it.kind}: ${it.pkg}: ${it.detail}")
+            }
+            return 1
+        }
+        if cmd == "diff" {
+            if args.len() != 3 {
+                std.sys.Stdio.eprintln("error: diff requires <OLD> <NEW>")
+                return 2
+            }
+            let old_text = std.sys.Fs.read_text(args[1])?
+            let new_text = std.sys.Fs.read_text(args[2])?
+            let old_lf = parse_lock(old_text) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: old lockfile parse failed: ${e}")
+                    return 2
+                }
+            }
+            let new_lf = parse_lock(new_text) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: new lockfile parse failed: ${e}")
+                    return 2
+                }
+            }
+            let d = diff_locks(old_lf, new_lf)
+            let out = ""
+            for i in 0..d.added.len() {
+                out.push("+ ")
+                out.push(d.added[i])
+                out.push("\n")
+            }
+            for i in 0..d.removed.len() {
+                out.push("- ")
+                out.push(d.removed[i])
+                out.push("\n")
+            }
+            for i in 0..d.changed.len() {
+                out.push("~ ")
+                out.push(d.changed[i])
+                out.push("\n")
+            }
+            std.sys.Stdio.write_out(out)?
+            if d.added.is_empty() && d.removed.is_empty() && d.changed.is_empty() {
+                return 0
+            }
+            return 1
+        }
+        std.sys.Stdio.eprintln("error: unknown subcommand '$cmd'")
+        write_usage()?
+        2
+    }
+}

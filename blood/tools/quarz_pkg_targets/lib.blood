@@ -1,0 +1,1214 @@
+namespace quarz_pkg_targets
+
+// Pure-Blood Cargo target auto-discovery engine.
+//
+// Mirrors `compiler/src/rust/package/targets.zig` plus `benches/` and `examples/`:
+//   - build scripts (`build.rs` / `build.bl`, `build = false`, `build = "custom.rs"`)
+//   - libraries (`[lib]`, `autolib`, `proc-macro`, `crate-type`, hyphen -> underscore)
+//   - binaries (`src/main.{rs,bl}`, `src/bin/*.{rs,bl}`, `src/bin/*/main.{rs,bl}`, `[[bin]]`)
+//   - integration tests (`tests/`, `[[test]]`, `autotests`)
+//   - benchmarks (`benches/`, `[[bench]]`, `autobenches`)
+//   - examples (`examples/`, `[[example]]`, `autoexamples`)
+//   - edition-aware auto flags (2015 disables auto when explicit entries exist)
+//   - explicit override/rename/path normalization, `.rs`-before-`.bl` precedence,
+//     dotfile skipping, and ambiguity/duplicate/flag validation.
+
+priv const MAX_WALK_DEPTH: u64 = 4
+priv const MAX_FILES_SCANNED: u64 = 16_384
+
+@derive(Copy, Eq, Show)
+pub enum TargetKind {
+    Build
+    Lib
+    ProcMacro
+    Bin
+    Test
+    Bench
+    Example
+}
+
+@derive(Copy, Eq, Show)
+pub enum Edition {
+    Rust2015
+    Rust2018
+    Rust2021
+    Rust2024
+}
+
+@derive(Copy, Eq, Show)
+pub enum TestMode {
+    Harness
+    Own
+    None
+}
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    MissingPackage
+    DuplicateLibrary
+    MissingLibraryPath
+    InvalidLibraryName
+    InvalidLibraryType
+    MixedProcMacroTypes
+    BinaryProcMacro
+    InvalidBinaryType
+    MissingTargetFile
+    MissingTargetName
+    DuplicateTarget
+    AmbiguousTarget
+    InvalidFlag
+    InvalidEdition
+    InvalidRequiredFeatures
+    InvalidPath
+    NoBuildTargets
+    BadManifest
+}
+
+/// Structured error produced by manifest parsing or target discovery.
+pub struct TargetError {
+    pub kind: ErrorKind
+    pub message: str
+}
+
+/// Discovered Cargo target descriptor with normalized manifest-relative path.
+pub struct Target {
+    pub kind: TargetKind
+    pub name: str
+    pub path: str
+    pub edition: Option<Edition>
+    pub crate_types: Vec<str>
+    pub required_features: Vec<str>
+    pub test_mode: TestMode
+    pub bench_mode: bool
+    pub doc: bool
+}
+
+priv struct KvField {
+    key: str
+    raw_value: str
+    quoted: bool
+    is_array: bool
+    array_items: Vec<str>
+}
+
+priv struct TomlSection {
+    name: str
+    is_array_table: bool
+    fields: Vec<KvField>
+}
+
+priv struct PackageOptions {
+    name: str
+    edition: Edition
+}
+
+priv struct Candidate {
+    name: str
+    path: str
+}
+
+priv struct MergeSpec {
+    table_name: str
+    folder: str
+    kind: TargetKind
+    auto_flag: str
+    allow_main_fallback: bool
+}
+
+priv fn terr(kind: ErrorKind, message: str) -> TargetError {
+    TargetError { kind, message: message.clone() }
+}
+
+priv fn str_cmp(a: str, b: str) -> Ordering {
+    let n = if (a.len() < b.len()) { a.len() } else { b.len() }
+    for i in 0..n {
+        if (a.byte(i) < b.byte(i)) { return .Less }
+        if (a.byte(i) > b.byte(i)) { return .Greater }
+    }
+    if (a.len() < b.len()) {
+        .Less
+    } else if (a.len() > b.len()) {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn trim_ascii_view(s: str) -> view str {
+    let start: u64 = 0
+    let end = s.len()
+    while (start < end) {
+        let ch = s.byte(start)
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            start += 1
+        } else {
+            break
+        }
+    }
+    while (end > start) {
+        let ch = s.byte(end - 1)
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    s[start..end]
+}
+
+priv fn strip_comment(line: str) -> str {
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    for i in 0..line.len() {
+        let ch = line.byte(i)
+        if (in_double) {
+            if (escaped) {
+                escaped = false
+            } else if (ch == '\\') {
+                escaped = true
+            } else if (ch == '"') {
+                in_double = false
+            }
+        } else if (in_single) {
+            if (ch == '\'') {
+                in_single = false
+            }
+        } else {
+            if (ch == '"') {
+                in_double = true
+            } else if (ch == '\'') {
+                in_single = true
+            } else if (ch == '#') {
+                let head: view str = line[0..i]
+                return head.to_owned()
+            }
+        }
+    }
+    line.clone()
+}
+
+priv fn unquote_string(raw: str) -> Result<str, TargetError> {
+    let t: view str = trim_ascii_view(raw)
+    if (t.len() < 2) {
+        return .Err(terr(.BadManifest, "expected quoted string"))
+    }
+    let q = t.byte(0)
+    if ((q != '"' && q != '\'') || t.byte(t.len() - 1) != q) {
+        return .Err(terr(.BadManifest, "mismatched string quotes"))
+    }
+    let inner: view str = t[1..t.len() - 1]
+    if (q == '\'') {
+        return .Ok(inner.to_owned())
+    }
+    let out = ""
+    let i: u64 = 0
+    while (i < inner.len()) {
+        let ch = inner.byte(i)
+        if (ch == '\\' && i + 1 < inner.len()) {
+            let next = inner.byte(i + 1)
+            if (next == '\\') {
+                out.push("\\")
+            } else if (next == '"') {
+                out.push("\"")
+            } else if (next == 'n') {
+                out.push("\n")
+            } else if (next == 't') {
+                out.push("\t")
+            } else if (next == '/') {
+                out.push("/")
+            } else {
+                let seg: view str = inner[i..i + 2]
+                out.push(seg)
+            }
+            i += 2
+        } else {
+            let seg: view str = inner[i..i + 1]
+            out.push(seg)
+            i += 1
+        }
+    }
+    .Ok(out)
+}
+
+priv fn parse_string_array(raw: str) -> Result<Vec<str>, TargetError> {
+    let t: view str = trim_ascii_view(raw)
+    if (t.len() < 2 || t.byte(0) != '[' || t.byte(t.len() - 1) != ']') {
+        return .Err(terr(.BadManifest, "expected array literal"))
+    }
+    let inner: view str = trim_ascii_view(t[1..t.len() - 1])
+    let out: Vec<str> = []
+    if (inner.is_empty()) {
+        return .Ok(out)
+    }
+    let start: u64 = 0
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    for i in 0..inner.len() {
+        let ch = inner.byte(i)
+        if (in_double) {
+            if (escaped) {
+                escaped = false
+            } else if (ch == '\\') {
+                escaped = true
+            } else if (ch == '"') {
+                in_double = false
+            }
+        } else if (in_single) {
+            if (ch == '\'') {
+                in_single = false
+            }
+        } else {
+            if (ch == '"') {
+                in_double = true
+            } else if (ch == '\'') {
+                in_single = true
+            } else if (ch == ',') {
+                let item_raw: view str = trim_ascii_view(inner[start..i])
+                if (!item_raw.is_empty()) {
+                    let s = match unquote_string(item_raw) {
+                        .Ok(v) => v,
+                        .Err(e) => return .Err(e),
+                    }
+                    out.push(s)
+                }
+                start = i + 1
+            }
+        }
+    }
+    let last_raw: view str = trim_ascii_view(inner[start..inner.len()])
+    if (!last_raw.is_empty()) {
+        let s = match unquote_string(last_raw) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        out.push(s)
+    }
+    .Ok(out)
+}
+
+priv fn parse_toml_sections(src: str) -> Vec<TomlSection> fails { TargetError } {
+    let sections: Vec<TomlSection> = []
+    let lines = src.lines()
+    let pending = ""
+    let bracket_depth: i64 = 0
+    for i in 0..lines.len() {
+        let clean = strip_comment(lines[i])
+        let trimmed: view str = trim_ascii_view(clean)
+        if (trimmed.is_empty()) {
+            continue
+        }
+        if (bracket_depth == 0 && trimmed.starts_with("[[") && trimmed.ends_with("]]")) {
+            let name_view: view str = trim_ascii_view(trimmed[2..trimmed.len() - 2])
+            if (name_view.is_empty()) {
+                fail terr(.BadManifest, "empty array table header")
+            }
+            sections.push(TomlSection {
+                name: name_view.to_owned(),
+                is_array_table: true,
+                fields: [],
+            })
+            continue
+        }
+        if (bracket_depth == 0 && trimmed.starts_with("[") && trimmed.ends_with("]")) {
+            let name_view: view str = trim_ascii_view(trimmed[1..trimmed.len() - 1])
+            if (name_view.is_empty()) {
+                fail terr(.BadManifest, "empty table header")
+            }
+            sections.push(TomlSection {
+                name: name_view.to_owned(),
+                is_array_table: false,
+                fields: [],
+            })
+            continue
+        }
+        if (!pending.is_empty()) {
+            pending.push(" ")
+        }
+        pending.push(trimmed)
+        let in_dq = false
+        let in_sq = false
+        let esc = false
+        for j in 0..trimmed.len() {
+            let ch = trimmed.byte(j)
+            if (in_dq) {
+                if (esc) { esc = false } else if (ch == '\\') { esc = true } else if (ch == '"') { in_dq = false }
+            } else if (in_sq) {
+                if (ch == '\'') { in_sq = false }
+            } else {
+                if (ch == '"') { in_dq = true }
+                else if (ch == '\'') { in_sq = true }
+                else if (ch == '[') { bracket_depth += 1 }
+                else if (ch == ']') { bracket_depth -= 1 }
+            }
+        }
+        if (bracket_depth > 0) {
+            continue
+        }
+        bracket_depth = 0
+        let stmt = pending
+        pending = ""
+        let stmt_v: view str = stmt[0..stmt.len()]
+        let eq_pos = stmt_v.find("=") catch {
+            NotFound { .. } => fail terr(.BadManifest, "expected key = value line"),
+        }
+        let key_view: view str = trim_ascii_view(stmt_v[0..eq_pos])
+        let val_view: view str = trim_ascii_view(stmt_v[eq_pos + 1..stmt_v.len()])
+        if (key_view.is_empty() || val_view.is_empty()) {
+            fail terr(.BadManifest, "empty key or value in manifest")
+        }
+        if (sections.is_empty()) {
+            fail terr(.BadManifest, "key outside table header")
+        }
+        let quoted = false
+        let is_array = false
+        let raw_value = val_view.to_owned()
+        let array_items: Vec<str> = []
+        if (val_view.starts_with("[")) {
+            is_array = true
+            array_items = match parse_string_array(val_view) {
+                .Ok(items) => items,
+                .Err(e) => fail e,
+            }
+        } else if (val_view.starts_with("\"") || val_view.starts_with("'")) {
+            quoted = true
+            raw_value = match unquote_string(val_view) {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        }
+        let last_idx = sections.len() - 1
+        let sec = std.Vec.replace(mut sections, last_idx, TomlSection {
+            name: "",
+            is_array_table: false,
+            fields: [],
+        }) catch {
+            NotFound { .. } => fail terr(.BadManifest, "internal section error"),
+        }
+        sec.fields.push(KvField {
+            key: key_view.to_owned(),
+            raw_value,
+            quoted,
+            is_array,
+            array_items,
+        })
+        let _ = std.Vec.replace(mut sections, last_idx, sec) catch {
+            NotFound { .. } => fail terr(.BadManifest, "internal section error"),
+        }
+    }
+    if (!pending.is_empty()) {
+        fail terr(.BadManifest, "unterminated multi-line array literal")
+    }
+    sections
+}
+
+priv fn section_field(sec: TomlSection, key: str) -> Option<view KvField> {
+    for i in 0..sec.fields.len() {
+        if (sec.fields[i].key == key) {
+            return .Some(sec.fields[i])
+        }
+    }
+    .None
+}
+
+priv fn section_str(sec: TomlSection, key: str) -> Option<str> {
+    if (section_field(sec, key) is .Some(f)) {
+        if (f.quoted) {
+            return .Some(f.raw_value.clone())
+        }
+    }
+    .None
+}
+
+priv fn section_flag(sec: TomlSection, key: str, fallback: bool) -> bool fails { TargetError } {
+    if (section_field(sec, key) is .Some(f)) {
+        if (!f.quoted && !f.is_array) {
+            if (f.raw_value == "true") { return true }
+            if (f.raw_value == "false") { return false }
+        }
+        fail terr(.InvalidFlag, "invalid boolean flag for '$key'")
+    }
+    fallback
+}
+
+priv fn parse_edition_str(s: str) -> Option<Edition> {
+    if (s == "2015") { return .Some(.Rust2015) }
+    if (s == "2018") { return .Some(.Rust2018) }
+    if (s == "2021") { return .Some(.Rust2021) }
+    if (s == "2024") { return .Some(.Rust2024) }
+    .None
+}
+
+priv fn section_edition(sec: TomlSection) -> Option<Edition> fails { TargetError } {
+    if (section_str(sec, "edition") is .Some(val)) {
+        if (parse_edition_str(val) is .Some(ed)) {
+            return .Some(ed)
+        }
+        fail terr(.InvalidEdition, "invalid edition '$val'")
+    }
+    .None
+}
+
+priv fn section_string_list(sec: TomlSection, primary: str, alt: str) -> Option<Vec<str>> fails { TargetError } {
+    let field_opt: Option<view KvField> = match section_field(sec, primary) {
+        .Some(f) => .Some(f),
+        .None => section_field(sec, alt),
+    }
+    if (field_opt is .Some(f)) {
+        if (!f.is_array) {
+            fail terr(.InvalidRequiredFeatures, "field '$primary' must be an array of strings")
+        }
+        let out: Vec<str> = []
+        for i in 0..f.array_items.len() {
+            out.push(f.array_items[i].clone())
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn section_test_mode(sec: TomlSection) -> TestMode fails { TargetError } {
+    let run_tests = section_flag(sec, "test", true)?
+    if (!run_tests) { return .None }
+    let use_harness = section_flag(sec, "harness", true)?
+    if (use_harness) { .Harness } else { .Own }
+}
+
+// ---------------------------------------------------------------------------
+// Path normalization & file-set helpers
+// ---------------------------------------------------------------------------
+
+/// Normalizes a manifest-relative path using `/` separators and collapsing `.`/`..`/`//`.
+pub fn normalize_path(raw: str) -> str fails { TargetError } {
+    if (raw.is_empty()) {
+        fail terr(.InvalidPath, "empty target path")
+    }
+    for i in 0..raw.len() {
+        if (raw.byte(i) == 0u8) {
+            fail terr(.InvalidPath, "target path contains NUL byte")
+        }
+    }
+    let slashed = raw.replace("\\", "/")
+    let abs = slashed.starts_with("/")
+    let parts = slashed.split("/")
+    let stack: Vec<str> = []
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if (p.is_empty() || p == ".") {
+            continue
+        }
+        if (p == "..") {
+            if (!stack.is_empty()) {
+                let last = stack.len() - 1
+                if (stack[last] != "..") {
+                    stack.truncate(last)
+                    continue
+                }
+            }
+            if (!abs) {
+                stack.push("..")
+            }
+            continue
+        }
+        stack.push(p.clone())
+    }
+    let out = if (abs) { "/" } else { "" }
+    for i in 0..stack.len() {
+        if (i > 0) { out.push("/") }
+        out.push(stack[i])
+    }
+    if (out.is_empty()) { "." } else { out }
+}
+
+priv fn path_stem(path: str) -> str {
+    let slash_idx = loop (i: u64 = path.len()) {
+        if (i == 0) { break 0 }
+        if (path.byte(i - 1) == '/') { break i }
+        continue(i - 1)
+    }
+    let base: view str = path[slash_idx..path.len()]
+    let dot_idx = loop (j: u64 = base.len()) {
+        if (j == 0) { break base.len() }
+        if (base.byte(j - 1) == '.') { break j - 1 }
+        continue(j - 1)
+    }
+    let stem: view str = if (dot_idx == 0) { base } else { base[0..dot_idx] }
+    stem.to_owned()
+}
+
+priv fn has_source_ext(name: str) -> bool {
+    name.ends_with(".rs") || name.ends_with(".bl")
+}
+
+priv fn file_exists(file_set: Set<str>, path: str) -> bool {
+    file_set.contains(path)
+}
+
+priv fn default_source(file_set: Set<str>, stem: str) -> Option<str> {
+    let rs = "$stem.rs"
+    if (file_exists(file_set, rs)) { return .Some(rs) }
+    let bl = "$stem.bl"
+    if (file_exists(file_set, bl)) { return .Some(bl) }
+    .None
+}
+
+priv fn explicit_source(file_set: Set<str>, raw_path: str) -> str fails { TargetError } {
+    let norm = normalize_path(raw_path)?
+    if (!file_exists(file_set, norm)) {
+        fail terr(.MissingTargetFile, "missing target file '$norm'")
+    }
+    norm
+}
+
+priv fn replace_hyphens(s: str) -> str {
+    s.replace("-", "_")
+}
+
+priv fn collect_folder_candidates(files: Vec<str>, folder: str) -> Vec<Candidate> {
+    let prefix = "$folder/"
+    let out: Vec<Candidate> = []
+    for i in 0..files.len() {
+        let p = files[i]
+        if (!p.starts_with(prefix)) { continue }
+        let rest: view str = p[prefix.len()..p.len()]
+        if (rest.is_empty() || rest.byte(0) == '.') { continue }
+        let slash = try rest.find("/")
+        if (slash is .Err(_)) {
+            if (has_source_ext(rest)) {
+                out.push(Candidate {
+                    name: path_stem(rest),
+                    path: p.clone(),
+                })
+            }
+        } else if (slash is .Ok(pos)) {
+            let sub: view str = rest[pos + 1..rest.len()]
+            let dir_name: view str = rest[0..pos]
+            if (dir_name.is_empty() || dir_name.byte(0) == '.') { continue }
+            if (sub == "main.rs" || sub == "main.bl") {
+                out.push(Candidate {
+                    name: dir_name.to_owned(),
+                    path: p.clone(),
+                })
+            }
+        }
+    }
+    // Prefer `.rs` over `.bl` when both exist inside a directory candidate.
+    out.sort_by({ a, b =>
+        let nc = str_cmp(a.name, b.name)
+        if (nc != .Equal) { nc } else { str_cmp(b.path, a.path) }
+    })
+    // Deduplicate `<dir>/main.rs` vs `<dir>/main.bl` keeping `.rs`.
+    let filtered: Vec<Candidate> = []
+    for i in 0..out.len() {
+        let cur = out[i]
+        if (i > 0 && cur.name == out[i - 1].name) {
+            let prev = out[i - 1]
+            let prev_is_dir_main = prev.path.ends_with("/main.rs")
+            let cur_is_dir_main = cur.path.ends_with("/main.bl")
+            if (prev_is_dir_main && cur_is_dir_main) {
+                let prev_dir: view str = prev.path[0..prev.path.len() - 8]
+                let cur_dir: view str = cur.path[0..cur.path.len() - 8]
+                if (prev_dir == cur_dir) {
+                    continue
+                }
+            }
+        }
+        filtered.push(Candidate { name: cur.name.clone(), path: cur.path.clone() })
+    }
+    filtered
+}
+
+priv fn validate_lib_crate_types(sec: TomlSection) -> Result<(bool, Vec<str>), TargetError> {
+    let proc = match try section_flag(sec, "proc-macro", false) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if (!proc) {
+        proc = match try section_flag(sec, "proc_macro", false) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+    }
+    let types_opt = match try section_string_list(sec, "crate-type", "crate_type") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let types: Vec<str> = types_opt ?? []
+    for i in 0..types.len() {
+        let k = types[i]
+        if (k == "proc-macro") {
+            if (types.len() != 1) {
+                return .Err(terr(.MixedProcMacroTypes, "proc-macro cannot be mixed with other crate types"))
+            }
+            return .Ok((true, types))
+        }
+        if (k != "lib" && k != "rlib" && k != "dylib" && k != "cdylib" && k != "staticlib") {
+            return .Err(terr(.InvalidLibraryType, "invalid library crate-type '$k'"))
+        }
+    }
+    if (proc && !types.is_empty()) {
+        return .Err(terr(.MixedProcMacroTypes, "proc-macro=true cannot be combined with non-proc-macro crate-type"))
+    }
+    .Ok((proc, types))
+}
+
+priv fn validate_bin_fields(sec: TomlSection) -> Vec<str> fails { TargetError } {
+    let pm = section_flag(sec, "proc-macro", section_flag(sec, "proc_macro", false)?)?
+    if (pm) {
+        fail terr(.BinaryProcMacro, "binary/test/bench/example target cannot set proc-macro = true")
+    }
+    let types_opt = section_string_list(sec, "crate-type", "crate_type")?
+    if (types_opt is .Some(types)) {
+        for i in 0..types.len() {
+            if (types[i] != "bin") {
+                fail terr(.InvalidBinaryType, "invalid binary crate-type '${types[i]}'")
+            }
+        }
+    }
+    let req_opt = section_string_list(sec, "required-features", "required_features")?
+    req_opt ?? []
+}
+
+priv fn discover_script(pkg: TomlSection, file_set: Set<str>) -> Option<Target> fails { TargetError } {
+    let path_opt: Option<str> = if (section_field(pkg, "build") is .Some(f)) {
+        if (f.quoted) {
+            .Some(explicit_source(file_set, f.raw_value)?)
+        } else {
+            let enabled = section_flag(pkg, "build", true)?
+            if (!enabled) {
+                .None
+            } else {
+                .Some(explicit_source(file_set, "build.rs")?)
+            }
+        }
+    } else {
+        default_source(file_set, "build")
+    }
+    if (path_opt is .Some(p)) {
+        let stem = path_stem(p)
+        return .Some(Target {
+            kind: .Build,
+            name: "build-script-$stem",
+            path: p,
+            edition: .None,
+            crate_types: [],
+            required_features: [],
+            test_mode: .None,
+            bench_mode: false,
+            doc: false,
+        })
+    }
+    .None
+}
+
+priv fn discover_lib(
+    pkg: TomlSection,
+    lib_opt: Option<view TomlSection>,
+    opts_pkg: PackageOptions,
+    file_set: Set<str>,
+) -> Option<Target> fails { TargetError } {
+    let has_lib = lib_opt.is_some()
+    if (!has_lib && !section_flag(pkg, "autolib", true)?) {
+        return .None
+    }
+    let path: str = if (lib_opt is .Some(lib_sec)) {
+        if (section_str(lib_sec, "path") is .Some(raw_p)) {
+            explicit_source(file_set, raw_p)?
+        } else if (default_source(file_set, "src/lib") is .Some(found)) {
+            found
+        } else if (opts_pkg.edition == .Rust2015) {
+            let legacy_name = section_str(lib_sec, "name") ?? opts_pkg.name.clone()
+            let legacy = "src/$legacy_name.rs"
+            if (file_exists(file_set, legacy)) {
+                legacy
+            } else {
+                fail terr(.MissingLibraryPath, "missing library path for '$legacy_name'")
+            }
+        } else {
+            fail terr(.MissingLibraryPath, "missing library source (expected src/lib.rs or [lib].path)")
+        }
+    } else {
+        match default_source(file_set, "src/lib") {
+            .Some(found) => found,
+            .None => return .None,
+        }
+    }
+
+    let name: str = if (lib_opt is .Some(lib_sec)) {
+        if (section_str(lib_sec, "name") is .Some(explicit_name)) {
+            if (explicit_name.is_empty() || explicit_name.contains("-")) {
+                fail terr(.InvalidLibraryName, "invalid library name '$explicit_name' (empty or contains '-')")
+            }
+            explicit_name
+        } else {
+            replace_hyphens(opts_pkg.name)
+        }
+    } else {
+        replace_hyphens(opts_pkg.name)
+    }
+
+    let is_proc = false
+    let crate_types: Vec<str> = []
+    let ed: Option<Edition> = .None
+    let test_mode: TestMode = .Harness
+    let bench_mode = true
+    let doc = true
+    if (lib_opt is .Some(lib_sec)) {
+        let pair = match validate_lib_crate_types(lib_sec) {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+        is_proc = pair.0
+        crate_types = pair.1
+        ed = section_edition(lib_sec)?
+        test_mode = section_test_mode(lib_sec)?
+        bench_mode = section_flag(lib_sec, "bench", true)?
+        doc = section_flag(lib_sec, "doc", true)?
+    }
+
+    .Some(Target {
+        kind: if (is_proc) { .ProcMacro } else { .Lib },
+        name,
+        path,
+        edition: ed,
+        crate_types,
+        required_features: [],
+        test_mode,
+        bench_mode,
+        doc,
+    })
+}
+
+priv fn merge_group(
+    mut out: Vec<Target>,
+    sections: Vec<TomlSection>,
+    pkg: TomlSection,
+    opts_pkg: PackageOptions,
+    files: Vec<str>,
+    file_set: Set<str>,
+    spec: MergeSpec,
+) -> () fails { TargetError } {
+    let explicit_count: u64 = 0
+    for i in 0..sections.len() {
+        if (sections[i].name == spec.table_name) {
+            explicit_count += 1
+        }
+    }
+    let default_auto = opts_pkg.edition != .Rust2015 || explicit_count == 0
+    let auto = section_flag(pkg, spec.auto_flag, default_auto)?
+    if (!auto && explicit_count == 0) {
+        return
+    }
+
+    let candidates: Vec<Candidate> = []
+    if (spec.kind == .Bin) {
+        if (default_source(file_set, "src/main") is .Some(main_path)) {
+            candidates.push(Candidate { name: opts_pkg.name.clone(), path: main_path })
+        }
+    }
+    let folder_cands = collect_folder_candidates(files, spec.folder)
+    for i in 0..folder_cands.len() {
+        candidates.push(Candidate {
+            name: folder_cands[i].name.clone(),
+            path: folder_cands[i].path.clone(),
+        })
+    }
+
+    // Track inferred unique paths (`""` marks ambiguous name collision).
+    let inferred: Map<str, str> = Map.new()
+    for i in 0..candidates.len() {
+        let cname = candidates[i].name
+        let cpath = candidates[i].path
+        if (inferred.contains(cname)) {
+            inferred.insert(cname.clone(), "")
+        } else {
+            inferred.insert(cname.clone(), cpath.clone())
+        }
+    }
+
+    let first = out.len()
+    let seen_names: Set<str> = Set.new()
+    let seen_paths: Set<str> = Set.new()
+
+    for i in 0..sections.len() {
+        let sec = sections[i]
+        if (sec.name != spec.table_name) { continue }
+        let name = section_str(sec, "name") ?? ""
+        if (name.is_empty()) {
+            fail terr(.MissingTargetName, "missing name in [[${spec.table_name}]]")
+        }
+        if (seen_names.contains(name)) {
+            fail terr(.DuplicateTarget, "duplicate ${spec.table_name} target '$name'")
+        }
+        let path: str = if (section_str(sec, "path") is .Some(raw_p)) {
+            explicit_source(file_set, raw_p)?
+        } else if (inferred.get_view(name) is .Some(unique_path)) {
+            if (unique_path.is_empty()) {
+                fail terr(.AmbiguousTarget, "ambiguous ${spec.table_name} target '$name'")
+            }
+            unique_path.to_owned()
+        } else if (spec.allow_main_fallback && opts_pkg.edition == .Rust2015 && file_exists(file_set, "src/main.rs")) {
+            "src/main.rs"
+        } else {
+            fail terr(.MissingTargetFile, "cannot infer path for ${spec.table_name} target '$name'")
+        }
+        seen_names.insert(name.clone())
+        seen_paths.insert(path.clone())
+        let req = validate_bin_fields(sec)?
+        out.push(Target {
+            kind: spec.kind,
+            name,
+            path,
+            edition: section_edition(sec)?,
+            crate_types: [],
+            required_features: req,
+            test_mode: section_test_mode(sec)?,
+            bench_mode: section_flag(sec, "bench", spec.kind == .Bench)?,
+            doc: section_flag(sec, "doc", false)?,
+        })
+    }
+
+    if (auto) {
+        for i in 0..candidates.len() {
+            let cname = candidates[i].name
+            let cpath = candidates[i].path
+            if (seen_names.contains(cname) || seen_paths.contains(cpath)) {
+                continue
+            }
+            out.push(Target {
+                kind: spec.kind,
+                name: cname.clone(),
+                path: cpath.clone(),
+                edition: .None,
+                crate_types: [],
+                required_features: [],
+                test_mode: if (spec.kind == .Example) { .None } else { .Harness },
+                bench_mode: spec.kind == .Bench,
+                doc: false,
+            })
+        }
+    }
+
+    // Sort this kind slice by name and reject remaining ambiguous duplicates.
+    let added = out.len() - first
+    if (added > 1) {
+        let group: Vec<Target> = []
+        for i in first..out.len() {
+            let t = std.Vec.replace(mut out, i, Target {
+                kind: spec.kind,
+                name: "",
+                path: "",
+                edition: .None,
+                crate_types: [],
+                required_features: [],
+                test_mode: .None,
+                bench_mode: false,
+                doc: false,
+            }) catch {
+                NotFound { .. } => fail terr(.BadManifest, "internal sort error"),
+            }
+            group.push(t)
+        }
+        out.truncate(first)
+        group.sort_by({ a, b => str_cmp(a.name, b.name) })
+        for i in 1..group.len() {
+            if (group[i].name == group[i - 1].name) {
+                fail terr(.AmbiguousTarget, "ambiguous ${spec.table_name} target '${group[i].name}'")
+            }
+        }
+        Vec.append_move(mut out, move group)
+    }
+}
+
+priv fn discover_internal(
+    manifest_src: str,
+    raw_files: Vec<str>,
+    fallback_name: str,
+    fallback_edition: Edition,
+    include_extras: bool,
+    require_build_target: bool,
+) -> Vec<Target> fails { TargetError } {
+    let sections = parse_toml_sections(manifest_src)?
+    let pkg_idx: Option<u64> = .None
+    let lib_idx: Option<u64> = .None
+    for i in 0..sections.len() {
+        let sec = sections[i]
+        if (sec.name == "package" || sec.name == "project") {
+            pkg_idx = .Some(i)
+        } else if (sec.name == "lib") {
+            if (lib_idx.is_some()) {
+                fail terr(.DuplicateLibrary, "duplicate [lib] section")
+            }
+            lib_idx = .Some(i)
+        }
+    }
+    let .Some(pi) = pkg_idx else {
+        fail terr(.MissingPackage, "manifest missing [package] section")
+    }
+    let pkg = sections[pi]
+    let pkg_name = section_str(pkg, "name") ?? fallback_name.clone()
+    let pkg_edition = section_edition(pkg)? ?? fallback_edition
+    let opts_pkg = PackageOptions { name: pkg_name, edition: pkg_edition }
+
+    let files: Vec<str> = Vec.with_capacity(raw_files.len())
+    let file_set: Set<str> = Set.new()
+    for i in 0..raw_files.len() {
+        let norm = normalize_path(raw_files[i])?
+        if (!file_set.contains(norm)) {
+            file_set.insert(norm.clone())
+            files.push(norm)
+        }
+    }
+
+    let out: Vec<Target> = []
+    if (discover_script(pkg, file_set)? is .Some(script_t)) {
+        out.push(script_t)
+    }
+    let build_start = out.len()
+    let lib_sec_opt: Option<view TomlSection> = if (lib_idx is .Some(li)) {
+        .Some(sections[li])
+    } else {
+        .None
+    }
+    if (discover_lib(pkg, lib_sec_opt, opts_pkg, file_set)? is .Some(lib_t)) {
+        out.push(lib_t)
+    }
+    merge_group(mut out, sections, pkg, opts_pkg, files, file_set, MergeSpec {
+        table_name: "bin",
+        folder: "src/bin",
+        kind: .Bin,
+        auto_flag: "autobins",
+        allow_main_fallback: true,
+    })?
+    if (require_build_target && out.len() == build_start) {
+        fail terr(.NoBuildTargets, "no build targets (lib or bin) found")
+    }
+    if (include_extras) {
+        merge_group(mut out, sections, pkg, opts_pkg, files, file_set, MergeSpec {
+            table_name: "test",
+            folder: "tests",
+            kind: .Test,
+            auto_flag: "autotests",
+            allow_main_fallback: false,
+        })?
+        merge_group(mut out, sections, pkg, opts_pkg, files, file_set, MergeSpec {
+            table_name: "bench",
+            folder: "benches",
+            kind: .Bench,
+            auto_flag: "autobenches",
+            allow_main_fallback: false,
+        })?
+        merge_group(mut out, sections, pkg, opts_pkg, files, file_set, MergeSpec {
+            table_name: "example",
+            folder: "examples",
+            kind: .Example,
+            auto_flag: "autoexamples",
+            allow_main_fallback: false,
+        })?
+    }
+    out
+}
+
+/// Discovers build targets (build script, lib/proc-macro, bins) from a virtual file list.
+priv fn discover_build_targets(
+    manifest_src: str,
+    files: Vec<str>,
+    fallback_name: str,
+    fallback_edition: Edition,
+) -> Vec<Target> fails { TargetError } {
+    discover_internal(manifest_src, files, fallback_name, fallback_edition, false, true)?
+}
+
+/// Discovers all Cargo targets (build, lib, bin, test, bench, example) from a virtual file list.
+pub fn discover_all_targets(
+    manifest_src: str,
+    files: Vec<str>,
+    fallback_name: str,
+    fallback_edition: Edition,
+) -> Vec<Target> fails { TargetError } {
+    discover_internal(manifest_src, files, fallback_name, fallback_edition, true, false)?
+}
+
+priv fn collect_dir_files(root_dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = []
+    let queue_rel: Vec<str> = []
+    let queue_depth: Vec<u64> = []
+    queue_rel.push("")
+    queue_depth.push(0)
+    let head: u64 = 0
+    while (head < queue_rel.len() && files.len() < MAX_FILES_SCANNED) {
+        let rel = queue_rel[head].clone()
+        let depth = queue_depth[head]
+        head += 1
+        let entries = if (rel.is_empty()) {
+            std.sys.Fs.list(root_dir)?
+        } else {
+            std.sys.Fs.list("$root_dir/$rel")?
+        }
+        for i in 0..entries.len() {
+            let e = entries[i]
+            let ename = e.name
+            if (ename.is_empty() || ename.byte(0) == '.' || ename == "target") {
+                continue
+            }
+            let child_rel = if (rel.is_empty()) { ename.clone() } else { "$rel/$ename" }
+            if (e.kind == .Dir) {
+                if (depth < MAX_WALK_DEPTH) {
+                    queue_rel.push(child_rel)
+                    queue_depth.push(depth + 1)
+                }
+            } else if (e.kind == .File) {
+                files.push(child_rel)
+            }
+        }
+    }
+    files
+}
+
+/// Returns true if the target runs under the standard libtest harness (`harness = true`).
+pub fn uses_harness(t: Target) -> bool {
+    t.test_mode == .Harness
+}
+
+/// Returns true if the target uses a custom `main()` binary (`harness = false`).
+pub fn is_custom_harness(t: Target) -> bool {
+    t.test_mode == .Own
+}
+
+/// Discovers all Cargo targets directly from a package directory on disk.
+pub fn discover_from_dir(root_dir: str) -> Vec<Target> needs { std.sys.Fs } fails { TargetError, std.sys.IoError, std.Malformed } {
+    let manifest_path = "$root_dir/Cargo.toml"
+    let manifest_src = std.sys.Fs.read_text(manifest_path)?
+    let files = collect_dir_files(root_dir)?
+    discover_all_targets(manifest_src, files, "package", .Rust2021)?
+}
+
+// ---------------------------------------------------------------------------
+// Benchmark & CLI entrypoint
+// ---------------------------------------------------------------------------
+
+priv fn format_targets(targets: Vec<Target>) -> str {
+    let out = ""
+    for i in 0..targets.len() {
+        let t = targets[i]
+        let tag = if is_custom_harness(t) { "\t[harness=false]" } else { "" }
+        out.push("${t.kind}\t${t.name}\t${t.path}$tag\n")
+    }
+    out
+}
+
+priv fn run_bench(iters: u64) -> str needs { std.sys.Clock } fails { TargetError } {
+    let manifest = """
+[package]
+name = "sample-workspace-pkg"
+edition = "2021"
+
+[lib]
+crate-type = ["lib", "cdylib"]
+
+[[bin]]
+name = "cli"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "smoke"
+path = "tests/smoke.rs"
+harness = false
+"""
+    let files: Vec<str> = [
+        "build.rs",
+        "src/lib.rs",
+        "src/main.rs",
+        "src/bin/helper.rs",
+        "src/bin/tool/main.rs",
+        "src/bin/.hidden.rs",
+        "tests/smoke.rs",
+        "tests/integration/main.rs",
+        "benches/perf.rs",
+        "examples/demo.rs",
+        "examples/multi/main.rs",
+    ]
+    let sink: u64 = 0
+    let t0 = std.sys.Clock.now()
+    for _ in 0..iters {
+        let targets = discover_all_targets(manifest, files, "fallback", .Rust2021)?
+        sink += targets.len()
+    }
+    let t1 = std.sys.Clock.now()
+    let elapsed_ns = if (t1 >= t0) { t1 - t0 } else { 1 }
+    let ops_per_sec = (iters * 1_000_000_000u64) / elapsed_ns
+    let elapsed_ms = elapsed_ns / 1_000_000
+    "quarz-pkg-targets bench: iters=$iters elapsed=${elapsed_ms}ms rate=$ops_per_sec discovers/s sink=$sink\n"
+}
+
+priv fn usage() -> str {
+    "usage: quarz-pkg-targets <bench [ITERS] | discover DIR | normalize PATH>\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if (args.len() == 0 || args[0] == "--help" || args[0] == "-h") {
+        std.sys.Stdio.write_out(std.bytes.of_str(usage()).view_of()) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    let cmd = args[0]
+    if (cmd == "bench") {
+        let iters: u64 = if (args.len() >= 2) {
+            std.num.parse_u64(args[1]) catch {
+                Malformed { .. } => { std.sys.Stdio.eprintln("quarz-pkg-targets: invalid ITERS"); return 2 },
+                std.Overflow { .. } => { std.sys.Stdio.eprintln("quarz-pkg-targets: ITERS overflow"); return 2 },
+            }
+        } else {
+            20_000
+        }
+        if (iters == 0 || iters > 1_000_000) {
+            std.sys.Stdio.eprintln("quarz-pkg-targets: ITERS must be 1..1000000")
+            return 2
+        }
+        let report = run_bench(iters) catch {
+            TargetError { message, .. } => { std.sys.Stdio.eprintln("quarz-pkg-targets: $message"); return 1 },
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str(report).view_of()) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    if (cmd == "normalize") {
+        if (args.len() < 2) { std.sys.Stdio.eprintln(usage()); return 2 }
+        let norm = normalize_path(args[1]) catch {
+            TargetError { message, .. } => { std.sys.Stdio.eprintln("quarz-pkg-targets: $message"); return 1 },
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str("$norm\n").view_of()) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    if (cmd == "discover") {
+        if (args.len() < 2) { std.sys.Stdio.eprintln(usage()); return 2 }
+        let targets = discover_from_dir(args[1]) catch {
+            TargetError { kind, message } => {
+                std.sys.Stdio.eprintln("quarz-pkg-targets: $kind: $message")
+                return 1
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("quarz-pkg-targets: I/O error reading ${args[1]}")
+                return 1
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("quarz-pkg-targets: invalid UTF-8 in Cargo.toml")
+                return 1
+            },
+        }
+        let text = format_targets(targets)
+        std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    std.sys.Stdio.eprintln(usage())
+    2
+}

@@ -1,0 +1,722 @@
+namespace quarz_rust_mono
+
+// Pure Blood Rust monomorphization collector, call-graph reachability,
+// Tarjan SCC / bottom-up topological sorter, deterministic symbol mangling,
+// CGU partitioning, and inline-budget cost planner.
+
+@derive(Copy, Eq)
+pub enum InlineHint {
+    Default
+    Inline
+    Always
+    Never
+}
+
+@derive(Copy, Eq)
+pub enum InlineDecision {
+    InlineAlways
+    InlineSingleUse
+    InlineTiny
+    InlineCost
+    NoInlineNever
+    NoInlineRecursive
+    NoInlineCold
+    NoInlineCost
+    NoInlineGrowthCap
+}
+
+@derive(Copy, Eq)
+pub enum MonoErr {
+    RecursionLimit
+    InstanceLimit
+    InvalidDef
+    ArityMismatch
+}
+
+@derive(Copy, Eq)
+pub enum CallArg {
+    Concrete(u64)
+    Param(u64)
+    Wrap { ctor_id: u64, param_idx: u64 }
+}
+
+@derive(Copy, Eq)
+pub struct CallTemplate {
+    pub callee_def: u64
+    pub arg_start: u64
+    pub arg_len: u64
+    pub weight: u64
+    pub is_cold: bool
+}
+
+pub struct GenericDef {
+    pub id: u64
+    pub name: str
+    pub num_type_params: u64
+    pub body_cost: u64
+    pub inline_hint: InlineHint
+    pub calls: Vec<CallTemplate>
+}
+
+pub struct MonoGraph {
+    pub defs: Vec<GenericDef>
+    pub call_args: Vec<CallArg>
+    pub type_names: Vec<str>
+    pub wrap_cache: Map<str, u64>
+    pub root_defs: Vec<u64>
+    pub root_arg_starts: Vec<u64>
+    pub root_arg_lens: Vec<u64>
+    pub root_args_pool: Vec<u64>
+}
+
+@derive(Eq)
+pub struct MonoOptions {
+    pub max_depth: u64
+    pub max_instances: u64
+    pub default_cap: u64
+    pub inline_hint_cap: u64
+    pub single_use_cap: u64
+    pub always_cap: u64
+    pub tiny_leaf_cost: u64
+    pub max_caller_growth: u64
+    pub num_cgus: u64
+}
+
+pub struct MonoInstance {
+    pub id: u64
+    pub def_id: u64
+    pub mangled: str
+    pub depth: u64
+    pub body_cost: u64
+    pub inline_hint: InlineHint
+    pub arg_types: Vec<u64>
+    pub cgu: u64
+    pub scc_id: u64
+    pub is_recursive: bool
+    pub caller_count: u64
+}
+
+@derive(Copy, Eq)
+pub struct CallEdge {
+    pub caller: u64
+    pub callee: u64
+    pub weight: u64
+    pub is_cold: bool
+}
+
+@derive(Copy, Eq)
+pub struct InlineEdgePlan {
+    pub edge_idx: u64
+    pub decision: InlineDecision
+    pub adjusted_cost: u64
+}
+
+pub struct MonoPlan {
+    pub instances: Vec<MonoInstance>
+    pub edges: Vec<CallEdge>
+    pub topo_order: Vec<u64>      // bottom-up: callees before callers
+    pub dead_def_count: u64
+    pub scc_count: u64
+    pub recursive_count: u64
+    pub inline_edges: Vec<InlineEdgePlan>
+    pub inlined_count: u64
+    pub total_base_cost: u64
+    pub total_post_cost: u64
+    pub cgu_costs: Vec<u64>
+}
+
+// ---------- Graph construction ----------
+
+pub fn default_options() -> MonoOptions {
+    MonoOptions {
+        max_depth: 32,
+        max_instances: 65536,
+        default_cap: 50,
+        inline_hint_cap: 120,
+        single_use_cap: 200,
+        always_cap: 1000,
+        tiny_leaf_cost: 12,
+        max_caller_growth: 400,
+        num_cgus: 4,
+    }
+}
+
+pub fn graph_new() -> MonoGraph {
+    MonoGraph {
+        defs: [],
+        call_args: [],
+        type_names: [],
+        wrap_cache: Map.new(),
+        root_defs: [],
+        root_arg_starts: [],
+        root_arg_lens: [],
+        root_args_pool: [],
+    }
+}
+
+pub fn intern_type(mut g: MonoGraph, name: str) -> u64 {
+    if g.wrap_cache.lookup(name) is .Some(id) {
+        return id
+    }
+    let id = g.type_names.len()
+    g.type_names.push(name.clone())
+    g.wrap_cache.insert(name.clone(), id)
+    id
+}
+
+priv fn intern_wrapped(mut g: MonoGraph, ctor_id: u64, inner_id: u64) -> u64 {
+    let key = ""
+    key.push(g.type_names[ctor_id])
+    key.push("<")
+    key.push(g.type_names[inner_id])
+    key.push(">")
+    if g.wrap_cache.lookup(key) is .Some(id) {
+        return id
+    }
+    let id = g.type_names.len()
+    g.type_names.push(key.clone())
+    g.wrap_cache.insert(key, id)
+    id
+}
+
+pub fn add_def(mut g: MonoGraph, name: str, num_type_params: u64, body_cost: u64, inline_hint: InlineHint) -> u64 {
+    let id = g.defs.len()
+    g.defs.push(GenericDef {
+        id,
+        name: name.clone(),
+        num_type_params,
+        body_cost,
+        inline_hint,
+        calls: [],
+    })
+    id
+}
+
+pub fn add_call(
+    mut g: MonoGraph,
+    caller_def: u64,
+    callee_def: u64,
+    args: Vec<CallArg>,
+    weight: u64,
+    is_cold: bool,
+) fails { MonoErr } {
+    if caller_def >= g.defs.len() || callee_def >= g.defs.len() {
+        fail MonoErr.InvalidDef
+    }
+    if args.len() != g.defs[callee_def].num_type_params {
+        fail MonoErr.ArityMismatch
+    }
+    let arg_start = g.call_args.len()
+    for i in 0..args.len() {
+        g.call_args.push(args[i])
+    }
+    g.defs[caller_def].calls.push(CallTemplate {
+        callee_def,
+        arg_start,
+        arg_len: args.len(),
+        weight,
+        is_cold,
+    })
+}
+
+pub fn add_root(mut g: MonoGraph, def_id: u64, args: Vec<u64>) fails { MonoErr } {
+    if def_id >= g.defs.len() {
+        fail MonoErr.InvalidDef
+    }
+    if args.len() != g.defs[def_id].num_type_params {
+        fail MonoErr.ArityMismatch
+    }
+    let start = g.root_args_pool.len()
+    for i in 0..args.len() {
+        g.root_args_pool.push(args[i])
+    }
+    g.root_defs.push(def_id)
+    g.root_arg_starts.push(start)
+    g.root_arg_lens.push(args.len())
+}
+
+// ---------- Symbol mangling & deterministic CGU hash ----------
+
+priv fn mangle_symbol(g: MonoGraph, def_id: u64, args: Vec<u64>) -> str {
+    let out = ""
+    out.push("_ZN")
+    std.text.push_u64(mut out, g.defs[def_id].name.len())
+    out.push(g.defs[def_id].name)
+    if args.len() > 0 {
+        out.push("G")
+        for i in 0..args.len() {
+            out.push("_")
+            let tname = g.type_names[args[i]]
+            std.text.push_u64(mut out, tname.len())
+            out.push(tname)
+        }
+    }
+    out.push("E")
+    out
+}
+
+priv fn instance_key(def_id: u64, args: Vec<u64>) -> str {
+    let out = ""
+    std.text.push_u64(mut out, def_id)
+    for i in 0..args.len() {
+        out.push(":")
+        std.text.push_u64(mut out, args[i])
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn fnv1a_64(s: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    let prime: u64 = 1099511628211
+    for i in 0..s.len() {
+        h = h ^ s.byte(i).to_u64()
+        h = h * prime
+    }
+    h
+}
+
+// ---------- Tarjan SCC + Bottom-up Topological Sort ----------
+
+priv struct SccResult {
+    scc_ids: Vec<u64>
+    scc_sizes: Vec<u64>
+    topo_order: Vec<u64>
+    scc_count: u64
+}
+
+priv struct TarjanState {
+    next_index: u64
+    index: Vec<u64>
+    lowlink: Vec<u64>
+    on_stack: Vec<bool>
+    stack: Vec<u64>
+    scc_ids: Vec<u64>
+    scc_sizes: Vec<u64>
+    topo_order: Vec<u64>
+    scc_count: u64
+}
+
+priv fn tarjan_visit(v: u64, adj: Vec<Vec<u64>>, mut st: TarjanState) {
+    let idx = st.next_index + 1 // 1-based; 0 = unvisited
+    st.next_index = idx
+    st.index[v] = idx
+    st.lowlink[v] = idx
+    st.stack.push(v)
+    st.on_stack[v] = true
+
+    let nbrs = adj[v]
+    for i in 0..nbrs.len() {
+        let w = nbrs[i]
+        if st.index[w] == 0 {
+            tarjan_visit(w, adj, mut st)
+            if st.lowlink[w] < st.lowlink[v] {
+                st.lowlink[v] = st.lowlink[w]
+            }
+        } else if st.on_stack[w] {
+            if st.index[w] < st.lowlink[v] {
+                st.lowlink[v] = st.index[w]
+            }
+        }
+    }
+
+    if st.lowlink[v] == st.index[v] {
+        let cid = st.scc_count
+        st.scc_count = cid + 1
+        let sz: u64 = 0
+        while st.stack.len() > 0 {
+            let last = st.stack.len() - 1
+            let w = st.stack[last]
+            st.stack.truncate(last)
+            st.on_stack[w] = false
+            st.scc_ids[w] = cid
+            st.topo_order.push(w) // SCC emits callees before callers!
+            sz += 1
+            if w == v {
+                break
+            }
+        }
+        st.scc_sizes.push(sz)
+    }
+}
+
+priv fn compute_scc_topo(n: u64, edges: Vec<CallEdge>) -> SccResult {
+    let adj: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        adj.push([])
+    }
+    for i in 0..edges.len() {
+        adj[edges[i].caller].push(edges[i].callee)
+    }
+    let st = TarjanState {
+        next_index: 0,
+        index: Vec.filled(n, 0),
+        lowlink: Vec.filled(n, 0),
+        on_stack: Vec.filled(n, false),
+        stack: [],
+        scc_ids: Vec.filled(n, 0),
+        scc_sizes: [],
+        topo_order: Vec.with_capacity(n),
+        scc_count: 0,
+    }
+    for v in 0..n {
+        if st.index[v] == 0 {
+            tarjan_visit(v, adj, mut st)
+        }
+    }
+    SccResult {
+        scc_ids: st.scc_ids,
+        scc_sizes: st.scc_sizes,
+        topo_order: st.topo_order,
+        scc_count: st.scc_count,
+    }
+}
+
+// ---------- Collector + Inlining + CGU Assignment ----------
+
+priv fn clone_u64_vec(xs: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i])
+    }
+    out
+}
+
+/// Runs monomorphization collection, Tarjan SCC/topo sort, inline planning, and CGU partitioning.
+pub fn collect_mono(mut g: MonoGraph, options: MonoOptions) -> MonoPlan fails { MonoErr } {
+    let seen: Map<str, u64> = Map.new()
+    let instances: Vec<MonoInstance> = []
+    let worklist: Vec<u64> = []
+    let edges: Vec<CallEdge> = []
+    let reached_def: Vec<bool> = Vec.filled(g.defs.len(), false)
+    let num_cgus: u64 = if options.num_cgus == 0 { 1 } else { options.num_cgus }
+
+    // Seed roots
+    for r in 0..g.root_defs.len() {
+        let def_id = g.root_defs[r]
+        let start = g.root_arg_starts[r]
+        let alen = g.root_arg_lens[r]
+        let args: Vec<u64> = Vec.with_capacity(alen)
+        for k in 0..alen {
+            args.push(g.root_args_pool[start + k])
+        }
+        let key = instance_key(def_id, args)
+        if !seen.contains(key) {
+            if instances.len() >= options.max_instances {
+                fail MonoErr.InstanceLimit
+            }
+            let iid = instances.len()
+            let mangled = mangle_symbol(g, def_id, args)
+            let cgu = fnv1a_64(mangled) % num_cgus
+            seen.insert(key, iid)
+            reached_def[def_id] = true
+            instances.push(MonoInstance {
+                id: iid,
+                def_id,
+                mangled,
+                depth: 0,
+                body_cost: g.defs[def_id].body_cost,
+                inline_hint: g.defs[def_id].inline_hint,
+                arg_types: args,
+                cgu,
+                scc_id: 0,
+                is_recursive: false,
+                caller_count: 0,
+            })
+            worklist.push(iid)
+        }
+    }
+
+    // BFS worklist monomorphization
+    let head: u64 = 0
+    while head < worklist.len() {
+        let caller_id = worklist[head]
+        head += 1
+        let caller_def = instances[caller_id].def_id
+        let caller_depth = instances[caller_id].depth
+        let caller_args = clone_u64_vec(instances[caller_id].arg_types)
+        let call_count = g.defs[caller_def].calls.len()
+        for ci in 0..call_count {
+            let ct = g.defs[caller_def].calls[ci]
+            let sub_args: Vec<u64> = Vec.with_capacity(ct.arg_len)
+            let grew_type = false
+            for k in 0..ct.arg_len {
+                match g.call_args[ct.arg_start + k] {
+                    .Concrete(tid) => sub_args.push(tid)
+                    .Param(pidx) => sub_args.push(caller_args[pidx])
+                    .Wrap { ctor_id, param_idx } => {
+                        let inner = caller_args[param_idx]
+                        let wrapped = intern_wrapped(mut g, ctor_id, inner)
+                        sub_args.push(wrapped)
+                        grew_type = true
+                    }
+                }
+            }
+            let key = instance_key(ct.callee_def, sub_args)
+            let callee_id: u64 = 0
+            if seen.lookup(key) is .Some(existing) {
+                callee_id = existing
+            } else {
+                let next_depth = if grew_type { caller_depth + 1 } else { caller_depth }
+                if next_depth > options.max_depth {
+                    fail MonoErr.RecursionLimit
+                }
+                if instances.len() >= options.max_instances {
+                    fail MonoErr.InstanceLimit
+                }
+                callee_id = instances.len()
+                let mangled = mangle_symbol(g, ct.callee_def, sub_args)
+                let cgu = fnv1a_64(mangled) % num_cgus
+                seen.insert(key, callee_id)
+                reached_def[ct.callee_def] = true
+                instances.push(MonoInstance {
+                    id: callee_id,
+                    def_id: ct.callee_def,
+                    mangled,
+                    depth: next_depth,
+                    body_cost: g.defs[ct.callee_def].body_cost,
+                    inline_hint: g.defs[ct.callee_def].inline_hint,
+                    arg_types: sub_args,
+                    cgu,
+                    scc_id: 0,
+                    is_recursive: false,
+                    caller_count: 0,
+                })
+                worklist.push(callee_id)
+            }
+            instances[callee_id].caller_count = instances[callee_id].caller_count + 1
+            edges.push(CallEdge {
+                caller: caller_id,
+                callee: callee_id,
+                weight: ct.weight,
+                is_cold: ct.is_cold,
+            })
+        }
+    }
+
+    // Dead generic template count
+    let dead_def_count: u64 = 0
+    for d in 0..reached_def.len() {
+        if !reached_def[d] {
+            dead_def_count += 1
+        }
+    }
+
+    // Tarjan SCC & bottom-up topological order
+    let n_inst = instances.len()
+    let scc = compute_scc_topo(n_inst, edges)
+    let self_loop: Vec<bool> = Vec.filled(n_inst, false)
+    for ei in 0..edges.len() {
+        if edges[ei].caller == edges[ei].callee {
+            self_loop[edges[ei].caller] = true
+        }
+    }
+    let recursive_count: u64 = 0
+    for i in 0..n_inst {
+        let sid = scc.scc_ids[i]
+        instances[i].scc_id = sid
+        let is_rec = self_loop[i] || scc.scc_sizes[sid] > 1
+        instances[i].is_recursive = is_rec
+        if is_rec {
+            recursive_count += 1
+        }
+    }
+
+    // Inline-budget planning
+    let caller_growth: Vec<u64> = Vec.filled(n_inst, 0)
+    let inline_edges: Vec<InlineEdgePlan> = Vec.with_capacity(edges.len())
+    let inlined_count: u64 = 0
+    let total_base_cost: u64 = 0
+    for i in 0..n_inst {
+        total_base_cost += instances[i].body_cost
+    }
+    let total_post_cost = total_base_cost
+
+    for ei in 0..edges.len() {
+        let e = edges[ei]
+        let callee = instances[e.callee]
+        let base_cost = callee.body_cost
+        let w = if e.weight == 0 { 1 } else { e.weight }
+        let adjusted = if e.is_cold {
+            base_cost * 4
+        } else if w > 1 {
+            let bonus = if w > 4 { 4 } else { w }
+            let d = base_cost / bonus
+            if d > 0 { d } else { 1 }
+        } else {
+            base_cost
+        }
+
+        let decision = InlineDecision.NoInlineCost
+        if callee.inline_hint == .Never {
+            decision = .NoInlineNever
+        } else if callee.is_recursive || instances[e.caller].scc_id == callee.scc_id {
+            decision = .NoInlineRecursive
+        } else if e.is_cold && callee.inline_hint != .Always {
+            decision = .NoInlineCold
+        } else if caller_growth[e.caller] + base_cost > options.max_caller_growth {
+            decision = .NoInlineGrowthCap
+        } else if callee.inline_hint == .Always && base_cost <= options.always_cap {
+            decision = .InlineAlways
+        } else if callee.caller_count == 1 && base_cost <= options.single_use_cap {
+            decision = .InlineSingleUse
+        } else if base_cost <= options.tiny_leaf_cost {
+            decision = .InlineTiny
+        } else if callee.inline_hint == .Inline && adjusted <= options.inline_hint_cap {
+            decision = .InlineCost
+        } else if adjusted <= options.default_cap {
+            decision = .InlineCost
+        }
+
+        let did_inline = decision == .InlineAlways
+            || decision == .InlineSingleUse
+            || decision == .InlineTiny
+            || decision == .InlineCost
+        if did_inline {
+            inlined_count += 1
+            caller_growth[e.caller] = caller_growth[e.caller] + base_cost
+            if decision != .InlineSingleUse {
+                total_post_cost += base_cost
+            }
+        }
+        inline_edges.push(InlineEdgePlan { edge_idx: ei, decision, adjusted_cost: adjusted })
+    }
+
+    // CGU cost distribution balance
+    let cgu_costs: Vec<u64> = Vec.filled(num_cgus, 0)
+    for i in 0..n_inst {
+        let c = instances[i].cgu
+        cgu_costs[c] = cgu_costs[c] + instances[i].body_cost + caller_growth[i]
+    }
+
+    MonoPlan {
+        instances,
+        edges,
+        topo_order: scc.topo_order,
+        dead_def_count,
+        scc_count: scc.scc_count,
+        recursive_count,
+        inline_edges,
+        inlined_count,
+        total_base_cost,
+        total_post_cost,
+        cgu_costs,
+    }
+}
+
+// ---------- Self-check & benchmark ----------
+
+priv fn build_bench_graph() -> MonoGraph fails { MonoErr } {
+    let g = graph_new()
+    let t_i32 = intern_type(mut g, "i32")
+    let t_u64 = intern_type(mut g, "u64")
+    let t_str = intern_type(mut g, "str")
+    let t_f64 = intern_type(mut g, "f64")
+
+    let d_main = add_def(mut g, "main", 0, 40, .Default)
+    let d_map = add_def(mut g, "map_slice", 2, 35, .Inline)
+    let d_leaf = add_def(mut g, "add_one", 1, 8, .Default)
+    let d_fmt = add_def(mut g, "fmt_item", 1, 180, .Never)
+    let d_rec = add_def(mut g, "fact", 1, 25, .Always)
+    let _d_dead = add_def(mut g, "unused_generic", 1, 100, .Default)
+
+    add_call(mut g, d_main, d_map, [.Concrete(t_i32), .Concrete(t_u64)], 2, false)?
+    add_call(mut g, d_main, d_map, [.Concrete(t_f64), .Concrete(t_str)], 1, false)?
+    add_call(mut g, d_main, d_rec, [.Concrete(t_u64)], 1, false)?
+    add_call(mut g, d_map, d_leaf, [.Param(0)], 4, false)?
+    add_call(mut g, d_map, d_fmt, [.Param(1)], 1, true)?
+    add_call(mut g, d_rec, d_rec, [.Param(0)], 1, false)?
+
+    add_root(mut g, d_main, [])?
+    g
+}
+
+priv fn self_check() -> bool fails { MonoErr } {
+    let g = build_bench_graph()?
+    let options = default_options()
+    let plan = collect_mono(mut g, options)?
+    // Expect: main, map_slice<i32,u64>, map_slice<f64,str>, add_one<i32>, add_one<f64>, fmt_item<u64>, fmt_item<str>, fact<u64> = 8 instances
+    if plan.instances.len() != 8 {
+        return false
+    }
+    if plan.dead_def_count != 1 {
+        return false
+    }
+    if plan.recursive_count != 1 {
+        return false
+    }
+    if plan.topo_order.len() != 8 {
+        return false
+    }
+    // Check bottom-up topo order: leaf before caller for non-recursive edge
+    let pos: Vec<u64> = Vec.filled(plan.instances.len(), 0)
+    for i in 0..plan.topo_order.len() {
+        pos[plan.topo_order[i]] = i
+    }
+    for ei in 0..plan.edges.len() {
+        let e = plan.edges[ei]
+        if plan.instances[e.caller].scc_id != plan.instances[e.callee].scc_id {
+            if pos[e.callee] >= pos[e.caller] {
+                return false
+            }
+        }
+    }
+    let ext_ok = try {
+        let ig = ItemGraph.new()
+        let ti = ig.arena.prim("i32")
+        let p0 = ig.arena.param(0)
+        let _ = ig.arena.struct_ty("Box", [p0])
+        let _ = ig.arena.enum_ty("Opt", [p0])
+        let _ = ig.arena.tuple_ty([p0])
+        let _ = ig.arena.ref_ty(false, p0)
+        let _ = ig.arena.array_ty(p0, 4)
+        let _ = type_size(ig.arena, ti)
+        let _ = subst_type(mut ig.arena, p0, [ti], 0, 8)?
+        let _ = mangle_type(ig.arena, ti)
+        let _ = mangle_item(.Function, "f", ig.arena, [ti])
+        let id_f = ig.add_item(.Function, "f", 1)
+        let id_m = ig.add_item(.Function, "m", 0)
+        ig.add_dep(id_m, id_f, [ti])?
+        ig.add_root(id_m, [])?
+        let ip = collect_item_mono(mut ig, 16, 256)?
+        ip.instances.len() == 2
+    }
+    match (ext_ok) {
+        .Ok(v) => v
+        .Err(_) => false
+    }
+}
+
+priv fn run_bench(iters: u64) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, MonoErr } {
+    let options = default_options()
+    let t0 = std.sys.Clock.now()
+    let total_insts: u64 = 0
+    let total_inlined: u64 = 0
+    for _ in 0..iters {
+        let g = build_bench_graph()?
+        let plan = collect_mono(mut g, options)?
+        total_insts += plan.instances.len()
+        total_inlined += plan.inlined_count
+    }
+    let t1 = std.sys.Clock.now()
+    let ns = if t1 > t0 { t1 - t0 } else { 1 }
+    let kops = (iters * 1000000) / ns
+    std.sys.Stdio.write_out("quarz_rust_mono self_check=ok iters=$iters rate=${kops}k/s insts=$total_insts inlined=$total_inlined\n")?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, MonoErr } {
+    provide { std.sys.Host } {
+        let ok = self_check()?
+        if !ok {
+            std.sys.Stdio.eprintln("error: quarz_rust_mono self_check failed")
+            return 1
+        }
+        let args = std.os.args()
+        if args.len() >= 1 && args[0] == "--check" {
+            std.sys.Stdio.write_out("quarz_rust_mono self_check=ok\n")?
+            return 0
+        }
+        run_bench(5000)?
+        0
+    }
+}

@@ -1,0 +1,1708 @@
+namespace quarz_pkg_workspace
+
+// Pure Blood Cargo workspace member, exclude, default-member, and inheritance resolver.
+//
+// Features:
+// - Full glob matcher (`*`, `**`, `?`, `[abc]`, `[a-z]`, `[!abc]` / `[^abc]`)
+// - Focused TOML parser for `[workspace]`, `[workspace.package]`, `[workspace.dependencies]`,
+//   `[package]`, `[dependencies]`/`[dev-dependencies]`/`[build-dependencies]`, `[patch.crates-io]`
+// - Virtual vs root-package workspace detection and `default-members` selection
+// - Explicit member override over `exclude`, duplicate/escape/missing/nested/empty validation
+// - `[workspace.package]` and `[workspace.dependencies]` inheritance (feature union, optional)
+// - Pure in-memory solver + live filesystem loader + CLI (`resolve`, `validate`, `glob`, `--json`, `--bench`)
+
+@derive(Copy, std.Eq, std.Show)
+pub enum WorkspaceKind {
+    Virtual
+    RootPackage
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DepSection {
+    Normal
+    Dev
+    Build
+}
+
+pub struct WorkspaceDep {
+    pub name: str
+    pub version: str
+    pub path: str
+    pub features: Vec<str>
+    pub optional: bool
+    pub default_features: bool
+}
+
+pub struct PkgDep {
+    pub name: str
+    pub section: DepSection
+    pub from_workspace: bool
+    pub version: str
+    pub path: str
+    pub features: Vec<str>
+    pub optional: bool
+    pub default_features: bool
+}
+
+pub struct WorkspacePackageMeta {
+    pub version: Option<str>
+    pub edition: Option<str>
+    pub license: Option<str>
+    pub repository: Option<str>
+    pub description: Option<str>
+    pub homepage: Option<str>
+    pub documentation: Option<str>
+    pub rust_version: Option<str>
+    pub authors: Vec<str>
+}
+
+pub struct PatchEntry {
+    pub name: str
+    pub path: str
+}
+
+pub struct MemberManifest {
+    pub rel_path: str
+    pub toml: str
+}
+
+pub struct ResolvedPackage {
+    pub name: str
+    pub rel_path: str
+    pub version: str
+    pub edition: str
+    pub license: str
+    pub repository: str
+    pub description: str
+    pub homepage: str
+    pub documentation: str
+    pub rust_version: str
+    pub authors: Vec<str>
+    pub deps: Vec<PkgDep>
+    pub is_default: bool
+    pub is_root: bool
+}
+
+pub struct WorkspaceSpec {
+    pub has_workspace: bool
+    pub has_package: bool
+    pub members: Vec<str>
+    pub exclude: Vec<str>
+    pub default_members: Vec<str>
+    pub has_default_members: bool
+    pub resolver: str
+    pub meta: WorkspacePackageMeta
+    pub ws_deps: Vec<WorkspaceDep>
+    pub patches: Vec<PatchEntry>
+}
+
+pub struct ResolvedWorkspace {
+    pub kind: WorkspaceKind
+    pub resolver: u8
+    pub members: Vec<ResolvedPackage>
+    pub default_members: Vec<str>
+    pub patches: Vec<PatchEntry>
+}
+
+pub struct WorkspaceError {
+    pub code: str
+    pub message: str
+}
+
+pub struct CliOptions {
+    pub cmd: str
+    pub path: str
+    pub pattern: str
+    pub candidates: Vec<str>
+    pub json: bool
+    pub bench_iters: u64
+    pub show_help: bool
+}
+
+priv struct ParsedPkg {
+    has_workspace: bool
+    has_package: bool
+    name: str
+    version: str
+    version_ws: bool
+    edition: str
+    edition_ws: bool
+    license: str
+    license_ws: bool
+    repository: str
+    repository_ws: bool
+    description: str
+    description_ws: bool
+    homepage: str
+    homepage_ws: bool
+    documentation: str
+    documentation_ws: bool
+    rust_version: str
+    rust_version_ws: bool
+    authors: Vec<str>
+    authors_ws: bool
+    deps: Vec<PkgDep>
+}
+
+// ---------------------------------------------------------------------------
+// Path normalization & Cargo glob matcher
+// ---------------------------------------------------------------------------
+
+priv fn is_bad_raw_path(p: str) -> bool {
+    if p.is_empty() {
+        return true
+    }
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if b == 0 || b == '\\' {
+            return true
+        }
+    }
+    false
+}
+
+/// Normalizes a relative workspace path, returning `.Err` on absolute paths, NUL, backslashes, or `..` escapes.
+pub fn normalize_rel_path(raw: str) -> Result<str, WorkspaceError> {
+    if is_bad_raw_path(raw) {
+        return .Err(WorkspaceError { code: "invalid_path", message: "empty, NUL, or backslash path `$raw`" })
+    }
+    if raw.starts_with("/") {
+        return .Err(WorkspaceError { code: "path_escape", message: "absolute path `$raw` is not allowed in workspace" })
+    }
+    let parts = raw.split("/")
+    let stack: Vec<str> = []
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if stack.len() == 0 {
+                return .Err(WorkspaceError { code: "path_escape", message: "path `$raw` escapes workspace root" })
+            }
+            let popped: Option<str> = try stack.pop()
+            if popped.is_none() {
+                return .Err(WorkspaceError { code: "path_escape", message: "path `$raw` escapes workspace root" })
+            }
+        } else {
+            stack.push(seg.clone())
+        }
+    }
+    if stack.len() == 0 {
+        return .Ok(".")
+    }
+    .Ok(std.text.join(stack, "/"))
+}
+
+/// Returns `true` if `child` equals `parent` or resides beneath `parent/`.
+pub fn is_within(parent: str, child: str) -> bool {
+    if parent == "." {
+        return true
+    }
+    if child == parent {
+        return true
+    }
+    if child.len() > parent.len() && child.starts_with(parent) && child.byte(parent.len()) == '/' {
+        return true
+    }
+    false
+}
+
+/// Returns `true` if `pattern` contains glob metacharacters (`*`, `?`, `[`).
+pub fn has_glob_meta(pattern: str) -> bool {
+    for i in 0..pattern.len() {
+        let b = pattern.byte(i)
+        if b == '*' || b == '?' || b == '[' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn match_char_class(pat: str, open_idx: u64, ch: u8) -> Result<(bool, u64), WorkspaceError> {
+    let n = pat.len()
+    let p = open_idx + 1
+    if p >= n {
+        return .Err(WorkspaceError { code: "invalid_glob", message: "unclosed `[` in glob `$pat`" })
+    }
+    let negated = false
+    if pat.byte(p) == '!' || pat.byte(p) == '^' {
+        negated = true
+        p = p + 1
+    }
+    let matched = false
+    let first = true
+    while p < n {
+        let cur = pat.byte(p)
+        if cur == ']' && !first {
+            let res = if negated { !matched } else { matched }
+            return .Ok((res, p + 1))
+        }
+        first = false
+        if p + 2 < n && pat.byte(p + 1) == '-' && pat.byte(p + 2) != ']' {
+            let hi = pat.byte(p + 2)
+            if ch >= cur && ch <= hi {
+                matched = true
+            }
+            p = p + 3
+        } else {
+            if ch == cur {
+                matched = true
+            }
+            p = p + 1
+        }
+    }
+    .Err(WorkspaceError { code: "invalid_glob", message: "unclosed `[` in glob `$pat`" })
+}
+
+priv fn match_segment(pat: view str, text: view str) -> Result<bool, WorkspaceError> {
+    let pn = pat.len()
+    let tn = text.len()
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0
+
+    while ti < tn {
+        if pi < pn && pat.byte(pi) == '*' {
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi = pi + 1
+        } else if pi < pn && pat.byte(pi) == '?' {
+            pi = pi + 1
+            ti = ti + 1
+        } else if pi < pn && pat.byte(pi) == '[' {
+            let pat_owned = "$pat"
+            let cc = match match_char_class(pat_owned, pi, text.byte(ti)) {
+                .Ok(pair) => pair,
+                .Err(e) => return .Err(e),
+            }
+            if cc.0 {
+                pi = cc.1
+                ti = ti + 1
+            } else if star_pi is .Some(sp) {
+                pi = sp + 1
+                star_ti = star_ti + 1
+                ti = star_ti
+            } else {
+                return .Ok(false)
+            }
+        } else if pi < pn && pat.byte(pi) == text.byte(ti) {
+            pi = pi + 1
+            ti = ti + 1
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1
+            star_ti = star_ti + 1
+            ti = star_ti
+        } else {
+            return .Ok(false)
+        }
+    }
+    while pi < pn && pat.byte(pi) == '*' {
+        pi = pi + 1
+    }
+    .Ok(pi == pn)
+}
+
+priv fn match_segments(
+    p_segs: Vec<str>,
+    t_segs: Vec<str>,
+    pi: u64,
+    ti: u64,
+    fuel: u64,
+) -> Result<bool, WorkspaceError> {
+    if fuel == 0 {
+        return .Err(WorkspaceError { code: "invalid_glob", message: "glob backtracking budget exceeded" })
+    }
+    if pi == p_segs.len() && ti == t_segs.len() {
+        return .Ok(true)
+    }
+    if pi == p_segs.len() {
+        return .Ok(false)
+    }
+    if p_segs[pi] == "**" {
+        // Match zero segments or consume one segment.
+        let zero = match match_segments(p_segs, t_segs, pi + 1, ti, fuel - 1) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if zero {
+            return .Ok(true)
+        }
+        if ti < t_segs.len() {
+            return match_segments(p_segs, t_segs, pi, ti + 1, fuel - 1)
+        }
+        return .Ok(false)
+    }
+    if ti == t_segs.len() {
+        return .Ok(false)
+    }
+    let pv: view str = p_segs[pi][0..]
+    let tv: view str = t_segs[ti][0..]
+    let seg_ok = match match_segment(pv, tv) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if !seg_ok {
+        return .Ok(false)
+    }
+    match_segments(p_segs, t_segs, pi + 1, ti + 1, fuel - 1)
+}
+
+priv fn clean_split_segments(p: str) -> Vec<str> {
+    let raw = p.split("/")
+    let out: Vec<str> = []
+    for i in 0..raw.len() {
+        let s = raw[i]
+        if !s.is_empty() && s != "." {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+/// Matches a normalized relative path against a Cargo glob pattern (`*`, `**`, `?`, `[...]`, `[!...]`).
+pub fn glob_match(pattern: str, text: str) -> Result<bool, WorkspaceError> {
+    let p_segs = clean_split_segments(pattern)
+    let t_segs = clean_split_segments(text)
+    if p_segs.len() == 0 && t_segs.len() == 0 {
+        return .Ok(true)
+    }
+    match_segments(p_segs, t_segs, 0, 0, 4096)
+}
+
+/// Expands a glob pattern against candidate relative directory paths in sorted order.
+pub fn glob_expand(pattern: str, candidates: Vec<str>) -> Result<Vec<str>, WorkspaceError> {
+    let norm = match normalize_rel_path(pattern) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let out: Vec<str> = []
+    for i in 0..candidates.len() {
+        let c = candidates[i]
+        let ok = match glob_match(norm, c) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if ok {
+            out.push(c.clone())
+        }
+    }
+    out.sort()
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Focused TOML parser helpers
+// ---------------------------------------------------------------------------
+
+priv fn strip_toml_comment(line: view str) -> view str {
+    let in_dq = false
+    let in_sq = false
+    let esc = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if in_dq {
+            if esc {
+                esc = false
+            } else if b == '\\' {
+                esc = true
+            } else if b == '"' {
+                in_dq = false
+            }
+        } else if in_sq {
+            if b == '\'' {
+                in_sq = false
+            }
+        } else {
+            if b == '"' {
+                in_dq = true
+            } else if b == '\'' {
+                in_sq = true
+            } else if b == '#' {
+                let s: view str = line[0..i]
+                return s
+            }
+        }
+    }
+    line
+}
+
+priv fn unquote_toml_str(raw: view str) -> str {
+    let s = raw.trim()
+    if s.len() >= 2 && s.byte(0) == '"' && s.byte(s.len() - 1) == '"' {
+        let out = ""
+        let esc = false
+        for i in 1..(s.len() - 1) {
+            let b = s.byte(i)
+            if esc {
+                if b == 'n' {
+                    out.push("\n")
+                } else if b == 't' {
+                    out.push("\t")
+                } else if b == 'r' {
+                    out.push("\r")
+                } else {
+                    let cs: view str = s[i..i + 1]
+                    out.push(cs)
+                }
+                esc = false
+            } else if b == '\\' {
+                esc = true
+            } else {
+                let cs: view str = s[i..i + 1]
+                out.push(cs)
+            }
+        }
+        return out
+    }
+    if s.len() >= 2 && s.byte(0) == '\'' && s.byte(s.len() - 1) == '\'' {
+        let inner: view str = s[1..(s.len() - 1)]
+        return "$inner"
+    }
+    "$s"
+}
+
+priv fn parse_toml_string_array(raw: view str) -> Vec<str> {
+    let out: Vec<str> = []
+    let s = raw.trim()
+    if s.len() < 2 || s.byte(0) != '[' {
+        return out
+    }
+    let end_p = s.len()
+    if s.byte(end_p - 1) == ']' {
+        end_p = end_p - 1
+    }
+    let i: u64 = 1
+    while i < end_p {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == ',' {
+            i = i + 1
+            continue
+        }
+        if b == '"' || b == '\'' {
+            let q = b
+            let start = i
+            i = i + 1
+            let esc = false
+            while i < end_p {
+                let cb = s.byte(i)
+                if q == '"' && esc {
+                    esc = false
+                    i = i + 1
+                    continue
+                }
+                if q == '"' && cb == '\\' {
+                    esc = true
+                    i = i + 1
+                    continue
+                }
+                if cb == q {
+                    i = i + 1
+                    break
+                }
+                i = i + 1
+            }
+            let item: view str = s[start..i]
+            out.push(unquote_toml_str(item))
+        } else {
+            i = i + 1
+        }
+    }
+    out
+}
+
+priv fn parse_inline_kv_pairs(body: view str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let n = body.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (body.byte(i) == ' ' || body.byte(i) == '\t' || body.byte(i) == ',') {
+            i = i + 1
+        }
+        if i >= n {
+            break
+        }
+        let k_start = i
+        while i < n && body.byte(i) != '=' && body.byte(i) != ',' {
+            i = i + 1
+        }
+        if i >= n || body.byte(i) != '=' {
+            break
+        }
+        let kv: view str = body[k_start..i]
+        let key = kv.trim()
+        i = i + 1
+        while i < n && (body.byte(i) == ' ' || body.byte(i) == '\t') {
+            i = i + 1
+        }
+        let v_start = i
+        let depth: u64 = 0
+        let in_dq = false
+        let in_sq = false
+        let esc = false
+        while i < n {
+            let b = body.byte(i)
+            if in_dq {
+                if esc { esc = false } else if b == '\\' { esc = true } else if b == '"' { in_dq = false }
+            } else if in_sq {
+                if b == '\'' { in_sq = false }
+            } else {
+                if b == '"' { in_dq = true }
+                else if b == '\'' { in_sq = true }
+                else if b == '[' || b == '{' { depth = depth + 1 }
+                else if b == ']' || b == '}' { if depth > 0 { depth = depth - 1 } }
+                else if b == ',' && depth == 0 { break }
+            }
+            i = i + 1
+        }
+        let vv: view str = body[v_start..i]
+        out.push((key, vv.trim()))
+    }
+    out
+}
+
+priv fn split_key_value(stmt: view str) -> Option<(str, str)> {
+    let in_dq = false
+    let in_sq = false
+    let esc = false
+    for i in 0..stmt.len() {
+        let b = stmt.byte(i)
+        if in_dq {
+            if esc { esc = false } else if b == '\\' { esc = true } else if b == '"' { in_dq = false }
+        } else if in_sq {
+            if b == '\'' { in_sq = false }
+        } else {
+            if b == '"' { in_dq = true }
+            else if b == '\'' { in_sq = true }
+            else if b == '=' {
+                let k: view str = stmt[0..i]
+                let v: view str = stmt[i + 1..]
+                return .Some((k.trim(), v.trim()))
+            }
+        }
+    }
+    .None
+}
+
+priv fn collect_toml_statements(src: str) -> Vec<(str, str)> {
+    // Returns list of `(section_name, key = value statement)` with multi-line `[...]` arrays joined.
+    let out: Vec<(str, str)> = []
+    let lines = src.lines()
+    let section = ""
+    let buf = ""
+    let bracket_depth: i64 = 0
+
+    for i in 0..lines.len() {
+        let raw_line: view str = lines[i][0..]
+        let no_cmt = strip_toml_comment(raw_line)
+        let trimmed = no_cmt.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if bracket_depth == 0 && trimmed.starts_with("[") && trimmed.ends_with("]") && trimmed.len() >= 2 {
+            let sec_inner: view str = trimmed[1..(trimmed.len() - 1)]
+            section = sec_inner.trim()
+            if section == "workspace" {
+                out.push(("__has_workspace__", ""))
+            } else if section == "package" {
+                out.push(("__has_package__", ""))
+            } else if section.starts_with("workspace.") {
+                out.push(("__has_workspace__", ""))
+            }
+            continue
+        }
+        if !buf.is_empty() {
+            buf.push(" ")
+        }
+        buf.push(trimmed)
+        let in_dq = false
+        let in_sq = false
+        let esc = false
+        for j in 0..trimmed.len() {
+            let b = trimmed.byte(j)
+            if in_dq {
+                if esc { esc = false } else if b == '\\' { esc = true } else if b == '"' { in_dq = false }
+            } else if in_sq {
+                if b == '\'' { in_sq = false }
+            } else {
+                if b == '"' { in_dq = true }
+                else if b == '\'' { in_sq = true }
+                else if b == '[' { bracket_depth = bracket_depth + 1 }
+                else if b == ']' { bracket_depth = bracket_depth - 1 }
+            }
+        }
+        if bracket_depth <= 0 {
+            bracket_depth = 0
+            out.push((section.clone(), buf.clone()))
+            buf = ""
+        }
+    }
+    if !buf.is_empty() {
+        out.push((section, buf))
+    }
+    out
+}
+
+priv fn parse_dep_value(move name: str, section: DepSection, val: view str) -> PkgDep {
+    let dep = PkgDep {
+        name,
+        section,
+        from_workspace: false,
+        version: "",
+        path: "",
+        features: [],
+        optional: false,
+        default_features: true,
+    }
+    let s = val.trim()
+    if s.starts_with("{") && s.ends_with("}") && s.len() >= 2 {
+        let inner: view str = s[1..(s.len() - 1)]
+        let pairs = parse_inline_kv_pairs(inner)
+        for i in 0..pairs.len() {
+            let k = pairs[i].0
+            let v: view str = pairs[i].1[0..]
+            if k == "workspace" {
+                dep.from_workspace = v.trim() == "true"
+            } else if k == "version" {
+                dep.version = unquote_toml_str(v)
+            } else if k == "path" {
+                dep.path = unquote_toml_str(v)
+            } else if k == "features" {
+                dep.features = parse_toml_string_array(v)
+            } else if k == "optional" {
+                dep.optional = v.trim() == "true"
+            } else if k == "default-features" {
+                dep.default_features = v.trim() != "false"
+            }
+        }
+    } else {
+        dep.version = unquote_toml_str(s)
+    }
+    dep
+}
+
+priv fn parse_ws_dep_value(move name: str, val: view str) -> WorkspaceDep {
+    let d = WorkspaceDep {
+        name,
+        version: "",
+        path: "",
+        features: [],
+        optional: false,
+        default_features: true,
+    }
+    let s = val.trim()
+    if s.starts_with("{") && s.ends_with("}") && s.len() >= 2 {
+        let inner: view str = s[1..(s.len() - 1)]
+        let pairs = parse_inline_kv_pairs(inner)
+        for i in 0..pairs.len() {
+            let k = pairs[i].0
+            let v: view str = pairs[i].1[0..]
+            if k == "version" {
+                d.version = unquote_toml_str(v)
+            } else if k == "path" {
+                d.path = unquote_toml_str(v)
+            } else if k == "features" {
+                d.features = parse_toml_string_array(v)
+            } else if k == "optional" {
+                d.optional = v.trim() == "true"
+            } else if k == "default-features" {
+                d.default_features = v.trim() != "false"
+            }
+        }
+    } else {
+        d.version = unquote_toml_str(s)
+    }
+    d
+}
+
+/// Parses workspace-level sections from a root `Cargo.toml`.
+pub fn parse_workspace_spec(toml: str) -> WorkspaceSpec {
+    let spec = WorkspaceSpec {
+        has_workspace: false,
+        has_package: false,
+        members: [],
+        exclude: [],
+        default_members: [],
+        has_default_members: false,
+        resolver: "",
+        meta: WorkspacePackageMeta {
+            version: .None,
+            edition: .None,
+            license: .None,
+            repository: .None,
+            description: .None,
+            homepage: .None,
+            documentation: .None,
+            rust_version: .None,
+            authors: [],
+        },
+        ws_deps: [],
+        patches: [],
+    }
+    let stmts = collect_toml_statements(toml)
+    for i in 0..stmts.len() {
+        let sec = stmts[i].0
+        if sec == "__has_workspace__" {
+            spec.has_workspace = true
+            continue
+        }
+        if sec == "__has_package__" {
+            spec.has_package = true
+            continue
+        }
+        let stmt_v: view str = stmts[i].1[0..]
+        let .Some(kv) = split_key_value(stmt_v) else {
+            continue
+        }
+        let key = kv.0
+        let val_s = kv.1
+        let val: view str = val_s[0..]
+
+        if sec == "workspace" {
+            if key == "members" {
+                spec.members = parse_toml_string_array(val)
+            } else if key == "exclude" {
+                spec.exclude = parse_toml_string_array(val)
+            } else if key == "default-members" {
+                spec.default_members = parse_toml_string_array(val)
+                spec.has_default_members = true
+            } else if key == "resolver" {
+                spec.resolver = unquote_toml_str(val)
+            }
+        } else if sec == "workspace.package" {
+            if key == "version" {
+                spec.meta.version = .Some(unquote_toml_str(val))
+            } else if key == "edition" {
+                spec.meta.edition = .Some(unquote_toml_str(val))
+            } else if key == "license" {
+                spec.meta.license = .Some(unquote_toml_str(val))
+            } else if key == "repository" {
+                spec.meta.repository = .Some(unquote_toml_str(val))
+            } else if key == "description" {
+                spec.meta.description = .Some(unquote_toml_str(val))
+            } else if key == "homepage" {
+                spec.meta.homepage = .Some(unquote_toml_str(val))
+            } else if key == "documentation" {
+                spec.meta.documentation = .Some(unquote_toml_str(val))
+            } else if key == "rust-version" {
+                spec.meta.rust_version = .Some(unquote_toml_str(val))
+            } else if key == "authors" {
+                spec.meta.authors = parse_toml_string_array(val)
+            }
+    } else if sec == "workspace.dependencies" {
+        spec.ws_deps.push(parse_ws_dep_value(key.clone(), val))
+    } else if sec.starts_with("workspace.dependencies.") {
+        let dname_v: view str = sec[23..sec.len()]
+        let dname = "$dname_v"
+        let idx_opt = find_ws_dep_idx(spec.ws_deps, dname)
+        let idx = if idx_opt is .Some(existing) {
+            existing
+        } else {
+            let ni = spec.ws_deps.len()
+            spec.ws_deps.push(WorkspaceDep {
+                name: dname,
+                version: "",
+                path: "",
+                features: [],
+                optional: false,
+                default_features: true,
+            })
+            ni
+        }
+        let slot = spec.ws_deps.items.slice_mut(idx, idx + 1)
+        if key == "version" {
+            slot[0].version = unquote_toml_str(val)
+        } else if key == "path" {
+            slot[0].path = unquote_toml_str(val)
+        } else if key == "features" {
+            slot[0].features = parse_toml_string_array(val)
+        } else if key == "optional" {
+            slot[0].optional = val.trim() == "true"
+        } else if key == "default-features" {
+            slot[0].default_features = val.trim() != "false"
+        }
+    } else if sec == "patch.crates-io" {
+        let p_dep = parse_ws_dep_value(key.clone(), val)
+        if !p_dep.path.is_empty() {
+            spec.patches.push(PatchEntry { name: p_dep.name, path: p_dep.path })
+        }
+    }
+    }
+    spec
+}
+
+priv fn find_pkg_dep_idx(deps: Vec<PkgDep>, name: str, section: DepSection) -> Option<u64> {
+    for i in 0..deps.len() {
+        if deps[i].name == name && deps[i].section == section {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn apply_pkg_dep_subtable_field(
+    mut deps: Vec<PkgDep>,
+    dname: str,
+    dep_sec: DepSection,
+    key: str,
+    val: view str,
+) {
+    let idx_opt = find_pkg_dep_idx(deps, dname, dep_sec)
+    let idx = if idx_opt is .Some(existing) {
+        existing
+    } else {
+        let ni = deps.len()
+        deps.push(PkgDep {
+            name: dname.clone(),
+            section: dep_sec,
+            from_workspace: false,
+            version: "",
+            path: "",
+            features: [],
+            optional: false,
+            default_features: true,
+        })
+        ni
+    }
+    let slot = deps.items.slice_mut(idx, idx + 1)
+    if key == "workspace" {
+        slot[0].from_workspace = val.trim() == "true"
+    } else if key == "version" {
+        slot[0].version = unquote_toml_str(val)
+    } else if key == "path" {
+        slot[0].path = unquote_toml_str(val)
+    } else if key == "features" {
+        slot[0].features = parse_toml_string_array(val)
+    } else if key == "optional" {
+        slot[0].optional = val.trim() == "true"
+    } else if key == "default-features" {
+        slot[0].default_features = val.trim() != "false"
+    }
+}
+
+priv fn parse_member_toml(toml: str) -> ParsedPkg {
+    let pkg = ParsedPkg {
+        has_workspace: false,
+        has_package: false,
+        name: "",
+        version: "",
+        version_ws: false,
+        edition: "",
+        edition_ws: false,
+        license: "",
+        license_ws: false,
+        repository: "",
+        repository_ws: false,
+        description: "",
+        description_ws: false,
+        homepage: "",
+        homepage_ws: false,
+        documentation: "",
+        documentation_ws: false,
+        rust_version: "",
+        rust_version_ws: false,
+        authors: [],
+        authors_ws: false,
+        deps: [],
+    }
+    let stmts = collect_toml_statements(toml)
+    for i in 0..stmts.len() {
+        let sec = stmts[i].0
+        if sec == "__has_workspace__" {
+            pkg.has_workspace = true
+            continue
+        }
+        if sec == "__has_package__" {
+            pkg.has_package = true
+            continue
+        }
+        let stmt_v: view str = stmts[i].1[0..]
+        let .Some(kv) = split_key_value(stmt_v) else {
+            continue
+        }
+        let key = kv.0
+        let val_s = kv.1
+        let val: view str = val_s[0..]
+
+        if sec == "package" {
+            if key == "name" {
+                pkg.name = unquote_toml_str(val)
+            } else if key == "version.workspace" && val == "true" {
+                pkg.version_ws = true
+            } else if key == "version" {
+                if val.contains("workspace") && val.contains("true") {
+                    pkg.version_ws = true
+                } else {
+                    pkg.version = unquote_toml_str(val)
+                }
+            } else if key == "edition.workspace" && val == "true" {
+                pkg.edition_ws = true
+            } else if key == "edition" {
+                if val.contains("workspace") && val.contains("true") {
+                    pkg.edition_ws = true
+                } else {
+                    pkg.edition = unquote_toml_str(val)
+                }
+            } else if key == "license.workspace" && val == "true" {
+                pkg.license_ws = true
+            } else if key == "license" {
+                if val.contains("workspace") && val.contains("true") {
+                    pkg.license_ws = true
+                } else {
+                    pkg.license = unquote_toml_str(val)
+                }
+            } else if key == "repository.workspace" && val == "true" {
+                pkg.repository_ws = true
+            } else if key == "repository" {
+                pkg.repository = unquote_toml_str(val)
+            } else if key == "description.workspace" && val == "true" {
+                pkg.description_ws = true
+            } else if key == "description" {
+                pkg.description = unquote_toml_str(val)
+            } else if key == "homepage.workspace" && val == "true" {
+                pkg.homepage_ws = true
+            } else if key == "homepage" {
+                pkg.homepage = unquote_toml_str(val)
+            } else if key == "documentation.workspace" && val == "true" {
+                pkg.documentation_ws = true
+            } else if key == "documentation" {
+                pkg.documentation = unquote_toml_str(val)
+            } else if key == "rust-version.workspace" && val == "true" {
+                pkg.rust_version_ws = true
+            } else if key == "rust-version" {
+                pkg.rust_version = unquote_toml_str(val)
+            } else if key == "authors.workspace" && val == "true" {
+                pkg.authors_ws = true
+            } else if key == "authors" {
+                pkg.authors = parse_toml_string_array(val)
+            }
+        } else if sec == "dependencies" || sec == "dev-dependencies" || sec == "build-dependencies" {
+            let dep_sec = if sec == "dev-dependencies" {
+                DepSection.Dev
+            } else if sec == "build-dependencies" {
+                DepSection.Build
+            } else {
+                DepSection.Normal
+            }
+            if key.ends_with(".workspace") && val == "true" {
+                let dname: view str = key[0..(key.len() - 10)]
+                pkg.deps.push(PkgDep {
+                    name: "$dname",
+                    section: dep_sec,
+                    from_workspace: true,
+                    version: "",
+                    path: "",
+                    features: [],
+                    optional: false,
+                    default_features: true,
+                })
+            } else {
+                pkg.deps.push(parse_dep_value(key.clone(), dep_sec, val))
+            }
+        } else if sec.starts_with("dependencies.") {
+            let dname_v: view str = sec[13..sec.len()]
+            apply_pkg_dep_subtable_field(mut pkg.deps, "$dname_v", DepSection.Normal, key, val)
+        } else if sec.starts_with("dev-dependencies.") {
+            let dname_v: view str = sec[17..sec.len()]
+            apply_pkg_dep_subtable_field(mut pkg.deps, "$dname_v", DepSection.Dev, key, val)
+        } else if sec.starts_with("build-dependencies.") {
+            let dname_v: view str = sec[19..sec.len()]
+            apply_pkg_dep_subtable_field(mut pkg.deps, "$dname_v", DepSection.Build, key, val)
+        }
+    }
+    pkg
+}
+
+// ---------------------------------------------------------------------------
+// Workspace resolver & inheritance engine
+// ---------------------------------------------------------------------------
+
+priv fn vec_contains_str(xs: Vec<str>, needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn merge_features(base: Vec<str>, extra: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..base.len() {
+        if !vec_contains_str(out, base[i]) {
+            out.push(base[i].clone())
+        }
+    }
+    for i in 0..extra.len() {
+        if !vec_contains_str(out, extra[i]) {
+            out.push(extra[i].clone())
+        }
+    }
+    out
+}
+
+priv fn resolve_resolver_version(spec: WorkspaceSpec, root_edition: str) -> Result<u8, WorkspaceError> {
+    if spec.resolver.is_empty() {
+        if !spec.has_package {
+            return .Ok(1)
+        }
+        if root_edition == "2024" {
+            return .Ok(3)
+        }
+        if root_edition == "2021" {
+            return .Ok(2)
+        }
+        return .Ok(1)
+    }
+    if spec.resolver == "1" { return .Ok(1) }
+    if spec.resolver == "2" { return .Ok(2) }
+    if spec.resolver == "3" { return .Ok(3) }
+    .Err(WorkspaceError { code: "unsupported_resolver", message: "unsupported resolver `${spec.resolver}` (expected 1, 2, or 3)" })
+}
+
+priv fn is_excluded(path: str, excludes: Vec<str>) -> Result<bool, WorkspaceError> {
+    for i in 0..excludes.len() {
+        let ex = excludes[i]
+        if is_within(ex, path) {
+            return .Ok(true)
+        }
+        if has_glob_meta(ex) {
+            let gm = match glob_match(ex, path) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            if gm {
+                return .Ok(true)
+            }
+        }
+    }
+    .Ok(false)
+}
+
+priv fn find_member_manifest_idx(members: Vec<MemberManifest>, rel_path: str) -> Option<u64> {
+    for i in 0..members.len() {
+        if members[i].rel_path == rel_path {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_ws_dep_idx(ws_deps: Vec<WorkspaceDep>, name: str) -> Option<u64> {
+    for i in 0..ws_deps.len() {
+        if ws_deps[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn inherit_opt_str(
+    pkg_name: str,
+    field: str,
+    want_ws: bool,
+    local_val: str,
+    ws_val: Option<str>,
+) -> Result<str, WorkspaceError> {
+    if !want_ws {
+        return .Ok(local_val.clone())
+    }
+    match ws_val {
+        .Some(v) => .Ok(v.clone()),
+        .None => .Err(WorkspaceError {
+            code: "missing_workspace_field",
+            message: "package `$pkg_name` requests `$field.workspace = true` but `[workspace.package].$field` is missing",
+        }),
+    }
+}
+
+priv fn resolve_member_pkg(
+    rel_path: str,
+    toml: str,
+    meta: WorkspacePackageMeta,
+    ws_deps: Vec<WorkspaceDep>,
+    is_root: bool,
+    is_default: bool,
+) -> Result<ResolvedPackage, WorkspaceError> {
+    let p = parse_member_toml(toml)
+    if !is_root && p.has_workspace {
+        return .Err(WorkspaceError {
+            code: "nested_workspace",
+            message: "member `$rel_path` declares its own `[workspace]` table",
+        })
+    }
+    if !p.has_package || p.name.is_empty() {
+        return .Err(WorkspaceError {
+            code: "missing_package_name",
+            message: "manifest `$rel_path/Cargo.toml` is missing `[package].name`",
+        })
+    }
+    let version = match inherit_opt_str(p.name, "version", p.version_ws, p.version, meta.version) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let edition = match inherit_opt_str(p.name, "edition", p.edition_ws, p.edition, meta.edition) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let license = match inherit_opt_str(p.name, "license", p.license_ws, p.license, meta.license) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let repository = match inherit_opt_str(p.name, "repository", p.repository_ws, p.repository, meta.repository) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let description = match inherit_opt_str(p.name, "description", p.description_ws, p.description, meta.description) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let homepage = match inherit_opt_str(p.name, "homepage", p.homepage_ws, p.homepage, meta.homepage) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let documentation = match inherit_opt_str(p.name, "documentation", p.documentation_ws, p.documentation, meta.documentation) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let rust_version = match inherit_opt_str(p.name, "rust-version", p.rust_version_ws, p.rust_version, meta.rust_version) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let authors: Vec<str> = if p.authors_ws {
+        if meta.authors.len() == 0 {
+            return .Err(WorkspaceError {
+                code: "missing_workspace_field",
+                message: "package `${p.name}` requests `authors.workspace = true` but `[workspace.package].authors` is missing",
+            })
+        }
+        meta.authors.clone()
+    } else {
+        p.authors
+    }
+    let resolved_deps: Vec<PkgDep> = []
+    for i in 0..p.deps.len() {
+        let d = p.deps[i]
+        if d.from_workspace {
+            let idx_opt = find_ws_dep_idx(ws_deps, d.name)
+            if idx_opt is .None {
+                return .Err(WorkspaceError {
+                    code: "missing_workspace_dep",
+                    message: "package `${p.name}` references missing `[workspace.dependencies.${d.name}]`",
+                })
+            }
+            let widx = idx_opt.unwrap_or(0)
+            let wd = ws_deps[widx]
+            let merged_feats = merge_features(wd.features, d.features)
+            resolved_deps.push(PkgDep {
+                name: d.name.clone(),
+                section: d.section,
+                from_workspace: true,
+                version: wd.version.clone(),
+                path: wd.path.clone(),
+                features: merged_feats,
+                optional: wd.optional || d.optional,
+                default_features: wd.default_features && d.default_features,
+            })
+        } else {
+            resolved_deps.push(PkgDep {
+                name: d.name.clone(),
+                section: d.section,
+                from_workspace: false,
+                version: d.version.clone(),
+                path: d.path.clone(),
+                features: d.features.clone(),
+                optional: d.optional,
+                default_features: d.default_features,
+            })
+        }
+    }
+    .Ok(ResolvedPackage {
+        name: p.name,
+        rel_path: rel_path.clone(),
+        version,
+        edition: if edition.is_empty() { "2021" } else { edition },
+        license,
+        repository,
+        description,
+        homepage,
+        documentation,
+        rust_version,
+        authors,
+        deps: resolved_deps,
+        is_default,
+        is_root,
+    })
+}
+
+/// Resolves a Cargo workspace purely in memory from `root_toml`, candidate member manifests, and directory list.
+pub fn resolve_workspace(
+    root_toml: str,
+    member_manifests: Vec<MemberManifest>,
+    candidate_dirs: Vec<str>,
+) -> Result<ResolvedWorkspace, WorkspaceError> {
+    let spec = parse_workspace_spec(root_toml)
+    if !spec.has_workspace {
+        return .Err(WorkspaceError { code: "missing_workspace", message: "root Cargo.toml lacks `[workspace]`" })
+    }
+    let kind = if spec.has_package { WorkspaceKind.RootPackage } else { WorkspaceKind.Virtual }
+    let root_parsed = parse_member_toml(root_toml)
+    let root_edition = if root_parsed.edition_ws {
+        match spec.meta.edition {
+            .Some(v) => v.clone(),
+            .None => "2021",
+        }
+    } else if root_parsed.edition.is_empty() {
+        "2021"
+    } else {
+        root_parsed.edition
+    }
+    let resolver = match resolve_resolver_version(spec, root_edition) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+
+    // Validate & normalize exclude patterns.
+    let norm_excludes: Vec<str> = []
+    for i in 0..spec.exclude.len() {
+        let ex = match normalize_rel_path(spec.exclude[i]) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        norm_excludes.push(ex)
+    }
+
+    // Expand members (explicit entries override `exclude`; glob entries honor `exclude`).
+    let selected_paths: Vec<str> = []
+    let explicit_paths: Vec<str> = []
+    for i in 0..spec.members.len() {
+        let raw_pat = spec.members[i]
+        let pat = match normalize_rel_path(raw_pat) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        if has_glob_meta(pat) {
+            let hits = match glob_expand(pat, candidate_dirs) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            for j in 0..hits.len() {
+                let h = hits[j]
+                let ex = match is_excluded(h, norm_excludes) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                if ex && !vec_contains_str(explicit_paths, h) {
+                    continue
+                }
+                // Globs skip directories without Cargo.toml (matching Cargo/Quarz behavior).
+                if h != "." && find_member_manifest_idx(member_manifests, h) is .None {
+                    continue
+                }
+                if !vec_contains_str(selected_paths, h) {
+                    selected_paths.push(h.clone())
+                }
+            }
+        } else {
+            if pat != "." && find_member_manifest_idx(member_manifests, pat) is .None {
+                return .Err(WorkspaceError { code: "missing_member", message: "workspace member `$pat` does not exist or lacks Cargo.toml" })
+            }
+            if vec_contains_str(explicit_paths, pat) {
+                return .Err(WorkspaceError { code: "duplicate_member", message: "duplicate workspace member `$pat`" })
+            }
+            explicit_paths.push(pat.clone())
+            if !vec_contains_str(selected_paths, pat) {
+                selected_paths.push(pat.clone())
+            }
+        }
+    }
+
+    // Root package is always a workspace member.
+    if spec.has_package && !vec_contains_str(selected_paths, ".") {
+        selected_paths.push(".")
+    }
+
+    if selected_paths.len() == 0 {
+        return .Err(WorkspaceError { code: "empty_workspace", message: "workspace resolved to zero members" })
+    }
+
+    // Validate & resolve `default-members` (supporting glob patterns against selected members).
+    let defaults: Vec<str> = []
+    if spec.has_default_members {
+        for i in 0..spec.default_members.len() {
+            let dm = match normalize_rel_path(spec.default_members[i]) {
+                .Ok(s) => s,
+                .Err(e) => return .Err(e),
+            }
+            if has_glob_meta(dm) {
+                let hits = match glob_expand(dm, selected_paths) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                if hits.len() == 0 {
+                    return .Err(WorkspaceError { code: "invalid_default_member", message: "default-member glob `$dm` matched no workspace members" })
+                }
+                for j in 0..hits.len() {
+                    if !vec_contains_str(defaults, hits[j]) {
+                        defaults.push(hits[j].clone())
+                    }
+                }
+            } else {
+                if !vec_contains_str(selected_paths, dm) {
+                    return .Err(WorkspaceError { code: "invalid_default_member", message: "default-member `$dm` is not a resolved workspace member" })
+                }
+                if !vec_contains_str(defaults, dm) {
+                    defaults.push(dm)
+                }
+            }
+        }
+    } else if spec.has_package {
+        defaults.push(".")
+    } else {
+        for i in 0..selected_paths.len() {
+            defaults.push(selected_paths[i].clone())
+        }
+    }
+    defaults.sort()
+
+    // Resolve each member and enforce unique package names.
+    selected_paths.sort()
+    let resolved: Vec<ResolvedPackage> = []
+    let seen_names: Vec<str> = []
+    for i in 0..selected_paths.len() {
+        let rel = selected_paths[i]
+        let is_root = rel == "."
+        let is_def = vec_contains_str(defaults, rel)
+        let pkg_toml = if is_root {
+            root_toml
+        } else {
+            let midx = find_member_manifest_idx(member_manifests, rel).unwrap_or(0)
+            member_manifests[midx].toml
+        }
+        let rp = match resolve_member_pkg(rel, pkg_toml, spec.meta, spec.ws_deps, is_root, is_def) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if vec_contains_str(seen_names, rp.name) {
+            return .Err(WorkspaceError { code: "duplicate_package_name", message: "duplicate package name `${rp.name}` in workspace" })
+        }
+        seen_names.push(rp.name.clone())
+        resolved.push(rp)
+    }
+
+    // Validate patches do not escape root.
+    let patches: Vec<PatchEntry> = []
+    for i in 0..spec.patches.len() {
+        let p = spec.patches[i]
+        let norm_p = match normalize_rel_path(p.path) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        patches.push(PatchEntry { name: p.name.clone(), path: norm_p })
+    }
+
+    .Ok(ResolvedWorkspace {
+        kind,
+        resolver,
+        members: resolved,
+        default_members: defaults,
+        patches,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// JSON & text formatting
+// ---------------------------------------------------------------------------
+
+priv fn push_json_str(mut out: str, s: str) {
+    out.push("\"")
+    let hex: view str = "0123456789abcdef"
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else if b < 0x20 {
+            let hi = (b >> 4).to_u64()
+            let lo = (b & 0x0f).to_u64()
+            let hi_s: view str = hex[hi..hi + 1]
+            let lo_s: view str = hex[lo..lo + 1]
+            out.push("\\u00$hi_s$lo_s")
+        } else if b < 0x80 {
+            let cs: view str = s[i..i + 1]
+            out.push(cs)
+        } else if b >= 0xc0 {
+            let ch_len: u64 = if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else { 2 }
+            if i + ch_len <= s.len() {
+                let cs: view str = s[i..i + ch_len]
+                out.push(cs)
+            }
+        }
+    }
+    out.push("\"")
+}
+
+/// Renders a resolved workspace as RFC 8259 JSON.
+pub fn render_workspace_json(ws: ResolvedWorkspace) -> str {
+    let kind_s = if ws.kind is .Virtual { "virtual" } else { "root_package" }
+    let out = "{\"kind\":\"$kind_s\",\"resolver\":${ws.resolver},\"members\":["
+    for i in 0..ws.members.len() {
+        if i > 0 { out.push(",") }
+        let m = ws.members[i]
+        let def_s = if m.is_default { "true" } else { "false" }
+        let root_s = if m.is_root { "true" } else { "false" }
+        out.push("{\"name\":")
+        push_json_str(mut out, m.name)
+        out.push(",\"path\":")
+        push_json_str(mut out, m.rel_path)
+        out.push(",\"version\":")
+        push_json_str(mut out, m.version)
+        out.push(",\"edition\":")
+        push_json_str(mut out, m.edition)
+        out.push(",\"default\":$def_s,\"root\":$root_s,\"deps\":[")
+        for j in 0..m.deps.len() {
+            if j > 0 { out.push(",") }
+            let d = m.deps[j]
+            out.push("{\"name\":")
+            push_json_str(mut out, d.name)
+            out.push(",\"version\":")
+            push_json_str(mut out, d.version)
+            out.push(",\"workspace\":${if d.from_workspace { "true" } else { "false" }},\"features\":[")
+            for k in 0..d.features.len() {
+                if k > 0 { out.push(",") }
+                push_json_str(mut out, d.features[k])
+            }
+            out.push("]}")
+        }
+        out.push("]}")
+    }
+    out.push("],\"default_members\":[")
+    for i in 0..ws.default_members.len() {
+        if i > 0 { out.push(",") }
+        push_json_str(mut out, ws.default_members[i])
+    }
+    out.push("]}\n")
+    out
+}
+
+priv fn render_workspace_text(ws: ResolvedWorkspace) -> str {
+    let kind_s = if ws.kind is .Virtual { "virtual" } else { "root-package" }
+    let out = "workspace ($kind_s, resolver=${ws.resolver}, members=${ws.members.len()})\n"
+    for i in 0..ws.members.len() {
+        let m = ws.members[i]
+        let tag = if m.is_default { " [default]" } else { "" }
+        out.push("  ${m.name} (${m.version}, ed ${m.edition}) @ ${m.rel_path}$tag\n")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem loader, CLI, and throughput benchmark
+// ---------------------------------------------------------------------------
+
+priv struct WalkItem {
+    abs: str
+    rel: str
+}
+
+/// Loads and resolves a Cargo workspace from `root_dir` on disk.
+pub fn load_workspace_fs(root_dir: str) -> Result<ResolvedWorkspace, WorkspaceError> needs { std.sys.Fs } {
+    let root_manifest = std.path.join(root_dir, "Cargo.toml")
+    let root_toml = std.sys.Fs.read_text(root_manifest) catch {
+        std.sys.IoError { .. } => return .Err(WorkspaceError { code: "io_error", message: "failed reading `$root_manifest`" }),
+        std.Malformed { .. } => return .Err(WorkspaceError { code: "invalid_utf8", message: "invalid UTF-8 in `$root_manifest`" }),
+    }
+    let stack: Vec<WalkItem> = [WalkItem { abs: root_dir.clone(), rel: "" }]
+    let dirs: Vec<str> = []
+    let manifests: Vec<MemberManifest> = []
+    while (try stack.pop()).ok() is .Some(cur) {
+        let entries = std.sys.Fs.list(cur.abs) catch {
+            std.sys.IoError { .. } => return .Err(WorkspaceError { code: "io_error", message: "failed listing `${cur.abs}`" }),
+        }
+        let has_cargo = false
+        for entry in move entries {
+            let name = entry.name
+            if entry.kind is .File && name == "Cargo.toml" && !cur.rel.is_empty() {
+                has_cargo = true
+            } else if entry.kind is .Dir {
+                if name != "target" && name != ".git" && name != ".blood" && name != "node_modules" {
+                    let child_rel = if cur.rel.is_empty() { name.clone() } else { "${cur.rel}/$name" }
+                    let child_abs = std.path.join(cur.abs, name)
+                    dirs.push(child_rel.clone())
+                    stack.push(WalkItem { abs: child_abs, rel: child_rel })
+                }
+            }
+        }
+        if has_cargo {
+            let mp = std.path.join(cur.abs, "Cargo.toml")
+            let mtoml = std.sys.Fs.read_text(mp) catch {
+                std.sys.IoError { .. } => return .Err(WorkspaceError { code: "io_error", message: "failed reading `$mp`" }),
+                std.Malformed { .. } => return .Err(WorkspaceError { code: "invalid_utf8", message: "invalid UTF-8 in `$mp`" }),
+            }
+            manifests.push(MemberManifest { rel_path: cur.rel, toml: mtoml })
+        }
+    }
+    resolve_workspace(root_toml, manifests, dirs)
+}
+
+pub fn parse_cli(args: Vec<str>) -> Result<CliOptions, str> {
+    let options = CliOptions {
+        cmd: "resolve",
+        path: ".",
+        pattern: "",
+        candidates: [],
+        json: false,
+        bench_iters: 5000,
+        show_help: false,
+    }
+    if args.len() == 0 {
+        options.show_help = true
+        return .Ok(options)
+    }
+    let i: u64 = 0
+    if args[0] == "resolve" || args[0] == "validate" || args[0] == "glob" || args[0] == "bench" || args[0] == "--bench" {
+        options.cmd = if args[0] == "--bench" { "bench" } else { args[0].clone() }
+        i = 1
+    } else if args[0] == "-h" || args[0] == "--help" {
+        options.show_help = true
+        return .Ok(options)
+    }
+    let pos: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            options.show_help = true
+            i = i + 1
+        } else if a == "--json" {
+            options.json = true
+            i = i + 1
+        } else if a.starts_with("-") {
+            return .Err("unknown flag `$a`")
+        } else if options.cmd == "bench" {
+            let n = std.num.parse_u64(a) catch {
+                Malformed { .. } => return .Err("invalid bench iteration count `$a`"),
+                std.Overflow { .. } => return .Err("bench iteration count overflow"),
+            }
+            if n == 0 {
+                return .Err("bench iterations must be >= 1")
+            }
+            options.bench_iters = n
+            i = i + 1
+        } else if options.cmd == "glob" {
+            if pos == 0 {
+                options.pattern = a.clone()
+                pos = 1
+            } else {
+                options.candidates.push(a.clone())
+            }
+            i = i + 1
+        } else {
+            options.path = a.clone()
+            i = i + 1
+        }
+    }
+    .Ok(options)
+}
+
+priv fn usage() -> str {
+    "usage:\n  quarz-pkg-workspace resolve [--json] [DIR]\n  quarz-pkg-workspace validate [--json] [DIR]\n  quarz-pkg-workspace glob PATTERN PATH...\n  quarz-pkg-workspace bench [ITERS]\n"
+}
+
+priv fn write_stdout(s: str) -> bool needs { std.sys.Stdio } {
+    let r: Option<()> = try std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())
+    r.is_some()
+}
+
+priv fn run_bench(iters: u64) -> str needs { std.sys.Clock } {
+    let root_toml = "[workspace]\nmembers = [\"crates/*\", \"apps/cli\"]\nexclude = [\"crates/legacy\"]\ndefault-members = [\"crates/core\", \"apps/cli\"]\nresolver = \"2\"\n[workspace.package]\nversion = \"1.4.0\"\nedition = \"2021\"\nlicense = \"MIT\"\n[workspace.dependencies]\nserde = { version = \"1.0\", features = [\"derive\"] }\ntokio = { version = \"1.38\", features = [\"rt-multi-thread\"] }\n[patch.crates-io]\ncore = { path = \"crates/core\" }\n"
+    let manifests: Vec<MemberManifest> = [
+        MemberManifest { rel_path: "crates/core", toml: "[package]\nname = \"core\"\nversion.workspace = true\nedition.workspace = true\nlicense.workspace = true\n[dependencies]\nserde = { workspace = true, features = [\"std\"] }\n" },
+        MemberManifest { rel_path: "crates/net", toml: "[package]\nname = \"net\"\nversion.workspace = true\nedition.workspace = true\n[dependencies]\ntokio.workspace = true\n" },
+        MemberManifest { rel_path: "crates/legacy", toml: "[package]\nname = \"legacy\"\nversion = \"0.1.0\"\n" },
+        MemberManifest { rel_path: "apps/cli", toml: "[package]\nname = \"cli\"\nversion.workspace = true\nedition.workspace = true\n[dependencies]\nserde.workspace = true\ntokio = { workspace = true, features = [\"macros\"] }\n" },
+    ]
+    let dirs: Vec<str> = ["crates/core", "crates/net", "crates/legacy", "crates/docs", "apps/cli"]
+    let t0 = std.sys.Clock.now()
+    let total_members: u64 = 0
+    for _i in 0..iters {
+        let res = resolve_workspace(root_toml, manifests, dirs)
+        if res is .Ok(ws) {
+            total_members = total_members + ws.members.len()
+        }
+    }
+    let dt = std.sys.Clock.now() - t0
+    let ms = dt / 1000000
+    let ops = if dt > 0 { (iters * 1000000000) / dt } else { 0 }
+    "quarz-pkg-workspace bench ($iters resolves, $total_members members)\n  rate: $ops resolves/s ($ms ms)\n"
+}
+
+/// Runs the CLI against `args`, returning the process exit code (0 ok, 1 validation error, 2 CLI/IO error).
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let options = match parse_cli(args) {
+        .Ok(o) => o,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("quarz-pkg-workspace: $msg")
+            return 2
+        },
+    }
+    if options.show_help {
+        if write_stdout(usage()) { return 0 } else { return 2 }
+    }
+    if options.cmd == "bench" {
+        if write_stdout(run_bench(options.bench_iters)) { return 0 } else { return 2 }
+    }
+    if options.cmd == "glob" {
+        let hits = match glob_expand(options.pattern, options.candidates) {
+            .Ok(v) => v,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("quarz-pkg-workspace: ${e.code}: ${e.message}")
+                return 2
+            },
+        }
+        let out = std.text.join(hits, "\n")
+        if !out.is_empty() {
+            out.push("\n")
+        }
+        if write_stdout(out) { return 0 } else { return 2 }
+    }
+    let ws = match load_workspace_fs(options.path) {
+        .Ok(w) => w,
+        .Err(e) => {
+            if options.json {
+                let err_out = "{\"ok\":false,\"code\":"
+                push_json_str(mut err_out, e.code)
+                err_out.push(",\"message\":")
+                push_json_str(mut err_out, e.message)
+                err_out.push("}\n")
+                if !write_stdout(err_out) { return 2 }
+            } else {
+                std.sys.Stdio.eprintln("quarz-pkg-workspace: ${e.code}: ${e.message}")
+            }
+            return 1
+        },
+    }
+    if options.cmd == "validate" {
+        if options.json {
+            if write_stdout("{\"ok\":true,\"members\":${ws.members.len()},\"resolver\":${ws.resolver}}\n") { return 0 } else { return 2 }
+        }
+        if write_stdout("ok: ${ws.members.len()} members (resolver=${ws.resolver})\n") { return 0 } else { return 2 }
+    }
+    let out = if options.json { render_workspace_json(ws) } else { render_workspace_text(ws) }
+    if write_stdout(out) { 0 } else { 2 }
+}
+
+/// CLI entrypoint for `quarz-pkg-workspace`.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args)
+    }
+}

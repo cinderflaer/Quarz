@@ -1,0 +1,1720 @@
+namespace quarz_store_flate
+
+// Pure Blood RFC 1951 DEFLATE (stored BTYPE=00, fixed Huffman BTYPE=01, and
+// dynamic Huffman BTYPE=10 with LZ77 hash matching), RFC 1952 Gzip, and
+// RFC 1950 Zlib encoder/decoder with 9-bit fast Huffman tables and anti-bomb limits.
+
+pub const DEFAULT_MAX_OUTPUT: u64 = 67_108_864
+pub const DEFAULT_MAX_RATIO: u64 = 1032
+priv const WINDOW_SIZE: u64 = 32_768
+priv const MIN_MATCH: u64 = 3
+priv const MAX_MATCH: u64 = 258
+priv const MAX_STORED_BLOCK: u64 = 65_535
+priv const MAX_BLOCK_TOKENS: u64 = 32_768
+priv const HASH_SIZE: u64 = 32_768
+priv const HASH_MASK: u64 = 32_767
+priv const MAX_CODE_BITS: u64 = 15
+priv const MAX_CL_BITS: u64 = 7
+priv const FAST_BITS: u64 = 9
+priv const FAST_SIZE: u64 = 512
+priv const FAST_MASK: u64 = 511
+priv const DEFAULT_BENCH_BYTES: u64 = 262_144
+priv const TOKEN_MATCH_FLAG: u32 = 0x80000000
+priv const ADLER_MOD: u64 = 65_521
+priv const ADLER_NMAX: u64 = 5552
+
+@derive(Copy, Eq, Show)
+pub enum FlateError {
+    UnexpectedEof
+    InvalidBlockType
+    InvalidStoredLength
+    InvalidHuffmanCode
+    InvalidSymbol
+    InvalidDistance
+    InvalidCodeLengths
+    OversizedOutput
+    BombRatioExceeded
+    TrailingData
+    InvalidHeader
+    InvalidChecksum
+    InvalidSize
+}
+
+@derive(Copy, Eq, Show)
+pub struct InflateLimits {
+    pub max_output: u64 = DEFAULT_MAX_OUTPUT
+    pub max_ratio: u64 = 0
+}
+
+@derive(Copy)
+priv struct BitReader {
+    pos: u64 = 0
+    bit_buf: u64 = 0
+    bit_count: u64 = 0
+}
+
+@derive(Copy)
+priv struct BitWriter {
+    bit_buf: u64 = 0
+    bit_count: u64 = 0
+}
+
+priv struct HuffTable {
+    fast: Vec<u32>
+    counts: [u16; 16]
+    symbols: Vec<u16>
+    max_bits: u64
+    empty: bool
+}
+
+priv const LEN_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10,
+    11, 13, 15, 17,
+    19, 23, 27, 31,
+    35, 43, 51, 59,
+    67, 83, 99, 115,
+    131, 163, 195, 227,
+    258,
+]
+
+priv const LEN_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1,
+    2, 2, 2, 2,
+    3, 3, 3, 3,
+    4, 4, 4, 4,
+    5, 5, 5, 5,
+    0,
+]
+
+priv const DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4,
+    5, 7, 9, 13,
+    17, 25, 33, 49,
+    65, 97, 129, 193,
+    257, 385, 513, 769,
+    1025, 1537, 2049, 3073,
+    4097, 6145, 8193, 12289,
+    16385, 24577,
+]
+
+priv const DIST_EXTRA: [u8; 30] = [
+    0, 0, 0, 0,
+    1, 1, 2, 2,
+    3, 3, 4, 4,
+    5, 5, 6, 6,
+    7, 7, 8, 8,
+    9, 9, 10, 10,
+    11, 11, 12, 12,
+    13, 13,
+]
+
+priv const CL_ORDER: [u8; 19] = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+]
+
+// CRC-32 IEEE 802.3 (polynomial 0xEDB88320, reflected) for RFC 1952 Gzip.
+priv fn build_crc32_table() -> [u32; 256] {
+    let tbl: [u32; 256] = [0; 256]
+    for i in 0..256 {
+        let c = loop (k: u64 = 0, v: u32 = i.to_u32()) {
+            if k >= 8 { break v }
+            let next = if (v & 1) != 0 {
+                (v >> 1) ^ 0xEDB88320
+            } else {
+                v >> 1
+            }
+            continue(k + 1, next)
+        }
+        tbl[i] = c
+    }
+    tbl
+}
+
+// Computes the RFC 1952 IEEE CRC-32 checksum over `data`.
+pub fn crc32_ieee(data: [u8]) -> u32 {
+    let tbl = build_crc32_table()
+    let n = data.len()
+    let crc = loop (i: u64 = 0, c: u32 = 0xFFFFFFFF) {
+        if i >= n { break c }
+        let idx = ((c ^ data[i].to_u32()) & 0xFF).to_u64()
+        continue(i + 1, (c >> 8) ^ tbl[idx])
+    }
+    crc ^ 0xFFFFFFFF
+}
+
+// Computes the RFC 1950 Adler-32 checksum using deferred modulo (NMAX=5552).
+pub fn adler32(data: [u8]) -> u32 {
+    let n = data.len()
+    let s1: u64 = 1
+    let s2: u64 = 0
+    let pos: u64 = 0
+    while pos < n {
+        let rem = n - pos
+        let chunk = if rem < ADLER_NMAX { rem } else { ADLER_NMAX }
+        let end = pos + chunk
+        let i = pos
+        while i + 8 <= end {
+            s1 += data[i].to_u64()
+            s2 += s1
+            s1 += data[i + 1].to_u64()
+            s2 += s1
+            s1 += data[i + 2].to_u64()
+            s2 += s1
+            s1 += data[i + 3].to_u64()
+            s2 += s1
+            s1 += data[i + 4].to_u64()
+            s2 += s1
+            s1 += data[i + 5].to_u64()
+            s2 += s1
+            s1 += data[i + 6].to_u64()
+            s2 += s1
+            s1 += data[i + 7].to_u64()
+            s2 += s1
+            i += 8
+        }
+        while i < end {
+            s1 += data[i].to_u64()
+            s2 += s1
+            i += 1
+        }
+        s1 = s1 % ADLER_MOD
+        s2 = s2 % ADLER_MOD
+        pos = end
+    }
+    ((s2 << 16) | s1).to_u32()
+}
+
+@overflow(wrap)
+priv fn hash4_u32(v: u32) -> u64 {
+    ((v * 0x9E3779B1) >> (32 - 15)).to_u64() & HASH_MASK
+}
+
+priv fn hash_at(input: [u8], pos: u64) -> u64 {
+    let b0 = input[pos].to_u32()
+    let b1 = input[pos + 1].to_u32() << 8
+    let b2 = input[pos + 2].to_u32() << 16
+    let b3 = input[pos + 3].to_u32() << 24
+    hash4_u32(b0 | b1 | b2 | b3)
+}
+
+priv fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if a > std.u64.MAX / b {
+        std.u64.MAX
+    } else {
+        a * b
+    }
+}
+
+priv fn rev_bits(code: u64, nbits: u64) -> u64 {
+    loop (i: u64 = 0, src: u64 = code, dst: u64 = 0) {
+        if i >= nbits { break dst }
+        continue(i + 1, src >> 1, (dst << 1) | (src & 1))
+    }
+}
+
+priv fn write_bits(mut bw: BitWriter, mut out: std.bytes.Bytes, val: u64, nbits: u64) {
+    if nbits == 0 {
+        return
+    }
+    let mask = (1 << nbits) - 1
+    bw.bit_buf = bw.bit_buf | ((val & mask) << bw.bit_count)
+    bw.bit_count += nbits
+    while bw.bit_count >= 8 {
+        out.push_byte((bw.bit_buf & 0xFF).to_u8())
+        bw.bit_buf = bw.bit_buf >> 8
+        bw.bit_count -= 8
+    }
+}
+
+priv fn flush_writer(mut bw: BitWriter, mut out: std.bytes.Bytes) {
+    if bw.bit_count > 0 {
+        out.push_byte((bw.bit_buf & 0xFF).to_u8())
+        bw.bit_buf = 0
+        bw.bit_count = 0
+    }
+}
+
+priv fn fill_bits(mut br: BitReader, data: [u8], need: u64) {
+    let n = data.len()
+    while br.bit_count < need && br.pos < n && br.bit_count <= 56 {
+        br.bit_buf = br.bit_buf | (data[br.pos].to_u64() << br.bit_count)
+        br.pos += 1
+        br.bit_count += 8
+    }
+}
+
+priv fn read_bits(mut br: BitReader, data: [u8], nbits: u64) -> Result<u64, FlateError> {
+    if nbits == 0 {
+        return .Ok(0)
+    }
+    fill_bits(mut br, data, nbits)
+    if br.bit_count < nbits {
+        return .Err(.UnexpectedEof)
+    }
+    let mask = (1 << nbits) - 1
+    let val = br.bit_buf & mask
+    br.bit_buf = br.bit_buf >> nbits
+    br.bit_count -= nbits
+    .Ok(val)
+}
+
+priv fn align_reader_byte(mut br: BitReader) {
+    let drop = br.bit_count & 7
+    if drop > 0 {
+        br.bit_buf = br.bit_buf >> drop
+        br.bit_count -= drop
+    }
+    let buffered_bytes = br.bit_count >> 3
+    if buffered_bytes <= br.pos {
+        br.pos -= buffered_bytes
+    } else {
+        br.pos = 0
+    }
+    br.bit_buf = 0
+    br.bit_count = 0
+}
+
+priv fn read_u16_aligned(mut br: BitReader, data: [u8]) -> Result<u64, FlateError> {
+    if br.pos + 2 > data.len() {
+        return .Err(.UnexpectedEof)
+    }
+    let lo = data[br.pos].to_u64()
+    let hi = data[br.pos + 1].to_u64()
+    br.pos += 2
+    .Ok(lo | (hi << 8))
+}
+
+priv fn read_u32_le(data: [u8], pos: u64) -> Result<u32, FlateError> {
+    if pos + 4 > data.len() {
+        return .Err(.UnexpectedEof)
+    }
+    let b0 = data[pos].to_u32()
+    let b1 = data[pos + 1].to_u32() << 8
+    let b2 = data[pos + 2].to_u32() << 16
+    let b3 = data[pos + 3].to_u32() << 24
+    .Ok(b0 | b1 | b2 | b3)
+}
+
+priv fn read_u32_be(data: [u8], pos: u64) -> Result<u32, FlateError> {
+    if pos + 4 > data.len() {
+        return .Err(.UnexpectedEof)
+    }
+    let b0 = data[pos].to_u32() << 24
+    let b1 = data[pos + 1].to_u32() << 16
+    let b2 = data[pos + 2].to_u32() << 8
+    let b3 = data[pos + 3].to_u32()
+    .Ok(b0 | b1 | b2 | b3)
+}
+
+priv fn check_output_budget(cur_len: u64, add: u64, input_len: u64, limits: InflateLimits) -> Result<(), FlateError> {
+    if add > limits.max_output || cur_len > limits.max_output - add {
+        return .Err(.OversizedOutput)
+    }
+    if limits.max_ratio > 0 {
+        let cap = sat_mul_u64(input_len, limits.max_ratio)
+        if add > cap || cur_len > cap - add {
+            return .Err(.BombRatioExceeded)
+        }
+    }
+    .Ok(())
+}
+
+priv fn build_huff_table(lengths: [u8], allow_single: bool) -> Result<HuffTable, FlateError> {
+    let counts: [u16; 16] = [0; 16]
+    let num_syms = lengths.len()
+    let max_len: u64 = 0
+    for i in 0..num_syms {
+        let l = lengths[i].to_u64()
+        if l > MAX_CODE_BITS {
+            return .Err(.InvalidCodeLengths)
+        }
+        if l > 0 {
+            counts[l] += 1
+            if l > max_len {
+                max_len = l
+            }
+        }
+    }
+    if max_len == 0 {
+        if allow_single {
+            return .Ok(HuffTable {
+                fast: Vec.filled(FAST_SIZE, 0),
+                counts: counts,
+                symbols: [],
+                max_bits: 0,
+                empty: true,
+            })
+        }
+        return .Err(.InvalidHuffmanCode)
+    }
+
+    let left: i64 = 1
+    let total_syms: u64 = 0
+    for len in 1..=MAX_CODE_BITS {
+        left = (left << 1) - counts[len].to_i64()
+        if left < 0 {
+            return .Err(.InvalidHuffmanCode)
+        }
+        total_syms += counts[len].to_u64()
+    }
+    if left > 0 && !(allow_single && total_syms == 1) {
+        return .Err(.InvalidHuffmanCode)
+    }
+
+    let offsets: [u64; 16] = [0; 16]
+    let next_code: [u64; 16] = [0; 16]
+    let running: u64 = 0
+    let code: u64 = 0
+    for len in 1..=MAX_CODE_BITS {
+        offsets[len] = running
+        running += counts[len].to_u64()
+        code = (code + counts[len - 1].to_u64()) << 1
+        next_code[len] = code
+    }
+
+    let symbols: Vec<u16> = Vec.filled(total_syms, 0)
+    let fast: Vec<u32> = Vec.filled(FAST_SIZE, 0)
+    for sym in 0..num_syms {
+        let len = lengths[sym].to_u64()
+        if len == 0 {
+            continue
+        }
+        let off = offsets[len]
+        symbols[off] = sym.to_u16()
+        offsets[len] = off + 1
+
+        let c = next_code[len]
+        next_code[len] = c + 1
+        if len <= FAST_BITS {
+            let rcode = rev_bits(c, len)
+            let step = 1 << len
+            let entry: u32 = ((sym.to_u32()) << 4) | len.to_u32()
+            loop (idx: u64 = rcode) {
+                if idx >= FAST_SIZE { break }
+                fast[idx] = entry
+                continue(idx + step)
+            }
+        }
+    }
+
+    .Ok(HuffTable {
+        fast: fast,
+        counts: counts,
+        symbols: symbols,
+        max_bits: max_len,
+        empty: false,
+    })
+}
+
+priv fn build_fixed_lit_table() -> Result<HuffTable, FlateError> {
+    let lens: [u8; 288] = [0; 288]
+    for i in 0..144 { lens[i] = 8 }
+    for i in 144..256 { lens[i] = 9 }
+    for i in 256..280 { lens[i] = 7 }
+    for i in 280..288 { lens[i] = 8 }
+    build_huff_table(lens, false)
+}
+
+priv fn build_fixed_dist_table() -> Result<HuffTable, FlateError> {
+    let lens: [u8; 32] = [5; 32]
+    build_huff_table(lens, false)
+}
+
+priv fn decode_huff_sym(table: HuffTable, mut br: BitReader, data: [u8]) -> Result<u64, FlateError> {
+    if table.empty {
+        return .Err(.InvalidHuffmanCode)
+    }
+    fill_bits(mut br, data, table.max_bits)
+    if br.bit_count > 0 {
+        let entry = table.fast[br.bit_buf & FAST_MASK]
+        if entry != 0 {
+            let len = (entry & 0xF).to_u64()
+            if br.bit_count >= len {
+                br.bit_buf = br.bit_buf >> len
+                br.bit_count -= len
+                return .Ok((entry >> 4).to_u64())
+            }
+            return .Err(.UnexpectedEof)
+        }
+    }
+
+    let code: u64 = 0
+    let first: u64 = 0
+    let index: u64 = 0
+    loop (len: u64 = 1) {
+        if len > table.max_bits {
+            break .Err(.InvalidHuffmanCode)
+        }
+        let bit = match read_bits(mut br, data, 1) {
+            .Ok(b) => b,
+            .Err(e) => break .Err(e),
+        }
+        code = (code << 1) | bit
+        let count = table.counts[len].to_u64()
+        if code >= first && code - first < count {
+            break .Ok(table.symbols[index + (code - first)].to_u64())
+        }
+        index += count
+        first = (first + count) << 1
+        continue(len + 1)
+    }
+}
+
+priv fn copy_match(mut out: Vec<u8>, dist: u64, match_len: u64) -> Result<(), FlateError> {
+    let cur = out.len()
+    if dist == 0 || dist > cur {
+        return .Err(.InvalidDistance)
+    }
+    let start = cur - dist
+    for i in 0..match_len {
+        let b = out[start + i]
+        out.push(b)
+    }
+    .Ok(())
+}
+
+priv fn decode_huff_block(
+    lit_table: HuffTable,
+    dist_table: HuffTable,
+    mut br: BitReader,
+    data: [u8],
+    mut out: Vec<u8>,
+    limits: InflateLimits,
+    budget_input_len: u64,
+) -> Result<(), FlateError> {
+    loop {
+        let sym = match decode_huff_sym(lit_table, mut br, data) {
+            .Ok(s) => s,
+            .Err(e) => break .Err(e),
+        }
+        if sym < 256 {
+            if check_output_budget(out.len(), 1, budget_input_len, limits) is .Err(e) {
+                break .Err(e)
+            }
+            out.push(sym.to_u8())
+            continue
+        }
+        if sym == 256 {
+            break .Ok(())
+        }
+        if sym > 285 {
+            break .Err(.InvalidSymbol)
+        }
+        let lidx = sym - 257
+        let lextra = LEN_EXTRA[lidx].to_u64()
+        let lextra_val = match read_bits(mut br, data, lextra) {
+            .Ok(v) => v,
+            .Err(e) => break .Err(e),
+        }
+        let match_len = LEN_BASE[lidx].to_u64() + lextra_val
+        let dsym = match decode_huff_sym(dist_table, mut br, data) {
+            .Ok(s) => s,
+            .Err(e) => break .Err(e),
+        }
+        if dsym > 29 {
+            break .Err(.InvalidDistance)
+        }
+        let dextra = DIST_EXTRA[dsym].to_u64()
+        let dextra_val = match read_bits(mut br, data, dextra) {
+            .Ok(v) => v,
+            .Err(e) => break .Err(e),
+        }
+        let dist = DIST_BASE[dsym].to_u64() + dextra_val
+        if check_output_budget(out.len(), match_len, budget_input_len, limits) is .Err(e) {
+            break .Err(e)
+        }
+        if copy_match(mut out, dist, match_len) is .Err(e) {
+            break .Err(e)
+        }
+        continue
+    }
+}
+
+priv fn decode_dynamic_tables(mut br: BitReader, data: [u8]) -> Result<(HuffTable, HuffTable), FlateError> {
+    let raw_hlit = match read_bits(mut br, data, 5) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let raw_hdist = match read_bits(mut br, data, 5) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let raw_hclen = match read_bits(mut br, data, 4) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let hlit = raw_hlit + 257
+    let hdist = raw_hdist + 1
+    let hclen = raw_hclen + 4
+    if hlit > 286 || hdist > 30 {
+        return .Err(.InvalidCodeLengths)
+    }
+
+    let cl_lens: [u8; 19] = [0; 19]
+    for i in 0..hclen {
+        let v = match read_bits(mut br, data, 3) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(e),
+        }
+        cl_lens[CL_ORDER[i].to_u64()] = v.to_u8()
+    }
+    let cl_table = match build_huff_table(cl_lens, true) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    if cl_table.empty {
+        return .Err(.InvalidCodeLengths)
+    }
+
+    let total = hlit + hdist
+    let all_lens: Vec<u8> = Vec.filled(total, 0)
+    let filled: Result<(), FlateError> = loop (i: u64 = 0) {
+        if i >= total { break .Ok(()) }
+        let sym = match decode_huff_sym(cl_table, mut br, data) {
+            .Ok(s) => s,
+            .Err(e) => break .Err(e),
+        }
+        if sym < 16 {
+            all_lens[i] = sym.to_u8()
+            continue(i + 1)
+        } else if sym == 16 {
+            if i == 0 {
+                break .Err(.InvalidCodeLengths)
+            }
+            let extra = match read_bits(mut br, data, 2) {
+                .Ok(v) => v,
+                .Err(e) => break .Err(e),
+            }
+            let rep = 3 + extra
+            if i + rep > total {
+                break .Err(.InvalidCodeLengths)
+            }
+            let prev = all_lens[i - 1]
+            for j in 0..rep {
+                all_lens[i + j] = prev
+            }
+            continue(i + rep)
+        } else if sym == 17 {
+            let extra = match read_bits(mut br, data, 3) {
+                .Ok(v) => v,
+                .Err(e) => break .Err(e),
+            }
+            let rep = 3 + extra
+            if i + rep > total {
+                break .Err(.InvalidCodeLengths)
+            }
+            continue(i + rep)
+        } else if sym == 18 {
+            let extra = match read_bits(mut br, data, 7) {
+                .Ok(v) => v,
+                .Err(e) => break .Err(e),
+            }
+            let rep = 11 + extra
+            if i + rep > total {
+                break .Err(.InvalidCodeLengths)
+            }
+            continue(i + rep)
+        } else {
+            break .Err(.InvalidCodeLengths)
+        }
+    }
+    if filled is .Err(e) {
+        return .Err(e)
+    }
+    if all_lens[256] == 0 {
+        return .Err(.InvalidCodeLengths)
+    }
+
+    let lit_lens = all_lens.view_of()[0..hlit]
+    let dist_lens = all_lens.view_of()[hlit..total]
+    let lit_table = match build_huff_table(lit_lens, true) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let dist_table = match build_huff_table(dist_lens, true) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    .Ok((lit_table, dist_table))
+}
+
+priv fn inflate_from(input: [u8], start_pos: u64, limits: InflateLimits, strict_tail: bool) -> Result<(Vec<u8>, u64), FlateError> {
+    let br = BitReader { pos: start_pos, bit_buf: 0, bit_count: 0 }
+    let out: Vec<u8> = []
+    let input_len = input.len()
+    let budget_input_len = if input_len > start_pos { input_len - start_pos } else { 0 }
+    let fixed_lit: Option<HuffTable> = .None
+    let fixed_dist: Option<HuffTable> = .None
+
+    let res: Result<(), FlateError> = loop {
+        let bfinal = match read_bits(mut br, input, 1) {
+            .Ok(b) => b,
+            .Err(e) => break .Err(e),
+        }
+        let btype = match read_bits(mut br, input, 2) {
+            .Ok(b) => b,
+            .Err(e) => break .Err(e),
+        }
+        if btype == 0 {
+            align_reader_byte(mut br)
+            let slen = match read_u16_aligned(mut br, input) {
+                .Ok(v) => v,
+                .Err(e) => break .Err(e),
+            }
+            let snlen = match read_u16_aligned(mut br, input) {
+                .Ok(v) => v,
+                .Err(e) => break .Err(e),
+            }
+            if (slen ^ snlen) != 0xFFFF {
+                break .Err(.InvalidStoredLength)
+            }
+            if br.pos + slen > input_len {
+                break .Err(.UnexpectedEof)
+            }
+            if check_output_budget(out.len(), slen, budget_input_len, limits) is .Err(e) {
+                break .Err(e)
+            }
+            for i in 0..slen {
+                out.push(input[br.pos + i])
+            }
+            br.pos += slen
+        } else if btype == 1 {
+            if fixed_lit is .None {
+                match build_fixed_lit_table() {
+                    .Ok(t) => { fixed_lit = .Some(t) },
+                    .Err(e) => break .Err(e),
+                }
+            }
+            if fixed_dist is .None {
+                match build_fixed_dist_table() {
+                    .Ok(t) => { fixed_dist = .Some(t) },
+                    .Err(e) => break .Err(e),
+                }
+            }
+            let .Some(lt) = fixed_lit else { break .Err(.InvalidHuffmanCode) }
+            let .Some(dt) = fixed_dist else { break .Err(.InvalidHuffmanCode) }
+            if decode_huff_block(lt, dt, mut br, input, mut out, limits, budget_input_len) is .Err(e) {
+                break .Err(e)
+            }
+        } else if btype == 2 {
+            let (lt, dt) = match decode_dynamic_tables(mut br, input) {
+                .Ok(pair) => pair,
+                .Err(e) => break .Err(e),
+            }
+            if decode_huff_block(lt, dt, mut br, input, mut out, limits, budget_input_len) is .Err(e) {
+                break .Err(e)
+            }
+        } else {
+            break .Err(.InvalidBlockType)
+        }
+        if bfinal == 1 {
+            break .Ok(())
+        }
+        continue
+    }
+    if res is .Err(e) {
+        return .Err(e)
+    }
+    if strict_tail {
+        let drop = br.bit_count & 7
+        if drop > 0 {
+            let mask = (1 << drop) - 1
+            if (br.bit_buf & mask) != 0 {
+                return .Err(.TrailingData)
+            }
+        }
+    }
+    align_reader_byte(mut br)
+    if strict_tail && br.pos != input_len {
+        return .Err(.TrailingData)
+    }
+    .Ok((out, br.pos))
+}
+
+// Decompresses an RFC 1951 raw DEFLATE stream using default limits.
+pub fn inflate(input: [u8]) -> Result<Vec<u8>, FlateError> {
+    inflate_with_limits(input, InflateLimits {})
+}
+
+// Decompresses an RFC 1951 raw DEFLATE stream enforcing `limits.max_output` and optional `limits.max_ratio`.
+pub fn inflate_with_limits(input: [u8], limits: InflateLimits) -> Result<Vec<u8>, FlateError> {
+    match inflate_from(input, 0, limits, false) {
+        .Ok((out, _)) => .Ok(out),
+        .Err(e) => .Err(e),
+    }
+}
+
+// Strict variant of `inflate_with_limits` that rejects non-zero padding bits and trailing unread bytes.
+pub fn inflate_strict(input: [u8], limits: InflateLimits) -> Result<Vec<u8>, FlateError> {
+    match inflate_from(input, 0, limits, true) {
+        .Ok((out, _)) => .Ok(out),
+        .Err(e) => .Err(e),
+    }
+}
+
+// Encodes raw bytes using RFC 1951 uncompressed stored blocks (BTYPE=00).
+pub fn deflate_stored(input: [u8]) -> std.bytes.Bytes {
+    let n = input.len()
+    let out = std.bytes.Bytes.with_capacity(n + (n / MAX_STORED_BLOCK + 1) * 5 + 5)
+    if n == 0 {
+        out.push_byte(0x01)
+        out.push_u16_le(0)
+        out.push_u16_le(0xFFFF)
+        return out
+    }
+    loop (pos: u64 = 0) {
+        let rem = n - pos
+        let chunk = if rem > MAX_STORED_BLOCK { MAX_STORED_BLOCK } else { rem }
+        let bfinal: u8 = if pos + chunk >= n { 1 } else { 0 }
+        out.push_byte(bfinal)
+        out.push_u16_le(chunk.to_u16())
+        out.push_u16_le((chunk ^ 0xFFFF).to_u16())
+        out.push_bytes(input[pos..pos + chunk])
+        if bfinal == 1 {
+            break
+        }
+        continue(pos + chunk)
+    }
+    out
+}
+
+priv fn emit_fixed_lit(mut bw: BitWriter, mut out: std.bytes.Bytes, sym: u64) {
+    if sym < 144 {
+        let code = rev_bits(0x30 + sym, 8)
+        write_bits(mut bw, mut out, code, 8)
+    } else if sym < 256 {
+        let code = rev_bits(0x190 + (sym - 144), 9)
+        write_bits(mut bw, mut out, code, 9)
+    } else if sym < 280 {
+        let code = rev_bits(sym - 256, 7)
+        write_bits(mut bw, mut out, code, 7)
+    } else {
+        let code = rev_bits(0xC0 + (sym - 280), 8)
+        write_bits(mut bw, mut out, code, 8)
+    }
+}
+
+priv fn fixed_lit_len(sym: u64) -> u64 {
+    if sym < 144 { 8 } else if sym < 256 { 9 } else if sym < 280 { 7 } else { 8 }
+}
+
+priv fn find_len_code(match_len: u64) -> u64 {
+    if match_len == 258 {
+        return 28
+    }
+    loop (i: u64 = 0) {
+        if i >= 28 { break 28 }
+        if match_len < LEN_BASE[i + 1].to_u64() {
+            break i
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn find_dist_code(dist: u64) -> u64 {
+    loop (i: u64 = 0) {
+        if i >= 29 { break 29 }
+        if dist < DIST_BASE[i + 1].to_u64() {
+            break i
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn emit_fixed_match(mut bw: BitWriter, mut out: std.bytes.Bytes, match_len: u64, dist: u64) {
+    let lidx = find_len_code(match_len)
+    emit_fixed_lit(mut bw, mut out, 257 + lidx)
+    let lextra = LEN_EXTRA[lidx].to_u64()
+    if lextra > 0 {
+        write_bits(mut bw, mut out, match_len - LEN_BASE[lidx].to_u64(), lextra)
+    }
+    let didx = find_dist_code(dist)
+    write_bits(mut bw, mut out, rev_bits(didx, 5), 5)
+    let dextra = DIST_EXTRA[didx].to_u64()
+    if dextra > 0 {
+        write_bits(mut bw, mut out, dist - DIST_BASE[didx].to_u64(), dextra)
+    }
+}
+
+// Fast LZ77 + fixed Huffman (BTYPE=01) raw RFC 1951 DEFLATE compressor.
+pub fn deflate_fixed(input: [u8]) -> std.bytes.Bytes {
+    let n = input.len()
+    let out = std.bytes.Bytes.with_capacity(if n < 64 { n + 16 } else { n })
+    let bw = BitWriter {}
+
+    write_bits(mut bw, mut out, 1, 1)
+    write_bits(mut bw, mut out, 1, 2)
+
+    if n < 4 {
+        for i in 0..n {
+            emit_fixed_lit(mut bw, mut out, input[i].to_u64())
+        }
+        emit_fixed_lit(mut bw, mut out, 256)
+        flush_writer(mut bw, mut out)
+        return out
+    }
+
+    let head: Vec<i64> = Vec.filled(HASH_SIZE, -1)
+    loop (pos: u64 = 0) {
+        if pos >= n {
+            break
+        }
+        if pos + 4 <= n {
+            let h = hash_at(input, pos)
+            let cand = head[h]
+            head[h] = pos.to_i64()
+            if cand >= 0 {
+                let cpos = cand.to_u64()
+                let dist = pos - cpos
+                if dist >= 1 && dist <= WINDOW_SIZE &&
+                    input[cpos] == input[pos] &&
+                    input[cpos + 1] == input[pos + 1] &&
+                    input[cpos + 2] == input[pos + 2] {
+                    let rem = n - pos
+                    let limit = if rem < MAX_MATCH { rem } else { MAX_MATCH }
+                    let best_len = loop (k: u64 = MIN_MATCH) {
+                        if k >= limit { break k }
+                        if input[cpos + k] != input[pos + k] { break k }
+                        continue(k + 1)
+                    }
+                    emit_fixed_match(mut bw, mut out, best_len, dist)
+                    let next_pos = pos + best_len
+                    if pos + 1 + 4 <= n {
+                        head[hash_at(input, pos + 1)] = (pos + 1).to_i64()
+                    }
+                    if next_pos > pos + 2 && next_pos - 1 + 4 <= n {
+                        head[hash_at(input, next_pos - 1)] = (next_pos - 1).to_i64()
+                    }
+                    continue(next_pos)
+                }
+            }
+        }
+        emit_fixed_lit(mut bw, mut out, input[pos].to_u64())
+        continue(pos + 1)
+    }
+
+    emit_fixed_lit(mut bw, mut out, 256)
+    flush_writer(mut bw, mut out)
+    out
+}
+
+// Builds length-limited canonical Huffman code lengths (`<= max_bits`) from frequencies.
+// Guarantees a valid complete prefix tree (or single symbol of length 1 when only one symbol is active).
+priv fn build_code_lengths(freqs: [u64], max_bits: u64) -> Vec<u8> {
+    let n = freqs.len()
+    let lens: Vec<u8> = Vec.filled(n, 0)
+    let active_syms: Vec<u64> = []
+    let active_freqs: Vec<u64> = []
+    for i in 0..n {
+        if freqs[i] > 0 {
+            active_syms.push(i)
+            active_freqs.push(freqs[i])
+        }
+    }
+    let m = active_syms.len()
+    if m == 0 {
+        return lens
+    }
+    if m == 1 {
+        lens[active_syms[0]] = 1
+        return lens
+    }
+
+    // Build Huffman tree using a flat node pool (at most 2*m - 1 nodes).
+    let max_nodes = 2 * m - 1
+    let weight: Vec<u64> = Vec.with_capacity(max_nodes)
+    let parent: Vec<i64> = Vec.filled(max_nodes, -1)
+    let used: Vec<bool> = Vec.filled(max_nodes, false)
+    for i in 0..m {
+        weight.push(active_freqs[i])
+    }
+
+    let node_count = m
+    for _ in 0..(m - 1) {
+        let min1: i64 = -1
+        let min1_w: u64 = std.u64.MAX
+        let min2: i64 = -1
+        let min2_w: u64 = std.u64.MAX
+        for j in 0..node_count {
+            if used[j] {
+                continue
+            }
+            let w = weight[j]
+            if w < min1_w {
+                min2 = min1
+                min2_w = min1_w
+                min1 = j.to_i64()
+                min1_w = w
+            } else if w < min2_w {
+                min2 = j.to_i64()
+                min2_w = w
+            }
+        }
+        let p = node_count.to_i64()
+        let i1 = min1.to_u64()
+        let i2 = min2.to_u64()
+        used[i1] = true
+        used[i2] = true
+        parent[i1] = p
+        parent[i2] = p
+        weight.push(min1_w + min2_w)
+        node_count += 1
+    }
+
+    // Compute leaf depths and histogram of bit lengths.
+    let bl_count: [u64; 32] = [0; 32]
+    let overflow: u64 = 0
+    for i in 0..m {
+        let d = loop (cur: i64 = parent[i], depth: u64 = 0) {
+            if cur < 0 { break depth }
+            continue(parent[cur.to_u64()], depth + 1)
+        }
+        let clamped = if d > max_bits {
+            overflow += 1
+            max_bits
+        } else {
+            d
+        }
+        bl_count[clamped] += 1
+    }
+
+    // Rebalance Kraft sum when any depth exceeded `max_bits` (RFC 1951 / zlib algorithm).
+    while overflow > 0 {
+        let bits = max_bits - 1
+        while bits > 0 && bl_count[bits] == 0 {
+            bits -= 1
+        }
+        bl_count[bits] -= 1
+        bl_count[bits + 1] += 2
+        bl_count[max_bits] -= 1
+        overflow = if overflow >= 2 { overflow - 2 } else { 0 }
+    }
+
+    // Assign shorter lengths to higher-frequency symbols via simple index order sort.
+    let order: Vec<u64> = Vec.with_capacity(m)
+    for i in 0..m {
+        order.push(i)
+    }
+    // Insertion sort ascending by frequency (m <= 286).
+    for i in 1..m {
+        let key = order[i]
+        let kf = active_freqs[key]
+        let j = i
+        while j > 0 && active_freqs[order[j - 1]] > kf {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = key
+    }
+
+    let assign_idx: u64 = 0
+    let bits_rev = max_bits
+    while bits_rev >= 1 {
+        let cnt = bl_count[bits_rev]
+        for _ in 0..cnt {
+            if assign_idx < m {
+                let sym = active_syms[order[assign_idx]]
+                lens[sym] = bits_rev.to_u8()
+                assign_idx += 1
+            }
+        }
+        bits_rev -= 1
+    }
+    lens
+}
+
+// Generates bit-reversed canonical LSB-first Huffman codes from code lengths.
+priv fn build_rev_codes(lens: [u8], max_bits: u64) -> Vec<u32> {
+    let n = lens.len()
+    let counts: [u64; 16] = [0; 16]
+    for i in 0..n {
+        let l = lens[i].to_u64()
+        if l > 0 && l <= max_bits {
+            counts[l] += 1
+        }
+    }
+    let next_code: [u64; 16] = [0; 16]
+    let code: u64 = 0
+    for bits in 1..=max_bits {
+        code = (code + counts[bits - 1]) << 1
+        next_code[bits] = code
+    }
+    let out: Vec<u32> = Vec.filled(n, 0)
+    for i in 0..n {
+        let l = lens[i].to_u64()
+        if l > 0 {
+            let c = next_code[l]
+            next_code[l] = c + 1
+            out[i] = rev_bits(c, l).to_u32()
+        }
+    }
+    out
+}
+
+// Run-length encodes combined literal/length + distance code lengths per RFC 1951 §3.2.7.
+priv fn rle_encode_lengths(combined: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let n = combined.len()
+    let syms: Vec<u8> = []
+    let extras: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        let cur = combined[i]
+        let run = loop (k: u64 = 1) {
+            if i + k >= n { break k }
+            if combined[i + k] != cur { break k }
+            continue(k + 1)
+        }
+        if cur == 0 {
+            let rem = run
+            while rem >= 11 {
+                let take = if rem > 138 { 138 } else { rem }
+                syms.push(18)
+                extras.push((take - 11).to_u8())
+                rem -= take
+            }
+            while rem >= 3 {
+                let take = if rem > 10 { 10 } else { rem }
+                syms.push(17)
+                extras.push((take - 3).to_u8())
+                rem -= take
+            }
+            for _ in 0..rem {
+                syms.push(0)
+                extras.push(0)
+            }
+        } else {
+            syms.push(cur)
+            extras.push(0)
+            let rem = run - 1
+            while rem >= 3 {
+                let take = if rem > 6 { 6 } else { rem }
+                syms.push(16)
+                extras.push((take - 3).to_u8())
+                rem -= take
+            }
+            for _ in 0..rem {
+                syms.push(cur)
+                extras.push(0)
+            }
+        }
+        i += run
+    }
+    (syms, extras)
+}
+
+priv fn emit_block_tokens(
+    mut bw: BitWriter,
+    mut out: std.bytes.Bytes,
+    tokens: [u32],
+    lit_codes: [u32],
+    lit_lens: [u8],
+    dist_codes: [u32],
+    dist_lens: [u8],
+) {
+    for i in 0..tokens.len() {
+        let tok = tokens[i]
+        if (tok & TOKEN_MATCH_FLAG) == 0 {
+            let sym = (tok & 0xFF).to_u64()
+            write_bits(mut bw, mut out, lit_codes[sym].to_u64(), lit_lens[sym].to_u64())
+        } else {
+            let dist = ((tok >> 8) & 0xFFFF).to_u64()
+            let match_len = (tok & 0xFF).to_u64() + 3
+            let lidx = find_len_code(match_len)
+            let lsym = 257 + lidx
+            write_bits(mut bw, mut out, lit_codes[lsym].to_u64(), lit_lens[lsym].to_u64())
+            let lextra = LEN_EXTRA[lidx].to_u64()
+            if lextra > 0 {
+                write_bits(mut bw, mut out, match_len - LEN_BASE[lidx].to_u64(), lextra)
+            }
+            let didx = find_dist_code(dist)
+            write_bits(mut bw, mut out, dist_codes[didx].to_u64(), dist_lens[didx].to_u64())
+            let dextra = DIST_EXTRA[didx].to_u64()
+            if dextra > 0 {
+                write_bits(mut bw, mut out, dist - DIST_BASE[didx].to_u64(), dextra)
+            }
+        }
+    }
+    write_bits(mut bw, mut out, lit_codes[256].to_u64(), lit_lens[256].to_u64())
+}
+
+priv fn emit_block_tokens_fixed(mut bw: BitWriter, mut out: std.bytes.Bytes, tokens: [u32]) {
+    for i in 0..tokens.len() {
+        let tok = tokens[i]
+        if (tok & TOKEN_MATCH_FLAG) == 0 {
+            emit_fixed_lit(mut bw, mut out, (tok & 0xFF).to_u64())
+        } else {
+            let dist = ((tok >> 8) & 0xFFFF).to_u64()
+            let match_len = (tok & 0xFF).to_u64() + 3
+            emit_fixed_match(mut bw, mut out, match_len, dist)
+        }
+    }
+    emit_fixed_lit(mut bw, mut out, 256)
+}
+
+priv fn emit_block_dynamic_or_best(
+    mut bw: BitWriter,
+    mut out: std.bytes.Bytes,
+    raw_block: [u8],
+    tokens: [u32],
+    lit_freq: [u64],
+    dist_freq: [u64],
+    bfinal: bool,
+    force_dynamic: bool,
+) {
+    let bfin_val: u64 = if bfinal { 1 } else { 0 }
+
+    let lit_lens = build_code_lengths(lit_freq, MAX_CODE_BITS)
+    let dist_lens = build_code_lengths(dist_freq, MAX_CODE_BITS)
+
+    // Trim trailing zeros while preserving minimum RFC 1951 counts (hlit >= 257, hdist >= 1).
+    let hlit: u64 = 286
+    while hlit > 257 && lit_lens[hlit - 1] == 0 {
+        hlit -= 1
+    }
+    let hdist: u64 = 30
+    while hdist > 1 && dist_lens[hdist - 1] == 0 {
+        hdist -= 1
+    }
+
+    let combined: Vec<u8> = Vec.with_capacity(hlit + hdist)
+    for i in 0..hlit {
+        combined.push(lit_lens[i])
+    }
+    for i in 0..hdist {
+        combined.push(dist_lens[i])
+    }
+
+    let (rle_syms, rle_extras) = rle_encode_lengths(combined.view_of())
+    let cl_freq: [u64; 19] = [0; 19]
+    for i in 0..rle_syms.len() {
+        cl_freq[rle_syms[i].to_u64()] += 1
+    }
+    let cl_lens = build_code_lengths(cl_freq, MAX_CL_BITS)
+    let hclen: u64 = 19
+    while hclen > 4 && cl_lens[CL_ORDER[hclen - 1].to_u64()] == 0 {
+        hclen -= 1
+    }
+
+    if !force_dynamic {
+        // Exact bit-cost comparison: dynamic vs fixed vs stored.
+        let dyn_bits: u64 = 3 + 14 + hclen * 3
+        for i in 0..19 {
+            dyn_bits += cl_freq[i] * cl_lens[i].to_u64()
+        }
+        for i in 0..rle_syms.len() {
+            let s = rle_syms[i]
+            if s == 16 { dyn_bits += 2 } else if s == 17 { dyn_bits += 3 } else if s == 18 { dyn_bits += 7 }
+        }
+        for i in 0..286 {
+            dyn_bits += lit_freq[i] * lit_lens[i].to_u64()
+            if i >= 257 {
+                dyn_bits += lit_freq[i] * LEN_EXTRA[i - 257].to_u64()
+            }
+        }
+        for i in 0..30 {
+            dyn_bits += dist_freq[i] * (dist_lens[i].to_u64() + DIST_EXTRA[i].to_u64())
+        }
+
+        let fix_bits: u64 = 3
+        for i in 0..286 {
+            fix_bits += lit_freq[i] * fixed_lit_len(i)
+            if i >= 257 {
+                fix_bits += lit_freq[i] * LEN_EXTRA[i - 257].to_u64()
+            }
+        }
+        for i in 0..30 {
+            fix_bits += dist_freq[i] * (5 + DIST_EXTRA[i].to_u64())
+        }
+
+        let raw_len = raw_block.len()
+        let stored_bits: u64 = if raw_len <= MAX_STORED_BLOCK {
+            let pad = (8 - ((bw.bit_count + 3) & 7)) & 7
+            3 + pad + 32 + raw_len * 8
+        } else {
+            std.u64.MAX
+        }
+
+        if stored_bits <= dyn_bits && stored_bits <= fix_bits {
+            write_bits(mut bw, mut out, bfin_val, 1)
+            write_bits(mut bw, mut out, 0, 2)
+            flush_writer(mut bw, mut out)
+            out.push_u16_le(raw_len.to_u16())
+            out.push_u16_le((raw_len ^ 0xFFFF).to_u16())
+            out.push_bytes(raw_block)
+            return
+        }
+        if fix_bits < dyn_bits {
+            write_bits(mut bw, mut out, bfin_val, 1)
+            write_bits(mut bw, mut out, 1, 2)
+            emit_block_tokens_fixed(mut bw, mut out, tokens)
+            return
+        }
+    }
+
+    // Emit dynamic Huffman block (BTYPE=10).
+    let cl_codes = build_rev_codes(cl_lens.view_of(), MAX_CL_BITS)
+    let lit_codes = build_rev_codes(lit_lens.view_of(), MAX_CODE_BITS)
+    let dist_codes = build_rev_codes(dist_lens.view_of(), MAX_CODE_BITS)
+
+    write_bits(mut bw, mut out, bfin_val, 1)
+    write_bits(mut bw, mut out, 2, 2)
+    write_bits(mut bw, mut out, hlit - 257, 5)
+    write_bits(mut bw, mut out, hdist - 1, 5)
+    write_bits(mut bw, mut out, hclen - 4, 4)
+    for i in 0..hclen {
+        let sym = CL_ORDER[i].to_u64()
+        write_bits(mut bw, mut out, cl_lens[sym].to_u64(), 3)
+    }
+    for i in 0..rle_syms.len() {
+        let sym = rle_syms[i].to_u64()
+        write_bits(mut bw, mut out, cl_codes[sym].to_u64(), cl_lens[sym].to_u64())
+        if sym == 16 {
+            write_bits(mut bw, mut out, rle_extras[i].to_u64(), 2)
+        } else if sym == 17 {
+            write_bits(mut bw, mut out, rle_extras[i].to_u64(), 3)
+        } else if sym == 18 {
+            write_bits(mut bw, mut out, rle_extras[i].to_u64(), 7)
+        }
+    }
+    emit_block_tokens(mut bw, mut out, tokens, lit_codes.view_of(), lit_lens.view_of(), dist_codes.view_of(), dist_lens.view_of())
+}
+
+priv fn deflate_lz77(input: [u8], force_dynamic: bool) -> std.bytes.Bytes {
+    let n = input.len()
+    let out = std.bytes.Bytes.with_capacity(if n < 64 { n + 16 } else { n })
+    let bw = BitWriter {}
+
+    if n < 4 {
+        let tokens: Vec<u32> = Vec.with_capacity(n)
+        let lit_freq: [u64; 286] = [0; 286]
+        let dist_freq: [u64; 30] = [0; 30]
+        for i in 0..n {
+            let b = input[i].to_u64()
+            tokens.push(b.to_u32())
+            lit_freq[b] += 1
+        }
+        lit_freq[256] = 1
+        emit_block_dynamic_or_best(mut bw, mut out, input, tokens.view_of(), lit_freq, dist_freq, true, force_dynamic)
+        flush_writer(mut bw, mut out)
+        return out
+    }
+
+    let head: Vec<i64> = Vec.filled(HASH_SIZE, -1)
+    let tokens: Vec<u32> = Vec.with_capacity(MAX_BLOCK_TOKENS)
+    let lit_freq: [u64; 286] = [0; 286]
+    let dist_freq: [u64; 30] = [0; 30]
+    let block_start: u64 = 0
+    let pos: u64 = 0
+
+    while pos < n {
+        let next_pos = pos + 1
+        let emitted_match = false
+        if pos + 4 <= n {
+            let h = hash_at(input, pos)
+            let cand = head[h]
+            head[h] = pos.to_i64()
+            if cand >= 0 {
+                let cpos = cand.to_u64()
+                let dist = pos - cpos
+                if dist >= 1 && dist <= WINDOW_SIZE &&
+                    input[cpos] == input[pos] &&
+                    input[cpos + 1] == input[pos + 1] &&
+                    input[cpos + 2] == input[pos + 2] {
+                    let rem = n - pos
+                    let limit = if rem < MAX_MATCH { rem } else { MAX_MATCH }
+                    let best_len = loop (k: u64 = MIN_MATCH) {
+                        if k >= limit { break k }
+                        if input[cpos + k] != input[pos + k] { break k }
+                        continue(k + 1)
+                    }
+                    let tok: u32 = TOKEN_MATCH_FLAG | (dist.to_u32() << 8) | (best_len - 3).to_u32()
+                    tokens.push(tok)
+                    lit_freq[257 + find_len_code(best_len)] += 1
+                    dist_freq[find_dist_code(dist)] += 1
+                    next_pos = pos + best_len
+                    if pos + 1 + 4 <= n {
+                        head[hash_at(input, pos + 1)] = (pos + 1).to_i64()
+                    }
+                    if next_pos > pos + 2 && next_pos - 1 + 4 <= n {
+                        head[hash_at(input, next_pos - 1)] = (next_pos - 1).to_i64()
+                    }
+                    emitted_match = true
+                }
+            }
+        }
+        if !emitted_match {
+            let b = input[pos].to_u64()
+            tokens.push(b.to_u32())
+            lit_freq[b] += 1
+        }
+        pos = next_pos
+
+        if tokens.len() >= MAX_BLOCK_TOKENS && pos < n {
+            lit_freq[256] = 1
+            emit_block_dynamic_or_best(
+                mut bw,
+                mut out,
+                input[block_start..pos],
+                tokens.view_of(),
+                lit_freq,
+                dist_freq,
+                false,
+                force_dynamic,
+            )
+            tokens.clear()
+            for i in 0..286 { lit_freq[i] = 0 }
+            for i in 0..30 { dist_freq[i] = 0 }
+            block_start = pos
+        }
+    }
+
+    lit_freq[256] = 1
+    emit_block_dynamic_or_best(
+        mut bw,
+        mut out,
+        input[block_start..n],
+        tokens.view_of(),
+        lit_freq,
+        dist_freq,
+        true,
+        force_dynamic,
+    )
+    flush_writer(mut bw, mut out)
+    out
+}
+
+// Encodes raw bytes using RFC 1951 LZ77 + dynamic Huffman (BTYPE=10) blocks.
+pub fn deflate_dynamic(input: [u8]) -> std.bytes.Bytes {
+    deflate_lz77(input, true)
+}
+
+// Encodes raw bytes using RFC 1951 LZ77 + optimal block selection (dynamic, fixed, or stored).
+pub fn deflate(input: [u8]) -> std.bytes.Bytes {
+    deflate_lz77(input, false)
+}
+
+// Compresses bytes into an RFC 1952 Gzip stream.
+pub fn gzip_compress(input: [u8]) -> std.bytes.Bytes {
+    let payload = deflate(input)
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 18)
+    // Header: ID1=0x1F, ID2=0x8B, CM=8, FLG=0, MTIME=0, XFL=0, OS=255.
+    out.push_byte(0x1F)
+    out.push_byte(0x8B)
+    out.push_byte(0x08)
+    out.push_byte(0x00)
+    out.push_u32_le(0)
+    out.push_byte(0x00)
+    out.push_byte(0xFF)
+    out.push_bytes(payload.view_of())
+    out.push_u32_le(crc32_ieee(input))
+    out.push_u32_le((input.len() & 0xFFFFFFFF).to_u32())
+    out
+}
+
+priv fn skip_cstring(data: [u8], start: u64) -> Result<u64, FlateError> {
+    let n = data.len()
+    loop (i: u64 = start) {
+        if i >= n { break .Err(.UnexpectedEof) }
+        if data[i] == 0 { break .Ok(i + 1) }
+        continue(i + 1)
+    }
+}
+
+// Decompresses an RFC 1952 Gzip stream using default anti-bomb limits.
+pub fn gzip_decompress(input: [u8]) -> Result<Vec<u8>, FlateError> {
+    gzip_decompress_with_limits(input, InflateLimits {})
+}
+
+// Decompresses an RFC 1952 Gzip stream enforcing `limits` and verifying CRC-32 and ISIZE.
+pub fn gzip_decompress_with_limits(input: [u8], limits: InflateLimits) -> Result<Vec<u8>, FlateError> {
+    let n = input.len()
+    if n < 18 {
+        return .Err(.UnexpectedEof)
+    }
+    if input[0] != 0x1F || input[1] != 0x8B || input[2] != 0x08 {
+        return .Err(.InvalidHeader)
+    }
+    let flg = input[3]
+    if (flg & 0xE0) != 0 {
+        return .Err(.InvalidHeader)
+    }
+    let pos: u64 = 10
+    if (flg & 0x04) != 0 {
+        if pos + 2 > n {
+            return .Err(.UnexpectedEof)
+        }
+        let xlen = input[pos].to_u64() | (input[pos + 1].to_u64() << 8)
+        pos += 2
+        if pos + xlen > n {
+            return .Err(.UnexpectedEof)
+        }
+        pos += xlen
+    }
+    if (flg & 0x08) != 0 {
+        pos = match skip_cstring(input, pos) {
+            .Ok(next) => next,
+            .Err(e) => return .Err(e),
+        }
+    }
+    if (flg & 0x10) != 0 {
+        pos = match skip_cstring(input, pos) {
+            .Ok(next) => next,
+            .Err(e) => return .Err(e),
+        }
+    }
+    if (flg & 0x02) != 0 {
+        if pos + 2 > n {
+            return .Err(.UnexpectedEof)
+        }
+        let want_hcrc = input[pos].to_u32() | (input[pos + 1].to_u32() << 8)
+        let got_hcrc = crc32_ieee(input[0..pos]) & 0xFFFF
+        if got_hcrc != want_hcrc {
+            return .Err(.InvalidChecksum)
+        }
+        pos += 2
+    }
+
+    let (decoded, end_pos) = match inflate_from(input, pos, limits, false) {
+        .Ok(pair) => pair,
+        .Err(e) => return .Err(e),
+    }
+    if end_pos + 8 > n {
+        return .Err(.UnexpectedEof)
+    }
+    if end_pos + 8 < n {
+        return .Err(.TrailingData)
+    }
+    let want_crc = match read_u32_le(input, end_pos) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let want_size = match read_u32_le(input, end_pos + 4) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if crc32_ieee(decoded.view_of()) != want_crc {
+        return .Err(.InvalidChecksum)
+    }
+    if (decoded.len() & 0xFFFFFFFF).to_u32() != want_size {
+        return .Err(.InvalidSize)
+    }
+    .Ok(decoded)
+}
+
+// Compresses bytes into an RFC 1950 Zlib stream (CMF=0x78, FLG=0x9C).
+pub fn zlib_compress(input: [u8]) -> std.bytes.Bytes {
+    let payload = deflate(input)
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 6)
+    out.push_byte(0x78)
+    out.push_byte(0x9C)
+    out.push_bytes(payload.view_of())
+    out.push_u32_be(adler32(input))
+    out
+}
+
+// Decompresses an RFC 1950 Zlib stream using default anti-bomb limits.
+pub fn zlib_decompress(input: [u8]) -> Result<Vec<u8>, FlateError> {
+    zlib_decompress_with_limits(input, InflateLimits {})
+}
+
+// Decompresses an RFC 1950 Zlib stream enforcing `limits` and verifying Adler-32.
+pub fn zlib_decompress_with_limits(input: [u8], limits: InflateLimits) -> Result<Vec<u8>, FlateError> {
+    let n = input.len()
+    if n < 6 {
+        return .Err(.UnexpectedEof)
+    }
+    let cmf = input[0].to_u64()
+    let flg = input[1].to_u64()
+    if (cmf & 0x0F) != 8 || (cmf >> 4) > 7 {
+        return .Err(.InvalidHeader)
+    }
+    if ((cmf << 8) | flg) % 31 != 0 {
+        return .Err(.InvalidHeader)
+    }
+    if (flg & 0x20) != 0 {
+        return .Err(.InvalidHeader)
+    }
+
+    let (decoded, end_pos) = match inflate_from(input, 2, limits, false) {
+        .Ok(pair) => pair,
+        .Err(e) => return .Err(e),
+    }
+    if end_pos + 4 > n {
+        return .Err(.UnexpectedEof)
+    }
+    if end_pos + 4 < n {
+        return .Err(.TrailingData)
+    }
+    let want_adler = match read_u32_be(input, end_pos) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if adler32(decoded.view_of()) != want_adler {
+        return .Err(.InvalidChecksum)
+    }
+    .Ok(decoded)
+}
+
+priv fn build_bench_payload(size: u64) -> Vec<u8> {
+    let pattern = "pub fn hash_chunk(key: u64, value: u64) -> u64 { let x = key ^ value; return x + 42 }\n{\"status\":\"ok\",\"cache\":\"hit\",\"entries\":128,\"path\":\"/work/quarz/store/extents/pack_0001.bin\"}\n"
+    let plen = pattern.len()
+    let out: Vec<u8> = Vec.with_capacity(size)
+    for i in 0..size {
+        out.push(pattern.byte(i % plen))
+    }
+    out
+}
+
+priv fn parse_bench_bytes(args: Vec<str>) -> u64 {
+    let n = args.len()
+    loop (i: u64 = 0) {
+        if i >= n { break DEFAULT_BENCH_BYTES }
+        let a = args[i]
+        if a == "--bench" {
+            if i + 1 < n {
+                break (try std.num.parse_u64(args[i + 1])).ok() ?? DEFAULT_BENCH_BYTES
+            }
+            break DEFAULT_BENCH_BYTES
+        }
+        if !a.starts_with("-") {
+            break (try std.num.parse_u64(a)).ok() ?? DEFAULT_BENCH_BYTES
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn checksum_bytes(data: [u8]) -> u64 {
+    let acc: u64 = 0
+    for i in 0..data.len() {
+        acc = (acc + data[i].to_u64()) & 0xFFFFFFFF
+    }
+    acc
+}
+
+priv fn run_bench(target_bytes: u64) -> str needs { std.sys.Clock } {
+    let payload = build_bench_payload(target_bytes)
+    let pview = payload.view_of()
+
+    let sample_len = if target_bytes > 128 { 128 } else { target_bytes }
+    let stored = deflate_stored(pview[0..sample_len])
+    let stored_check = inflate_strict(stored.view_of(), InflateLimits { max_output: 1024, max_ratio: DEFAULT_MAX_RATIO })
+    let stored_tag: u64 = if stored_check is .Ok(v) { v.len() } else { 0 }
+
+    let rounds: u64 = 8
+    let total_raw = target_bytes * rounds
+
+    let t0 = std.sys.Clock.now()
+    let comp_len: u64 = 0
+    let last_comp = std.bytes.Bytes.new()
+    for _ in 0..rounds {
+        last_comp = deflate(pview)
+        comp_len = last_comp.len()
+    }
+    let t1 = std.sys.Clock.now()
+
+    let comp_view = last_comp.view_of()
+    let sink: u64 = stored_tag
+    let t2 = std.sys.Clock.now()
+    for _ in 0..rounds {
+        match inflate(comp_view) {
+            .Ok(dec) => { sink += checksum_bytes(dec.view_of()) },
+            .Err(_) => { return "quarz-store-flate bench: ERROR inflate failed\n" },
+        }
+    }
+    let t3 = std.sys.Clock.now()
+
+    let t4 = std.sys.Clock.now()
+    let gz_len: u64 = 0
+    let last_gz = std.bytes.Bytes.new()
+    for _ in 0..rounds {
+        last_gz = gzip_compress(pview)
+        gz_len = last_gz.len()
+    }
+    let t5 = std.sys.Clock.now()
+
+    let gz_view = last_gz.view_of()
+    let t6 = std.sys.Clock.now()
+    for _ in 0..rounds {
+        match gzip_decompress(gz_view) {
+            .Ok(dec) => { sink += checksum_bytes(dec.view_of()) },
+            .Err(_) => { return "quarz-store-flate bench: ERROR gzip_decompress failed\n" },
+        }
+    }
+    let t7 = std.sys.Clock.now()
+
+    let def_ns = if t1 > t0 { t1 - t0 } else { 1 }
+    let inf_ns = if t3 > t2 { t3 - t2 } else { 1 }
+    let gz_enc_ns = if t5 > t4 { t5 - t4 } else { 1 }
+    let gz_dec_ns = if t7 > t6 { t7 - t6 } else { 1 }
+    let def_mbs = (total_raw * 1_000) / def_ns
+    let inf_mbs = (total_raw * 1_000) / inf_ns
+    let gz_enc_mbs = (total_raw * 1_000) / gz_enc_ns
+    let gz_dec_mbs = (total_raw * 1_000) / gz_dec_ns
+    "quarz-store-flate bench: raw=$target_bytes comp=$comp_len gz=$gz_len rounds=$rounds deflate_mbs=$def_mbs inflate_mbs=$inf_mbs gzip_enc_mbs=$gz_enc_mbs gzip_dec_mbs=$gz_dec_mbs sink=$sink\n"
+}
+
+priv fn read_stdin_all() -> Vec<u8> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let got = std.sys.Stdio.read_in(mut buf)?
+        if got == 0 { break }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() > 0 {
+        let mode = args[0]
+        if mode == "--gzip-encode" || mode == "--zlib-encode" || mode == "--deflate" || mode == "--deflate-fixed" {
+            let input = match (try read_stdin_all()) {
+                .Ok(v) => v,
+                .Err(_) => return 1,
+            }
+            let out = if mode == "--gzip-encode" {
+                gzip_compress(input.view_of())
+            } else if mode == "--zlib-encode" {
+                zlib_compress(input.view_of())
+            } else if mode == "--deflate-fixed" {
+                deflate_fixed(input.view_of())
+            } else {
+                deflate_dynamic(input.view_of())
+            }
+            if (try std.sys.Stdio.write_out(out.view_of())).is_err() {
+                return 1
+            }
+            return 0
+        }
+        if mode == "--gzip-decode" || mode == "--zlib-decode" || mode == "--inflate" {
+            let input = match (try read_stdin_all()) {
+                .Ok(v) => v,
+                .Err(_) => return 1,
+            }
+            let res = if mode == "--gzip-decode" {
+                gzip_decompress(input.view_of())
+            } else if mode == "--zlib-decode" {
+                zlib_decompress(input.view_of())
+            } else {
+                inflate(input.view_of())
+            }
+            let out = match res {
+                .Ok(v) => v,
+                .Err(_) => return 2,
+            }
+            if (try std.sys.Stdio.write_out(out.view_of())).is_err() {
+                return 1
+            }
+            return 0
+        }
+    }
+    let bytes = parse_bench_bytes(args)
+    let line = run_bench(bytes)
+    if (try std.sys.Stdio.write_out(line)).is_err() {
+        return 1
+    }
+    0
+}

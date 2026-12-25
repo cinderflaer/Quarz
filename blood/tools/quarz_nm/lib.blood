@@ -1,0 +1,832 @@
+namespace quarz_nm
+
+// Pure-Blood `nm` symbol reader supporting 64-bit ELF (LE/BE) and 64-bit Mach-O objects.
+// Mirrors `compiler/src/base/nm.zig` with strict overflow-safe bounds checks.
+
+/// Object format detected from magic bytes.
+@derive(Copy, Eq)
+pub enum ObjectFormat {
+    Elf64Le
+    Elf64Be
+    Macho64Le
+}
+
+/// Filter selecting defined, undefined, or all symbols.
+@derive(Copy, Eq)
+pub enum DefinedFilter {
+    All
+    OnlyDefined
+    OnlyUndefined
+}
+
+/// Options controlling symbol extraction and output formatting.
+@derive(Copy, Eq)
+pub struct NmOptions {
+    pub show_all: bool = false
+    pub extern_only: bool = false
+    pub filter: DefinedFilter = .All
+    pub plain_names: bool = false
+    pub sort_by_name: bool = true
+}
+
+/// Parsed symbol entry matching GNU/BSD `nm` semantics.
+pub struct Symbol {
+    pub name: str
+    pub value: u64
+    pub kind: u8
+    pub defined: bool
+}
+
+/// Errors produced when parsing malformed, unsupported, or truncated objects.
+@derive(Copy, Eq)
+pub enum NmError {
+    TooShort
+    UnknownFormat
+    NotElf64
+    BadEndian
+    InvalidHeader
+    InvalidSection
+    InvalidSymtab
+    InvalidStrtab
+    UnterminatedString
+    InvalidCommand
+    DebugSymbolsUnsupported
+    Overflow
+    IoFailed
+}
+
+/// Returns a human-readable diagnostic message for `err`.
+pub fn error_message(err: NmError) -> str {
+    match err {
+        .TooShort => "file ends too early"
+        .UnknownFormat => "file was not recognized as a valid object file"
+        .NotElf64 => "file is not a 64-bit ELF object"
+        .BadEndian => "unknown ELF byte order"
+        .InvalidHeader => "invalid object header"
+        .InvalidSection => "invalid or out-of-bounds section reference"
+        .InvalidSymtab => "invalid symbol table entry size or bounds"
+        .InvalidStrtab => "invalid string table"
+        .UnterminatedString => "string table entry has no NUL terminator"
+        .InvalidCommand => "invalid Mach-O load command size"
+        .DebugSymbolsUnsupported => "Mach-O debug symbols (N_STAB) unsupported with -a"
+        .Overflow => "integer overflow while computing object bounds"
+        .IoFailed => "failed to read object file"
+    }
+}
+
+@derive(Copy)
+priv struct ElfShdr {
+    pub name: u32
+    pub kind: u32
+    pub flags: u64
+    pub offset: u64
+    pub size: u64
+    pub link: u32
+    pub entsize: u64
+}
+
+// ELF64 constants.
+pub const ELFCLASS64: u8 = 2
+pub const ELFDATA2LSB: u8 = 1
+pub const ELFDATA2MSB: u8 = 2
+pub const SHT_STRTAB: u32 = 3
+pub const SHT_SYMTAB: u32 = 2
+pub const SHT_NOBITS: u32 = 8
+pub const SHT_DYNSYM: u32 = 11
+pub const SHT_SYMTAB_SHNDX: u32 = 18
+pub const SHF_WRITE: u64 = 1
+pub const SHF_ALLOC: u64 = 2
+pub const SHF_EXECINSTR: u64 = 4
+pub const SHN_UNDEF: u32 = 0
+pub const SHN_LORESERVE: u32 = 0xFF00
+pub const SHN_ABS: u32 = 0xFFF1
+pub const SHN_COMMON: u32 = 0xFFF2
+pub const SHN_HIRESERVE: u32 = 0xFFFF
+pub const STB_LOCAL: u8 = 0
+pub const STB_WEAK: u8 = 2
+pub const STB_GNU_UNIQUE: u8 = 10
+pub const STT_OBJECT: u8 = 1
+pub const STT_SECTION: u8 = 3
+pub const STT_FILE: u8 = 4
+pub const STT_GNU_IFUNC: u8 = 10
+pub const ELF64_EHDR_SIZE: u64 = 64
+pub const ELF64_SHDR_SIZE: u64 = 64
+pub const ELF64_SYM_SIZE: u64 = 24
+
+// Mach-O 64-bit constants.
+pub const MH_MAGIC_64: u32 = 0xFEEDFACF
+pub const LC_SYMTAB: u32 = 0x02
+pub const LC_SEGMENT_64: u32 = 0x19
+pub const MACHO64_HDR_SIZE: u64 = 32
+pub const MACHO_LC_SIZE: u64 = 8
+pub const MACHO_SEG64_SIZE: u64 = 72
+pub const MACHO_SECT64_SIZE: u64 = 80
+pub const MACHO_SYMTAB_SIZE: u64 = 24
+pub const MACHO_NLIST64_SIZE: u64 = 16
+
+priv fn checked_add(a: u64, b: u64) -> u64 fails { NmError } {
+    if a > std.u64.MAX - b {
+        fail .Overflow
+    }
+    a + b
+}
+
+priv fn checked_mul(a: u64, b: u64) -> u64 fails { NmError } {
+    if b != 0 && a > std.u64.MAX / b {
+        fail .Overflow
+    }
+    a * b
+}
+
+priv fn check_span(data: [u8], offset: u64, size: u64) -> u64 fails { NmError } {
+    let n = data.len()
+    if offset > n || size > n - offset {
+        fail .TooShort
+    }
+    offset + size
+}
+
+priv fn rd_u16(data: [u8], off: u64, be: bool) -> u16 {
+    if be {
+        (data[off].to_u16() << 8) | data[off + 1].to_u16()
+    } else {
+        data[off].to_u16() | (data[off + 1].to_u16() << 8)
+    }
+}
+
+priv fn rd_u32(data: [u8], off: u64, be: bool) -> u32 {
+    if be {
+        (data[off].to_u32() << 24)
+            | (data[off + 1].to_u32() << 16)
+            | (data[off + 2].to_u32() << 8)
+            | data[off + 3].to_u32()
+    } else {
+        data[off].to_u32()
+            | (data[off + 1].to_u32() << 8)
+            | (data[off + 2].to_u32() << 16)
+            | (data[off + 3].to_u32() << 24)
+    }
+}
+
+priv fn rd_u64(data: [u8], off: u64, be: bool) -> u64 {
+    if be {
+        (data[off].to_u64() << 56)
+            | (data[off + 1].to_u64() << 48)
+            | (data[off + 2].to_u64() << 40)
+            | (data[off + 3].to_u64() << 32)
+            | (data[off + 4].to_u64() << 24)
+            | (data[off + 5].to_u64() << 16)
+            | (data[off + 6].to_u64() << 8)
+            | data[off + 7].to_u64()
+    } else {
+        data[off].to_u64()
+            | (data[off + 1].to_u64() << 8)
+            | (data[off + 2].to_u64() << 16)
+            | (data[off + 3].to_u64() << 24)
+            | (data[off + 4].to_u64() << 32)
+            | (data[off + 5].to_u64() << 40)
+            | (data[off + 6].to_u64() << 48)
+            | (data[off + 7].to_u64() << 56)
+    }
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn bytes_to_str_lossy(data: [u8], start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        let b = data[i]
+        out.push_byte(if b >= 32 && b < 127 { b } else { '?' })
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => { "?" }
+    }
+}
+
+priv fn read_cstr(table: [u8], off: u64) -> str fails { NmError } {
+    let n = table.len()
+    if off >= n {
+        fail .TooShort
+    }
+    let end = loop (i: u64 = off) {
+        if i >= n {
+            fail .UnterminatedString
+        }
+        if table[i] == 0 {
+            break i
+        }
+        continue(i + 1)
+    }
+    bytes_to_str_lossy(table, off, end)
+}
+
+priv fn read_fixed_cstr(data: [u8], off: u64, max_len: u64) -> str {
+    let end = off
+    let limit = off + max_len
+    while end < limit && data[end] != 0 {
+        end += 1
+    }
+    bytes_to_str_lossy(data, off, end)
+}
+
+/// Detects object format from magic bytes.
+pub fn detect_format(data: [u8]) -> ObjectFormat fails { NmError } {
+    if data.len() < 4 {
+        fail .TooShort
+    }
+    if data[0] == 0x7F && data[1] == 'E' && data[2] == 'L' && data[3] == 'F' {
+        if data.len() < 6 {
+            fail .TooShort
+        }
+        if data[4] != ELFCLASS64 {
+            fail .NotElf64
+        }
+        if data[5] == ELFDATA2LSB {
+            return .Elf64Le
+        }
+        if data[5] == ELFDATA2MSB {
+            return .Elf64Be
+        }
+        fail .BadEndian
+    }
+    let m = rd_u32(data, 0, false)
+    if m == MH_MAGIC_64 {
+        return .Macho64Le
+    }
+    fail .UnknownFormat
+}
+
+priv fn read_shdr(data: [u8], shoff: u64, shentsize: u64, idx: u64, be: bool) -> ElfShdr fails { NmError } {
+    let stride = checked_mul(idx, shentsize)?
+    let off = checked_add(shoff, stride)?
+    let _end = check_span(data, off, ELF64_SHDR_SIZE)?
+    ElfShdr {
+        name: rd_u32(data, off, be)
+        kind: rd_u32(data, off + 4, be)
+        flags: rd_u64(data, off + 8, be)
+        offset: rd_u64(data, off + 24, be)
+        size: rd_u64(data, off + 32, be)
+        link: rd_u32(data, off + 40, be)
+        entsize: rd_u64(data, off + 56, be)
+    }
+}
+
+priv fn elf_section_letter(sh: ElfShdr) -> u8 {
+    if (sh.flags & SHF_ALLOC) == 0 {
+        return 'n'
+    }
+    if sh.kind == SHT_NOBITS {
+        return 'B'
+    }
+    if (sh.flags & SHF_EXECINSTR) != 0 {
+        return 'T'
+    }
+    if (sh.flags & SHF_WRITE) != 0 {
+        return 'D'
+    }
+    'R'
+}
+
+priv fn parse_elf64(data: [u8], be: bool, opts: NmOptions) -> Vec<Symbol> fails { NmError } {
+    let _hdr_end = check_span(data, 0, ELF64_EHDR_SIZE)?
+    if data[4] != ELFCLASS64 {
+        fail .NotElf64
+    }
+    let shoff = rd_u64(data, 40, be)
+    if shoff == 0 {
+        return []
+    }
+    let shentsize = rd_u16(data, 58, be).to_u64()
+    if shentsize < ELF64_SHDR_SIZE {
+        fail .InvalidHeader
+    }
+    if shoff > data.len() {
+        fail .TooShort
+    }
+    let shnum_raw = rd_u16(data, 60, be).to_u64()
+    let shstrndx_raw = rd_u16(data, 62, be).to_u32()
+    let sh0 = read_shdr(data, shoff, shentsize, 0, be)?
+    let shnum = if shnum_raw != 0 { shnum_raw } else { sh0.size }
+    if shnum == 0 {
+        return []
+    }
+    if shnum > (data.len() - shoff) / shentsize {
+        fail .TooShort
+    }
+
+    let shstrndx = if shstrndx_raw == SHN_HIRESERVE { sh0.link.to_u64() } else { shstrndx_raw.to_u64() }
+    let has_shstrtab = false
+    let shstr_off: u64 = 0
+    let shstr_len: u64 = 0
+    if shstrndx != 0 {
+        if shstrndx >= shnum {
+            fail .InvalidSection
+        }
+        let sh = read_shdr(data, shoff, shentsize, shstrndx, be)?
+        if sh.kind != SHT_STRTAB {
+            fail .InvalidStrtab
+        }
+        let _s_end = check_span(data, sh.offset, sh.size)?
+        has_shstrtab = true
+        shstr_off = sh.offset
+        shstr_len = sh.size
+    }
+
+    let symtab_idx: Option<u64> = .None
+    let dynsym_idx: Option<u64> = .None
+    for idx in 0..shnum {
+        let sh = read_shdr(data, shoff, shentsize, idx, be)?
+        if sh.kind == SHT_SYMTAB && (symtab_idx is .None) {
+            symtab_idx = .Some(idx)
+        } else if sh.kind == SHT_DYNSYM && (dynsym_idx is .None) {
+            dynsym_idx = .Some(idx)
+        }
+    }
+    let chosen = match symtab_idx {
+        .Some(i) => i
+        .None => match dynsym_idx {
+            .Some(j) => j
+            .None => { return [] }
+        }
+    }
+
+    let symtab = read_shdr(data, shoff, shentsize, chosen, be)?
+    if symtab.size == 0 {
+        return []
+    }
+    if symtab.entsize < ELF64_SYM_SIZE || symtab.size % symtab.entsize != 0 {
+        fail .InvalidSymtab
+    }
+    let sym_end = check_span(data, symtab.offset, symtab.size)?
+    let sym_bytes = data[symtab.offset..sym_end]
+    if symtab.link.to_u64() >= shnum {
+        fail .InvalidStrtab
+    }
+    let str_sh = read_shdr(data, shoff, shentsize, symtab.link.to_u64(), be)?
+    if str_sh.kind != SHT_STRTAB {
+        fail .InvalidStrtab
+    }
+    let str_end = check_span(data, str_sh.offset, str_sh.size)?
+    let strtab = data[str_sh.offset..str_end]
+
+    let sym_count = symtab.size / symtab.entsize
+    let has_xtab = false
+    let xtab_off: u64 = 0
+    let xtab_len: u64 = 0
+    for idx in 0..shnum {
+        let sh = read_shdr(data, shoff, shentsize, idx, be)?
+        if sh.kind == SHT_SYMTAB_SHNDX && sh.link.to_u64() == chosen {
+            let need = checked_mul(sym_count, 4)?
+            if sh.size < need || (sh.entsize != 0 && sh.entsize < 4) {
+                fail .InvalidSection
+            }
+            let _xe = check_span(data, sh.offset, sh.size)?
+            has_xtab = true
+            xtab_off = sh.offset
+            xtab_len = sh.size
+            break
+        }
+    }
+
+    let out: Vec<Symbol> = Vec.with_capacity(sym_count)
+    // Symbol 0 is reserved STN_UNDEF.
+    for n in 1..sym_count {
+        let off = n * symtab.entsize
+        let st_name = rd_u32(sym_bytes, off, be).to_u64()
+        let st_info = sym_bytes[off + 4]
+        let st_shndx_raw = rd_u16(sym_bytes, off + 6, be).to_u32()
+        let st_value = rd_u64(sym_bytes, off + 8, be)
+        let st_size = rd_u64(sym_bytes, off + 16, be)
+        let sym_type = st_info & 0x0F
+        let sym_bind = st_info >> 4
+        let is_local = sym_bind == STB_LOCAL
+
+        if opts.extern_only && is_local {
+            continue
+        }
+        if !opts.show_all && (sym_type == STT_FILE || sym_type == STT_SECTION) {
+            continue
+        }
+
+        let shndx = st_shndx_raw
+        let resolved_special = false
+        if st_shndx_raw == SHN_HIRESERVE {
+            if !has_xtab {
+                fail .InvalidSection
+            }
+            let xoff = n * 4
+            if xoff + 4 > xtab_len {
+                fail .TooShort
+            }
+            shndx = rd_u32(data, xtab_off + xoff, be)
+            resolved_special = true
+        }
+
+        let is_abs = !resolved_special && st_shndx_raw == SHN_ABS
+        let is_common = !resolved_special && st_shndx_raw == SHN_COMMON
+        let is_special = !resolved_special && st_shndx_raw >= SHN_LORESERVE && !is_abs && !is_common
+
+        let name = if st_name != 0 {
+            read_cstr(strtab, st_name)?
+        } else if sym_type == STT_SECTION && !is_special && !is_abs && !is_common && shndx != SHN_UNDEF && shndx.to_u64() < shnum && has_shstrtab {
+            let sh = read_shdr(data, shoff, shentsize, shndx.to_u64(), be)?
+            let shstrtab = data[shstr_off..shstr_off + shstr_len]
+            read_cstr(shstrtab, sh.name.to_u64())?
+        } else {
+            ""
+        }
+        if name.is_empty() {
+            continue
+        }
+
+        let letter: u8 = '?'
+        let value = st_value
+        let defined = true
+        if is_abs {
+            letter = if is_local { 'a' } else { 'A' }
+        } else if is_common {
+            value = st_size
+            letter = 'C'
+        } else if is_special {
+            fail .InvalidSection
+        } else if shndx == SHN_UNDEF {
+            defined = false
+            letter = if sym_bind == STB_WEAK {
+                if sym_type == STT_OBJECT { 'v' } else { 'w' }
+            } else {
+                'U'
+            }
+        } else {
+            if shndx.to_u64() >= shnum {
+                fail .InvalidSection
+            }
+            if sym_bind == STB_WEAK {
+                letter = if sym_type == STT_OBJECT { 'V' } else { 'W' }
+            } else if sym_bind == STB_GNU_UNIQUE {
+                letter = 'u'
+            } else if sym_type == STT_GNU_IFUNC {
+                letter = 'i'
+            } else {
+                let sh = read_shdr(data, shoff, shentsize, shndx.to_u64(), be)?
+                letter = elf_section_letter(sh)
+                if is_local && letter != 'n' {
+                    letter = ascii_lower(letter)
+                }
+            }
+        }
+        out.push(Symbol { name: name, value: value, kind: letter, defined: defined })
+    }
+    out
+}
+
+priv struct MachoSect {
+    pub sect: str
+    pub seg: str
+}
+
+priv fn parse_macho64(data: [u8], opts: NmOptions) -> Vec<Symbol> fails { NmError } {
+    let _hdr_end = check_span(data, 0, MACHO64_HDR_SIZE)?
+    let magic = rd_u32(data, 0, false)
+    if magic != MH_MAGIC_64 {
+        fail .UnknownFormat
+    }
+    let ncmds = rd_u32(data, 16, false).to_u64()
+    let sections: Vec<MachoSect> = []
+    let has_symtab = false
+    let symoff: u64 = 0
+    let nsyms: u64 = 0
+    let stroff: u64 = 0
+    let strsize: u64 = 0
+
+    let cursor: u64 = MACHO64_HDR_SIZE
+    for _ in 0..ncmds {
+        let _lc_end = check_span(data, cursor, MACHO_LC_SIZE)?
+        let cmd = rd_u32(data, cursor, false)
+        let cmdsize = rd_u32(data, cursor + 4, false).to_u64()
+        if cmdsize < MACHO_LC_SIZE {
+            fail .InvalidCommand
+        }
+        let _cmd_end = check_span(data, cursor, cmdsize)?
+        if cmd == LC_SEGMENT_64 {
+            let _seg_end = check_span(data, cursor, MACHO_SEG64_SIZE)?
+            let nsects = rd_u32(data, cursor + 64, false).to_u64()
+            for n in 0..nsects {
+                let s_off = checked_add(checked_add(cursor, MACHO_SEG64_SIZE)?, checked_mul(n, MACHO_SECT64_SIZE)?)?
+                let _se = check_span(data, s_off, MACHO_SECT64_SIZE)?
+                let sect_name = read_fixed_cstr(data, s_off, 16)
+                let seg_name = read_fixed_cstr(data, s_off + 16, 16)
+                sections.push(MachoSect { sect: sect_name, seg: seg_name })
+            }
+        } else if cmd == LC_SYMTAB {
+            let _st_end = check_span(data, cursor, MACHO_SYMTAB_SIZE)?
+            has_symtab = true
+            symoff = rd_u32(data, cursor + 8, false).to_u64()
+            nsyms = rd_u32(data, cursor + 12, false).to_u64()
+            stroff = rd_u32(data, cursor + 16, false).to_u64()
+            strsize = rd_u32(data, cursor + 20, false).to_u64()
+        }
+        cursor = checked_add(cursor, cmdsize)?
+    }
+
+    if !has_symtab {
+        return []
+    }
+    let sym_bytes_len = checked_mul(nsyms, MACHO_NLIST64_SIZE)?
+    let _sym_end = check_span(data, symoff, sym_bytes_len)?
+    let str_end = check_span(data, stroff, strsize)?
+    let strtab = data[stroff..str_end]
+
+    let out: Vec<Symbol> = Vec.with_capacity(nsyms)
+    for n in 0..nsyms {
+        let off = symoff + n * MACHO_NLIST64_SIZE
+        let n_strx = rd_u32(data, off, false).to_u64()
+        let n_type = data[off + 4]
+        let n_sect = data[off + 5].to_u64()
+        let n_value = rd_u64(data, off + 8, false)
+        if (n_type & 0xE0) != 0 {
+            if opts.show_all {
+                fail .DebugSymbolsUnsupported
+            }
+            continue
+        }
+        let external = (n_type & 1) != 0
+        if opts.extern_only && !external {
+            continue
+        }
+        let name = read_cstr(strtab, n_strx)?
+        let masked = n_type & 0x0E
+        let letter: u8 = if masked == 0x0 {
+            if n_value != 0 { 'C' } else { 'U' }
+        } else if masked == 0x2 {
+            'A'
+        } else if masked == 0xA {
+            'I'
+        } else if masked == 0xE {
+            if n_sect == 0 || n_sect > sections.len() {
+                fail .InvalidSection
+            }
+            let loc = sections[n_sect - 1]
+            if loc.seg != "__TEXT" && loc.seg != "__DATA" {
+                'S'
+            } else if loc.sect == "__text" {
+                'T'
+            } else if loc.sect == "__data" {
+                'D'
+            } else if loc.sect == "__bss" {
+                'B'
+            } else {
+                'S'
+            }
+        } else {
+            '?'
+        }
+        let defined = letter != 'U' && letter != 'C'
+        if !external && defined {
+            letter = ascii_lower(letter)
+        }
+        out.push(Symbol { name: name, value: n_value, kind: letter, defined: defined })
+    }
+    out
+}
+
+priv fn compare_str_bytes(a: str, b: str) -> Ordering {
+    let na = a.len()
+    let nb = b.len()
+    let common = std.num.min(na, nb)
+    for i in 0..common {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if na < nb { .Less }
+    else if na > nb { .Greater }
+    else { .Equal }
+}
+
+/// Parses symbols from a 64-bit ELF (LE/BE) or Mach-O 64-bit object buffer.
+pub fn parse_object(data: [u8], opts: NmOptions) -> Vec<Symbol> fails { NmError } {
+    let fmt = detect_format(data)?
+    let syms = match fmt {
+        .Elf64Le => parse_elf64(data, false, opts)?
+        .Elf64Be => parse_elf64(data, true, opts)?
+        .Macho64Le => parse_macho64(data, opts)?
+    }
+    if opts.sort_by_name && syms.len() > 1 {
+        syms.sort_by { a, b => compare_str_bytes(a.name, b.name) }
+    }
+    syms
+}
+
+/// Formats a 64-bit integer as 16 lowercase zero-padded hex digits.
+pub fn format_hex16(val: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out: str = ""
+    for i in 0..16 {
+        let shift = (15 - i) * 4
+        let nib = (val >> shift) & 0x0F
+        let ds: view str = digits[nib..nib + 1]
+        out.push(ds)
+    }
+    out
+}
+
+priv fn push_kind_char(mut b: std.bytes.Bytes, ch: u8) {
+    b.push_byte(ch)
+}
+
+/// Formats parsed symbols in GNU-compatible `nm` text format.
+pub fn format_symbols(syms: Vec<Symbol>, opts: NmOptions) -> str {
+    let b = std.bytes.Bytes.with_capacity(syms.len() * 32 + 16)
+    let only_undef = opts.filter is .OnlyUndefined
+    for i in 0..syms.len() {
+        let s = syms[i]
+        match opts.filter {
+            .All => {}
+            .OnlyDefined => {
+                if !s.defined { continue }
+            }
+            .OnlyUndefined => {
+                if s.defined { continue }
+            }
+        }
+        if opts.plain_names || only_undef {
+            b.push_str(s.name)
+            b.push_byte('\n')
+        } else if s.defined {
+            b.push_str(format_hex16(s.value))
+            b.push_byte(' ')
+            push_kind_char(mut b, s.kind)
+            b.push_byte(' ')
+            b.push_str(s.name)
+            b.push_byte('\n')
+        } else {
+            b.push_str("                ")
+            b.push_byte(' ')
+            push_kind_char(mut b, s.kind)
+            b.push_byte(' ')
+            b.push_str(s.name)
+            b.push_byte('\n')
+        }
+    }
+    b.to_str() catch {
+        std.Malformed { .. } => { "?\n" }
+    }
+}
+
+// ---------- CLI & deterministic MB/s benchmark ----------
+
+priv fn write_stdout(s: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch {
+        std.sys.IoError { .. } => { return 1 }
+    }
+    0
+}
+
+priv fn run_bench(iters: u64) -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let elf = build_synthetic_elf64(256, false)
+    let macho = build_synthetic_macho64(256)
+    let opts = NmOptions { sort_by_name: false }
+    let checksum: u64 = 0
+
+    let t0 = std.sys.Clock.now()
+    for _ in 0..iters {
+        let syms = parse_object(elf.view_of(), opts) catch {
+            NmError.TooShort
+            | NmError.UnknownFormat
+            | NmError.NotElf64
+            | NmError.BadEndian
+            | NmError.InvalidHeader
+            | NmError.InvalidSection
+            | NmError.InvalidSymtab
+            | NmError.InvalidStrtab
+            | NmError.UnterminatedString
+            | NmError.InvalidCommand
+            | NmError.DebugSymbolsUnsupported
+            | NmError.Overflow
+            | NmError.IoFailed => { return 1 }
+        }
+        checksum += syms.len()
+    }
+    let t1 = std.sys.Clock.now()
+    let elf_ns = if t1 > t0 { t1 - t0 } else { 1 }
+    let elf_total = elf.len() * iters
+    let elf_mb_s = (elf_total.to_f64() / 1_048_576.0) / (elf_ns.to_f64() / 1_000_000_000.0)
+
+    let t2 = std.sys.Clock.now()
+    for _ in 0..iters {
+        let syms = parse_object(macho.view_of(), opts) catch {
+            NmError.TooShort
+            | NmError.UnknownFormat
+            | NmError.NotElf64
+            | NmError.BadEndian
+            | NmError.InvalidHeader
+            | NmError.InvalidSection
+            | NmError.InvalidSymtab
+            | NmError.InvalidStrtab
+            | NmError.UnterminatedString
+            | NmError.InvalidCommand
+            | NmError.DebugSymbolsUnsupported
+            | NmError.Overflow
+            | NmError.IoFailed => { return 1 }
+        }
+        checksum += syms.len()
+    }
+    let t3 = std.sys.Clock.now()
+    let macho_ns = if t3 > t2 { t3 - t2 } else { 1 }
+    let macho_total = macho.len() * iters
+    let macho_mb_s = (macho_total.to_f64() / 1_048_576.0) / (macho_ns.to_f64() / 1_000_000_000.0)
+
+    // Exercise formatting and error_message in smoke path.
+    let sample_syms = parse_object(elf.view_of(), NmOptions {}) catch {
+        NmError.TooShort
+        | NmError.UnknownFormat
+        | NmError.NotElf64
+        | NmError.BadEndian
+        | NmError.InvalidHeader
+        | NmError.InvalidSection
+        | NmError.InvalidSymtab
+        | NmError.InvalidStrtab
+        | NmError.UnterminatedString
+        | NmError.InvalidCommand
+        | NmError.DebugSymbolsUnsupported
+        | NmError.Overflow
+        | NmError.IoFailed => { return 1 }
+    }
+    let formatted = format_symbols(sample_syms, NmOptions {})
+    if formatted.is_empty() || error_message(.TooShort).is_empty() {
+        return 1
+    }
+    write_stdout("quarz_nm bench: iters=$iters elf_bytes=$elf_total elf_mb_s=$elf_mb_s macho_bytes=$macho_total macho_mb_s=$macho_mb_s checksum=$checksum\n")
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 0 {
+        return run_bench(2000)
+    }
+    let opts = NmOptions {}
+    let files: Vec<str> = []
+    loop (i: u64 = 0) {
+        if i >= args.len() { break }
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            return write_stdout("usage: quarz_nm [-a|-g|-u|-U|-j|-p|-B|-V] [--bench] FILE...\n")
+        } else if a == "--bench" {
+            return run_bench(2000)
+        } else if a == "-V" {
+            return write_stdout("nm of quarz, compatible with GNU nm\n")
+        } else if a.starts_with("-") && a.len() > 1 {
+            for j in 1..a.len() {
+                let ch = a.byte(j)
+                if ch == 'a' { opts.show_all = true }
+                else if ch == 'g' { opts.extern_only = true }
+                else if ch == 'u' { opts.filter = .OnlyUndefined }
+                else if ch == 'U' { opts.filter = .OnlyDefined }
+                else if ch == 'j' { opts.plain_names = true }
+                else if ch == 'p' { opts.sort_by_name = false }
+                else if ch == 'B' { continue }
+                else {
+                    std.sys.Stdio.eprintln("quarz_nm: unsupported option '$a'")
+                    return 2
+                }
+            }
+            continue(i + 1)
+        } else {
+            files.push(a.clone())
+            continue(i + 1)
+        }
+    }
+    if files.is_empty() {
+        std.sys.Stdio.eprintln("usage: quarz_nm [-a|-g|-u|-U|-j|-p|-B|-V] [--bench] FILE...")
+        return 2
+    }
+    let rc: u8 = 0
+    for i in 0..files.len() {
+        let path = files[i]
+        let raw = std.sys.Fs.read(path) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("quarz_nm: cannot read '$path'")
+                rc = 1
+                continue
+            }
+        }
+        let syms = parse_object(raw.view_of(), opts) catch {
+            e => {
+                std.sys.Stdio.eprintln("quarz_nm: $path: ${error_message(e)}")
+                rc = 1
+                continue
+            }
+        }
+        if files.len() > 1 {
+            let _w = write_stdout("\n$path:\n")
+        }
+        let w_rc = write_stdout(format_symbols(syms, opts))
+        if w_rc != 0 {
+            return w_rc
+        }
+    }
+    rc
+}

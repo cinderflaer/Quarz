@@ -1,0 +1,611 @@
+namespace quarz_lsp_server
+
+// Pure-Blood LSP 3.17 server binary (`quarz_lsp_server`).
+// Subcommands: `serve` (stdio Content-Length JSON-RPC 2.0 loop), `bench <DIR>`, `self-test`.
+
+priv const DEFAULT_SCAN_THREADS: u64 = 4
+
+priv struct RouteResult {
+    pub messages: Vec<str>
+    pub exit_now: bool
+}
+
+priv fn parse_pos(c: std.json.Cursor) -> Option<quarz_lsp_core.Position> {
+    try {
+        let line = c.field("line")?.as_u64()?
+        let character = c.field("character")?.as_u64()?
+        .Some(quarz_lsp_core.Position { line, character })
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn parse_range(c: std.json.Cursor) -> Option<quarz_lsp_core.Range> {
+    try {
+        let start_c = c.field("start")?
+        let end_c = c.field("end")?
+        let start = parse_pos(start_c)
+        let end = parse_pos(end_c)
+        match (start, end) {
+            (.Some(s), .Some(e)) => .Some(quarz_lsp_core.Range { start: s, end: e }),
+            _ => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn parse_doc_uri(params: std.json.Cursor) -> Option<str> {
+    try {
+        let td = params.field("textDocument")?
+        .Some(td.field("uri")?.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn parse_root_dir(params: std.json.Cursor) -> str {
+    let root_uri = quarz_lsp_core.json_field_str(params, "rootUri") ?? ""
+    if !root_uri.is_empty() {
+        return quarz_lsp_core.uri_to_path(root_uri)
+    }
+    let root_path = quarz_lsp_core.json_field_str(params, "rootPath") ?? ""
+    if !root_path.is_empty() {
+        return root_path
+    }
+    let from_folders: Option<str> = try {
+        let folders = params.field("workspaceFolders")?
+        let first = folders.index(0)?
+        let uri = first.field("uri")?.as_str()?
+        .Some(quarz_lsp_core.uri_to_path(uri))
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    from_folders ?? ""
+}
+
+priv fn doc_text_for_uri(srv: quarz_lsp_core.LspServer, uri: str) -> str needs { std.sys.Fs } {
+    if srv.docs.get_view(uri) is .Some(doc) {
+        return doc.text.clone()
+    }
+    if srv.index.files.get_view(uri) is .Some(fi) {
+        return fi.text.clone()
+    }
+    let path = quarz_lsp_core.uri_to_path(uri)
+    if !path.is_empty() {
+        let from_fs: Option<str> = try {
+            .Some(std.sys.Fs.read_text(path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if from_fs is .Some(content) {
+            return content
+        }
+    }
+    ""
+}
+
+priv fn module_path_for_uri(root_dir: str, uri: str) -> str {
+    let path = quarz_lsp_core.uri_to_path(uri)
+    let rel: view str = if !root_dir.is_empty() && path.starts_with(root_dir) {
+        let s = root_dir.len()
+        if s < path.len() && path.byte(s) == '/' { path[s + 1..path.len()] } else { path[s..path.len()] }
+    } else {
+        path[0..path.len()]
+    }
+    let no_src: view str = if rel.starts_with("src/") { rel[4..rel.len()] } else { rel }
+    let no_ext: view str = if no_src.ends_with(".rs") && no_src.len() >= 3 { no_src[0..no_src.len() - 3] } else { no_src }
+    let no_mod: view str = if no_ext.ends_with("/mod") && no_ext.len() >= 4 {
+        no_ext[0..no_ext.len() - 4]
+    } else if no_ext == "lib" || no_ext == "main" {
+        "crate"
+    } else {
+        no_ext
+    }
+    no_mod.to_owned().replace("/", "::")
+}
+
+priv fn full_initialize_response(id_json: str) -> str {
+    let legend = "{\"tokenTypes\":[\"namespace\",\"type\",\"class\",\"enum\",\"interface\",\"struct\",\"typeParameter\",\"parameter\",\"variable\",\"property\",\"enumMember\",\"function\",\"method\",\"macro\",\"keyword\",\"comment\",\"string\",\"number\",\"operator\"],\"tokenModifiers\":[\"declaration\",\"definition\",\"readonly\",\"static\",\"deprecated\",\"public\"]}"
+    let caps = "{\"textDocumentSync\":{\"openClose\":true,\"change\":2,\"save\":{\"includeText\":true}},\"hoverProvider\":true,\"definitionProvider\":true,\"declarationProvider\":true,\"typeDefinitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":{\"prepareProvider\":true},\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"inlayHintProvider\":true,\"semanticTokensProvider\":{\"legend\":$legend,\"full\":true},\"codeActionProvider\":true,\"documentFormattingProvider\":true,\"documentRangeFormattingProvider\":true}"
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"capabilities\":$caps,\"serverInfo\":{\"name\":\"quarz-lsp\",\"version\":\"0.1.0\"}}}"
+}
+
+priv fn route_message(mut srv: quarz_lsp_core.LspServer, json: str) -> RouteResult needs { std.sys.Fs, std.sys.Threads } {
+    srv.requests_seen += 1
+    let jb = std.bytes.of_str(json)
+    let cursor = std.json.Cursor.new(jb.view_of())
+    let method = quarz_lsp_core.json_field_str(cursor, "method") ?? ""
+    let id_json = quarz_lsp_core.json_id_raw(cursor)
+    let out: Vec<str> = []
+
+    if method == "initialize" {
+        if srv.state != .Uninitialized {
+            out.push(quarz_lsp_core.build_error_response(id_json, -32600, "already initialized"))
+            return RouteResult { messages: out, exit_now: false }
+        }
+        let root_dir_opt: Option<str> = try {
+            let params = cursor.field("params")?
+            .Some(parse_root_dir(params))
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let root_dir = root_dir_opt ?? ""
+        srv.root_dir = root_dir.clone()
+        if !root_dir.is_empty() {
+            srv.root_uri = quarz_lsp_core.path_to_uri(root_dir)
+            srv.index = quarz_lsp_core.WorkspaceIndex.scan_workspace(root_dir, DEFAULT_SCAN_THREADS)
+        }
+        srv.state = .Initialized
+        out.push(full_initialize_response(id_json))
+        return RouteResult { messages: out, exit_now: false }
+    }
+    if method == "initialized" {
+        return RouteResult { messages: out, exit_now: false }
+    }
+    if method == "shutdown" {
+        srv.state = .ShuttingDown
+        out.push(quarz_lsp_core.build_null_response(id_json))
+        return RouteResult { messages: out, exit_now: false }
+    }
+    if method == "exit" {
+        let clean = srv.state == .ShuttingDown
+        srv.state = .Exited
+        srv.exit_code = if clean { 0 } else { 1 }
+        return RouteResult { messages: out, exit_now: true }
+    }
+    if method == "$/cancelRequest" {
+        let cancel_id: Option<str> = try {
+            let params = cursor.field("params")?
+            .Some(quarz_lsp_core.json_id_raw(params))
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if cancel_id is .Some(cid) && !cid.is_empty() && cid != "null" {
+            quarz_lsp_core.mark_cancelled(mut srv, cid)
+        }
+        return RouteResult { messages: out, exit_now: false }
+    }
+    if srv.state != .Initialized {
+        if id_json != "null" {
+            out.push(quarz_lsp_core.build_error_response(id_json, -32002, "server not initialized"))
+        }
+        return RouteResult { messages: out, exit_now: false }
+    }
+    if id_json != "null" && quarz_lsp_core.consume_cancelled(mut srv, id_json) {
+        out.push(quarz_lsp_core.build_error_response(id_json, -32800, "request cancelled"))
+        return RouteResult { messages: out, exit_now: false }
+    }
+
+    if method == "textDocument/didOpen" {
+        let maybe_diag: Option<str> = try {
+            let params = cursor.field("params")?
+            let td = params.field("textDocument")?
+            let uri = td.field("uri")?.as_str()?
+            let lang = quarz_lsp_core.json_field_str(td, "languageId") ?? "rust"
+            let version = td.i64_or("version", 0)?
+            let text = td.field("text")?.as_str()?
+            let _ = quarz_lsp_core.handle_did_open(mut srv, uri, lang, version, text)
+            let mod_path = module_path_for_uri(srv.root_dir, uri)
+            let fi = quarz_lsp_core.index_file(quarz_lsp_core.IndexInput {
+                uri: uri.clone(),
+                path: quarz_lsp_core.uri_to_path(uri),
+                module_path: mod_path,
+                text: text.clone(),
+            })
+            quarz_lsp_core.WorkspaceIndex.upsert_file(mut srv.index, move fi)
+            .Some(build_document_diagnostics(srv.index, text, uri, .Some(version)))
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if maybe_diag is .Some(d) { out.push(d) }
+        return RouteResult { messages: out, exit_now: false }
+    }
+    if method == "textDocument/didChange" {
+        let maybe_diag: Option<str> = try {
+            let params = cursor.field("params")?
+            let td = params.field("textDocument")?
+            let uri = td.field("uri")?.as_str()?
+            let version = td.i64_or("version", 0)?
+            let changes = params.field("contentChanges")?
+            loop {
+                let next = changes.next_elem()?
+                match next {
+                    .Some(ch) => {
+                        let rg: Option<quarz_lsp_core.Range> = match ch.opt_field("range")? {
+                            .Some(rc) => parse_range(rc),
+                            .None => .None,
+                        }
+                        let new_text = ch.field("text")?.as_str()?
+                        let _ = quarz_lsp_core.handle_did_change(mut srv, uri, version, rg, new_text)
+                    },
+                    .None => break,
+                }
+            }
+            let updated_text = doc_text_for_uri(srv, uri)
+            let mod_path = module_path_for_uri(srv.root_dir, uri)
+            let fi = quarz_lsp_core.index_file(quarz_lsp_core.IndexInput {
+                uri: uri.clone(),
+                path: quarz_lsp_core.uri_to_path(uri),
+                module_path: mod_path,
+                text: updated_text.clone(),
+            })
+            quarz_lsp_core.WorkspaceIndex.upsert_file(mut srv.index, move fi)
+            .Some(build_document_diagnostics(srv.index, updated_text, uri, .Some(version)))
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if maybe_diag is .Some(d) { out.push(d) }
+        return RouteResult { messages: out, exit_now: false }
+    }
+    if method == "textDocument/didSave" {
+        let maybe_diag: Option<str> = try {
+            let params = cursor.field("params")?
+            if parse_doc_uri(params) is .Some(uri) {
+                let opt_text = quarz_lsp_core.json_field_str(params, "text")
+                let _ = quarz_lsp_core.handle_did_save(mut srv, uri, opt_text)
+                let saved_text = doc_text_for_uri(srv, uri)
+                let mod_path = module_path_for_uri(srv.root_dir, uri)
+                let fi = quarz_lsp_core.index_file(quarz_lsp_core.IndexInput {
+                    uri: uri.clone(),
+                    path: quarz_lsp_core.uri_to_path(uri),
+                    module_path: mod_path,
+                    text: saved_text.clone(),
+                })
+                quarz_lsp_core.WorkspaceIndex.upsert_file(mut srv.index, move fi)
+                let ver: Option<i64> = if srv.docs.get_view(uri) is .Some(doc) { .Some(doc.version) } else { .None }
+                .Some(build_document_diagnostics(srv.index, saved_text, uri, ver))
+            } else {
+                .None
+            }
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if maybe_diag is .Some(d) { out.push(d) }
+        return RouteResult { messages: out, exit_now: false }
+    }
+    if method == "textDocument/didClose" {
+        let maybe_diag: Option<str> = try {
+            let params = cursor.field("params")?
+            if parse_doc_uri(params) is .Some(uri) {
+                let _ = quarz_lsp_core.handle_did_close(mut srv, uri)
+                let disk_path = quarz_lsp_core.uri_to_path(uri)
+                let still_exists = try {
+                    std.sys.Fs.exists(disk_path)?
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !still_exists {
+                    quarz_lsp_core.WorkspaceIndex.remove_file(mut srv.index, uri)
+                }
+                .Some(quarz_lsp_core.build_diagnostics_notification(uri, .None, []))
+            } else {
+                .None
+            }
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if maybe_diag is .Some(d) { out.push(d) }
+        return RouteResult { messages: out, exit_now: false }
+    }
+
+    if method == "textDocument/hover" {
+        let resp = try {
+            let params = cursor.field("params")?
+            let uri = parse_doc_uri(params) ?? ""
+            let pos = parse_pos(params.field("position")?) ?? quarz_lsp_core.Position { line: 0, character: 0 }
+            let text = doc_text_for_uri(srv, uri)
+            handle_hover(srv.index, text, uri, pos, id_json)
+        } catch {
+            std.json.Bad { .. } => quarz_lsp_core.build_null_response(id_json),
+        }
+        out.push(resp)
+        return RouteResult { messages: out, exit_now: false }
+    }
+    if method == "textDocument/definition" {
+        let resp = try {
+            let params = cursor.field("params")?
+            let uri = parse_doc_uri(params) ?? ""
+            let pos = parse_pos(params.field("position")?) ?? quarz_lsp_core.Position { line: 0, character: 0 }
+            let text = doc_text_for_uri(srv, uri)
+            handle_definition(srv.index, text, uri, pos, id_json)
+        } catch {
+            std.json.Bad { .. } => quarz_lsp_core.build_null_response(id_json),
+        }
+        out.push(resp)
+        return RouteResult { messages: out, exit_now: false }
+    }
+    if method == "textDocument/declaration" {
+        let resp = try {
+            let params = cursor.field("params")?
+            let uri = parse_doc_uri(params) ?? ""
+            let pos = parse_pos(params.field("position")?) ?? quarz_lsp_core.Position { line: 0, character: 0 }
+            let text = doc_text_for_uri(srv, uri)
+            handle_declaration(srv.index, text, uri, pos, id_json)
+        } catch {
+            std.json.Bad { .. } => quarz_lsp_core.build_null_response(id_json),
+        }
+        out.push(resp)
+        return RouteResult { messages: out, exit_now: false }
+    }
+    if method == "textDocument/typeDefinition" {
+        let resp = try {
+            let params = cursor.field("params")?
+            let uri = parse_doc_uri(params) ?? ""
+            let pos = parse_pos(params.field("position")?) ?? quarz_lsp_core.Position { line: 0, character: 0 }
+            let text = doc_text_for_uri(srv, uri)
+            handle_type_definition(srv.index, text, uri, pos, id_json)
+        } catch {
+            std.json.Bad { .. } => quarz_lsp_core.build_null_response(id_json),
+        }
+        out.push(resp)
+        return RouteResult { messages: out, exit_now: false }
+    }
+    if method == "textDocument/references" {
+        let resp = try {
+            let params = cursor.field("params")?
+            let uri = parse_doc_uri(params) ?? ""
+            let pos = parse_pos(params.field("position")?) ?? quarz_lsp_core.Position { line: 0, character: 0 }
+            let include_decl = match params.opt_field("context")? {
+                .Some(ctx) => ctx.bool_or("includeDeclaration", true)?,
+                .None => true,
+            }
+            let text = doc_text_for_uri(srv, uri)
+            handle_references(srv.index, text, uri, pos, include_decl, id_json)
+        } catch {
+            std.json.Bad { .. } => "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":[]}",
+        }
+        out.push(resp)
+        return RouteResult { messages: out, exit_now: false }
+    }
+    if method == "textDocument/prepareRename" {
+        let resp = try {
+            let params = cursor.field("params")?
+            let uri = parse_doc_uri(params) ?? ""
+            let pos = parse_pos(params.field("position")?) ?? quarz_lsp_core.Position { line: 0, character: 0 }
+            let text = doc_text_for_uri(srv, uri)
+            handle_prepare_rename(srv.index, text, uri, pos, id_json)
+        } catch {
+            std.json.Bad { .. } => quarz_lsp_core.build_null_response(id_json),
+        }
+        out.push(resp)
+        return RouteResult { messages: out, exit_now: false }
+    }
+    if method == "textDocument/rename" {
+        let resp = try {
+            let params = cursor.field("params")?
+            let uri = parse_doc_uri(params) ?? ""
+            let pos = parse_pos(params.field("position")?) ?? quarz_lsp_core.Position { line: 0, character: 0 }
+            let new_name = quarz_lsp_core.json_field_str(params, "newName") ?? ""
+            let text = doc_text_for_uri(srv, uri)
+            handle_rename(srv.index, text, uri, pos, new_name, id_json)
+        } catch {
+            std.json.Bad { .. } => quarz_lsp_core.build_null_response(id_json),
+        }
+        out.push(resp)
+        return RouteResult { messages: out, exit_now: false }
+    }
+    if method == "textDocument/documentSymbol" {
+        let resp = try {
+            let params = cursor.field("params")?
+            let uri = parse_doc_uri(params) ?? ""
+            let text = doc_text_for_uri(srv, uri)
+            handle_document_symbol(srv.index, text, uri, id_json)
+        } catch {
+            std.json.Bad { .. } => "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":[]}",
+        }
+        out.push(resp)
+        return RouteResult { messages: out, exit_now: false }
+    }
+    if method == "workspace/symbol" {
+        let resp = try {
+            let params = cursor.field("params")?
+            let query = quarz_lsp_core.json_field_str(params, "query") ?? ""
+            handle_workspace_symbol(srv.index, query, id_json)
+        } catch {
+            std.json.Bad { .. } => "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":[]}",
+        }
+        out.push(resp)
+        return RouteResult { messages: out, exit_now: false }
+    }
+    if method == "textDocument/completion" {
+        let resp = try {
+            let params = cursor.field("params")?
+            let uri = parse_doc_uri(params) ?? ""
+            let pos = parse_pos(params.field("position")?) ?? quarz_lsp_core.Position { line: 0, character: 0 }
+            let text = doc_text_for_uri(srv, uri)
+            handle_completion(srv.index, text, uri, pos, id_json)
+        } catch {
+            std.json.Bad { .. } => "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"isIncomplete\":false,\"items\":[]}}",
+        }
+        out.push(resp)
+        return RouteResult { messages: out, exit_now: false }
+    }
+    if method == "textDocument/signatureHelp" {
+        let resp = try {
+            let params = cursor.field("params")?
+            let uri = parse_doc_uri(params) ?? ""
+            let pos = parse_pos(params.field("position")?) ?? quarz_lsp_core.Position { line: 0, character: 0 }
+            let text = doc_text_for_uri(srv, uri)
+            handle_signature_help(srv.index, text, uri, pos, id_json)
+        } catch {
+            std.json.Bad { .. } => quarz_lsp_core.build_null_response(id_json),
+        }
+        out.push(resp)
+        return RouteResult { messages: out, exit_now: false }
+    }
+    if method == "textDocument/inlayHint" {
+        let resp = try {
+            let params = cursor.field("params")?
+            let uri = parse_doc_uri(params) ?? ""
+            let range = parse_range(params.field("range")?) ?? quarz_lsp_core.Range {
+                start: quarz_lsp_core.Position { line: 0, character: 0 },
+                end: quarz_lsp_core.Position { line: 0, character: 0 },
+            }
+            let text = doc_text_for_uri(srv, uri)
+            handle_inlay_hint(srv.index, text, uri, range, id_json)
+        } catch {
+            std.json.Bad { .. } => "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":[]}",
+        }
+        out.push(resp)
+        return RouteResult { messages: out, exit_now: false }
+    }
+    if method == "textDocument/semanticTokens/full" {
+        let resp = try {
+            let params = cursor.field("params")?
+            let uri = parse_doc_uri(params) ?? ""
+            let text = doc_text_for_uri(srv, uri)
+            handle_semantic_tokens_full(srv.index, text, uri, id_json)
+        } catch {
+            std.json.Bad { .. } => "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"data\":[]}}",
+        }
+        out.push(resp)
+        return RouteResult { messages: out, exit_now: false }
+    }
+    if method == "textDocument/codeAction" {
+        let resp = try {
+            let params = cursor.field("params")?
+            let uri = parse_doc_uri(params) ?? ""
+            let range = parse_range(params.field("range")?) ?? quarz_lsp_core.Range {
+                start: quarz_lsp_core.Position { line: 0, character: 0 },
+                end: quarz_lsp_core.Position { line: 0, character: 0 },
+            }
+            let text = doc_text_for_uri(srv, uri)
+            handle_code_action(srv.index, text, uri, range, id_json)
+        } catch {
+            std.json.Bad { .. } => "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":[]}",
+        }
+        out.push(resp)
+        return RouteResult { messages: out, exit_now: false }
+    }
+    if method == "textDocument/formatting" {
+        let resp = try {
+            let params = cursor.field("params")?
+            let uri = parse_doc_uri(params) ?? ""
+            let text = doc_text_for_uri(srv, uri)
+            handle_formatting(text, id_json)
+        } catch {
+            std.json.Bad { .. } => "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":[]}",
+        }
+        out.push(resp)
+        return RouteResult { messages: out, exit_now: false }
+    }
+    if method == "textDocument/rangeFormatting" {
+        let resp = try {
+            let params = cursor.field("params")?
+            let uri = parse_doc_uri(params) ?? ""
+            let range = parse_range(params.field("range")?) ?? quarz_lsp_core.Range {
+                start: quarz_lsp_core.Position { line: 0, character: 0 },
+                end: quarz_lsp_core.Position { line: 0, character: 0 },
+            }
+            let text = doc_text_for_uri(srv, uri)
+            handle_range_formatting(text, range, id_json)
+        } catch {
+            std.json.Bad { .. } => "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":[]}",
+        }
+        out.push(resp)
+        return RouteResult { messages: out, exit_now: false }
+    }
+
+    if id_json != "null" {
+        out.push(quarz_lsp_core.build_error_response(id_json, -32601, "method not found: $method"))
+    }
+    RouteResult { messages: out, exit_now: false }
+}
+
+priv fn run_self_test() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads } {
+    let srv = quarz_lsp_core.LspServer {}
+    let init = route_message(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+    if srv.state != .Initialized || init.messages.len() != 1 { return 1 }
+    let open_msg = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///sample.rs\",\"languageId\":\"rust\",\"version\":1,\"text\":\"pub fn add(a: u64, b: u64) -> u64 { a + b }\\n\"}}}"
+    let _ = route_message(mut srv, open_msg)
+    let found = quarz_lsp_core.WorkspaceIndex.find_symbols(srv.index, "add")
+    if found.len() != 1 { return 1 }
+    let shut = route_message(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}")
+    if srv.state != .ShuttingDown || shut.messages.len() != 1 { return 1 }
+    let ex = route_message(mut srv, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+    if !ex.exit_now || srv.exit_code != 0 { return 1 }
+    try {
+        std.sys.Stdio.write_out("quarz-lsp-server self-test: ok\n")?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+    }
+}
+
+priv fn run_serve() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads } {
+    let srv = quarz_lsp_core.LspServer {}
+    let rx = std.bytes.Bytes.with_capacity(8192)
+    try {
+        loop {
+            let got = std.sys.Stdio.read_in(mut rx)?
+            if got == 0 { break srv.exit_code }
+            loop {
+                let parsed = quarz_lsp_core.parse_frame(rx.view_of())
+                match parsed {
+                    .NeedMore => break,
+                    .Invalid { reason } => {
+                        let err = quarz_lsp_core.build_error_response("null", -32700, reason)
+                        let frame = quarz_lsp_core.encode_message(err)
+                        std.sys.Stdio.write_out(frame.view_of())?
+                        return 1
+                    },
+                    .Complete { body, consumed } => {
+                        let rest_len = rx.len() - consumed
+                        let next = std.bytes.Bytes.with_capacity(rest_len)
+                        if rest_len > 0 {
+                            next.push_bytes(rx.view_of()[consumed..rx.len()])
+                        }
+                        rx = next
+                        let res = route_message(mut srv, body)
+                        for msg in res.messages {
+                            let frame = quarz_lsp_core.encode_message(msg)
+                            std.sys.Stdio.write_out(frame.view_of())?
+                        }
+                        if res.exit_now { return srv.exit_code }
+                    },
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("quarz-lsp-server: $path: $kind")
+            1
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads } {
+    let args = std.os.args()
+    if args.len() == 0 || args[0] == "-h" || args[0] == "--help" {
+        try {
+            std.sys.Stdio.write_out("usage: quarz-lsp-server <serve|bench DIR|self-test>\n")?
+            return if args.len() == 0 { 2 } else { 0 }
+        } catch {
+            std.sys.IoError { .. } => return 1,
+        }
+    }
+    let cmd = args[0]
+    if cmd == "serve" {
+        return run_serve()
+    }
+    if cmd == "bench" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("usage: quarz-lsp-server bench <DIR>")
+            return 2
+        }
+        let out = run_workspace_bench(args[1])
+        try {
+            std.sys.Stdio.write_out(out)?
+            return 0
+        } catch {
+            std.sys.IoError { .. } => return 1,
+        }
+    }
+    if cmd == "self-test" {
+        return run_self_test()
+    }
+    std.sys.Stdio.eprintln("unknown command: $cmd")
+    2
+}

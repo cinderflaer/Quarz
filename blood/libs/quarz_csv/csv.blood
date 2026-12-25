@@ -1,0 +1,466 @@
+namespace quarz_csv
+
+// RFC 4180 streaming CSV/TSV parser and writer supporting quoted fields,
+// doubled-quote escaping, CRLF/LF/CR endings, UTF-8 BOM skipping, header
+// lookup map, zero-copy-per-row RecordBuf streaming, strict validation, and
+// throughput benchmark.
+
+@derive(Copy)
+pub enum CsvErrKind {
+    UnterminatedQuote
+    InvalidQuote
+    ColumnMismatch
+    FieldTooLarge
+    TooManyRows
+    InvalidUtf8
+}
+
+pub struct CsvError {
+    pub kind: CsvErrKind
+    pub msg: str
+    pub row: u64
+    pub col: u64
+}
+
+priv fn csv_err(kind: CsvErrKind, msg: str, row: u64, col: u64) -> CsvError {
+    CsvError { kind: kind, msg: msg.clone(), row: row, col: col }
+}
+
+@derive(Copy)
+pub struct CsvConfig {
+    pub delimiter: u8
+    pub quote: u8
+    pub has_header: bool
+    pub enforce_width: bool
+    pub crlf_output: bool
+    pub max_field_bytes: u64
+    pub max_rows: u64
+}
+
+pub fn default_config() -> CsvConfig {
+    CsvConfig {
+        delimiter: ',',
+        quote: '"',
+        has_header: true,
+        enforce_width: false,
+        crlf_output: false,
+        max_field_bytes: 16 * 1024 * 1024,
+        max_rows: 10000000,
+    }
+}
+
+pub fn tsv_config() -> CsvConfig {
+    CsvConfig {
+        delimiter: '\t',
+        quote: '"',
+        has_header: true,
+        enforce_width: false,
+        crlf_output: false,
+        max_field_bytes: 16 * 1024 * 1024,
+        max_rows: 10000000,
+    }
+}
+
+pub struct RecordBuf {
+    pub data: std.bytes.Bytes
+    pub offsets: Vec<u32>
+    pub lens: Vec<u32>
+}
+
+pub fn new_record_buf() -> RecordBuf {
+    RecordBuf {
+        data: std.bytes.Bytes.with_capacity(256),
+        offsets: Vec.with_capacity(16),
+        lens: Vec.with_capacity(16),
+    }
+}
+
+pub fn record_clear(mut rec: RecordBuf) {
+    rec.data.clear()
+    rec.offsets.clear()
+    rec.lens.clear()
+}
+
+pub fn record_len(rec: RecordBuf) -> u64 {
+    rec.offsets.len()
+}
+
+pub fn record_field_bytes(rec: RecordBuf, idx: u64) -> [u8] {
+    let off = rec.offsets[idx].to_u64()
+    let flen = rec.lens[idx].to_u64()
+    rec.data.view_of()[off..off + flen]
+}
+
+pub fn record_field_str(rec: RecordBuf, idx: u64) -> str fails { CsvError } {
+    let bs = record_field_bytes(rec, idx)
+    std.text.from_utf8_slice(bs) catch {
+        std.Malformed { .. } => {
+            fail csv_err(.InvalidUtf8, "CSV field is not valid UTF-8", 0, idx)
+        }
+    }
+}
+
+@derive(Copy)
+pub struct Reader {
+    pub pos: u64
+    pub row_num: u64
+    pub expected_cols: u64
+    pub has_expected: bool
+    pub bom_checked: bool
+    pub cfg: CsvConfig
+}
+
+pub fn new_reader(cfg: CsvConfig) -> Reader {
+    Reader {
+        pos: 0,
+        row_num: 0,
+        expected_cols: 0,
+        has_expected: false,
+        bom_checked: false,
+        cfg: cfg,
+    }
+}
+
+pub fn next_record(mut r: Reader, src: [u8], mut rec: RecordBuf) -> bool fails { CsvError } {
+    record_clear(mut rec)
+    let n = src.len()
+    if !r.bom_checked {
+        r.bom_checked = true
+        if r.pos == 0 && n >= 3 && src[0] == 0xefu8 && src[1] == 0xbbu8 && src[2] == 0xbfu8 {
+            r.pos = 3
+        }
+    }
+    if r.pos >= n {
+        return false
+    }
+    if r.row_num >= r.cfg.max_rows {
+        fail csv_err(.TooManyRows, "CSV exceeded max_rows limit", r.row_num, 0)
+    }
+
+    let delim = r.cfg.delimiter
+    let quote = r.cfg.quote
+    let max_field = r.cfg.max_field_bytes
+    let row = r.row_num
+    let col: u64 = 0
+    let p = r.pos
+
+    loop {
+        if p >= n {
+            // Trailing delimiter produced an empty final field
+            let off = rec.data.len()
+            rec.offsets.push(off.to_u32())
+            rec.lens.push(0u32)
+            break
+        }
+        let field_start_out = rec.data.len()
+        if src[p] == quote {
+            // Quoted field
+            p += 1
+            let closed = false
+            loop {
+                if p >= n { break }
+                let b = src[p]
+                if b == quote {
+                    if p + 1 < n && src[p + 1] == quote {
+                        if rec.data.len() - field_start_out >= max_field {
+                            fail csv_err(.FieldTooLarge, "CSV quoted field exceeds limit", row, col)
+                        }
+                        rec.data.push_byte(quote)
+                        p += 2
+                    } else {
+                        p += 1
+                        closed = true
+                        break
+                    }
+                } else {
+                    if rec.data.len() - field_start_out >= max_field {
+                        fail csv_err(.FieldTooLarge, "CSV quoted field exceeds limit", row, col)
+                    }
+                    rec.data.push_byte(b)
+                    p += 1
+                }
+            }
+            if !closed {
+                fail csv_err(.UnterminatedQuote, "unterminated quoted CSV field", row, col)
+            }
+            let flen = rec.data.len() - field_start_out
+            rec.offsets.push(field_start_out.to_u32())
+            rec.lens.push(flen.to_u32())
+            if p >= n {
+                break
+            }
+            let sep = src[p]
+            if sep == delim {
+                p += 1
+                col += 1
+                continue
+            } else if sep == '\r' {
+                p += 1
+                if p < n && src[p] == '\n' { p += 1 }
+                break
+            } else if sep == '\n' {
+                p += 1
+                break
+            } else {
+                fail csv_err(.InvalidQuote, "unexpected character after closing quote", row, col)
+            }
+        } else {
+            // Unquoted field: scan to delimiter, newline, or stray quote
+            let scan_start = p
+            loop {
+                if p >= n { break }
+                let b = src[p]
+                if b == delim || b == '\r' || b == '\n' {
+                    break
+                }
+                if b == quote {
+                    fail csv_err(.InvalidQuote, "unexpected quote inside unquoted CSV field", row, col)
+                }
+                if p - scan_start >= max_field {
+                    fail csv_err(.FieldTooLarge, "CSV field exceeds limit", row, col)
+                }
+                p += 1
+            }
+            if p > scan_start {
+                rec.data.push_bytes(src[scan_start..p])
+            }
+            let flen = p - scan_start
+            rec.offsets.push(field_start_out.to_u32())
+            rec.lens.push(flen.to_u32())
+            if p >= n {
+                break
+            }
+            let sep = src[p]
+            if sep == delim {
+                p += 1
+                col += 1
+                continue
+            } else if sep == '\r' {
+                p += 1
+                if p < n && src[p] == '\n' { p += 1 }
+                break
+            } else {
+                p += 1
+                break
+            }
+        }
+    }
+
+    r.pos = p
+    r.row_num += 1
+    let cols = rec.offsets.len()
+    if !r.has_expected {
+        r.expected_cols = cols
+        r.has_expected = true
+    } else if r.cfg.enforce_width && cols != r.expected_cols {
+        fail csv_err(.ColumnMismatch, "CSV row column count mismatch", row, cols)
+    }
+    true
+}
+
+pub struct Table {
+    pub headers: Vec<str>
+    pub header_map: Map<str, u64>
+    pub rows: Vec<Vec<str>>
+}
+
+pub fn parse_table(src: str, cfg: CsvConfig) -> Table fails { CsvError } {
+    let raw = std.bytes.of_str(src)
+    let raw_v = raw.view_of()
+    let r = new_reader(cfg)
+    let rec = new_record_buf()
+    let headers: Vec<str> = []
+    let hmap: Map<str, u64> = Map.new()
+    let rows: Vec<Vec<str>> = []
+    let need_header = cfg.has_header
+
+    while next_record(mut r, raw_v, mut rec)? {
+        let count = record_len(rec)
+        if need_header {
+            need_header = false
+            for c in 0u64..count {
+                let s = record_field_str(rec, c)?
+                hmap.insert(s.clone(), c)
+                headers.push(move s)
+            }
+        } else {
+            let row: Vec<str> = Vec.with_capacity(count)
+            for c in 0u64..count {
+                row.push(record_field_str(rec, c)?)
+            }
+            rows.push(move row)
+        }
+    }
+    Table { headers: headers, header_map: hmap, rows: rows }
+}
+
+pub fn header_index(tbl: Table, name: str) -> Option<u64> {
+    tbl.header_map.lookup(name)
+}
+
+pub fn get_cell(tbl: Table, row_idx: u64, col_name: str) -> Option<str> {
+    if row_idx >= tbl.rows.len() { return .None }
+    let .Some(ci) = header_index(tbl, col_name) else {
+        return .None
+    }
+    let row = tbl.rows[row_idx].view_of()
+    if ci >= row.len() { return .None }
+    .Some(row[ci].clone())
+}
+
+// ---------------------------------------------------------------------------
+// RFC 4180 Writer
+// ---------------------------------------------------------------------------
+
+priv fn field_needs_quote(data: [u8], delim: u8, quote: u8) -> bool {
+    for i in 0u64..data.len() {
+        let b = data[i]
+        if b == delim || b == quote || b == '\n' || b == '\r' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn str_needs_quote(s: str, delim: u8, quote: u8) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == delim || b == quote || b == '\n' || b == '\r' {
+            return true
+        }
+    }
+    false
+}
+
+pub fn write_field_into(mut out: std.bytes.Bytes, field: [u8], cfg: CsvConfig) {
+    let delim = cfg.delimiter
+    let quote = cfg.quote
+    if !field_needs_quote(field, delim, quote) {
+        out.push_bytes(field)
+        return
+    }
+    out.push_byte(quote)
+    for i in 0u64..field.len() {
+        let b = field[i]
+        if b == quote {
+            out.push_byte(quote)
+        }
+        out.push_byte(b)
+    }
+    out.push_byte(quote)
+}
+
+pub fn write_record_into(mut out: std.bytes.Bytes, fields: [str], cfg: CsvConfig) {
+    let delim = cfg.delimiter
+    let quote = cfg.quote
+    for i in 0u64..fields.len() {
+        if i > 0 {
+            out.push_byte(delim)
+        }
+        let s = fields[i]
+        if !str_needs_quote(s, delim, quote) {
+            out.push_str(s)
+        } else {
+            out.push_byte(quote)
+            for j in 0u64..s.len() {
+                let b = s.byte(j)
+                if b == quote {
+                    out.push_byte(quote)
+                }
+                out.push_byte(b)
+            }
+            out.push_byte(quote)
+        }
+    }
+    if cfg.crlf_output {
+        out.push_byte('\r')
+    }
+    out.push_byte('\n')
+}
+
+pub fn encode_table(tbl: Table, cfg: CsvConfig) -> str fails { CsvError } {
+    let out = std.bytes.Bytes.with_capacity(tbl.rows.len() * 64 + 64)
+    if tbl.headers.len() > 0 {
+        write_record_into(mut out, tbl.headers.view_of(), cfg)
+    }
+    for r in 0u64..tbl.rows.len() {
+        write_record_into(mut out, tbl.rows[r].view_of(), cfg)
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            fail csv_err(.InvalidUtf8, "encoded CSV is not valid UTF-8", 0, 0)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Self-check & Throughput Benchmark
+// ---------------------------------------------------------------------------
+
+priv fn write_stdout(s: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("quarz_csv: failed writing stdout")
+            return 1
+        }
+    }
+    0
+}
+
+priv fn self_check() -> bool fails { CsvError } {
+    let cfg = default_config()
+    let _ = tsv_config()
+    let sample = "name,note,score\n\"alice, a\",\"said \"\"hi\"\"\",42\nbob,plain,99\n"
+    let tbl = parse_table(sample, cfg)?
+    let ok_get = get_cell(tbl, 0, "name") is .Some(n) && n == "alice, a"
+    let ok_esc = get_cell(tbl, 0, "note") is .Some(nt) && nt == "said \"hi\""
+    let fbuf = std.bytes.Bytes.new()
+    write_field_into(mut fbuf, std.bytes.of_str("a,b").view_of(), cfg)
+    let encoded = encode_table(tbl, cfg)?
+    let tbl2 = parse_table(encoded, cfg)?
+    ok_get && ok_esc && fbuf.len() == 5 && tbl2.rows.len() == 2 && header_index(tbl2, "score") is .Some(2)
+}
+
+priv fn run_bench() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let row_text = "1042,\"quarz, compiler\",fast,\"quoted \"\"field\"\"\",3.14159,true,2026-12-25\n"
+    let rows_per_buf: u64 = 2000
+    let buf = std.bytes.Bytes.with_capacity(row_text.len() * rows_per_buf + 64)
+    buf.push_str("id,name,kind,note,val,ok,date\n")
+    for _ in 0..rows_per_buf {
+        buf.push_str(row_text)
+    }
+    let src_v = buf.view_of()
+    let cfg = default_config()
+    let iters: u64 = 40
+    let rec = new_record_buf()
+    let total_rows: u64 = 0
+    let total_fields: u64 = 0
+    let t0 = std.sys.Clock.now()
+    for _ in 0..iters {
+        let r = new_reader(cfg)
+        while (next_record(mut r, src_v, mut rec) catch { CsvError { .. } => { return 1 } }) {
+            total_rows += 1
+            total_fields += record_len(rec)
+        }
+    }
+    let t1 = std.sys.Clock.now()
+    let elapsed_ns = if t1 > t0 { t1 - t0 } else { 1 }
+    let total_bytes = src_v.len() * iters
+    let mb_per_s = (total_bytes.to_f64() / 1_048_576.0) / (elapsed_ns.to_f64() / 1_000_000_000.0)
+    let rows_per_s = (total_rows.to_f64() * 1_000_000_000.0) / elapsed_ns.to_f64()
+    write_stdout("quarz_csv: self_check=ok bytes=$total_bytes rows=$total_rows fields=$total_fields mb_s=$mb_per_s rows_s=$rows_per_s\n")
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Stdio } {
+    let ok = self_check() catch {
+        CsvError { msg, .. } => {
+            std.sys.Stdio.eprintln("quarz_csv self_check failed: $msg")
+            return 1
+        }
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("quarz_csv self_check mismatch")
+        return 1
+    }
+    run_bench()
+}

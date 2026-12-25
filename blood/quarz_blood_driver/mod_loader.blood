@@ -1,0 +1,377 @@
+namespace quarz_blood_driver
+
+// Multi-file Rust `mod foo;` expander for `quarz-blood`.
+//
+// Convention:
+// - Resolves `mod foo;`, `pub mod foo;`, `pub(crate) mod foo;`, and `pub(super) mod foo;`
+//   against `<base_dir>/foo.rs` first, then `<base_dir>/foo/mod.rs`.
+// - Recurses into loaded modules using `<base_dir>/<foo>` as their child search directory
+//   (matching Rust 2018+ module layout for both `foo.rs` and `foo/mod.rs`).
+// - Guards against cycles via an active normalized-path stack and limits nesting to MAX_MOD_DEPTH.
+// - Flattens loaded module items inline and rewrites qualified calls/paths `<mod>::` -> ``
+//   for every inlined module name (outside string literals and `//` comments, respecting
+//   identifier boundaries) so all backends (`codegen_x86_64`, `codegen_wasm`, `codegen_aarch64`)
+//   resolve `math::add(20, 22)` as `add(20, 22)`.
+
+priv const MAX_MOD_DEPTH: u64 = 16
+
+priv fn is_mod_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_mod_ident_char(b: u8) -> bool {
+    is_mod_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+/// Returns the parent directory of `path`, or `"."` for a bare filename.
+pub fn parent_dir(path: str) -> str {
+    let p = try {
+        std.path.parent(path)?
+    } catch {
+        NotFound {} => return ".",
+    }
+    if p.is_empty() { "." } else { p }
+}
+
+/// Parses a single source line as a `mod <name>;` declaration (with optional visibility prefix).
+/// Returns `.Some(name)` if the line is a file-backed module declaration, else `.None`.
+priv fn parse_mod_decl_line(raw_line: str) -> Option<str> {
+    let t = raw_line.trim()
+    if t.is_empty() || t.starts_with("//") {
+        return .None
+    }
+    let after_vis = if t.starts_with("pub(crate) ") {
+        t[11..].trim()
+    } else if t.starts_with("pub(super) ") {
+        t[11..].trim()
+    } else if t.starts_with("pub ") {
+        t[4..].trim()
+    } else {
+        t.clone()
+    }
+    if !after_vis.starts_with("mod ") {
+        return .None
+    }
+    let rest = after_vis[4..].trim()
+    if rest.is_empty() || !is_mod_ident_start(rest.byte(0)) {
+        return .None
+    }
+    let end = for i in 0..rest.len() {
+        if !is_mod_ident_char(rest.byte(i)) { break i }
+    } else {
+        rest.len()
+    }
+    let name = rest[0..end].clone()
+    let tail = rest[end..].trim()
+    if !tail.starts_with(";") {
+        return .None
+    }
+    let after_semi = tail[1..].trim()
+    if after_semi.is_empty() || after_semi.starts_with("//") {
+        .Some(name)
+    } else {
+        .None
+    }
+}
+
+priv fn stack_contains(stack: Vec<str>, target: str) -> bool {
+    for i in 0..stack.len() {
+        if stack[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn names_contains(names: Vec<str>, target: str) -> bool {
+    for i in 0..names.len() {
+        if names[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resolve_mod_file(name: str, base_dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    let file_cand = std.path.join(base_dir, "$name.rs")
+    let file_exists = try {
+        std.sys.Fs.exists(file_cand)?
+    } catch {
+        std.sys.IoError { kind, path } => return .Err("failed to stat $path: $kind"),
+    }
+    if file_exists {
+        return .Ok(file_cand)
+    }
+    let mod_cand = std.path.join(std.path.join(base_dir, name), "mod.rs")
+    let mod_exists = try {
+        std.sys.Fs.exists(mod_cand)?
+    } catch {
+        std.sys.IoError { kind, path } => return .Err("failed to stat $path: $kind"),
+    }
+    if mod_exists {
+        return .Ok(mod_cand)
+    }
+    .Err("module '$name' not found (tried $file_cand and $mod_cand)")
+}
+
+priv fn strip_loaded_mod_prefixes(src: str, mod_names: Vec<str>) -> str {
+    if mod_names.is_empty() {
+        return src.clone()
+    }
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    let in_str = false
+    let in_line_comment = false
+    let prev_ident = false
+
+    while i < n {
+        let b = src.byte(i)
+        if in_line_comment {
+            out.push_byte(b)
+            if b == '\n' {
+                in_line_comment = false
+            }
+            prev_ident = false
+            i += 1
+            continue
+        }
+        if in_str {
+            out.push_byte(b)
+            if b == '\\' && i + 1 < n {
+                i += 1
+                out.push_byte(src.byte(i))
+            } else if b == '"' {
+                in_str = false
+            }
+            prev_ident = false
+            i += 1
+            continue
+        }
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            out.push_byte(b)
+            out.push_byte('/')
+            in_line_comment = true
+            prev_ident = false
+            i += 2
+            continue
+        }
+        if b == '"' {
+            out.push_byte(b)
+            in_str = true
+            prev_ident = false
+            i += 1
+            continue
+        }
+        if !prev_ident && is_mod_ident_start(b) {
+            let matched_len: u64 = 0
+            for m in 0..mod_names.len() {
+                let mn = mod_names[m]
+                let ml = mn.len()
+                if i + ml + 2 <= n && src[i..i + ml] == mn && src.byte(i + ml) == ':' && src.byte(i + ml + 1) == ':' {
+                    matched_len = ml + 2
+                    break
+                }
+            }
+            if matched_len > 0 {
+                i += matched_len
+                prev_ident = false
+                continue
+            }
+        }
+        out.push_byte(b)
+        prev_ident = is_mod_ident_char(b)
+        i += 1
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => src.clone(),
+    }
+}
+
+priv fn expand_mod_decls_inner(
+    src: str,
+    base_dir: str,
+    depth: u64,
+    mut stack: Vec<str>,
+    mut loaded_names: Vec<str>,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let out = ""
+    let first = true
+    for raw_line in src.lines() {
+        if !first {
+            out.push("\n")
+        }
+        first = false
+        match parse_mod_decl_line(raw_line) {
+            .None => out.push(raw_line),
+            .Some(mod_name) => {
+                if depth >= MAX_MOD_DEPTH {
+                    return .Err("module nesting exceeds max depth ($MAX_MOD_DEPTH) at '$mod_name'")
+                }
+                let mod_path = match resolve_mod_file(mod_name, base_dir) {
+                    .Ok(p) => p,
+                    .Err(e) => return .Err(e),
+                }
+                let norm = std.path.normalize(mod_path)
+                if stack_contains(stack, norm) {
+                    return .Err("circular module dependency detected: $norm")
+                }
+                let mod_src = try {
+                    std.sys.Fs.read_text(mod_path)?
+                } catch {
+                    std.sys.IoError { kind, path } => return .Err("failed to read module $path: $kind"),
+                    std.Malformed { .. } => return .Err("invalid UTF-8 in module $mod_path"),
+                }
+                if !names_contains(loaded_names, mod_name) {
+                    loaded_names.push(mod_name.clone())
+                }
+                let child_dir = std.path.join(base_dir, mod_name)
+                let saved_len = stack.len()
+                stack.push(norm.clone())
+                let expanded = match expand_mod_decls_inner(mod_src, child_dir, depth + 1, mut stack, mut loaded_names) {
+                    .Ok(s) => s,
+                    .Err(e) => {
+                        stack.items.truncate(saved_len)
+                        return .Err(e)
+                    },
+                }
+                stack.items.truncate(saved_len)
+                out.push(expanded)
+            },
+        }
+    }
+    if src.ends_with("\n") {
+        out.push("\n")
+    }
+    .Ok(out)
+}
+
+/// Expands `mod foo;` / `pub mod foo;` declarations in `src` relative to `base_dir`
+/// and normalizes `<mod>::<item>` references for loaded modules.
+pub fn expand_mod_decls(src: str, base_dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    let stack: Vec<str> = []
+    let loaded_names: Vec<str> = []
+    let expanded = match expand_mod_decls_inner(src, base_dir, 0, mut stack, mut loaded_names) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(strip_loaded_mod_prefixes(expanded, loaded_names))
+}
+
+priv fn parse_toml_string_val(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.len() < 2 {
+        return .None
+    }
+    let q = t.byte(0)
+    if q != '"' && q != '\'' {
+        return .None
+    }
+    let end = for i in 1..t.len() {
+        if t.byte(i) == q { break i }
+    } else {
+        return .None
+    }
+    .Some(t[1..end].clone())
+}
+
+/// Parses a `Cargo.toml` file text and returns the first `[[bin]]` `path = "..."`
+/// entry if present.
+priv fn parse_cargo_toml_bin_path(toml_src: str) -> Option<str> {
+    let in_bin = false
+    for raw_line in toml_src.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if line == "[[bin]]" {
+            in_bin = true
+            continue
+        }
+        if line.starts_with("[") {
+            in_bin = false
+            continue
+        }
+        if in_bin && line.starts_with("path") {
+            let after = line[4..].trim()
+            if after.starts_with("=") {
+                return parse_toml_string_val(after[1..].clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_cargo_toml_path(path: str) -> bool {
+    path == "Cargo.toml" || path.ends_with("/Cargo.toml")
+}
+
+priv fn resolve_cargo_toml_entry(toml_path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let toml_src = try {
+        std.sys.Fs.read_text(toml_path)?
+    } catch {
+        std.sys.IoError { kind, path } => return .Err("failed to read $path: $kind"),
+        std.Malformed { .. } => return .Err("invalid UTF-8 in $toml_path"),
+    }
+    let root = parent_dir(toml_path)
+    let rel = parse_cargo_toml_bin_path(toml_src) ?? "src/main.rs"
+    let cand = std.path.join(root, rel)
+    let exists = try {
+        std.sys.Fs.exists(cand)?
+    } catch {
+        std.sys.IoError { kind, path } => return .Err("failed to stat $path: $kind"),
+    }
+    if exists {
+        .Ok(cand)
+    } else {
+        .Err("entry file '$cand' referenced by $toml_path not found")
+    }
+}
+
+/// Resolves a CLI input target (`<file.rs>`, `<dir>`, or `<Cargo.toml>`) to the
+/// concrete Rust entry `.rs` file path.
+pub fn resolve_rust_entry(target: str) -> Result<str, str> needs { std.sys.Fs } {
+    let st = match try std.sys.Fs.stat(target) {
+        .Ok(s) => s,
+        .Err(e) => return .Err("$target: ${e.kind}"),
+    }
+    if st.kind is .Dir {
+        let toml_path = std.path.join(target, "Cargo.toml")
+        let has_toml = try {
+            std.sys.Fs.exists(toml_path)?
+        } catch {
+            std.sys.IoError { kind, path } => return .Err("failed to stat $path: $kind"),
+        }
+        if has_toml {
+            return resolve_cargo_toml_entry(toml_path)
+        }
+        let src_main = std.path.join(target, "src/main.rs")
+        let has_src_main = try {
+            std.sys.Fs.exists(src_main)?
+        } catch {
+            std.sys.IoError { kind, path } => return .Err("failed to stat $path: $kind"),
+        }
+        if has_src_main {
+            return .Ok(src_main)
+        }
+        let root_main = std.path.join(target, "main.rs")
+        let has_root_main = try {
+            std.sys.Fs.exists(root_main)?
+        } catch {
+            std.sys.IoError { kind, path } => return .Err("failed to stat $path: $kind"),
+        }
+        if has_root_main {
+            return .Ok(root_main)
+        }
+        return .Err("no Rust entry file found in '$target' (tried Cargo.toml, src/main.rs, main.rs)")
+    }
+    if st.kind is .File {
+        if is_cargo_toml_path(target) {
+            return resolve_cargo_toml_entry(target)
+        }
+        return .Ok(target.clone())
+    }
+    .Err("$target: not a regular file or directory")
+}

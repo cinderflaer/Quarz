@@ -1,0 +1,626 @@
+namespace quarz_lru
+
+// O(1) bounded LRU cache and TinyLFU/Clock cache with byte-budget eviction.
+// Designed for daemon/store artifact caches: zero-pointer-chase flat node slabs,
+// intrusive freelist, 4-bit Count-Min Sketch aging, and scan resistance.
+
+pub const NONE: u64 = 18_446_744_073_709_551_615
+
+@derive(Copy, Eq)
+pub struct CacheStats {
+    pub len: u64
+    pub used_bytes: u64
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+    pub rejected: u64
+}
+
+@derive(Copy, Eq)
+pub enum PutOutcome {
+    Inserted
+    Updated
+    AdmittedEvicted
+    RejectedOversize
+    RejectedCold
+}
+
+// Intrusive doubly-linked LRU slab node (48 bytes).
+@derive(Copy, Eq)
+pub struct LruNode {
+    pub key: u64
+    pub val: u64
+    pub cost: u64
+    pub prev: u64
+    pub next: u64
+    pub occupied: bool
+}
+
+pub struct LruCache {
+    pub nodes: Vec<LruNode>
+    pub index: Map<u64, u64>
+    pub head: u64
+    pub tail: u64
+    pub free_head: u64
+    pub len: u64
+    pub used_bytes: u64
+    pub max_entries: u64
+    pub max_bytes: u64
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+    pub rejected: u64
+}
+
+pub fn new_lru(max_entries: u64, max_bytes: u64) -> LruCache {
+    let cap = if max_entries > 0 { max_entries } else { 64 }
+    LruCache {
+        nodes: Vec.with_capacity(cap),
+        index: Map.new(),
+        head: NONE,
+        tail: NONE,
+        free_head: NONE,
+        len: 0,
+        used_bytes: 0,
+        max_entries: max_entries,
+        max_bytes: max_bytes,
+        hits: 0,
+        misses: 0,
+        evictions: 0,
+        rejected: 0,
+    }
+}
+
+priv fn lru_unlink(mut c: LruCache, id: u64) {
+    let p = c.nodes[id].prev
+    let n = c.nodes[id].next
+    if p != NONE {
+        c.nodes[p].next = n
+    } else {
+        c.head = n
+    }
+    if n != NONE {
+        c.nodes[n].prev = p
+    } else {
+        c.tail = p
+    }
+    c.nodes[id].prev = NONE
+    c.nodes[id].next = NONE
+}
+
+priv fn lru_push_front(mut c: LruCache, id: u64) {
+    c.nodes[id].prev = NONE
+    c.nodes[id].next = c.head
+    if c.head != NONE {
+        c.nodes[c.head].prev = id
+    } else {
+        c.tail = id
+    }
+    c.head = id
+}
+
+priv fn lru_alloc_slot(mut c: LruCache, key: u64, val: u64, cost: u64) -> u64 {
+    if c.free_head != NONE {
+        let id = c.free_head
+        c.free_head = c.nodes[id].next
+        c.nodes[id] = LruNode { key: key, val: val, cost: cost, prev: NONE, next: NONE, occupied: true }
+        return id
+    }
+    let id = c.nodes.len()
+    c.nodes.push(LruNode { key: key, val: val, cost: cost, prev: NONE, next: NONE, occupied: true })
+    id
+}
+
+priv fn lru_free_slot(mut c: LruCache, id: u64) {
+    c.nodes[id].occupied = false
+    c.nodes[id].prev = NONE
+    c.nodes[id].next = c.free_head
+    c.free_head = id
+}
+
+priv fn lru_evict_tail(mut c: LruCache) -> bool {
+    let victim = c.tail
+    if victim == NONE { return false }
+    let vkey = c.nodes[victim].key
+    let vcost = c.nodes[victim].cost
+    lru_unlink(mut c, victim)
+    let _ = c.index.remove(vkey)
+    lru_free_slot(mut c, victim)
+    c.len -= 1
+    c.used_bytes -= vcost
+    c.evictions += 1
+    true
+}
+
+priv fn lru_lookup_id(c: LruCache, key: u64) -> Option<u64> {
+    c.index.lookup(key)
+}
+
+pub fn lru_get(mut c: LruCache, key: u64) -> Option<u64> {
+    match lru_lookup_id(c, key) {
+        .Some(id) => {
+            if c.head != id {
+                lru_unlink(mut c, id)
+                lru_push_front(mut c, id)
+            }
+            c.hits += 1
+            .Some(c.nodes[id].val)
+        },
+        .None => {
+            c.misses += 1
+            .None
+        },
+    }
+}
+
+pub fn lru_peek(c: LruCache, key: u64) -> Option<u64> {
+    match lru_lookup_id(c, key) {
+        .Some(id) => .Some(c.nodes[id].val),
+        .None => .None,
+    }
+}
+
+pub fn lru_put(mut c: LruCache, key: u64, val: u64, cost: u64) -> PutOutcome {
+    if c.max_bytes > 0 && cost > c.max_bytes {
+        c.rejected += 1
+        return .RejectedOversize
+    }
+    match lru_lookup_id(c, key) {
+        .Some(id) => {
+            let old_cost = c.nodes[id].cost
+            c.nodes[id].val = val
+            c.nodes[id].cost = cost
+            c.used_bytes = (c.used_bytes - old_cost) + cost
+            if c.head != id {
+                lru_unlink(mut c, id)
+                lru_push_front(mut c, id)
+            }
+            while c.max_bytes > 0 && c.used_bytes > c.max_bytes && c.tail != id {
+                if !lru_evict_tail(mut c) { break }
+            }
+            .Updated
+        },
+        .None => {
+            let evicted = false
+            while c.max_entries > 0 && c.len >= c.max_entries {
+                if !lru_evict_tail(mut c) { break }
+                evicted = true
+            }
+            while c.max_bytes > 0 && c.used_bytes + cost > c.max_bytes {
+                if !lru_evict_tail(mut c) { break }
+                evicted = true
+            }
+            let id = lru_alloc_slot(mut c, key, val, cost)
+            lru_push_front(mut c, id)
+            c.index.insert(key, id)
+            c.len += 1
+            c.used_bytes += cost
+            if evicted { .AdmittedEvicted } else { .Inserted }
+        },
+    }
+}
+
+pub fn lru_remove(mut c: LruCache, key: u64) -> Option<u64> {
+    match lru_lookup_id(c, key) {
+        .Some(id) => {
+            let val = c.nodes[id].val
+            let cost = c.nodes[id].cost
+            lru_unlink(mut c, id)
+            let _ = c.index.remove(key)
+            lru_free_slot(mut c, id)
+            c.len -= 1
+            c.used_bytes -= cost
+            .Some(val)
+        },
+        .None => .None,
+    }
+}
+
+pub fn lru_clear(mut c: LruCache) {
+    c.nodes.clear()
+    c.index = Map.new()
+    c.head = NONE
+    c.tail = NONE
+    c.free_head = NONE
+    c.len = 0
+    c.used_bytes = 0
+}
+
+pub fn lru_stats(c: LruCache) -> CacheStats {
+    CacheStats {
+        len: c.len,
+        used_bytes: c.used_bytes,
+        hits: c.hits,
+        misses: c.misses,
+        evictions: c.evictions,
+        rejected: c.rejected,
+    }
+}
+
+// 4-bit Count-Min Sketch (4 rows, 16 counters packed per u64 word) for TinyLFU.
+@overflow(wrap)
+priv fn mix64(x: u64, seed: u64) -> u64 {
+    let z = x ^ seed
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+pub struct CmSketch {
+    pub words: Vec<u64>
+    pub row_words: u64
+    pub mask: u64
+    pub sample_count: u64
+    pub sample_limit: u64
+}
+
+pub fn new_cm_sketch(width_pow2: u64, sample_limit: u64) -> CmSketch {
+    let w = if width_pow2 < 16 { 16 } else { width_pow2 }
+    // Ensure power of two by rounding down to highest bit >= 16.
+    let p: u64 = 16
+    while p * 2 <= w {
+        p *= 2
+    }
+    let rw = p / 16
+    let words: Vec<u64> = Vec.filled(rw * 4, 0)
+    CmSketch {
+        words: words,
+        row_words: rw,
+        mask: p - 1,
+        sample_count: 0,
+        sample_limit: if sample_limit == 0 { 1024 } else { sample_limit },
+    }
+}
+
+priv fn cm_row_seed(row: u64) -> u64 {
+    match row {
+        0 => 0x9E3779B97F4A7C15,
+        1 => 0xD1B54A32D192ED03,
+        2 => 0x94D049BB133111EB,
+        _ => 0xBF58476D1CE4E5B9,
+    }
+}
+
+priv fn cm_get_row(s: CmSketch, row: u64, key: u64) -> u64 {
+    let idx = mix64(key, cm_row_seed(row)) & s.mask
+    let word_idx = row * s.row_words + (idx >> 4)
+    let shift = (idx & 15) * 4
+    (s.words[word_idx] >> shift) & 0xF
+}
+
+priv fn cm_inc_row(mut s: CmSketch, row: u64, key: u64) {
+    let idx = mix64(key, cm_row_seed(row)) & s.mask
+    let word_idx = row * s.row_words + (idx >> 4)
+    let shift = (idx & 15) * 4
+    let cur = (s.words[word_idx] >> shift) & 0xF
+    if cur < 15 {
+        let one: u64 = 1
+        s.words[word_idx] += one << shift
+    }
+}
+
+// Halves all 4-bit counters in parallel (SWAR mask 0x7777...) to age stale keys.
+pub fn cm_reset(mut s: CmSketch) {
+    let half_mask: u64 = 0x7777777777777777
+    for w in mut s.words {
+        w = (w >> 1) & half_mask
+    }
+    s.sample_count = 0
+}
+
+pub fn cm_increment(mut s: CmSketch, key: u64) {
+    cm_inc_row(mut s, 0, key)
+    cm_inc_row(mut s, 1, key)
+    cm_inc_row(mut s, 2, key)
+    cm_inc_row(mut s, 3, key)
+    s.sample_count += 1
+    if s.sample_count >= s.sample_limit {
+        cm_reset(mut s)
+    }
+}
+
+pub fn cm_estimate(s: CmSketch, key: u64) -> u64 {
+    let m = cm_get_row(s, 0, key)
+    let r1 = cm_get_row(s, 1, key)
+    if r1 < m { m = r1 }
+    let r2 = cm_get_row(s, 2, key)
+    if r2 < m { m = r2 }
+    let r3 = cm_get_row(s, 3, key)
+    if r3 < m { m = r3 }
+    m
+}
+
+// Clock cache with TinyLFU admission filter and byte-budget eviction.
+@derive(Copy, Eq)
+pub struct ClockSlot {
+    pub key: u64
+    pub val: u64
+    pub cost: u64
+    pub ref_bit: u64
+    pub occupied: bool
+}
+
+pub struct TinyLfuClock {
+    pub slots: Vec<ClockSlot>
+    pub index: Map<u64, u64>
+    pub sketch: CmSketch
+    pub hand: u64
+    pub cap: u64
+    pub len: u64
+    pub used_bytes: u64
+    pub max_bytes: u64
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+    pub rejected: u64
+}
+
+pub fn new_tinylfu_clock(max_entries: u64, max_bytes: u64) -> TinyLfuClock {
+    let cap = if max_entries == 0 { 16 } else { max_entries }
+    let slots: Vec<ClockSlot> = Vec.filled(cap, ClockSlot {
+        key: 0,
+        val: 0,
+        cost: 0,
+        ref_bit: 0,
+        occupied: false,
+    })
+    TinyLfuClock {
+        slots: slots,
+        index: Map.new(),
+        sketch: new_cm_sketch(cap * 8, cap * 10),
+        hand: 0,
+        cap: cap,
+        len: 0,
+        used_bytes: 0,
+        max_bytes: max_bytes,
+        hits: 0,
+        misses: 0,
+        evictions: 0,
+        rejected: 0,
+    }
+}
+
+priv fn clock_lookup_id(c: TinyLfuClock, key: u64) -> Option<u64> {
+    c.index.lookup(key)
+}
+
+priv fn clock_advance_victim(mut c: TinyLfuClock) -> u64 {
+    let steps: u64 = 0
+    let limit = c.cap * 2 + 1
+    while steps < limit {
+        let idx = c.hand
+        c.hand += 1
+        if c.hand >= c.cap { c.hand = 0 }
+        if c.slots[idx].occupied {
+            if c.slots[idx].ref_bit == 0 {
+                return idx
+            }
+            c.slots[idx].ref_bit = 0
+        }
+        steps += 1
+    }
+    c.hand
+}
+
+priv fn clock_find_free(c: TinyLfuClock) -> Option<u64> {
+    let start = c.hand
+    for off in 0..c.cap {
+        let idx = start + off
+        if idx >= c.cap { idx -= c.cap }
+        if !c.slots[idx].occupied {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+priv fn clock_evict_slot(mut c: TinyLfuClock, idx: u64) {
+    let old_key = c.slots[idx].key
+    let old_cost = c.slots[idx].cost
+    let _ = c.index.remove(old_key)
+    c.slots[idx].occupied = false
+    c.slots[idx].ref_bit = 0
+    c.len -= 1
+    c.used_bytes -= old_cost
+    c.evictions += 1
+}
+
+pub fn clock_get(mut c: TinyLfuClock, key: u64) -> Option<u64> {
+    cm_increment(mut c.sketch, key)
+    match clock_lookup_id(c, key) {
+        .Some(idx) => {
+            c.slots[idx].ref_bit = 1
+            c.hits += 1
+            .Some(c.slots[idx].val)
+        },
+        .None => {
+            c.misses += 1
+            .None
+        },
+    }
+}
+
+pub fn clock_put(mut c: TinyLfuClock, key: u64, val: u64, cost: u64) -> PutOutcome {
+    if c.max_bytes > 0 && cost > c.max_bytes {
+        c.rejected += 1
+        return .RejectedOversize
+    }
+    cm_increment(mut c.sketch, key)
+    match clock_lookup_id(c, key) {
+        .Some(idx) => {
+            let old_cost = c.slots[idx].cost
+            c.slots[idx].val = val
+            c.slots[idx].cost = cost
+            c.slots[idx].ref_bit = 1
+            c.used_bytes = (c.used_bytes - old_cost) + cost
+            while c.max_bytes > 0 && c.used_bytes > c.max_bytes && c.len > 1 {
+                let victim = clock_advance_victim(mut c)
+                if victim != idx {
+                    clock_evict_slot(mut c, victim)
+                } else {
+                    break
+                }
+            }
+            .Updated
+        },
+        .None => {
+            let fits_entries = c.len < c.cap
+            let fits_bytes = c.max_bytes == 0 || c.used_bytes + cost <= c.max_bytes
+            if fits_entries && fits_bytes {
+                if clock_find_free(c) is .Some(idx) {
+                    c.slots[idx] = ClockSlot { key: key, val: val, cost: cost, ref_bit: 1, occupied: true }
+                    c.index.insert(key, idx)
+                    c.len += 1
+                    c.used_bytes += cost
+                    return .Inserted
+                }
+            }
+            let victim = clock_advance_victim(mut c)
+            if c.slots[victim].occupied {
+                let cand_freq = cm_estimate(c.sketch, key)
+                let vic_freq = cm_estimate(c.sketch, c.slots[victim].key)
+                if cand_freq < vic_freq {
+                    c.rejected += 1
+                    return .RejectedCold
+                }
+                clock_evict_slot(mut c, victim)
+            }
+            while c.max_bytes > 0 && c.used_bytes + cost > c.max_bytes && c.len > 0 {
+                let next_v = clock_advance_victim(mut c)
+                if !c.slots[next_v].occupied { break }
+                clock_evict_slot(mut c, next_v)
+            }
+            c.slots[victim] = ClockSlot { key: key, val: val, cost: cost, ref_bit: 1, occupied: true }
+            c.index.insert(key, victim)
+            c.len += 1
+            c.used_bytes += cost
+            .AdmittedEvicted
+        },
+    }
+}
+
+pub fn clock_remove(mut c: TinyLfuClock, key: u64) -> Option<u64> {
+    match clock_lookup_id(c, key) {
+        .Some(idx) => {
+            let val = c.slots[idx].val
+            clock_evict_slot(mut c, idx)
+            .Some(val)
+        },
+        .None => .None,
+    }
+}
+
+pub fn clock_stats(c: TinyLfuClock) -> CacheStats {
+    CacheStats {
+        len: c.len,
+        used_bytes: c.used_bytes,
+        hits: c.hits,
+        misses: c.misses,
+        evictions: c.evictions,
+        rejected: c.rejected,
+    }
+}
+
+pub fn hit_rate_bps(st: CacheStats) -> u64 {
+    let total = st.hits + st.misses
+    if total == 0 { 0 } else { (st.hits * 10_000) / total }
+}
+
+pub fn format_stats(label: str, st: CacheStats) -> str {
+    let out: str = label.clone()
+    out.push(": len=")
+    std.text.push_u64(mut out, st.len)
+    out.push(" bytes=")
+    std.text.push_u64(mut out, st.used_bytes)
+    out.push(" hit=")
+    let bps = hit_rate_bps(st)
+    std.text.push_u64(mut out, bps / 100)
+    out.push(".")
+    let frac = bps % 100
+    if frac < 10 { out.push("0") }
+    std.text.push_u64(mut out, frac)
+    out.push("% evict=")
+    std.text.push_u64(mut out, st.evictions)
+    out.push(" rej=")
+    std.text.push_u64(mut out, st.rejected)
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    // Deterministic self-check on LruCache
+    let lru = new_lru(4, 100)
+    let _ = lru_put(mut lru, 1, 10, 40)
+    let _ = lru_put(mut lru, 2, 20, 40)
+    if lru_peek(lru, 1) != .Some(10) || lru_get(mut lru, 1) != .Some(10) {
+        std.sys.Stdio.eprintln("quarz_lru: lru get/peek self-check failed")
+        return 1
+    }
+    let _ = lru_put(mut lru, 3, 30, 40)
+    if lru_get(mut lru, 2) != .None || lru_remove(mut lru, 3) != .Some(30) {
+        std.sys.Stdio.eprintln("quarz_lru: lru eviction/remove self-check failed")
+        return 1
+    }
+    lru_clear(mut lru)
+
+    // Deterministic self-check on TinyLfuClock
+    let clk = new_tinylfu_clock(4, 100)
+    let _ = clock_put(mut clk, 1, 11, 20)
+    let _ = clock_get(mut clk, 1)
+    let _ = clock_remove(mut clk, 1)
+
+    // Benchmark LRU (80% hot working set of 256, 20% cold scan)
+    let ops: u64 = 200_000
+    let bench_lru = new_lru(512, 512 * 64)
+    let lru_acc: u64 = 0
+    let t0 = std.perf.now_ns()
+    for i in 0..ops {
+        let key: u64 = if (i % 5) == 0 { 1000 + i } else { i & 255 }
+        match lru_get(mut bench_lru, key) {
+            .Some(v) => lru_acc += v,
+            .None => {
+                let _ = lru_put(mut bench_lru, key, key ^ 0x55, 64)
+            },
+        }
+    }
+    let lru_ns = std.perf.now_ns() - t0
+    let _ = lru_acc.black_box()
+
+    // Benchmark TinyLfuClock (same workload)
+    let bench_clk = new_tinylfu_clock(512, 512 * 64)
+    let clk_acc: u64 = 0
+    let t1 = std.perf.now_ns()
+    for i in 0..ops {
+        let key: u64 = if (i % 5) == 0 { 1000 + i } else { i & 255 }
+        match clock_get(mut bench_clk, key) {
+            .Some(v) => clk_acc += v,
+            .None => {
+                let _ = clock_put(mut bench_clk, key, key ^ 0x55, 64)
+            },
+        }
+    }
+    let clk_ns = std.perf.now_ns() - t1
+    let _ = clk_acc.black_box()
+
+    let lru_kops: u64 = if lru_ns > 0 { (ops * 1_000_000) / lru_ns } else { 0 }
+    let clk_kops: u64 = if clk_ns > 0 { (ops * 1_000_000) / clk_ns } else { 0 }
+
+    let msg: str = "quarz_lru: ok "
+    msg.push(format_stats("lru", lru_stats(bench_lru)))
+    msg.push(" ")
+    std.text.push_u64(mut msg, lru_kops)
+    msg.push("k/s | ")
+    msg.push(format_stats("tinylfu", clock_stats(bench_clk)))
+    msg.push(" ")
+    std.text.push_u64(mut msg, clk_kops)
+    msg.push("k/s\n")
+
+    try {
+        std.sys.Stdio.write_out(msg)?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("quarz_lru: $path: $kind")
+            1
+        },
+    }
+}

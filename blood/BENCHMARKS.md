@@ -1,0 +1,154 @@
+# Blood `0.0.22` Package Benchmarks (91 Packages)
+
+Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 logical CPUs), **Blood `0.0.22` (`#22a8a91f`, store vintage `#97d9c993`)**.
+All numbers below are the exact `--release --opt 3` results reported by each package's built-in `bench` command (except `quarz_doctor`, which ran with `--release`).
+
+## `blood/pkg/*` & `blood/utils/*` & Root
+
+| Package | Workload | Exact Measured Output | Throughput / Latency |
+|---|---|---|---|
+| `quarz_bundle` | `verify` / `unpack` / `pack` (128 × 512 KiB = 64 MiB) | `20 ms` / `57 ms` / `145 ms` | **3,273.2 / 1,162.1 / 462.6 MB/s** |
+| `quarz_hash` | `xxh64` / `fnv1a64` / `sha256` (64 KiB × 1024 = 64 MiB; 64 KiB × 4096 = 256 MiB, `load_u64_le` + hoisted primes + 4-stripe scalars) | `5 ms` / `56 ms` (64 MiB); `17 ms` `xxh64` (256 MiB); `chk=97cfc884bbfe5400` / `719a7c3ded561000` | **13,108.0 / 1,182.6 / 278.2 MB/s** (64 MiB) · **15,603.1 / 1,211.6 / 351.2 MB/s** (256 MiB) |
+| `quarz_cas` | `get` / `put` (64 KiB × 128 = 8 MiB, verify / atomic) | `10 ms` / `17 ms`, `corrupt=0` | **772.7 / 491.9 MB/s** (`11,791.9` / `7,505.9 ops/s`) |
+| `quarz_lz4` | `raw` / `framed` (1 MiB × 100, fast skip + no redundant table zero + 32B `count_match_len` + `SpareWriter`) | `ratio=245.45x`, `frame=4272 B` (bit-identical `QRZC` v1) | raw: **20,686 / 18,979 MB/s** · framed: **1,131 / 1,115 MB/s** |
+| `quarz_lz4` | `raw` / `framed` (256 KiB × 200) | `ratio=220.65x`, `frame=1188 B` | raw: **9,541 / 14,526 MB/s** · framed: **1,054 / 1,108 MB/s** (up from `620 / 691` framed) |
+| `quarz_lz4` | `raw` / `framed` (64 KiB × 1000) | `frame=417 B`, `ratio=157.16x` | raw: **19,718 / 20,856 MB/s** · framed: **1,131 / 1,134 MB/s** |
+| `quarz_semver` | zero-alloc `parse_version_span` + `parse_req_span` + `matches_span` (`200k` iters, `@budget(max_heap_allocs: 0)`) | `hits=200000`, `5.22 ms` (range `5.22–5.52 ms`) | **38,299,861 ops/s** |
+| `quarz_lock` | parse + verify (300 pkgs, `66,722 B`, `iters=50`) | `issues=0`; byte-exact on `ripgrep`/`fd` v4 | **189 MB/s** |
+| `quarz_diag_render` | multi-span render (20,000 renders, 8.64 MB) | `60 ms` | **331,672 renders/s** (**143 MB/s**) |
+| `rust_cfg` | parse + eval (`tikv-jemallocator` cfg, `iters=50000`) | `hits=50000` | **619k evals/s** (**130 MB/s**) |
+| `rust_cst` | lossless 32B-node arena CST (`21.7 MB`, `9.15M` nodes) | `191 ms`, `0` errors | **113 MB/s** (**47.9M nodes/s**) |
+| `quarz_fmt` | tokenize + format + double-tokenize guard (256 KiB / 1 MiB × 10) | `23 ms` / `101 ms` | **107.4 / 98.3 MB/s** |
+| `rust_ast_items` | `rust_lex` -> `rust_cst` -> `rust_ast_items` (`17.7 MB`, `330k` items) | run 1: `205 ms`, run 2: `251 ms` | **70–85 MB/s** |
+| `rust_ast_expr` | lex + 32B `ExprNode` Pratt AST (`5.1 MB`, `1.8M` nodes) | `112 ms`, `0` errors | **45 MB/s** (**446k exprs/s**, **16.1M nodes/s**) |
+| `quarz_lsp_core` | frame parse + UTF-16 edit + symbol extract (`50k` ops, `265 KB`) | `23 ms`, `sink=6900000` | **2,155,943 ops/s** |
+| `quarz_pins` | offline lock-update plans (`20,000` plans) | `15 ms` | **1,283,993 plans/s** |
+| `quarz_watch` | 1,000-entry snapshot diff + coalesce (`iters=100`, `events=5900`) | `entries=1000` | **7,236 diffs/s** |
+| `quarz_deps` | 64-crate DAG resolve + feature unification (`iters=500`) | `waves=64` | **9k resolves/s** |
+| `quarz_daemon_client` | 16B hdr + 72B `StatusReply` roundtrip (`100k`, `482 KB`) | `sink=100600000` | **p50=40 ns, p99=50 ns** |
+| `quarz_doctor` | zero-alloc FNV-1a (`--release`, `10k` iters) | `allocs=0` | **8,480 ns** (`0.848 ns/iter`) |
+
+## `blood/compiler/*` (20/20 Packages — 151/151 Tests, 0 Lint Findings)
+
+| Sub-area | Package | Tests | Throughput / Latency |
+|---|---|---:|---|
+| Frontend & Semantic | `quarz_rust_parser` | 12 | **248.7 MB/s** |
+| Frontend & Semantic | `quarz_rust_ast` | 9 | **19.3M/s** (**687.5 MB/s** enc) |
+| Frontend & Semantic | `quarz_rust_macros` | 11 | **296.9k exp/s** |
+| Frontend & Semantic | `quarz_rust_resolve` | 7 | **11.53M lookups/s** |
+| Frontend & Semantic | `quarz_rust_types` | 10 | **42 ns/op** |
+| Frontend & Semantic | `quarz_rust_unify` | 9 | **6.31M ops/s** |
+| Frontend & Semantic | `quarz_rust_traits` | 7 | **7.8M obs/s** |
+| Frontend & Semantic | `quarz_rust_borrow` | 7 | **1.11M/s** |
+| Frontend & Semantic | `quarz_rust_const` | 7 | **755.3k evals/s** |
+| Frontend & Semantic | `quarz_rust_layout` | 9 | **4.24M/s** |
+| IR & Opt | `quarz_rust_mir` | 6 | **107.6M blk/s** val (**696 MB/s** fmt) |
+| IR & Opt | `quarz_rust_ssa` | 9 | **7.73M inst/s** |
+| IR & Opt | `quarz_rust_opt` | 7 | **1.71M funcs/s** |
+| IR & Opt | `quarz_rust_mono` | 6 | **515k/s** |
+| Object & Codegen | `quarz_elf64` | 6 | **7,180.1 MB/s** |
+| Object & Codegen | `quarz_macho64` | 8 | **2,039.3 MB/s** |
+| Object & Codegen | `quarz_pe64` | 4 | **2,131.4 MB/s** |
+| Object & Codegen | `quarz_x86_64` | 6 | **857 MB/s** |
+| Object & Codegen | `quarz_aarch64` | 5 | **1,075 MB/s** (**268M inst/s**) |
+| Object & Codegen | `quarz_wasm_emit` | 6 | **292.3 MB/s** (**1.60M mods/s**) |
+
+## `blood/tools/*` (16/16 Packages — 136/136 Tests, 0 Lint Findings)
+
+| Package | Tests | Throughput / Latency |
+|---|---:|---|
+| `quarz_ar` | 6 | **23,803 / 3,339 MB/s** |
+| `quarz_flow_ok` | 6 | **3,797 / 2,380 MB/s** |
+| `quarz_store_flate` | 15 | **1,344 / 1,044 MB/s** dynamic Huffman Deflate/Inflate · **439 / 426 MB/s** Gzip (42/42 `gzip`/`zlib` interop) |
+| `quarz_store_extents` | 9 | **840 / 1,537 MB/s** (**41.4M lookups/s**) |
+| `quarz_nm` | 6 | **860 / 1,101 MB/s** |
+| `quarz_store_journal` | 10 | **381 / 493 MB/s** |
+| `quarz_doc_gen` | 7 | **130 MB/s** |
+| `quarz_lint_cli` | 13 | **112–171 MB/s** |
+| `quarz_lint_core` | 10 | **98.2 MB/s** (39 rules) |
+| `quarz_daemon_session` | 6 | **8.40M ops/s** |
+| `quarz_test_runner` | 6 | **5.99M tests/s** |
+| `quarz_cli_router` | 6 | **1.53M routes/s** |
+| `quarz_pkg_solve` | 9 | **459k/s** |
+| `quarz_pkg_targets` | 7 | **193k/s** |
+| `quarz_pkg_workspace` | 9 | **122k/s** |
+| `quarz_staticlib_bundle` | 11 | `libquarz_blood.a` (`863 KB`, 15 `@export("quarz_blood_*")` symbols), Clang `-O2` & Zig 0.17.1 verified: `xxh64` **1,252 MB/s**, `lz4` **1,643 / 4,559 MB/s** |
+
+## `blood/libs/*` (29/29 Packages — 0 Lint Findings)
+
+| Package | Tests | Throughput / Latency |
+|---|---:|---|
+| `quarz_bitset` | 5 | **39,517 MB/s** (dense) |
+| `quarz_tar` | 3 | **8,521–10,375 / 1,830–2,356 MB/s** |
+| `quarz_varint` | 6 | **3,315 / 4,802 MB/s** |
+| `quarz_crc` | 4 | **2,530 / 2,510 / 5,058–6,049 / 3,343 MB/s** (IEEE / CRC32C / Adler32 16B `4×4` `NMAX=5552` / SipHash24) |
+| `quarz_utf8` | 6 | **1,457–3,532 MB/s** |
+| `quarz_hex` | 5 | **2,198 / 2,183 MB/s** |
+| `quarz_base64` | 6 | **1,434 / 1,635 MB/s** |
+| `quarz_csv` | 6 | **1,052 MB/s** (**15.54M rows/s**) |
+| `quarz_rope` | 5 | **1,014.5 MB/s** `to_str` (**15.8M/s** lineidx) |
+| `quarz_blake3` | 6 | **679.95 MB/s** (scalar pure-Blood BLAKE3, 11/11 official vectors + XOF/keyed/KDF) |
+| `quarz_http` | 13 | **610.3 / 750.4 MB/s** HTTP/1.1 req/resp (`2.58M / 5.11M req/s`) · **52.5 / 54.2 GB/s** chunked · **680.0 MB/s** RFC 3986 URI |
+| `quarz_aead` | 10 | **624.8 MB/s** ChaCha20 · **1,620.7 MB/s** Poly1305 · **401.0 / 418.2 MB/s** AEAD · **312.5 MB/s** HMAC-SHA256 |
+| `quarz_zstd` | 5 | **508–544 MB/s** structured (`-3`/`-19`) · **1,293 MB/s** repetitive (RFC 8878, 65/65 `zstd` v1.5.7 interop) |
+| `quarz_ansi` | 5 | **524.8 MB/s** |
+| `quarz_regex` | 12 | **418.7–573 MB/s** (lazy DFA + non-greedy `*?+?` + 1000-`'a'` ReDoS-safe PikeVM) |
+| `quarz_zip` | 5 | **385 / 569 / 556 MB/s** |
+| `quarz_ini` | 5 | **401 MB/s** |
+| `quarz_cbor` | 12 | **257 / 302 MB/s** (RFC 8949 §4.2.1 deterministic encode/decode) |
+| `quarz_toml` | 7 | **248 / 186 MB/s** |
+| `quarz_bpe` | 6 | **76.4 MB/s** |
+| `quarz_interner` | 6 | **2.04B/s** resolve (**46.2M/s** hit) |
+| `quarz_lru` | 8 | **117.7M ops/s** LRU / **44.6M ops/s** TinyLFU |
+| `quarz_args` | 4 | **4.85M/s** |
+| `quarz_json_patch` | 5 | **1.80M/s** apply / **1.67M/s** diff |
+| `quarz_graph` | 6 | **75k** 4-algo suites/s |
+
+## Real-World Rust Corpus Smoke (`rust_lex` + `rust_cst` + `rust_ast_items`)
+
+Executed on `--release --opt 3`, reading `.rs` files directly from `/mnt/bigdrive/blaze-corpus-bench/{ripgrep,fd,serde}`:
+
+| Corpus | Files | Bytes | CST Nodes | Items | CST Errors | Lossless Mismatches | Elapsed | Throughput |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `ripgrep` | 105 | 1,989,898 | 464,297 | 4,361 | 0 | 0 | 28 ms | **70 MB/s** |
+| `fd` | 25 | 303,024 | 67,392 | 750 | 0 | 0 | 4 ms | **66 MB/s** |
+| `serde` | 208 | 1,242,424 | 334,883 | 3,577 | 0 | 0 | 18 ms | **68 MB/s** |
+| **Total** | **338** | **3,535,346** | **866,572** | **8,688** | **0** | **0** | **50 ms** | **66–70 MB/s** |
+
+## `v0.0.22` → `v0.0.23` Re-Benchmark (Interleaved 3-Run A/B, `--release --opt 3`)
+
+Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 logical CPUs), comparing **Blood `0.0.22` (`#22a8a91f`, store vintage `#97d9c993`)** on the pre-migration tree vs **Blood `0.0.23` (`#304e45c1`, store vintage `#ce5d0f30`)** on `feat/w13-b23-1` (`0e0b1c1c10`).
+
+> **Contention note:** Host `loadavg` was `23.60–27.96` (up to 46 runnable threads across 12 logical CPUs from concurrent builds), so single-run absolute numbers are below the idle `v0.0.22` baseline above. Both toolchains were run **interleaved back-to-back** (3 iterations each) for a fair apples-to-apples `v0.0.22 → v0.0.23` comparison.
+
+| Benchmark | `v0.0.22` Best (Intlv) | `v0.0.23` Best (Intlv) | `v0.0.23` Initial Single Run | Binary Size (`v22 → v23`) |
+|---|---:|---:|---:|---|
+| `quarz_lz4` raw (1 MiB × 100, enc / dec) | `10,354 / 11,314 MB/s` | **`13,790 / 16,287 MB/s`** (**+33% / +44%**) | `3,979 / 4,427 MB/s` | `198K → 229K` |
+| `quarz_lz4` framed (1 MiB × 100, enc / dec) | `941 / 1,029 MB/s` | **`965 / 1,087 MB/s`** (**+2.6% / +5.6%**) | `283 / 285 MB/s` | — |
+| `quarz_lz4` raw (64 KiB × 1000, enc / dec) | `16,940 / 14,531 MB/s` | **`15,962 / 23,118 MB/s`** (-5.8% / **+59%**) | `5,605 / 7,519 MB/s` | — |
+| `quarz_lz4` framed (64 KiB × 1000, enc / dec) | `1,097 / 1,082 MB/s` | `1,091 / 1,106 MB/s` | `367 / 289 MB/s` | — |
+| `quarz_hash` `xxh64` (64 MiB) | `14,293.6 MB/s` (med `6,438.4`) | `12,213.8 MB/s` (med `11,541.9`) | `2,631.1 MB/s` | `177K → 181K` |
+| `quarz_hash` `fnv1a64` / `sha256` (64 MiB) | `1,172.9 / 277.1 MB/s` | `1,119.1 / 252.5 MB/s` | `316.0 / 85.5 MB/s` | — |
+| `quarz_hash` `xxh64` (256 MiB) | `11,261.8 MB/s` | `5,853.5 MB/s` | `8,718.6 MB/s` | — |
+| `quarz_hash` `fnv1a64` / `sha256` (256 MiB) | `982.1 / 183.6 MB/s` | `814.7 / 194.4 MB/s` | `742.7 / 220.7 MB/s` | — |
+| `quarz_crc` (IEEE / CRC32C / Adler32 / SipHash24) | `1,832 / 2,033 / 3,778 / 2,190 MB/s` | `1,599 / 1,078 / 2,969 / 2,644 MB/s` | `2,322 / 2,345 / 4,112 / 2,947 MB/s` | `152K → 155K` |
+| `quarz_semver` (200k iters, `hits=200000`) | `17.42M ops/s` (`11.48 ms`) | **`20.23M ops/s`** (`9.88 ms`, **+16%**) | **`22.01M ops/s`** (`9.08 ms`) | `175K → 202K` |
+| `quarz_blake3` (`102400B × 200`) | `332.00 MB/s` | **`384.83 MB/s`** (**+16%**) | **`492.60 MB/s`** | `158K → 162K` |
+| `quarz_zstd` structured `-3` (`200` iters) | `172 MB/s` | **`247 MB/s`** (**+44%**) | **`424 MB/s`** (`-19`: `470 MB/s`) | `202K → 238K` |
+| `quarz_zstd` repetitive `-3` (`200` iters) | `972 MB/s` | `831 MB/s` | **`1,756 MB/s`** | — |
+
+All checksums and self-checks matched bit-identically across `v0.0.22` and `v0.0.23` (`quarz_lz4` `ratio=245.45x`/`157.16x`, `quarz_hash` `chk=97cfc884bbfe5400`/`719a7c3ded561000`, `quarz_crc` `sink=4049325485056`, `quarz_blake3` `ok`, `quarz_zstd` `sink=12861600`/`36044800`).
+
+## Reproducing a Benchmark
+
+In `/nix/blood.nix`, `build-quarz-blood [OUT] [BLOOD_DIR]` builds `quarz_blood_driver` cleanly inside `nix develop` using an isolated temp `--db` and `--release --opt 3` (pure Nix build sandboxes without `nix-ld` cannot invoke `blood` through `ld-linux-x86-64.so.2`, because `/proc/self/exe` points to the loader and fails Blood's `std-store` K2 sysroot check).
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+export BLOOD_CACHE_DIR=/tmp/blood-cache-w13
+export BLOOD_CC=/run/current-system/sw/bin/clang
+cd blood/pkg/quarz_hash
+blood --db /tmp/bs-quarz_hash build --release --opt 3 quarz_hash.main -o /tmp/quarz_hash
+/tmp/quarz_hash bench 64 1024
+rm -rf /tmp/bs-quarz_hash /tmp/quarz_hash
+```
