@@ -1,0 +1,308 @@
+namespace quarz_ws
+
+priv fn make_ws_temp_dir(prefix: str) -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.with_prefix(prefix)?
+}
+
+priv fn run_git(repo: str, args: [str]) needs { std.sys.Process } fails { WsError } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, repo)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail .GitError { detail: "failed to invoke git" },
+        std.sys.Nonzero { output } => fail .GitError { detail: "git failed: ${output.stderr.trim()}" },
+    }
+}
+
+priv fn pos_of(names: [str], target: str) -> u64 {
+    for i in 0..names.len() {
+        if names[i] == target {
+            return i
+        }
+    }
+    999999
+}
+
+priv fn assert_topo_valid(members: [WsMemberInfo]) {
+    let names: Vec<str> = []
+    for i in 0..members.len() {
+        names.push(members[i].name.clone())
+    }
+    for i in 0..members.len() {
+        let m = members[i]
+        let m_pos = pos_of(names.view_of(), m.name)
+        assert(m_pos == i)
+        for j in 0..m.deps.len() {
+            let dep_pos = pos_of(names.view_of(), m.deps[j])
+            assert(dep_pos < m_pos)
+        }
+    }
+}
+
+priv fn write_diamond_repo(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dirs: Vec<str> = [
+        "crates/base/src",
+        "crates/left/src",
+        "crates/right/src",
+        "crates/app/src",
+        "crates/util/src",
+    ]
+    for i in 0..dirs.len() {
+        std.sys.Fs.make_dir_all(std.path.join(root, dirs[i]))?
+    }
+    let root_toml = "[workspace]\nmembers = [\"crates/base\", \"crates/left\", \"crates/right\", \"crates/app\", \"crates/util\"]\nresolver = \"2\"\n"
+    std.sys.write_text(std.path.join(root, "Cargo.toml"), root_toml)?
+    std.sys.write_text(std.path.join(root, "crates/base/Cargo.toml"), "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")?
+    std.sys.write_text(std.path.join(root, "crates/base/src/lib.rs"), "pub fn base() -> i32 { 1 }\n")?
+    std.sys.write_text(std.path.join(root, "crates/left/Cargo.toml"), "[package]\nname = \"left\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nbase = { path = \"../base\" }\n")?
+    std.sys.write_text(std.path.join(root, "crates/left/src/lib.rs"), "pub fn left() -> i32 { 2 }\n")?
+    std.sys.write_text(std.path.join(root, "crates/right/Cargo.toml"), "[package]\nname = \"right\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nbase = { path = \"../base\" }\n")?
+    std.sys.write_text(std.path.join(root, "crates/right/src/lib.rs"), "pub fn right() -> i32 { 3 }\n")?
+    std.sys.write_text(std.path.join(root, "crates/app/Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nleft = { path = \"../left\" }\nright = { path = \"../right\" }\n")?
+    std.sys.write_text(std.path.join(root, "crates/app/src/main.rs"), "fn main() {}\n")?
+    std.sys.write_text(std.path.join(root, "crates/util/Cargo.toml"), "[package]\nname = \"util\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")?
+    std.sys.write_text(std.path.join(root, "crates/util/src/lib.rs"), "pub fn util() -> i32 { 4 }\n")?
+}
+
+priv fn check_git_diamond_and_exec(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, WsError, std.json.Bad } {
+    write_diamond_repo(root)?
+    run_git(root, ["init"])?
+    run_git(root, ["config", "user.email", "test@example.com"])?
+    run_git(root, ["config", "user.name", "Test User"])?
+    run_git(root, ["add", "."])?
+    run_git(root, ["commit", "-m", "initial diamond workspace"])?
+
+    let ws = match quarz_pkg_workspace.load_workspace_fs(root) {
+        .Ok(w) => w,
+        .Err(e) => fail .Workspace { code: e.code, message: e.message },
+    }
+    let ordered = compute_member_order(ws)?
+    assert(ordered.len() == 5)
+    assert_topo_valid(ordered.view_of())
+
+    // Modify base -> propagates to base, left, right, app (not util).
+    std.sys.write_text(std.path.join(root, "crates/base/src/lib.rs"), "pub fn base() -> i32 { 10 }\n")?
+    let dirty_base = git_diff_name_only(root, "HEAD")?
+    assert(dirty_base.len() == 1 && dirty_base[0] == "crates/base/src/lib.rs")
+    let rep_base = compute_changed_report(ws, "HEAD", dirty_base.view_of())?
+    assert(rep_base.direct_crates.len() == 1 && rep_base.direct_crates[0] == "base")
+    assert(rep_base.affected_crates.len() == 4)
+    assert(rep_base.affected_crates[0] == "base")
+    assert(rep_base.affected_crates[3] == "app")
+    assert(!rep_base.affected_crates.contains("util"))
+    assert_topo_valid(rep_base.members.view_of())
+
+    // Validate changed JSON structurally via std.json.Cursor.
+    let rep_json = render_changed_json(rep_base)
+    let jcur = std.json.Cursor.new(std.bytes.of_str(rep_json).view_of())
+    assert(jcur.field("since")?.as_str()? == "HEAD")
+    assert(jcur.field("direct_crates")?.index(0)?.as_str()? == "base")
+    assert(jcur.field("affected_crates")?.index(0)?.as_str()? == "base")
+    assert(jcur.field("affected_crates")?.index(3)?.as_str()? == "app")
+
+    // Commit base change, then modify left -> only left and app are affected.
+    run_git(root, ["add", "."])?
+    run_git(root, ["commit", "-m", "touch base"])?
+    std.sys.write_text(std.path.join(root, "crates/left/src/lib.rs"), "pub fn left() -> i32 { 20 }\n")?
+    let dirty_left = git_diff_name_only(root, "HEAD")?
+    assert(dirty_left.len() == 1 && dirty_left[0] == "crates/left/src/lib.rs")
+    let rep_left = compute_changed_report(ws, "HEAD", dirty_left.view_of())?
+    assert(rep_left.direct_crates.len() == 1 && rep_left.direct_crates[0] == "left")
+    assert(rep_left.affected_crates.len() == 2)
+    assert(rep_left.affected_crates[0] == "left" && rep_left.affected_crates[1] == "app")
+
+    // HEAD~1 sees base + left -> propagates to base, left, right, app.
+    let dirty_prev = git_diff_name_only(root, "HEAD~1")?
+    let rep_prev = compute_changed_report(ws, "HEAD~1", dirty_prev.view_of())?
+    assert(rep_prev.affected_crates.len() == 4)
+    assert(!rep_prev.affected_crates.contains("util"))
+
+    // Dry-run exec must NOT execute or create any marker file.
+    let dry_report = run_exec_on_members(
+        root,
+        rep_left.members.view_of(),
+        ["touch", ".ws-dry-run-marker"],
+        ExecOptions { dry_run: true, changed_only: true, since_ref: "HEAD" },
+    )?
+    assert(dry_report.dry_run)
+    assert(dry_report.entries.len() == 2)
+    assert(dry_report.entries[0].name == "left" && dry_report.entries[1].name == "app")
+    assert(!std.sys.Fs.exists(std.path.join(root, "crates/left/.ws-dry-run-marker"))?)
+    assert(!std.sys.Fs.exists(std.path.join(root, "crates/app/.ws-dry-run-marker"))?)
+
+    // Real safe-argv exec runs ONLY on affected crates (left, app) in topo order.
+    let real_report = run_exec_on_members(
+        root,
+        rep_left.members.view_of(),
+        ["touch", ".ws-exec-marker"],
+        ExecOptions { dry_run: false, changed_only: true, since_ref: "HEAD" },
+    )?
+    assert(!real_report.dry_run)
+    assert(real_report.entries.len() == 2)
+    assert(real_report.entries[0].name == "left" && real_report.entries[0].exit_code == 0)
+    assert(real_report.entries[1].name == "app" && real_report.entries[1].exit_code == 0)
+    assert(std.sys.Fs.exists(std.path.join(root, "crates/left/.ws-exec-marker"))?)
+    assert(std.sys.Fs.exists(std.path.join(root, "crates/app/.ws-exec-marker"))?)
+    assert(!std.sys.Fs.exists(std.path.join(root, "crates/base/.ws-exec-marker"))?)
+    assert(!std.sys.Fs.exists(std.path.join(root, "crates/right/.ws-exec-marker"))?)
+    assert(!std.sys.Fs.exists(std.path.join(root, "crates/util/.ws-exec-marker"))?)
+
+    // Non-zero exit code returns ExecFailed naming the failing crate.
+    let fail_res: Result<ExecReport, WsError> = try {
+        run_exec_on_members(
+            root,
+            rep_left.members.view_of(),
+            ["false"],
+            ExecOptions { dry_run: false, changed_only: true, since_ref: "HEAD" },
+        )?
+    }
+    match fail_res {
+        .Err(err) => match err {
+            .ExecFailed { crate_name, .. } => assert(crate_name == "left"),
+            _ => assert(false),
+        },
+        .Ok(_) => assert(false),
+    }
+
+    // CLI dry-run smoke test.
+    let rc = run_ws_cli(["exec", "--changed", "--since", "HEAD", "--dry-run", "--manifest-path", std.path.join(root, "Cargo.toml"), "--", "true"])
+    assert(rc == 0)
+}
+
+test "integration git diamond dag changed propagation and safe argv exec" {
+    provide { std.sys.Host } {
+        let td = make_ws_temp_dir("quarz-ws-integ")?
+        let root = td.path().clone()
+        let err = try {
+            check_git_diamond_and_exec(root)?
+            ""
+        } catch {
+            std.sys.IoError { .. } => "io error",
+            WsError.InvalidArgs { detail } => "invalid args: $detail",
+            WsError.InvalidRef { detail } => "invalid ref: $detail",
+            WsError.InvalidPath { detail } => "invalid path: $detail",
+            WsError.Workspace { code, message } => "workspace $code: $message",
+            WsError.IoError { detail } => "ws io error: $detail",
+            WsError.GitError { detail } => "git error: $detail",
+            WsError.ExecFailed { crate_name, detail } => "exec failed $crate_name: $detail",
+            std.json.Bad { .. } => "invalid json",
+        }
+        td.close()?
+        assert(err.is_empty())
+    }
+}
+
+test "integration dot and mermaid graph escaping handles special characters" {
+    let tricky_name = "pkg\"a\\b[c]<d>|e\nf"
+    let esc_d = escape_dot(tricky_name)
+    assert(esc_d.contains("\\\""))
+    assert(esc_d.contains("\\\\"))
+    assert(esc_d.contains("\\n"))
+    assert(!esc_d.contains("\n"))
+
+    let esc_m = escape_mermaid(tricky_name)
+    assert(esc_m.contains("#quot;"))
+    assert(esc_m.contains("#92;"))
+    assert(esc_m.contains("#91;"))
+    assert(esc_m.contains("#93;"))
+    assert(esc_m.contains("&lt;"))
+    assert(esc_m.contains("&gt;"))
+    assert(esc_m.contains("#124;"))
+    assert(!esc_m.contains("\""))
+    assert(!esc_m.contains("\n"))
+
+    let root_toml = "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\n"
+    let manifests: Vec<quarz_pkg_workspace.MemberManifest> = [
+        quarz_pkg_workspace.MemberManifest {
+            rel_path: "crates/a",
+            toml: "[package]\nname = \"alpha\\\"lib\"\nversion = \"0.1.0\"\n",
+        },
+        quarz_pkg_workspace.MemberManifest {
+            rel_path: "crates/b",
+            toml: "[package]\nname = \"beta<bin>|1\"\nversion = \"0.2.0\"\n[dependencies]\nalpha = { package = \"alpha\\\"lib\", path = \"../a\" }\n",
+        },
+    ]
+    let dirs: Vec<str> = ["crates/a", "crates/b"]
+    let ws = match quarz_pkg_workspace.resolve_workspace(root_toml, manifests, dirs) {
+        .Ok(w) => w,
+        .Err(_) => {
+            assert(false)
+            return
+        },
+    }
+    let dot_res: Result<str, WsError> = try { render_graph_dot(ws)? }
+    let .Ok(dot) = dot_res else {
+        assert(false)
+        return
+    }
+    assert(dot.starts_with("digraph workspace {\n"))
+    assert(dot.ends_with("}\n"))
+    assert(dot.contains("alpha\\\"lib"))
+    assert(dot.contains("beta<bin>|1"))
+
+    let mmd_res: Result<str, WsError> = try { render_graph_mermaid(ws)? }
+    let .Ok(mmd) = mmd_res else {
+        assert(false)
+        return
+    }
+    assert(mmd.starts_with("flowchart LR\n"))
+    assert(mmd.contains("alpha#quot;lib"))
+    assert(mmd.contains("beta&lt;bin&gt;#124;1"))
+    assert(mmd.contains("n1 --> n0"))
+}
+
+priv fn verify_ro_workspace(manifest_path: str, expected_crates: u64) needs { std.sys.Fs } fails { std.sys.IoError, WsError, std.json.Bad } {
+    if !std.sys.Fs.exists(manifest_path)? {
+        return
+    }
+    let (_root, ws) = load_ws(manifest_path)?
+    let members = compute_member_order(ws)?
+    assert(members.len() == expected_crates)
+    assert_topo_valid(members.view_of())
+
+    let list_json = render_list_json(members.view_of())
+    let cur = std.json.Cursor.new(std.bytes.of_str(list_json).view_of())
+    let count: u64 = 0
+    while true {
+        let .Some(item) = cur.next_elem()? else { break }
+        assert(!item.field("name")?.as_str()?.is_empty())
+        assert(!item.field("version")?.as_str()?.is_empty())
+        assert(!item.field("path")?.as_str()?.is_empty())
+        count += 1
+    }
+    assert(count == expected_crates)
+
+    let dot = render_graph_dot(ws)?
+    assert(dot.starts_with("digraph workspace {\n"))
+    assert(dot.ends_with("}\n"))
+    let mmd = render_graph_mermaid(ws)?
+    assert(mmd.starts_with("flowchart LR\n"))
+    for i in 0..members.len() {
+        assert(dot.contains(escape_dot(members[i].name)))
+        assert(mmd.contains(escape_mermaid(members[i].name)))
+    }
+}
+
+test "integration ro alagaesia 7 crates and ripgrep 10 crates verification" {
+    provide { std.sys.Host } {
+        let err = try {
+            verify_ro_workspace("/mnt/bigdrive/Projects/Alagaësia: World/Cargo.toml", 7)?
+            verify_ro_workspace("/mnt/bigdrive/blaze-corpus-bench/ripgrep/Cargo.toml", 10)?
+            ""
+        } catch {
+            std.sys.IoError { .. } => "io error",
+            WsError.InvalidArgs { detail } => "invalid args: $detail",
+            WsError.InvalidRef { detail } => "invalid ref: $detail",
+            WsError.InvalidPath { detail } => "invalid path: $detail",
+            WsError.Workspace { code, message } => "workspace $code: $message",
+            WsError.IoError { detail } => "io error: $detail",
+            WsError.GitError { detail } => "git error: $detail",
+            WsError.ExecFailed { crate_name, detail } => "exec failed $crate_name: $detail",
+            std.json.Bad { .. } => "invalid json",
+        }
+        assert(err.is_empty())
+    }
+}

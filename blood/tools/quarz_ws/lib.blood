@@ -1,0 +1,1050 @@
+namespace quarz_ws
+
+// Pure-Blood `cargo-workspaces` monorepo orchestrator.
+// Reuses `quarz_pkg_workspace` for Cargo workspace parsing, resolution, and DAG sorting.
+//
+// Subcommands:
+//   quarz ws list [--json] [--all] [--manifest-path <p>]
+//   quarz ws changed [--since <git-ref>] [--json] [--manifest-path <p>]
+//   quarz ws exec [--changed [--since <ref>]] [--dry-run] [--manifest-path <p>] -- <cmd...>
+//   quarz ws graph [--dot | --mermaid] [--manifest-path <p>]
+
+@derive(std.Eq, std.Show)
+pub enum WsError {
+    InvalidArgs { detail: str }
+    InvalidRef { detail: str }
+    InvalidPath { detail: str }
+    Workspace { code: str, message: str }
+    IoError { detail: str }
+    GitError { detail: str }
+    ExecFailed { crate_name: str, detail: str }
+}
+
+pub fn format_ws_error(e: WsError) -> str {
+    match e {
+        .InvalidArgs { detail } => "invalid arguments: $detail",
+        .InvalidRef { detail } => "invalid git ref: $detail",
+        .InvalidPath { detail } => "invalid path: $detail",
+        .Workspace { code, message } => "workspace error ($code): $message",
+        .IoError { detail } => "io error: $detail",
+        .GitError { detail } => "git error: $detail",
+        .ExecFailed { crate_name, detail } => "exec failed in '$crate_name': $detail",
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum GraphFormat {
+    Dot
+    Mermaid
+}
+
+@derive(std.Eq, std.Show)
+pub struct WsMemberInfo {
+    pub name: str
+    pub version: str
+    pub path: str
+    pub edition: str
+    pub is_default: bool
+    pub is_root: bool
+    pub deps: Vec<str>
+}
+
+@derive(std.Eq, std.Show)
+pub struct ChangedReport {
+    pub since_ref: str
+    pub dirty_files: Vec<str>
+    pub direct_crates: Vec<str>
+    pub affected_crates: Vec<str>
+    pub members: Vec<WsMemberInfo>
+}
+
+@derive(std.Eq, std.Show)
+pub struct ExecEntry {
+    pub name: str
+    pub path: str
+    pub command: Vec<str>
+    pub exit_code: i32
+    pub skipped: bool
+}
+
+@derive(std.Eq, std.Show)
+pub struct ExecOptions {
+    pub dry_run: bool = false
+    pub changed_only: bool = false
+    pub since_ref: str = ""
+}
+
+@derive(std.Eq, std.Show)
+pub struct ExecReport {
+    pub dry_run: bool
+    pub changed_only: bool
+    pub since_ref: str
+    pub entries: Vec<ExecEntry>
+}
+
+pub enum WsCommand {
+    List { json: bool, all: bool, manifest_path: str }
+    Changed { since_ref: str, json: bool, manifest_path: str }
+    Exec { changed: bool, since_ref: str, dry_run: bool, manifest_path: str, cmd: Vec<str> }
+    Graph { format: GraphFormat, manifest_path: str }
+    Help
+}
+
+// ---------------------------------------------------------------------------
+// Input validation & escaping helpers
+// ---------------------------------------------------------------------------
+
+priv fn contains_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_ctrl(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_allowed_ref_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == '.'
+        || b == '/'
+        || b == '~'
+        || b == '^'
+}
+
+/// Strictly validates a git revision/ref token before passing it to `git diff --name-only <ref> --`.
+/// Uses an explicit allowlist and rejects leading `-`, `..`, `//`, leading/trailing `.` or `/`,
+/// `.lock` suffixes, control chars, whitespace, NUL, and shell metacharacters.
+pub fn validate_git_ref(raw: str) -> str fails { WsError } {
+    if raw.is_empty() {
+        fail .InvalidRef { detail: "git ref must not be empty" }
+    }
+    if raw.len() > 256 {
+        fail .InvalidRef { detail: "git ref exceeds maximum length of 256 bytes" }
+    }
+    if raw.starts_with("-") {
+        fail .InvalidRef { detail: "git ref must not start with '-': '$raw'" }
+    }
+    if raw.starts_with("/") || raw.ends_with("/") {
+        fail .InvalidRef { detail: "git ref must not start or end with '/': '$raw'" }
+    }
+    if raw.starts_with(".") || raw.ends_with(".") {
+        fail .InvalidRef { detail: "git ref must not start or end with '.': '$raw'" }
+    }
+    if raw.contains("..") {
+        fail .InvalidRef { detail: "git ref must not contain '..': '$raw'" }
+    }
+    if raw.contains("//") {
+        fail .InvalidRef { detail: "git ref must not contain '//': '$raw'" }
+    }
+    if raw.contains("/.") || raw.contains(".lock/") || raw.ends_with(".lock") {
+        fail .InvalidRef { detail: "git ref contains disallowed path component: '$raw'" }
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if !is_allowed_ref_byte(b) {
+            fail .InvalidRef { detail: "git ref contains disallowed byte at index $i" }
+        }
+    }
+    raw.clone()
+}
+
+/// Validates safe argv vector for `ws exec` (non-empty program, no NUL bytes).
+pub fn validate_exec_argv(cmd: [str]) fails { WsError } {
+    if cmd.len() == 0 {
+        fail .InvalidArgs { detail: "exec requires a command after '--'" }
+    }
+    if cmd[0].is_empty() {
+        fail .InvalidArgs { detail: "exec command program must not be empty" }
+    }
+    for i in 0..cmd.len() {
+        if contains_nul(cmd[i]) {
+            fail .InvalidArgs { detail: "exec argument $i contains NUL byte" }
+        }
+    }
+}
+
+/// Resolves a `--manifest-path` value (either a directory or path to `Cargo.toml`) to its workspace root directory.
+pub fn resolve_workspace_root(manifest_path: str) -> str fails { WsError } {
+    let trimmed = manifest_path.trim()
+    if trimmed.is_empty() {
+        fail .InvalidPath { detail: "manifest path must not be empty" }
+    }
+    if contains_nul(trimmed) || contains_ctrl(trimmed) {
+        fail .InvalidPath { detail: "manifest path contains control or NUL characters" }
+    }
+    if trimmed == "Cargo.toml" {
+        return "."
+    }
+    if trimmed.ends_with("/Cargo.toml") {
+        let parent_len = trimmed.len() - 11
+        if parent_len == 0 {
+            return "/"
+        }
+        let parent_v: view str = trimmed[0..parent_len]
+        return "$parent_v"
+    }
+    let end = trimmed.len()
+    while end > 1 && trimmed.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == trimmed.len() {
+        return trimmed
+    }
+    let dir_v: view str = trimmed[0..end]
+    "$dir_v"
+}
+
+/// Escapes a string for safe embedding inside RFC 8259 JSON double quotes.
+pub fn escape_json(s: str) -> str {
+    let out = ""
+    let hex: view str = "0123456789abcdef"
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else if b < 0x20 || b == 0x7f {
+            let hi = (b >> 4).to_u64()
+            let lo = (b & 0x0f).to_u64()
+            let hi_s: view str = hex[hi..hi + 1]
+            let lo_s: view str = hex[lo..lo + 1]
+            out.push("\\u00$hi_s$lo_s")
+        } else if b < 0x80 {
+            let cs: view str = s[i..i + 1]
+            out.push(cs)
+        } else if b >= 0xc0 {
+            let ch_len: u64 = if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else { 2 }
+            if i + ch_len <= s.len() {
+                let cs: view str = s[i..i + ch_len]
+                out.push(cs)
+            }
+        }
+    }
+    out
+}
+
+priv fn push_json_str(mut out: str, s: str) {
+    out.push("\"")
+    out.push(escape_json(s))
+    out.push("\"")
+}
+
+/// Escapes a string for safe embedding inside Graphviz DOT double-quoted identifiers/labels.
+pub fn escape_dot(s: str) -> str {
+    let out = ""
+    let hex: view str = "0123456789abcdef"
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else if b < 0x20 || b == 0x7f {
+            let hi = (b >> 4).to_u64()
+            let lo = (b & 0x0f).to_u64()
+            let hi_s: view str = hex[hi..hi + 1]
+            let lo_s: view str = hex[lo..lo + 1]
+            out.push("\\x$hi_s$lo_s")
+        } else if b < 0x80 {
+            let cs: view str = s[i..i + 1]
+            out.push(cs)
+        } else if b >= 0xc0 {
+            let ch_len: u64 = if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else { 2 }
+            if i + ch_len <= s.len() {
+                let cs: view str = s[i..i + ch_len]
+                out.push(cs)
+            }
+        }
+    }
+    out
+}
+
+/// Escapes a string for safe embedding inside Mermaid double-quoted node labels.
+pub fn escape_mermaid(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push("#quot;")
+        } else if b == '\\' {
+            out.push("#92;")
+        } else if b == '<' {
+            out.push("&lt;")
+        } else if b == '>' {
+            out.push("&gt;")
+        } else if b == '[' {
+            out.push("#91;")
+        } else if b == ']' {
+            out.push("#93;")
+        } else if b == '|' {
+            out.push("#124;")
+        } else if b == '\n' || b == '\r' || b == '\t' || b < 0x20 || b == 0x7f {
+            out.push(" ")
+        } else if b < 0x80 {
+            let cs: view str = s[i..i + 1]
+            out.push(cs)
+        } else if b >= 0xc0 {
+            let ch_len: u64 = if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else { 2 }
+            if i + ch_len <= s.len() {
+                let cs: view str = s[i..i + ch_len]
+                out.push(cs)
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Workspace DAG & member ordering helpers
+// ---------------------------------------------------------------------------
+
+priv fn effective_dep_name(d: quarz_pkg_workspace.PkgDep) -> str {
+    if !d.package.is_empty() { d.package.clone() } else { d.name.clone() }
+}
+
+priv fn find_member_idx(ws: quarz_pkg_workspace.ResolvedWorkspace, name: str) -> Option<u64> {
+    for i in 0..ws.members.len() {
+        if ws.members[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn collect_internal_deps(
+    ws: quarz_pkg_workspace.ResolvedWorkspace,
+    pkg: quarz_pkg_workspace.ResolvedPackage,
+    include_dev: bool,
+) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let deps: Vec<str> = []
+    for i in 0..pkg.deps.len() {
+        let d = pkg.deps[i]
+        if d.section is .Dev && !include_dev {
+            continue
+        }
+        let target = effective_dep_name(d)
+        if target == pkg.name && d.section is .Dev {
+            continue
+        }
+        if find_member_idx(ws, target) is .Some(_) && seen.insert(target.clone()) {
+            deps.push(target)
+        }
+    }
+    deps.sort()
+    deps
+}
+
+/// Computes all workspace members in deterministic topological dependency order (dependencies before dependents).
+/// Returns `WsError.Workspace { code: "dependency_cycle", .. }` on cyclic dependency graphs.
+pub fn compute_member_order(ws: quarz_pkg_workspace.ResolvedWorkspace) -> Vec<WsMemberInfo> fails { WsError } {
+    let dag = match quarz_pkg_workspace.build_workspace_dag(ws, false) {
+        .Ok(d) => d,
+        .Err(e) => fail .Workspace { code: e.code, message: e.message },
+    }
+    let out: Vec<WsMemberInfo> = []
+    for i in 0..dag.order.len() {
+        let name = dag.order[i]
+        let .Some(midx) = find_member_idx(ws, name) else {
+            continue
+        }
+        let m = ws.members[midx]
+        let deps = collect_internal_deps(ws, m, false)
+        out.push(WsMemberInfo {
+            name: m.name.clone(),
+            version: m.version.clone(),
+            path: m.rel_path.clone(),
+            edition: m.edition.clone(),
+            is_default: m.is_default,
+            is_root: m.is_root,
+            deps,
+        })
+    }
+    out
+}
+
+priv fn normalize_dirty_path(raw: str) -> str {
+    let p = raw.trim()
+    while p.starts_with("./") {
+        let rest_v: view str = p[2..p.len()]
+        p = "$rest_v"
+    }
+    p
+}
+
+/// Maps a list of repository-relative dirty file paths to the most specific matching workspace member names.
+pub fn map_files_to_crates(ws: quarz_pkg_workspace.ResolvedWorkspace, dirty_files: [str]) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let matched: Vec<str> = []
+    for i in 0..dirty_files.len() {
+        let f = normalize_dirty_path(dirty_files[i])
+        if f.is_empty() {
+            continue
+        }
+        let best_name: Option<str> = .None
+        let best_len: u64 = 0
+        let root_name: Option<str> = .None
+        for j in 0..ws.members.len() {
+            let m = ws.members[j]
+            if m.rel_path == "." {
+                root_name = .Some(m.name.clone())
+                continue
+            }
+            if quarz_pkg_workspace.is_within(m.rel_path, f) && m.rel_path.len() > best_len {
+                best_len = m.rel_path.len()
+                best_name = .Some(m.name.clone())
+            }
+        }
+        let chosen: Option<str> = match best_name {
+            .Some(n) => .Some(n),
+            .None => root_name,
+        }
+        if chosen is .Some(cname) && seen.insert(cname.clone()) {
+            matched.push(cname)
+        }
+    }
+    matched.sort()
+    matched
+}
+
+/// Expands `initial_crates` with all transitive reverse dependents in the workspace DAG.
+/// Returns affected crate names in deterministic topological dependency order.
+pub fn expand_reverse_dependents(
+    ws: quarz_pkg_workspace.ResolvedWorkspace,
+    initial_crates: [str],
+) -> Vec<str> fails { WsError } {
+    let ordered = compute_member_order(ws)?
+    let rev_map: Map<str, Vec<str>> = Map.new()
+    for i in 0..ws.members.len() {
+        rev_map.insert(ws.members[i].name.clone(), [])
+    }
+    for i in 0..ws.members.len() {
+        let m = ws.members[i]
+        let deps = collect_internal_deps(ws, m, true)
+        for j in 0..deps.len() {
+            let dep_name = deps[j].clone()
+            let rev_list: Vec<str> = rev_map.lookup(dep_name) ?? []
+            if !rev_list.contains(m.name) {
+                rev_list.push(m.name.clone())
+            }
+            rev_map.insert(dep_name, rev_list)
+        }
+    }
+    let affected: Set<str> = Set.new()
+    let queue: Vec<str> = []
+    for i in 0..initial_crates.len() {
+        let cname = initial_crates[i]
+        if find_member_idx(ws, cname) is .Some(_) && affected.insert(cname.clone()) {
+            queue.push(cname.clone())
+        }
+    }
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let cur = queue[qi].clone()
+        qi += 1
+        if rev_map.get_view(cur) is .Some(revs) {
+            for r in 0..revs.len() {
+                let dep_pkg = revs[r]
+                if affected.insert(dep_pkg.clone()) {
+                    queue.push(dep_pkg.clone())
+                }
+            }
+        }
+    }
+    let result: Vec<str> = []
+    for i in 0..ordered.len() {
+        if affected.contains(ordered[i].name) {
+            result.push(ordered[i].name.clone())
+        }
+    }
+    result
+}
+
+/// Builds a `ChangedReport` from a resolved workspace, git ref, and dirty file list.
+pub fn compute_changed_report(
+    ws: quarz_pkg_workspace.ResolvedWorkspace,
+    since_ref: str,
+    dirty_files: [str],
+) -> ChangedReport fails { WsError } {
+    let safe_ref = validate_git_ref(since_ref)?
+    let ordered = compute_member_order(ws)?
+    let clean_files: Vec<str> = []
+    for i in 0..dirty_files.len() {
+        let f = normalize_dirty_path(dirty_files[i])
+        if !f.is_empty() {
+            clean_files.push(f)
+        }
+    }
+    let direct = map_files_to_crates(ws, clean_files.view_of())
+    let affected = expand_reverse_dependents(ws, direct.view_of())?
+    let affected_set: Set<str> = Set.new()
+    for i in 0..affected.len() {
+        affected_set.insert(affected[i].clone())
+    }
+    let members: Vec<WsMemberInfo> = []
+    for i in 0..ordered.len() {
+        if affected_set.contains(ordered[i].name) {
+            members.push(ordered[i].clone())
+        }
+    }
+    ChangedReport {
+        since_ref: safe_ref,
+        dirty_files: clean_files,
+        direct_crates: direct,
+        affected_crates: affected,
+        members,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering: text, JSON, Graphviz DOT, Mermaid flowchart LR
+// ---------------------------------------------------------------------------
+
+priv fn push_member_json(mut out: str, m: WsMemberInfo) {
+    out.push("{\"name\":")
+    push_json_str(mut out, m.name)
+    out.push(",\"version\":")
+    push_json_str(mut out, m.version)
+    out.push(",\"path\":")
+    push_json_str(mut out, m.path)
+    out.push(",\"deps\":[")
+    for j in 0..m.deps.len() {
+        if j > 0 { out.push(",") }
+        push_json_str(mut out, m.deps[j])
+    }
+    out.push("]}")
+}
+
+pub fn render_list_json(members: [WsMemberInfo]) -> str {
+    let out = "["
+    for i in 0..members.len() {
+        if i > 0 { out.push(",") }
+        push_member_json(mut out, members[i])
+    }
+    out.push("]\n")
+    out
+}
+
+pub fn render_list_text(members: [WsMemberInfo]) -> str {
+    let out = ""
+    for i in 0..members.len() {
+        let m = members[i]
+        out.push("${m.name} v${m.version} (${m.path})")
+        if m.deps.len() > 0 {
+            out.push(" [deps: ")
+            out.push(std.text.join(m.deps, ", "))
+            out.push("]")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn push_str_array_json(mut out: str, items: [str]) {
+    out.push("[")
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        push_json_str(mut out, items[i])
+    }
+    out.push("]")
+}
+
+pub fn render_changed_json(report: ChangedReport) -> str {
+    let out = "{\"since\":"
+    push_json_str(mut out, report.since_ref)
+    out.push(",\"dirty_files\":")
+    push_str_array_json(mut out, report.dirty_files.view_of())
+    out.push(",\"direct_crates\":")
+    push_str_array_json(mut out, report.direct_crates.view_of())
+    out.push(",\"affected_crates\":")
+    push_str_array_json(mut out, report.affected_crates.view_of())
+    out.push(",\"members\":[")
+    for i in 0..report.members.len() {
+        if i > 0 { out.push(",") }
+        push_member_json(mut out, report.members[i])
+    }
+    out.push("]}\n")
+    out
+}
+
+pub fn render_changed_text(report: ChangedReport) -> str {
+    let out = ""
+    for i in 0..report.members.len() {
+        let m = report.members[i]
+        out.push("${m.name} v${m.version} (${m.path})\n")
+    }
+    out
+}
+
+pub fn render_exec_text(report: ExecReport) -> str {
+    let out = ""
+    for i in 0..report.entries.len() {
+        let e = report.entries[i]
+        if report.dry_run {
+            out.push("[dry-run] (${e.path}) ")
+            out.push(std.text.join(e.command, " "))
+            out.push("\n")
+        } else if e.skipped {
+            out.push("[skipped] ${e.name} (${e.path})\n")
+        } else {
+            out.push("[exit ${e.exit_code}] ${e.name} (${e.path})\n")
+        }
+    }
+    out
+}
+
+/// Exports the workspace dependency graph in Graphviz DOT format.
+pub fn render_graph_dot(ws: quarz_pkg_workspace.ResolvedWorkspace) -> str fails { WsError } {
+    let ordered = compute_member_order(ws)?
+    let out = "digraph workspace {\n  rankdir=LR;\n"
+    for i in 0..ordered.len() {
+        let m = ordered[i]
+        let esc_name = escape_dot(m.name)
+        let esc_ver = escape_dot(m.version)
+        out.push("  \"$esc_name\" [label=\"$esc_name\\nv$esc_ver\"];\n")
+    }
+    for i in 0..ordered.len() {
+        let m = ordered[i]
+        let esc_from = escape_dot(m.name)
+        for j in 0..m.deps.len() {
+            let esc_to = escape_dot(m.deps[j])
+            out.push("  \"$esc_from\" -> \"$esc_to\";\n")
+        }
+    }
+    out.push("}\n")
+    out
+}
+
+/// Exports the workspace dependency graph in Mermaid `flowchart LR` format.
+pub fn render_graph_mermaid(ws: quarz_pkg_workspace.ResolvedWorkspace) -> str fails { WsError } {
+    let ordered = compute_member_order(ws)?
+    let id_map: Map<str, str> = Map.new()
+    let out = "flowchart LR\n"
+    for i in 0..ordered.len() {
+        let m = ordered[i]
+        let node_id = "n$i"
+        id_map.insert(m.name.clone(), node_id.clone())
+        let esc_name = escape_mermaid(m.name)
+        out.push("  $node_id[\"$esc_name\"]\n")
+    }
+    for i in 0..ordered.len() {
+        let m = ordered[i]
+        let from_id = id_map.lookup(m.name) ?? ""
+        for j in 0..m.deps.len() {
+            let to_id = id_map.lookup(m.deps[j]) ?? ""
+            if !from_id.is_empty() && !to_id.is_empty() {
+                out.push("  $from_id --> $to_id\n")
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Subprocess helpers (strict safe argv, zero shell invocation)
+// ---------------------------------------------------------------------------
+
+priv fn split_clean_lines(text: str) -> Vec<str> {
+    let lines = text.lines()
+    let out: Vec<str> = []
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let end = line.len()
+        if end > 0 && line.byte(end - 1) == '\r' {
+            end -= 1
+        }
+        let clean_v: view str = line[0..end]
+        let trimmed = clean_v.trim()
+        if !trimmed.is_empty() {
+            out.push(trimmed)
+        }
+    }
+    out
+}
+
+/// Runs safe argv `git -C <repo_root> diff --name-only <ref> --` and returns changed file paths.
+pub fn git_diff_name_only(repo_root: str, since_ref: str) -> Vec<str> needs { std.sys.Process } fails { WsError } {
+    let safe_ref = validate_git_ref(since_ref)?
+    if repo_root.is_empty() || contains_nul(repo_root) || contains_ctrl(repo_root) {
+        fail .InvalidPath { detail: "unsafe repository root directory" }
+    }
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, repo_root)
+    std.sys.arg(mut cmd, "diff")
+    std.sys.arg(mut cmd, "--name-only")
+    std.sys.arg(mut cmd, safe_ref)
+    std.sys.arg(mut cmd, "--")
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail .GitError { detail: "failed to invoke git" },
+        std.sys.Nonzero { output } => {
+            let msg = output.stderr.trim()
+            let code_str = match output.status {
+                .Code { code } => "$code",
+                .Signal { number } => "signal $number",
+                .Unknown => "unknown",
+            }
+            if msg.is_empty() {
+                fail .GitError { detail: "git diff exited with status $code_str" }
+            }
+            fail .GitError { detail: "git diff exited with status $code_str: $msg" }
+        },
+    }
+    split_clean_lines(out.stdout)
+}
+
+/// Runs a safe argv command (NO shell!) across `members` in order.
+pub fn run_exec_on_members(
+    repo_root: str,
+    members: [WsMemberInfo],
+    cmd_argv: [str],
+    opts: ExecOptions,
+) -> ExecReport needs { std.sys.Process } fails { WsError } {
+    validate_exec_argv(cmd_argv)?
+    let prog = cmd_argv[0].clone()
+    let args: Vec<str> = []
+    for i in 1..cmd_argv.len() {
+        args.push(cmd_argv[i].clone())
+    }
+    let full_cmd: Vec<str> = []
+    for i in 0..cmd_argv.len() {
+        full_cmd.push(cmd_argv[i].clone())
+    }
+    let entries: Vec<ExecEntry> = []
+    for i in 0..members.len() {
+        let m = members[i]
+        let cwd = if m.path == "." {
+            repo_root.clone()
+        } else {
+            std.path.join(repo_root, m.path)
+        }
+        if opts.dry_run {
+            entries.push(ExecEntry {
+                name: m.name.clone(),
+                path: m.path.clone(),
+                command: full_cmd.clone(),
+                exit_code: 0,
+                skipped: false,
+            })
+            continue
+        }
+        let sys_cmd = std.sys.Command {
+            program: prog.clone(),
+            args: args.clone(),
+            cwd,
+            env: .None,
+            stdout: .Inherit,
+            stderr: .Inherit,
+            timeout_ns: 0,
+        }
+        let code: i32 = 0
+        let err_opt: Option<str> = .None
+        let _out = std.sys.Process.run(sys_cmd) catch {
+            std.sys.IoError { .. } => {
+                err_opt = .Some("failed to spawn '$prog'")
+                std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
+            },
+            std.sys.Nonzero { output } => {
+                code = match output.status {
+                    .Code { code: c } => c.to_i32(),
+                    .Signal { number } => 128 + number.to_i32(),
+                    .Unknown => 1,
+                }
+                output
+            },
+        }
+        if err_opt is .Some(msg) {
+            fail .ExecFailed { crate_name: m.name.clone(), detail: msg }
+        }
+        entries.push(ExecEntry {
+            name: m.name.clone(),
+            path: m.path.clone(),
+            command: full_cmd.clone(),
+            exit_code: code,
+            skipped: false,
+        })
+        if code != 0 {
+            fail .ExecFailed { crate_name: m.name.clone(), detail: "command exited with status $code" }
+        }
+    }
+    ExecReport {
+        dry_run: opts.dry_run,
+        changed_only: opts.changed_only,
+        since_ref: opts.since_ref.clone(),
+        entries,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CLI argument parsing & entrypoint
+// ---------------------------------------------------------------------------
+
+priv fn parse_flag_eq(arg: str, prefix: str) -> Option<str> {
+    if arg.starts_with(prefix) {
+        let rest_v: view str = arg[prefix.len()..arg.len()]
+        .Some("$rest_v")
+    } else {
+        .None
+    }
+}
+
+pub fn parse_ws_args(args: [str]) -> WsCommand fails { WsError } {
+    if args.len() == 0 {
+        return .Help
+    }
+    let sub = args[0]
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        return .Help
+    }
+    if sub == "list" {
+        let json = false
+        let all = false
+        let manifest_path = "Cargo.toml"
+        let i: u64 = 1
+        while i < args.len() {
+            let a = args[i]
+            if a == "-h" || a == "--help" {
+                return .Help
+            } else if a == "--json" {
+                json = true
+                i += 1
+            } else if a == "--all" {
+                all = true
+                i += 1
+            } else if a == "--manifest-path" {
+                if i + 1 >= args.len() {
+                    fail .InvalidArgs { detail: "--manifest-path requires a value" }
+                }
+                manifest_path = args[i + 1].clone()
+                i += 2
+            } else if parse_flag_eq(a, "--manifest-path=") is .Some(v) {
+                manifest_path = v
+                i += 1
+            } else {
+                fail .InvalidArgs { detail: "unknown flag for 'ws list': '$a'" }
+            }
+        }
+        return .List { json, all, manifest_path }
+    }
+    if sub == "changed" {
+        let since_ref = "HEAD"
+        let json = false
+        let manifest_path = "Cargo.toml"
+        let i: u64 = 1
+        while i < args.len() {
+            let a = args[i]
+            if a == "-h" || a == "--help" {
+                return .Help
+            } else if a == "--json" {
+                json = true
+                i += 1
+            } else if a == "--since" {
+                if i + 1 >= args.len() {
+                    fail .InvalidArgs { detail: "--since requires a git ref" }
+                }
+                since_ref = validate_git_ref(args[i + 1])?
+                i += 2
+            } else if parse_flag_eq(a, "--since=") is .Some(v) {
+                since_ref = validate_git_ref(v)?
+                i += 1
+            } else if a == "--manifest-path" {
+                if i + 1 >= args.len() {
+                    fail .InvalidArgs { detail: "--manifest-path requires a value" }
+                }
+                manifest_path = args[i + 1].clone()
+                i += 2
+            } else if parse_flag_eq(a, "--manifest-path=") is .Some(v) {
+                manifest_path = v
+                i += 1
+            } else {
+                fail .InvalidArgs { detail: "unknown flag for 'ws changed': '$a'" }
+            }
+        }
+        return .Changed { since_ref, json, manifest_path }
+    }
+    if sub == "exec" {
+        let changed = false
+        let since_ref = "HEAD"
+        let dry_run = false
+        let manifest_path = "Cargo.toml"
+        let cmd: Vec<str> = []
+        let i: u64 = 1
+        let saw_sep = false
+        while i < args.len() {
+            let a = args[i]
+            if a == "--" {
+                saw_sep = true
+                i += 1
+                break
+            } else if a == "-h" || a == "--help" {
+                return .Help
+            } else if a == "--changed" {
+                changed = true
+                i += 1
+            } else if a == "--dry-run" {
+                dry_run = true
+                i += 1
+            } else if a == "--since" {
+                if i + 1 >= args.len() {
+                    fail .InvalidArgs { detail: "--since requires a git ref" }
+                }
+                since_ref = validate_git_ref(args[i + 1])?
+                i += 2
+            } else if parse_flag_eq(a, "--since=") is .Some(v) {
+                since_ref = validate_git_ref(v)?
+                i += 1
+            } else if a == "--manifest-path" {
+                if i + 1 >= args.len() {
+                    fail .InvalidArgs { detail: "--manifest-path requires a value" }
+                }
+                manifest_path = args[i + 1].clone()
+                i += 2
+            } else if parse_flag_eq(a, "--manifest-path=") is .Some(v) {
+                manifest_path = v
+                i += 1
+            } else {
+                fail .InvalidArgs { detail: "unknown flag for 'ws exec': '$a' (pass command after '--')" }
+            }
+        }
+        if saw_sep {
+            while i < args.len() {
+                cmd.push(args[i].clone())
+                i += 1
+            }
+        }
+        validate_exec_argv(cmd.view_of())?
+        return .Exec { changed, since_ref, dry_run, manifest_path, cmd }
+    }
+    if sub == "graph" {
+        let format: GraphFormat = .Dot
+        let manifest_path = "Cargo.toml"
+        let i: u64 = 1
+        while i < args.len() {
+            let a = args[i]
+            if a == "-h" || a == "--help" {
+                return .Help
+            } else if a == "--dot" {
+                format = .Dot
+                i += 1
+            } else if a == "--mermaid" {
+                format = .Mermaid
+                i += 1
+            } else if a == "--manifest-path" {
+                if i + 1 >= args.len() {
+                    fail .InvalidArgs { detail: "--manifest-path requires a value" }
+                }
+                manifest_path = args[i + 1].clone()
+                i += 2
+            } else if parse_flag_eq(a, "--manifest-path=") is .Some(v) {
+                manifest_path = v
+                i += 1
+            } else {
+                fail .InvalidArgs { detail: "unknown flag for 'ws graph': '$a'" }
+            }
+        }
+        return .Graph { format, manifest_path }
+    }
+    fail .InvalidArgs { detail: "unknown subcommand '$sub' (expected list, changed, exec, graph)" }
+}
+
+priv fn usage_text() -> str {
+    "usage:\n  quarz ws list [--json] [--all] [--manifest-path <p>]\n  quarz ws changed [--since <git-ref>] [--json] [--manifest-path <p>]\n  quarz ws exec [--changed [--since <ref>]] [--dry-run] [--manifest-path <p>] -- <cmd...>\n  quarz ws graph [--dot | --mermaid] [--manifest-path <p>]\n"
+}
+
+priv fn write_stdout(s: str) -> bool needs { std.sys.Stdio } {
+    let r: Option<()> = try std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())
+    r.is_some()
+}
+
+priv fn load_ws(manifest_path: str) -> (str, quarz_pkg_workspace.ResolvedWorkspace) needs { std.sys.Fs } fails { WsError } {
+    let root = resolve_workspace_root(manifest_path)?
+    let ws = match quarz_pkg_workspace.load_workspace_fs(root) {
+        .Ok(w) => w,
+        .Err(e) => fail .Workspace { code: e.code, message: e.message },
+    }
+    (root, ws)
+}
+
+priv fn run_ws_cli_inner(args: [str]) -> str needs { std.sys.Fs, std.sys.Process } fails { WsError } {
+    let cmd = parse_ws_args(args)?
+    match cmd {
+        .Help => usage_text(),
+        .List { json, manifest_path, .. } => {
+            let (_root, ws) = load_ws(manifest_path)?
+            let members = compute_member_order(ws)?
+            if json {
+                render_list_json(members.view_of())
+            } else {
+                render_list_text(members.view_of())
+            }
+        },
+        .Changed { since_ref, json, manifest_path } => {
+            let (root, ws) = load_ws(manifest_path)?
+            let dirty = git_diff_name_only(root, since_ref)?
+            let report = compute_changed_report(ws, since_ref, dirty.view_of())?
+            if json {
+                render_changed_json(report)
+            } else {
+                render_changed_text(report)
+            }
+        },
+        .Exec { changed, since_ref, dry_run, manifest_path, cmd: argv } => {
+            let (root, ws) = load_ws(manifest_path)?
+            let targets: Vec<WsMemberInfo> = if changed {
+                let dirty = git_diff_name_only(root, since_ref)?
+                let report = compute_changed_report(ws, since_ref, dirty.view_of())?
+                report.members
+            } else {
+                compute_member_order(ws)?
+            }
+            let exec_opts = ExecOptions { dry_run, changed_only: changed, since_ref }
+            let exec_report = run_exec_on_members(root, targets.view_of(), argv.view_of(), exec_opts)?
+            render_exec_text(exec_report)
+        },
+        .Graph { format, manifest_path } => {
+            let (_root, ws) = load_ws(manifest_path)?
+            match format {
+                .Dot => render_graph_dot(ws)?,
+                .Mermaid => render_graph_mermaid(ws)?,
+            }
+        },
+    }
+}
+
+/// Runs the `quarz ws` CLI and returns the process exit code (0 ok, 1 error).
+pub fn run_ws_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let out = run_ws_cli_inner(args) catch {
+        err => {
+            std.sys.Stdio.eprintln("quarz ws: ${format_ws_error(err)}")
+            return 1
+        },
+    }
+    if write_stdout(out) { 0 } else { 1 }
+}
