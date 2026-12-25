@@ -1,0 +1,681 @@
+namespace quarz_blood_driver
+
+// Source-to-source lowering passes for extended crates (`semver`, `serde`,
+// `log`, etc.):
+//   - `ext_lower_else_if_let`: wraps `else if let <pat> = <expr> { ... }`
+//     (and its chained `else` branches) as `else { if let ... }` so
+//     downstream `if let` -> `match` lowering never emits bare `else match`.
+//   - `ext_lower_serde_tri`: lowers `tri!(expr)` invocations into
+//     `match expr { Ok(v) => v, Err(e) => return Err(e) }` when
+//     `macro_rules! tri` is present in the source.
+//   - `ext_lower_atomic_ordering`: normalizes
+//     `core::sync::atomic::Ordering::*` / `std::sync::atomic::Ordering::*`
+//     to `Ordering::*`, and `core::sync::atomic::Atomic*` /
+//     `std::sync::atomic::Atomic*` to `Atomic*` outside `use` imports.
+//
+// Every byte step uses clamped `ext_utf8_char_len` and skips `//`, nested
+// block comments, `"..."`, `b"..."`, raw strings `r#"..."#` / `br#"..."#`,
+// and char/byte literals verbatim while leaving Rust lifetimes intact.
+
+priv fn ext_utf8_char_len(b: u8) -> u64 {
+    if b < 0x80 {
+        1
+    } else if (b & 0xE0) == 0xC0 {
+        2
+    } else if (b & 0xF0) == 0xE0 {
+        3
+    } else if (b & 0xF8) == 0xF0 {
+        4
+    } else {
+        1
+    }
+}
+
+priv fn ext_step(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    if pos >= n {
+        return n
+    }
+    let w = ext_utf8_char_len(s.byte(pos))
+    let next = pos + w
+    if next > n { n } else { next }
+}
+
+priv fn ext_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn ext_is_ident_cont(b: u8) -> bool {
+    ext_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn ext_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn ext_slice(s: str, a: u64, b: u64) -> str {
+    if b <= a || a >= s.len() {
+        return ""
+    }
+    let end = if b > s.len() { s.len() } else { b }
+    s[a..end].clone()
+}
+
+priv fn ext_skip_ws(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos
+    while i < n && ext_is_ws(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn ext_starts_with_at(s: str, pos: u64, pat: str) -> bool {
+    let pn = pat.len()
+    if pos + pn > s.len() {
+        return false
+    }
+    for k in 0..pn {
+        if s.byte(pos + k) != pat.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ext_ident_boundary_before(s: str, pos: u64) -> bool {
+    if pos == 0 {
+        return true
+    }
+    !ext_is_ident_cont(s.byte(pos - 1))
+}
+
+priv fn ext_ident_boundary_after(s: str, end: u64) -> bool {
+    if end >= s.len() {
+        return true
+    }
+    !ext_is_ident_cont(s.byte(end))
+}
+
+priv fn ext_match_word_at(s: str, pos: u64, word: str) -> bool {
+    ext_ident_boundary_before(s, pos)
+        && ext_starts_with_at(s, pos, word)
+        && ext_ident_boundary_after(s, pos + word.len())
+}
+
+priv fn ext_contains_str(s: str, needle: str) -> bool {
+    let sn = s.len()
+    let nn = needle.len()
+    if nn == 0 {
+        return true
+    }
+    if nn > sn {
+        return false
+    }
+    let limit = sn - nn
+    let i: u64 = 0
+    while i <= limit {
+        if ext_starts_with_at(s, i, needle) {
+            return true
+        }
+        i = ext_step(s, i)
+    }
+    false
+}
+
+priv fn ext_skip_line_comment(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos
+    while i < n && s.byte(i) != '\n' {
+        i = ext_step(s, i)
+    }
+    i
+}
+
+priv fn ext_skip_block_comment(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos + 2
+    let depth: u64 = 1
+    while i < n && depth > 0 {
+        if i + 1 < n && s.byte(i) == '/' && s.byte(i + 1) == '*' {
+            depth += 1
+            i += 2
+        } else if i + 1 < n && s.byte(i) == '*' && s.byte(i + 1) == '/' {
+            depth -= 1
+            i += 2
+        } else {
+            i = ext_step(s, i)
+        }
+    }
+    i
+}
+
+priv fn ext_skip_quoted_str(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos + 1
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' {
+            if i + 1 < n {
+                i = ext_step(s, i + 1)
+            } else {
+                i = n
+            }
+        } else if b == '"' {
+            return i + 1
+        } else {
+            i = ext_step(s, i)
+        }
+    }
+    n
+}
+
+priv fn ext_raw_str_end(s: str, pos: u64) -> Option<u64> {
+    let n = s.len()
+    let i = pos
+    if i >= n {
+        return .None
+    }
+    if s.byte(i) == 'b' {
+        if i + 1 >= n || s.byte(i + 1) != 'r' {
+            return .None
+        }
+        i += 2
+    } else if s.byte(i) == 'r' {
+        i += 1
+    } else {
+        return .None
+    }
+    let hashes: u64 = 0
+    while i < n && s.byte(i) == '#' {
+        hashes += 1
+        i += 1
+    }
+    if i >= n || s.byte(i) != '"' {
+        return .None
+    }
+    i += 1
+    while i < n {
+        if s.byte(i) == '"' {
+            let ok = true
+            if i + 1 + hashes > n {
+                ok = false
+            } else {
+                for h in 0..hashes {
+                    if s.byte(i + 1 + h) != '#' {
+                        ok = false
+                    }
+                }
+            }
+            if ok {
+                return .Some(i + 1 + hashes)
+            }
+        }
+        i = ext_step(s, i)
+    }
+    .Some(n)
+}
+
+priv fn ext_skip_char_lit(s: str, pos: u64) -> Option<u64> {
+    let n = s.len()
+    if pos >= n || s.byte(pos) != '\'' {
+        return .None
+    }
+    let i = pos + 1
+    if i >= n {
+        return .None
+    }
+    if s.byte(i) == '\\' {
+        i += 1
+        if i >= n {
+            return .None
+        }
+        let esc = s.byte(i)
+        if esc == 'u' && i + 1 < n && s.byte(i + 1) == '{' {
+            i += 2
+            while i < n && s.byte(i) != '}' && s.byte(i) != '\n' {
+                i = ext_step(s, i)
+            }
+            if i < n && s.byte(i) == '}' {
+                i += 1
+            }
+        } else if esc == 'x' {
+            let k: u64 = 0
+            i += 1
+            while k < 2 && i < n {
+                i += 1
+                k += 1
+            }
+        } else {
+            i = ext_step(s, i)
+        }
+        if i < n && s.byte(i) == '\'' {
+            return .Some(i + 1)
+        }
+        return .None
+    }
+    let next = ext_step(s, i)
+    if next < n && s.byte(next) == '\'' {
+        return .Some(next + 1)
+    }
+    .None
+}
+
+// Returns the index immediately after a comment, string, raw string, or
+// char/byte literal starting at `pos`, or `.None` if `pos` starts code.
+// Rust lifetimes (`'a`, `'de`, `'static`) return `.None`.
+priv fn ext_skip_trivia(s: str, pos: u64) -> Option<u64> {
+    let n = s.len()
+    if pos >= n {
+        return .None
+    }
+    let b = s.byte(pos)
+    if b == '/' && pos + 1 < n {
+        let nb = s.byte(pos + 1)
+        if nb == '/' {
+            return .Some(ext_skip_line_comment(s, pos + 2))
+        }
+        if nb == '*' {
+            return .Some(ext_skip_block_comment(s, pos))
+        }
+    }
+    if b == '"' {
+        return .Some(ext_skip_quoted_str(s, pos))
+    }
+    if b == 'b' && pos + 1 < n && s.byte(pos + 1) == '"' {
+        if ext_ident_boundary_before(s, pos) {
+            return .Some(ext_skip_quoted_str(s, pos + 1))
+        }
+    }
+    if b == 'b' && pos + 1 < n && s.byte(pos + 1) == '\'' {
+        if ext_ident_boundary_before(s, pos) {
+            match ext_skip_char_lit(s, pos + 1) {
+                .Some(end) => { return .Some(end) }
+                .None => {}
+            }
+        }
+    }
+    if (b == 'r' || b == 'b') && ext_ident_boundary_before(s, pos) {
+        match ext_raw_str_end(s, pos) {
+            .Some(end) => { return .Some(end) }
+            .None => {}
+        }
+    }
+    if b == '\'' {
+        return ext_skip_char_lit(s, pos)
+    }
+    .None
+}
+
+priv fn ext_skip_ws_and_comments(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos
+    while i < n {
+        if ext_is_ws(s.byte(i)) {
+            i += 1
+        } else if s.byte(i) == '/' && i + 1 < n && s.byte(i + 1) == '/' {
+            i = ext_skip_line_comment(s, i + 2)
+        } else if s.byte(i) == '/' && i + 1 < n && s.byte(i + 1) == '*' {
+            i = ext_skip_block_comment(s, i)
+        } else {
+            return i
+        }
+    }
+    n
+}
+
+priv fn ext_find_matching_delim(s: str, open_pos: u64, open_b: u8, close_b: u8) -> Option<u64> {
+    let n = s.len()
+    if open_pos >= n || s.byte(open_pos) != open_b {
+        return .None
+    }
+    let i = open_pos + 1
+    let depth: u64 = 1
+    while i < n {
+        match ext_skip_trivia(s, i) {
+            .Some(end) => {
+                i = end
+                continue
+            }
+            .None => {}
+        }
+        let b = s.byte(i)
+        if b == open_b {
+            depth += 1
+            i += 1
+        } else if b == close_b {
+            depth -= 1
+            if depth == 0 {
+                return .Some(i)
+            }
+            i += 1
+        } else {
+            i = ext_step(s, i)
+        }
+    }
+    .None
+}
+
+priv fn ext_find_if_body_open(s: str, pos: u64) -> Option<u64> {
+    let n = s.len()
+    let i = pos
+    let paren_depth: u64 = 0
+    let bracket_depth: u64 = 0
+    while i < n {
+        match ext_skip_trivia(s, i) {
+            .Some(end) => {
+                i = end
+                continue
+            }
+            .None => {}
+        }
+        let b = s.byte(i)
+        if b == '(' {
+            paren_depth += 1
+            i += 1
+        } else if b == ')' {
+            if paren_depth > 0 {
+                paren_depth -= 1
+            }
+            i += 1
+        } else if b == '[' {
+            bracket_depth += 1
+            i += 1
+        } else if b == ']' {
+            if bracket_depth > 0 {
+                bracket_depth -= 1
+            }
+            i += 1
+        } else if b == '{' && paren_depth == 0 && bracket_depth == 0 {
+            return .Some(i)
+        } else if b == ';' && paren_depth == 0 && bracket_depth == 0 {
+            return .None
+        } else {
+            i = ext_step(s, i)
+        }
+    }
+    .None
+}
+
+priv fn ext_find_if_chain_end(s: str, if_pos: u64) -> Option<u64> {
+    let cur = if_pos
+    while cur < s.len() {
+        let open_pos = match ext_find_if_body_open(s, cur + 2) {
+            .Some(p) => p
+            .None => { return .None }
+        }
+        let close_pos = match ext_find_matching_delim(s, open_pos, '{', '}') {
+            .Some(p) => p
+            .None => { return .None }
+        }
+        let end = close_pos + 1
+        let next = ext_skip_ws_and_comments(s, end)
+        if !ext_match_word_at(s, next, "else") {
+            return .Some(end)
+        }
+        let after_else = ext_skip_ws_and_comments(s, next + 4)
+        if ext_match_word_at(s, after_else, "if") {
+            cur = after_else
+        } else if after_else < s.len() && s.byte(after_else) == '{' {
+            match ext_find_matching_delim(s, after_else, '{', '}') {
+                .Some(c2) => { return .Some(c2 + 1) }
+                .None => { return .Some(end) }
+            }
+        } else {
+            return .Some(end)
+        }
+    }
+    .None
+}
+
+// Rewrites `else if let <pat> = <expr> { ... }` (including chained
+// `else if ...` and trailing `else { ... }`) into
+// `else { if let <pat> = <expr> { ... } }` so downstream `if let` -> `match`
+// lowering never emits invalid bare `else match`.
+priv fn ext_lower_else_if_let(src: str) -> str {
+    if !ext_contains_str(src, "else") {
+        return src.clone()
+    }
+    let n = src.len()
+    let out: str = ""
+    let i: u64 = 0
+    while i < n {
+        match ext_skip_trivia(src, i) {
+            .Some(end) => {
+                out.push(ext_slice(src, i, end))
+                i = end
+                continue
+            }
+            .None => {}
+        }
+        if ext_match_word_at(src, i, "else") {
+            let p_if = ext_skip_ws_and_comments(src, i + 4)
+            if ext_match_word_at(src, p_if, "if") {
+                let p_let = ext_skip_ws_and_comments(src, p_if + 2)
+                if ext_match_word_at(src, p_let, "let") {
+                    match ext_find_if_chain_end(src, p_if) {
+                        .Some(chain_end) => {
+                            let inner = ext_slice(src, p_if, chain_end)
+                            out.push("else { ")
+                            out.push(ext_lower_else_if_let(inner))
+                            out.push(" }")
+                            i = chain_end
+                            continue
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            out.push("else")
+            i += 4
+            continue
+        }
+        let next = ext_step(src, i)
+        out.push(ext_slice(src, i, next))
+        i = next
+    }
+    out
+}
+
+priv fn ext_has_macro_rules_tri(src: str) -> bool {
+    if !ext_contains_str(src, "macro_rules") || !ext_contains_str(src, "tri") {
+        return false
+    }
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        match ext_skip_trivia(src, i) {
+            .Some(end) => {
+                i = end
+                continue
+            }
+            .None => {}
+        }
+        if ext_match_word_at(src, i, "macro_rules") {
+            let p_bang = ext_skip_ws_and_comments(src, i + 11)
+            if p_bang < n && src.byte(p_bang) == '!' {
+                let p_name = ext_skip_ws_and_comments(src, p_bang + 1)
+                if ext_match_word_at(src, p_name, "tri") {
+                    return true
+                }
+            }
+            i += 11
+            continue
+        }
+        i = ext_step(src, i)
+    }
+    false
+}
+
+priv fn ext_lower_serde_tri_inner(src: str) -> str {
+    if !ext_contains_str(src, "tri") {
+        return src.clone()
+    }
+    let n = src.len()
+    let out: str = ""
+    let i: u64 = 0
+    while i < n {
+        match ext_skip_trivia(src, i) {
+            .Some(end) => {
+                out.push(ext_slice(src, i, end))
+                i = end
+                continue
+            }
+            .None => {}
+        }
+        if ext_match_word_at(src, i, "macro_rules") {
+            let p_bang = ext_skip_ws_and_comments(src, i + 11)
+            if p_bang < n && src.byte(p_bang) == '!' {
+                let p_name = ext_skip_ws_and_comments(src, p_bang + 1)
+                if ext_match_word_at(src, p_name, "tri") {
+                    let p_open = ext_skip_ws_and_comments(src, p_name + 3)
+                    if p_open < n {
+                        let ob = src.byte(p_open)
+                        let cb: u8 = if ob == '{' { '}' } else if ob == '(' { ')' } else if ob == '[' { ']' } else { 0 }
+                        if cb != 0 {
+                            match ext_find_matching_delim(src, p_open, ob, cb) {
+                                .Some(cpos) => {
+                                    out.push(ext_slice(src, i, cpos + 1))
+                                    i = cpos + 1
+                                    continue
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                }
+            }
+            out.push("macro_rules")
+            i += 11
+            continue
+        }
+        if ext_match_word_at(src, i, "tri") {
+            let prev_is_dot = i > 0 && src.byte(i - 1) == '.'
+            let p_bang = ext_skip_ws_and_comments(src, i + 3)
+            if !prev_is_dot && p_bang < n && src.byte(p_bang) == '!' {
+                let p_open = ext_skip_ws_and_comments(src, p_bang + 1)
+                if p_open < n && src.byte(p_open) == '(' {
+                    match ext_find_matching_delim(src, p_open, '(', ')') {
+                        .Some(cpos) => {
+                            let arg = ext_slice(src, p_open + 1, cpos)
+                            let lowered_arg = ext_lower_serde_tri_inner(arg)
+                            out.push("match ")
+                            out.push(lowered_arg)
+                            out.push(" { Ok(v) => v, Err(e) => return Err(e) }")
+                            i = cpos + 1
+                            continue
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            out.push("tri")
+            i += 3
+            continue
+        }
+        let next = ext_step(src, i)
+        out.push(ext_slice(src, i, next))
+        i = next
+    }
+    out
+}
+
+// Lowers `tri!(expr)` invocations into
+// `match expr { Ok(v) => v, Err(e) => return Err(e) }` when `macro_rules! tri`
+// is present in the source.
+priv fn ext_lower_serde_tri(src: str) -> str {
+    if !ext_has_macro_rules_tri(src) {
+        return src.clone()
+    }
+    ext_lower_serde_tri_inner(src)
+}
+
+priv fn ext_match_atomic_prefix(src: str, pos: u64) -> u64 {
+    if !ext_ident_boundary_before(src, pos) {
+        return 0
+    }
+    let core_ord = "core::sync::atomic::Ordering::"
+    if ext_starts_with_at(src, pos, core_ord) {
+        return core_ord.len()
+    }
+    let std_ord = "std::sync::atomic::Ordering::"
+    if ext_starts_with_at(src, pos, std_ord) {
+        return std_ord.len()
+    }
+    0
+}
+
+priv fn ext_match_atomic_type_prefix(src: str, pos: u64) -> u64 {
+    if !ext_ident_boundary_before(src, pos) {
+        return 0
+    }
+    let core_at = "core::sync::atomic::Atomic"
+    if ext_starts_with_at(src, pos, core_at) {
+        return 20
+    }
+    let std_at = "std::sync::atomic::Atomic"
+    if ext_starts_with_at(src, pos, std_at) {
+        return 19
+    }
+    0
+}
+
+// Normalizes `core::sync::atomic::Ordering::*` /
+// `std::sync::atomic::Ordering::*` -> `Ordering::*`, and
+// `core::sync::atomic::Atomic*` / `std::sync::atomic::Atomic*` -> `Atomic*`
+// outside `use` import statements.
+priv fn ext_lower_atomic_ordering(src: str) -> str {
+    if !ext_contains_str(src, "::sync::atomic::") {
+        return src.clone()
+    }
+    let n = src.len()
+    let out: str = ""
+    let i: u64 = 0
+    let in_use = false
+    while i < n {
+        match ext_skip_trivia(src, i) {
+            .Some(end) => {
+                out.push(ext_slice(src, i, end))
+                i = end
+                continue
+            }
+            .None => {}
+        }
+        let b = src.byte(i)
+        if b == ';' {
+            in_use = false
+            out.push(";")
+            i += 1
+            continue
+        }
+        if ext_match_word_at(src, i, "use") {
+            in_use = true
+            out.push("use")
+            i += 3
+            continue
+        }
+        if !in_use {
+            let ord_len = ext_match_atomic_prefix(src, i)
+            if ord_len > 0 {
+                out.push("Ordering::")
+                i += ord_len
+                continue
+            }
+            let type_prefix_len = ext_match_atomic_type_prefix(src, i)
+            if type_prefix_len > 0 {
+                i += type_prefix_len
+                continue
+            }
+        }
+        let next = ext_step(src, i)
+        out.push(ext_slice(src, i, next))
+        i = next
+    }
+    out
+}
+
+priv fn lower_extended_crates(src: str) -> str {
+    let s1 = ext_lower_else_if_let(src)
+    let s2 = ext_lower_serde_tri(s1)
+    ext_lower_atomic_ordering(s2)
+}
