@@ -1,0 +1,1076 @@
+namespace quarz_llvm_backend
+
+// Translates quarz_mir_codegen.MirProgram CFGs into valid opaque-pointer
+// LLVM IR (.ll) text using ir_builder.blood.
+
+// Matches quarz_rust_typeck.TY_ID_BOOL without adding a crate dependency.
+priv const TY_ID_BOOL: u32 = 14
+
+priv const FMT_I64_SYM: str = ".fmt.i64"
+priv const NEWLINE_SYM: str = ".str.newline"
+
+/// Options controlling LLVM IR lowering for a `MirProgram`.
+pub struct MirToLlvmOptions {
+    pub target_triple: str
+    pub opt_mode: str
+    pub always_inline: bool
+    pub target_features: str
+    pub algebraic_fast_math: bool
+    pub trim_paths: str
+}
+
+/// Returns default LLVM IR lowering options targeting the default host triple.
+pub fn default_mir_to_llvm_options() -> MirToLlvmOptions {
+    MirToLlvmOptions {
+        target_triple: default_triple(),
+        opt_mode: "",
+        always_inline: false,
+        target_features: "",
+        algebraic_fast_math: false,
+        trim_paths: "",
+    }
+}
+
+/// Lowers a `MirProgram` to LLVM IR (`.ll`) text using default options.
+pub fn lower_mir_to_llvm_ir(prog: quarz_mir_codegen.MirProgram) -> Result<str, str> {
+    lower_mir_to_llvm_ir_with_opts(prog, default_mir_to_llvm_options())
+}
+
+/// Lowers a `MirProgram` to LLVM IR (`.ll`) text with explicit target and optimization options.
+pub fn lower_mir_to_llvm_ir_with_opts(
+    prog: quarz_mir_codegen.MirProgram,
+    opts: MirToLlvmOptions,
+) -> Result<str, str> {
+    if (prog.funcs.len() == 0) {
+        return .Err("mir_to_llvm: MIR program contains no functions")
+    }
+
+    let m = new_module(opts.target_triple)
+    let fn_attrs = attrs_from_opts(opts)
+
+    // 1. Emit interned .rodata string constants and map rodata_id -> symbol name.
+    let rodata_syms: Map<u32, str> = Map.new()
+    for i in 0..prog.rodata.len() {
+        let r = prog.rodata[i]
+        let sym_name = ".str.ro.${r.id}"
+        if (r.data.len() == 0) {
+            let zero: Vec<u8> = [0]
+            let s = add_rodata_bytes(mut m, sym_name, zero.view_of())
+            rodata_syms.insert(r.id, s)
+        } else {
+            let s = add_rodata_str(mut m, sym_name, r.data)
+            rodata_syms.insert(r.id, s)
+        }
+    }
+
+    // 2. Collect unique defined function signatures (return size + param arity).
+    let fn_ret_sizes: Map<str, u64> = Map.new()
+    let fn_param_counts: Map<str, u64> = Map.new()
+    let unique_flags: Vec<bool> = Vec.with_capacity(prog.funcs.len())
+    for i in 0..prog.funcs.len() {
+        let func = prog.funcs[i]
+        let sym = func.symbol
+        if (!fn_ret_sizes.contains(sym)) {
+            let ret_sz = find_slot_size(func.locals.view_of(), func.ret_local)
+            fn_ret_sizes.insert(sym.clone(), ret_sz)
+            fn_param_counts.insert(sym.clone(), func.params.len())
+            unique_flags.push(true)
+        } else {
+            unique_flags.push(false)
+        }
+    }
+
+    // 3. Lower each unique MIR function into LLVM IR.
+    for i in 0..prog.funcs.len() {
+        if (!unique_flags[i]) {
+            continue
+        }
+        let func = prog.funcs[i]
+        lower_func(
+            mut m,
+            func,
+            fn_attrs,
+            opts,
+            rodata_syms,
+            fn_ret_sizes,
+            fn_param_counts,
+        )
+    }
+
+    // 4. Emit C-compatible main() wrapper for executable crates only.
+    if (!prog.is_lib) {
+        let entry_sym = select_entry_symbol(prog.funcs.view_of())
+        let entry_ret_sz = fn_ret_sizes.lookup(entry_sym) ?? 8
+        let entry_arity = fn_param_counts.lookup(entry_sym) ?? 0
+        emit_c_main_wrapper(mut m, entry_sym, entry_ret_sz, entry_arity, opts)
+    }
+
+    let ir = render_module(m)
+    if (!opts.trim_paths.is_empty()) {
+        let prefix = "; trim-paths: ${opts.trim_paths}\n"
+        let out = std.bytes.Bytes.with_capacity(prefix.len() + ir.len())
+        out.push_str(prefix)
+        out.push_str(ir)
+        return .Ok(out.to_str() catch { Malformed => ir })
+    }
+    .Ok(ir)
+}
+
+// ---------------------------------------------------------------------------
+// Options, Types & Signature Helpers
+// ---------------------------------------------------------------------------
+
+priv fn attrs_from_opts(opts: MirToLlvmOptions) -> LlvmFnAttrs {
+    let attrs = default_fn_attrs()
+    let mode = opts.opt_mode.trim().clone()
+    if (mode == "none") {
+        attrs.opt_none = true
+    } else if (mode == "size") {
+        attrs.opt_size = true
+    } else if (mode == "speed") {
+        attrs.opt_speed = true
+    }
+    attrs.always_inline = opts.always_inline
+    attrs.target_features = opts.target_features.clone()
+    attrs.nounwind = true
+    attrs
+}
+
+priv fn ret_words_for_size(ret_size: u64) -> u64 {
+    if (ret_size >= 17) {
+        3
+    } else if (ret_size >= 9) {
+        2
+    } else {
+        1
+    }
+}
+
+priv fn ret_ty_for_size(ret_size: u64) -> LlvmTy {
+    let words = ret_words_for_size(ret_size)
+    if (words == 3) {
+        .Struct { fields: [.I64, .I64, .I64], packed: false }
+    } else if (words == 2) {
+        .Struct { fields: [.I64, .I64], packed: false }
+    } else {
+        .I64
+    }
+}
+
+priv fn align_up_8(n: u64) -> u64 {
+    let eff = if (n < 8) { 8 } else { n }
+    let rem = eff % 8
+    if (rem == 0) { eff } else { eff + (8 - rem) }
+}
+
+priv fn find_slot_size(locals: [quarz_mir_codegen.MirLocalSlot], id: u32) -> u64 {
+    let idx = id.to_u64()
+    if (idx < locals.len() && locals[idx].id == id) {
+        return locals[idx].size
+    }
+    for i in 0..locals.len() {
+        if (locals[i].id == id) {
+            return locals[i].size
+        }
+    }
+    8
+}
+
+priv fn select_entry_symbol(funcs: [quarz_mir_codegen.MirFunc]) -> str {
+    let entry_idx: u64 = for i in 0..funcs.len() {
+        if (funcs[i].is_entry) {
+            break i
+        }
+    } else {
+        for i in 0..funcs.len() {
+            if (funcs[i].name == "main") {
+                break i
+            }
+        } else {
+            0
+        }
+    }
+    funcs[entry_idx].symbol.clone()
+}
+
+priv fn bb_label(id: u32) -> str {
+    "bb_$id"
+}
+
+priv fn ensure_write_decl(mut m: LlvmModule) {
+    add_decl(mut m, "write", .I64, [.I32, .Ptr, .I64], false)
+}
+
+priv fn ensure_printf_decl(mut m: LlvmModule) {
+    add_decl(mut m, "printf", .I32, [.Ptr], true)
+}
+
+priv fn ensure_calloc_decl(mut m: LlvmModule) {
+    add_decl(mut m, "calloc", .Ptr, [.I64, .I64], false)
+}
+
+priv fn ensure_fflush_decl(mut m: LlvmModule) {
+    add_decl(mut m, "fflush", .I32, [.Ptr], false)
+}
+
+// ---------------------------------------------------------------------------
+// Per-Function Context & Local Slot Helpers
+// ---------------------------------------------------------------------------
+
+priv struct FuncCtx {
+    local_ptrs: Map<u32, str>
+    local_sizes: Map<u32, u64>
+    local_ty_ids: Map<u32, u32>
+}
+
+priv fn get_local_ptr(mut f: LlvmFnBuilder, mut ctx: FuncCtx, id: u32) -> str {
+    match (ctx.local_ptrs.lookup(id)) {
+        .Some(p) => p
+        .None => {
+            let p = emit_alloca_aligned(mut f, .I64, 8)
+            ctx.local_ptrs.insert(id, p.clone())
+            ctx.local_sizes.insert(id, 8)
+            p
+        }
+    }
+}
+
+priv fn get_local_size(ctx: FuncCtx, id: u32) -> u64 {
+    ctx.local_sizes.lookup(id) ?? 8
+}
+
+priv fn get_local_ty_id(ctx: FuncCtx, id: u32) -> u32 {
+    ctx.local_ty_ids.lookup(id) ?? 0
+}
+
+priv fn load_local_i64(mut f: LlvmFnBuilder, mut ctx: FuncCtx, id: u32) -> str {
+    let p = get_local_ptr(mut f, mut ctx, id)
+    emit_load_aligned(mut f, .I64, p, 8)
+}
+
+priv fn store_local_i64(mut f: LlvmFnBuilder, mut ctx: FuncCtx, id: u32, val: str) {
+    let p = get_local_ptr(mut f, mut ctx, id)
+    emit_store_aligned(mut f, .I64, val, p, 8)
+}
+
+priv fn offset_ptr(mut f: LlvmFnBuilder, base_ptr: str, offset: u64) -> str {
+    if (offset == 0) {
+        base_ptr
+    } else {
+        emit_gep_byte_offset(mut f, base_ptr, "$offset")
+    }
+}
+
+priv fn load_sized_as_i64(mut f: LlvmFnBuilder, addr: str, size: u64) -> str {
+    if (size == 1) {
+        let v = emit_load_aligned(mut f, .I8, addr, 1)
+        emit_cast(mut f, "zext", .I8, v, .I64)
+    } else if (size == 2) {
+        let v = emit_load_aligned(mut f, .I16, addr, 1)
+        emit_cast(mut f, "zext", .I16, v, .I64)
+    } else if (size == 4) {
+        let v = emit_load_aligned(mut f, .I32, addr, 1)
+        emit_cast(mut f, "zext", .I32, v, .I64)
+    } else {
+        emit_load_aligned(mut f, .I64, addr, 1)
+    }
+}
+
+priv fn store_i64_sized(mut f: LlvmFnBuilder, addr: str, val_i64: str, size: u64) {
+    if (size == 1) {
+        let v = emit_cast(mut f, "trunc", .I64, val_i64, .I8)
+        emit_store_aligned(mut f, .I8, v, addr, 1)
+    } else if (size == 2) {
+        let v = emit_cast(mut f, "trunc", .I64, val_i64, .I16)
+        emit_store_aligned(mut f, .I16, v, addr, 1)
+    } else if (size == 4) {
+        let v = emit_cast(mut f, "trunc", .I64, val_i64, .I32)
+        emit_store_aligned(mut f, .I32, v, addr, 1)
+    } else {
+        emit_store_aligned(mut f, .I64, val_i64, addr, 1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Function Lowering
+// ---------------------------------------------------------------------------
+
+priv fn lower_func(
+    mut m: LlvmModule,
+    func: quarz_mir_codegen.MirFunc,
+    fn_attrs: LlvmFnAttrs,
+    opts: MirToLlvmOptions,
+    rodata_syms: Map<u32, str>,
+    fn_ret_sizes: Map<str, u64>,
+    fn_param_counts: Map<str, u64>,
+) {
+    let ret_sz = find_slot_size(func.locals.view_of(), func.ret_local)
+    let ret_ty = ret_ty_for_size(ret_sz)
+
+    let params: Vec<LlvmParam> = Vec.with_capacity(func.params.len())
+    for i in 0..func.params.len() {
+        params.push(LlvmParam { ty: .I64, name: "arg$i" })
+    }
+
+    let f = new_public_fn(func.symbol, ret_ty, params, fn_attrs)
+    let ctx = FuncCtx {
+        local_ptrs: Map.new(),
+        local_sizes: Map.new(),
+        local_ty_ids: Map.new(),
+    }
+
+    // Emit all local slots as entry-block allocas for mem2reg promotion.
+    for i in 0..func.locals.len() {
+        let slot = func.locals[i]
+        let alloc_sz = align_up_8(slot.size)
+        let reg = if (alloc_sz == 8) {
+            emit_alloca_aligned(mut f, .I64, 8)
+        } else {
+            emit_alloca_aligned(mut f, .Array { count: alloc_sz, elem: Box.new(.I8) }, 8)
+        }
+        ctx.local_ptrs.insert(slot.id, reg)
+        ctx.local_sizes.insert(slot.id, slot.size)
+        ctx.local_ty_ids.insert(slot.id, slot.ty_id)
+    }
+
+    // Spill incoming i64 parameters into their local slots.
+    for i in 0..func.params.len() {
+        store_local_i64(mut f, mut ctx, func.params[i], "%arg$i")
+    }
+
+    if (func.blocks.len() == 0) {
+        emit_zero_ret(mut f, ret_sz)
+        push_fn(mut m, f)
+        return
+    }
+
+    // Jump from entry block to the first MIR basic block.
+    emit_br(mut f, bb_label(func.blocks[0].id))
+
+    for bi in 0..func.blocks.len() {
+        let blk = func.blocks[bi]
+        emit_label(mut f, bb_label(blk.id))
+        for ii in 0..blk.insts.len() {
+            lower_inst(
+                mut m,
+                mut f,
+                mut ctx,
+                blk.insts[ii],
+                opts,
+                rodata_syms,
+                fn_ret_sizes,
+                fn_param_counts,
+            )
+        }
+        lower_term(mut f, mut ctx, blk.term, ret_sz)
+    }
+
+    push_fn(mut m, f)
+}
+
+priv fn emit_zero_ret(mut f: LlvmFnBuilder, ret_sz: u64) {
+    let words = ret_words_for_size(ret_sz)
+    if (words == 1) {
+        emit_ret(mut f, .I64, "0")
+    } else if (words == 2) {
+        emit_ret(mut f, .Struct { fields: [.I64, .I64], packed: false }, "zeroinitializer")
+    } else {
+        emit_ret(mut f, .Struct { fields: [.I64, .I64, .I64], packed: false }, "zeroinitializer")
+    }
+}
+
+priv fn emit_c_main_wrapper(
+    mut m: LlvmModule,
+    entry_sym: str,
+    entry_ret_sz: u64,
+    entry_arity: u64,
+    opts: MirToLlvmOptions,
+) {
+    let attrs = default_fn_attrs()
+    attrs.target_features = opts.target_features.clone()
+    let f = new_public_fn("main", .I32, [], attrs)
+
+    let call_args: Vec<LlvmCallArg> = Vec.with_capacity(entry_arity)
+    for _i in 0..entry_arity {
+        call_args.push(LlvmCallArg { ty: .I64, val: "0" })
+    }
+    let entry_ret_ty = ret_ty_for_size(entry_ret_sz)
+    let raw_ret = emit_call(mut f, entry_ret_ty, entry_sym, call_args)
+    let ret_i64 = if (ret_words_for_size(entry_ret_sz) > 1) {
+        emit_extractvalue(mut f, entry_ret_ty, raw_ret, 0)
+    } else {
+        raw_ret
+    }
+
+    ensure_fflush_decl(mut m)
+    let _ = emit_call(mut f, .I32, "fflush", [LlvmCallArg { ty: .Ptr, val: "null" }])
+
+    let code = emit_cast(mut f, "trunc", .I64, ret_i64, .I32)
+    emit_ret(mut f, .I32, code)
+    push_fn(mut m, f)
+}
+
+// ---------------------------------------------------------------------------
+// Instruction Lowering
+// ---------------------------------------------------------------------------
+
+priv fn int_binop_name(op: quarz_mir_codegen.MirBinKind) -> str {
+    match (op) {
+        .Add => "add"
+        .Sub => "sub"
+        .Mul => "mul"
+        .Div => "sdiv"
+        .Rem => "srem"
+        .BitAnd => "and"
+        .BitOr => "or"
+        .BitXor => "xor"
+        .Shl => "shl"
+        .Shr => "ashr"
+        _ => "add"
+    }
+}
+
+priv fn icmp_pred(op: quarz_mir_codegen.MirBinKind) -> str {
+    match (op) {
+        .Eq => "eq"
+        .Ne => "ne"
+        .Lt => "slt"
+        .Le => "sle"
+        .Gt => "sgt"
+        .Ge => "sge"
+        _ => "eq"
+    }
+}
+
+priv fn fcmp_pred(op: quarz_mir_codegen.MirBinKind) -> str {
+    match (op) {
+        .Eq => "oeq"
+        .Ne => "une"
+        .Lt => "olt"
+        .Le => "ole"
+        .Gt => "ogt"
+        .Ge => "oge"
+        _ => "oeq"
+    }
+}
+
+priv fn lower_binop(
+    mut f: LlvmFnBuilder,
+    mut ctx: FuncCtx,
+    dst: u32,
+    op: quarz_mir_codegen.MirBinKind,
+    lhs: u32,
+    rhs: u32,
+) {
+    let a = load_local_i64(mut f, mut ctx, lhs)
+    let b = load_local_i64(mut f, mut ctx, rhs)
+    let res = match (op) {
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
+            let c = emit_icmp(mut f, icmp_pred(op), .I64, a, b)
+            emit_cast(mut f, "zext", .I1, c, .I64)
+        }
+        .Shl | .Shr => {
+            let masked = emit_int_binop(mut f, "and", .I64, b, "63")
+            emit_int_binop(mut f, int_binop_name(op), .I64, a, masked)
+        }
+        _ => emit_int_binop(mut f, int_binop_name(op), .I64, a, b)
+    }
+    store_local_i64(mut f, mut ctx, dst, res)
+}
+
+priv fn lower_checked_binop(
+    mut m: LlvmModule,
+    mut f: LlvmFnBuilder,
+    mut ctx: FuncCtx,
+    dst: u32,
+    op: quarz_mir_codegen.MirBinKind,
+    lhs: u32,
+    rhs: u32,
+) {
+    let ov_op = match (op) {
+        .Add => "sadd"
+        .Sub => "ssub"
+        .Mul => "smul"
+        _ => {
+            lower_binop(mut f, mut ctx, dst, op, lhs, rhs)
+            return
+        }
+    }
+    let a = load_local_i64(mut f, mut ctx, lhs)
+    let b = load_local_i64(mut f, mut ctx, rhs)
+    let ov = emit_overflow_binop(mut m, mut f, ov_op, .I64, a, b)
+    let agg_ty = LlvmTy.Struct { fields: [.I64, .I1], packed: false }
+    let val = emit_extractvalue(mut f, agg_ty, ov, 0)
+    let overflow = emit_extractvalue(mut f, agg_ty, ov, 1)
+
+    // Option<i64>: Some(res) -> tag=1, val=res; None -> tag=0, val=0.
+    let tag = emit_select(mut f, overflow, .I64, "0", "1")
+    let out_val = emit_select(mut f, overflow, .I64, "0", val)
+    let dst_ptr = get_local_ptr(mut f, mut ctx, dst)
+    emit_store_aligned(mut f, .I64, tag, dst_ptr, 8)
+    if (get_local_size(ctx, dst) >= 16) {
+        let p8 = emit_gep_byte_offset(mut f, dst_ptr, "8")
+        emit_store_aligned(mut f, .I64, out_val, p8, 8)
+    }
+}
+
+priv fn lower_int_intrinsic(
+    mut m: LlvmModule,
+    mut f: LlvmFnBuilder,
+    mut ctx: FuncCtx,
+    dst: u32,
+    kind: quarz_mir_codegen.MirIntrinsicKind,
+    src: u32,
+    arg: u32,
+    bits: u32,
+) {
+    let ty = if (bits == 8) {
+        LlvmTy.I8
+    } else if (bits == 16) {
+        LlvmTy.I16
+    } else if (bits == 32) {
+        LlvmTy.I32
+    } else {
+        LlvmTy.I64
+    }
+    let narrow = bits == 8 || bits == 16 || bits == 32
+    let raw_src = load_local_i64(mut f, mut ctx, src)
+    let sv = if (narrow) {
+        emit_cast(mut f, "trunc", .I64, raw_src, ty)
+    } else {
+        raw_src
+    }
+    let res = match (kind) {
+        .RotateLeft => {
+            let raw_arg = load_local_i64(mut f, mut ctx, arg)
+            let av = if (narrow) {
+                emit_cast(mut f, "trunc", .I64, raw_arg, ty)
+            } else {
+                raw_arg
+            }
+            emit_fshl(mut m, mut f, ty, sv, sv, av)
+        }
+        .RotateRight => {
+            let raw_arg = load_local_i64(mut f, mut ctx, arg)
+            let av = if (narrow) {
+                emit_cast(mut f, "trunc", .I64, raw_arg, ty)
+            } else {
+                raw_arg
+            }
+            emit_fshr(mut m, mut f, ty, sv, sv, av)
+        }
+        .SwapBytes => {
+            if (bits == 8) {
+                sv
+            } else {
+                emit_bswap(mut m, mut f, ty, sv)
+            }
+        }
+        .LeadingZeros => emit_ctlz(mut m, mut f, ty, sv, false)
+        .TrailingZeros => emit_cttz(mut m, mut f, ty, sv, false)
+        .CountOnes => emit_ctpop(mut m, mut f, ty, sv)
+    }
+    let out = if (narrow) {
+        emit_cast(mut f, "zext", ty, res, .I64)
+    } else {
+        res
+    }
+    store_local_i64(mut f, mut ctx, dst, out)
+}
+
+priv fn bits_i64_to_float(mut f: LlvmFnBuilder, bits_i64: str, is_f32: bool) -> str {
+    if (is_f32) {
+        let i32_v = emit_cast(mut f, "trunc", .I64, bits_i64, .I32)
+        emit_cast(mut f, "bitcast", .I32, i32_v, .Float)
+    } else {
+        emit_cast(mut f, "bitcast", .I64, bits_i64, .Double)
+    }
+}
+
+priv fn float_to_bits_i64(mut f: LlvmFnBuilder, fval: str, is_f32: bool) -> str {
+    if (is_f32) {
+        let i32_v = emit_cast(mut f, "bitcast", .Float, fval, .I32)
+        emit_cast(mut f, "zext", .I32, i32_v, .I64)
+    } else {
+        emit_cast(mut f, "bitcast", .Double, fval, .I64)
+    }
+}
+
+priv fn lower_float_binop(
+    mut f: LlvmFnBuilder,
+    mut ctx: FuncCtx,
+    dst: u32,
+    op: quarz_mir_codegen.MirBinKind,
+    lhs: u32,
+    rhs: u32,
+    is_f32: bool,
+    fast_math: bool,
+) {
+    let fty = if (is_f32) { LlvmTy.Float } else { LlvmTy.Double }
+    let a = bits_i64_to_float(mut f, load_local_i64(mut f, mut ctx, lhs), is_f32)
+    let b = bits_i64_to_float(mut f, load_local_i64(mut f, mut ctx, rhs), is_f32)
+    let res = match (op) {
+        .Add => float_to_bits_i64(mut f, emit_float_binop(mut f, "fadd", fty, a, b, fast_math), is_f32)
+        .Sub => float_to_bits_i64(mut f, emit_float_binop(mut f, "fsub", fty, a, b, fast_math), is_f32)
+        .Mul => float_to_bits_i64(mut f, emit_float_binop(mut f, "fmul", fty, a, b, fast_math), is_f32)
+        .Div => float_to_bits_i64(mut f, emit_float_binop(mut f, "fdiv", fty, a, b, fast_math), is_f32)
+        .Rem => float_to_bits_i64(mut f, emit_float_binop(mut f, "frem", fty, a, b, fast_math), is_f32)
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
+            let c = emit_fcmp(mut f, fcmp_pred(op), fty, a, b, fast_math)
+            emit_cast(mut f, "zext", .I1, c, .I64)
+        }
+        _ => "0"
+    }
+    store_local_i64(mut f, mut ctx, dst, res)
+}
+
+priv fn lower_float_unop(
+    mut m: LlvmModule,
+    mut f: LlvmFnBuilder,
+    mut ctx: FuncCtx,
+    dst: u32,
+    op: quarz_mir_codegen.MirFloatUnKind,
+    src: u32,
+    is_f32: bool,
+    fast_math: bool,
+) {
+    let fty = if (is_f32) { LlvmTy.Float } else { LlvmTy.Double }
+    let v = bits_i64_to_float(mut f, load_local_i64(mut f, mut ctx, src), is_f32)
+    let f_res = match (op) {
+        .Neg => emit_fneg(mut f, fty, v, fast_math)
+        .Sqrt => emit_sqrt(mut m, mut f, fty, v, fast_math)
+    }
+    store_local_i64(mut f, mut ctx, dst, float_to_bits_i64(mut f, f_res, is_f32))
+}
+
+priv fn unpack_ret_to_local(
+    mut f: LlvmFnBuilder,
+    mut ctx: FuncCtx,
+    dst: u32,
+    ret_val: str,
+    callee_ret_words: u64,
+    callee_ret_ty: LlvmTy,
+) {
+    let dst_ptr = get_local_ptr(mut f, mut ctx, dst)
+    let dst_sz = get_local_size(ctx, dst)
+    if (callee_ret_words == 1) {
+        emit_store_aligned(mut f, .I64, ret_val, dst_ptr, 8)
+        return
+    }
+    let w0 = emit_extractvalue(mut f, callee_ret_ty, ret_val, 0)
+    emit_store_aligned(mut f, .I64, w0, dst_ptr, 8)
+    if (callee_ret_words >= 2 && dst_sz >= 16) {
+        let w1 = emit_extractvalue(mut f, callee_ret_ty, ret_val, 1)
+        let p8 = emit_gep_byte_offset(mut f, dst_ptr, "8")
+        emit_store_aligned(mut f, .I64, w1, p8, 8)
+    }
+    if (callee_ret_words >= 3 && dst_sz >= 24) {
+        let w2 = emit_extractvalue(mut f, callee_ret_ty, ret_val, 2)
+        let p16 = emit_gep_byte_offset(mut f, dst_ptr, "16")
+        emit_store_aligned(mut f, .I64, w2, p16, 8)
+    }
+}
+
+priv fn lower_inst(
+    mut m: LlvmModule,
+    mut f: LlvmFnBuilder,
+    mut ctx: FuncCtx,
+    inst: quarz_mir_codegen.MirInst,
+    opts: MirToLlvmOptions,
+    rodata_syms: Map<u32, str>,
+    fn_ret_sizes: Map<str, u64>,
+    fn_param_counts: Map<str, u64>,
+) {
+    match (inst) {
+        .ConstInt { dst, val } => {
+            store_local_i64(mut f, mut ctx, dst, "$val")
+        }
+        .ConstBool { dst, val } => {
+            store_local_i64(mut f, mut ctx, dst, if (val) { "1" } else { "0" })
+        }
+        .ConstStr { dst, rodata_id, len } => {
+            let sym = rodata_syms.lookup(rodata_id) ?? ".str.missing"
+            let gsym = format_global_sym(sym)
+            let p_i64 = emit_cast(mut f, "ptrtoint", .Ptr, gsym, .I64)
+            let dst_ptr = get_local_ptr(mut f, mut ctx, dst)
+            emit_store_aligned(mut f, .I64, p_i64, dst_ptr, 8)
+            if (get_local_size(ctx, dst) >= 16) {
+                let p8 = emit_gep_byte_offset(mut f, dst_ptr, "8")
+                emit_store_aligned(mut f, .I64, "$len", p8, 8)
+            }
+        }
+        .ConstFloatBits { dst, bits } => {
+            let signed_bits = bits.to_i64()
+            store_local_i64(mut f, mut ctx, dst, "$signed_bits")
+        }
+        .CopyLocal { dst, src } => {
+            if (dst == src) {
+                return
+            }
+            let dst_sz = get_local_size(ctx, dst)
+            let src_sz = get_local_size(ctx, src)
+            let copy_sz = if (dst_sz < src_sz) { dst_sz } else { src_sz }
+            if (copy_sz <= 8) {
+                let v = load_local_i64(mut f, mut ctx, src)
+                store_local_i64(mut f, mut ctx, dst, v)
+            } else {
+                let dp = get_local_ptr(mut f, mut ctx, dst)
+                let sp = get_local_ptr(mut f, mut ctx, src)
+                emit_memcpy(mut m, mut f, dp, sp, "$copy_sz", false)
+            }
+        }
+        .AddrOf { dst, local } => {
+            let lp = get_local_ptr(mut f, mut ctx, local)
+            let addr = emit_cast(mut f, "ptrtoint", .Ptr, lp, .I64)
+            store_local_i64(mut f, mut ctx, dst, addr)
+        }
+        .LoadField { dst, base, offset, size } => {
+            let bp = get_local_ptr(mut f, mut ctx, base)
+            let addr = offset_ptr(mut f, bp, offset)
+            let v = load_sized_as_i64(mut f, addr, size)
+            store_local_i64(mut f, mut ctx, dst, v)
+        }
+        .StoreField { base, offset, size, src } => {
+            let v = load_local_i64(mut f, mut ctx, src)
+            let bp = get_local_ptr(mut f, mut ctx, base)
+            let addr = offset_ptr(mut f, bp, offset)
+            store_i64_sized(mut f, addr, v, size)
+        }
+        .LoadIndirect { dst, ptr_local, offset, size } => {
+            let raw_p = load_local_i64(mut f, mut ctx, ptr_local)
+            let bp = emit_cast(mut f, "inttoptr", .I64, raw_p, .Ptr)
+            let addr = offset_ptr(mut f, bp, offset)
+            let v = load_sized_as_i64(mut f, addr, size)
+            store_local_i64(mut f, mut ctx, dst, v)
+        }
+        .StoreIndirect { ptr_local, offset, size, src } => {
+            let raw_p = load_local_i64(mut f, mut ctx, ptr_local)
+            let bp = emit_cast(mut f, "inttoptr", .I64, raw_p, .Ptr)
+            let v = load_local_i64(mut f, mut ctx, src)
+            let addr = offset_ptr(mut f, bp, offset)
+            store_i64_sized(mut f, addr, v, size)
+        }
+        .LoadIndex { dst, ptr_local, idx_local, elem_size } => {
+            let raw_p = load_local_i64(mut f, mut ctx, ptr_local)
+            let bp = emit_cast(mut f, "inttoptr", .I64, raw_p, .Ptr)
+            let idx = load_local_i64(mut f, mut ctx, idx_local)
+            let off = if (elem_size == 1) {
+                idx
+            } else {
+                emit_int_binop(mut f, "mul", .I64, idx, "$elem_size")
+            }
+            let addr = emit_gep_byte_offset(mut f, bp, off)
+            let v = load_sized_as_i64(mut f, addr, elem_size)
+            store_local_i64(mut f, mut ctx, dst, v)
+        }
+        .StoreIndex { ptr_local, idx_local, elem_size, src } => {
+            let raw_p = load_local_i64(mut f, mut ctx, ptr_local)
+            let bp = emit_cast(mut f, "inttoptr", .I64, raw_p, .Ptr)
+            let idx = load_local_i64(mut f, mut ctx, idx_local)
+            let v = load_local_i64(mut f, mut ctx, src)
+            let off = if (elem_size == 1) {
+                idx
+            } else {
+                emit_int_binop(mut f, "mul", .I64, idx, "$elem_size")
+            }
+            let addr = emit_gep_byte_offset(mut f, bp, off)
+            store_i64_sized(mut f, addr, v, elem_size)
+        }
+        .HeapAlloc { dst, size_local } => {
+            ensure_calloc_decl(mut m)
+            let sz = load_local_i64(mut f, mut ctx, size_local)
+            let pos = emit_icmp(mut f, "sgt", .I64, sz, "0")
+            let eff_sz = emit_select(mut f, pos, .I64, sz, "8")
+            let ptr_v = emit_call(mut f, .Ptr, "calloc", [
+                LlvmCallArg { ty: .I64, val: "1" },
+                LlvmCallArg { ty: .I64, val: eff_sz },
+            ])
+            let addr = emit_cast(mut f, "ptrtoint", .Ptr, ptr_v, .I64)
+            store_local_i64(mut f, mut ctx, dst, addr)
+        }
+        .MemCopy { dst_ptr, src_ptr, len_local } => {
+            let dp = emit_cast(mut f, "inttoptr", .I64, load_local_i64(mut f, mut ctx, dst_ptr), .Ptr)
+            let sp = emit_cast(mut f, "inttoptr", .I64, load_local_i64(mut f, mut ctx, src_ptr), .Ptr)
+            let len_v = load_local_i64(mut f, mut ctx, len_local)
+            let pos = emit_icmp(mut f, "sgt", .I64, len_v, "0")
+            let copy_lbl = fresh_label(mut f, "mcpy")
+            let done_lbl = fresh_label(mut f, "mcpy_done")
+            emit_cond_br(mut f, pos, copy_lbl, done_lbl)
+            emit_label(mut f, copy_lbl)
+            emit_memcpy(mut m, mut f, dp, sp, len_v, false)
+            emit_br(mut f, done_lbl)
+            emit_label(mut f, done_lbl)
+        }
+        .BinOp { dst, op, lhs, rhs } => {
+            lower_binop(mut f, mut ctx, dst, op, lhs, rhs)
+        }
+        .CheckedBinOp { dst, op, lhs, rhs } => {
+            lower_checked_binop(mut m, mut f, mut ctx, dst, op, lhs, rhs)
+        }
+        .UnOp { dst, op, src } => {
+            let v = load_local_i64(mut f, mut ctx, src)
+            let res = match (op) {
+                .Neg => emit_int_binop(mut f, "sub", .I64, "0", v)
+                .Not => {
+                    if (get_local_ty_id(ctx, src) == TY_ID_BOOL) {
+                        emit_int_binop(mut f, "xor", .I64, v, "1")
+                    } else {
+                        emit_int_binop(mut f, "xor", .I64, v, "-1")
+                    }
+                }
+            }
+            store_local_i64(mut f, mut ctx, dst, res)
+        }
+        .IntIntrinsic { dst, kind, src, arg, bits } => {
+            lower_int_intrinsic(mut m, mut f, mut ctx, dst, kind, src, arg, bits)
+        }
+        .IntToFloat { dst, src } => {
+            let iv = load_local_i64(mut f, mut ctx, src)
+            let dv = emit_cast(mut f, "sitofp", .I64, iv, .Double)
+            let bits = emit_cast(mut f, "bitcast", .Double, dv, .I64)
+            store_local_i64(mut f, mut ctx, dst, bits)
+        }
+        .FloatToInt { dst, src } => {
+            let bits = load_local_i64(mut f, mut ctx, src)
+            let dv = emit_cast(mut f, "bitcast", .I64, bits, .Double)
+            let iv = emit_cast(mut f, "fptosi", .Double, dv, .I64)
+            store_local_i64(mut f, mut ctx, dst, iv)
+        }
+        .FloatBinOp { dst, op, lhs, rhs, is_f32 } => {
+            lower_float_binop(mut f, mut ctx, dst, op, lhs, rhs, is_f32, opts.algebraic_fast_math)
+        }
+        .FloatUnOp { dst, op, src, is_f32 } => {
+            lower_float_unop(mut m, mut f, mut ctx, dst, op, src, is_f32, opts.algebraic_fast_math)
+        }
+        .FloatToBits { dst, src, is_f32 } => {
+            let v = load_local_i64(mut f, mut ctx, src)
+            let out = if (is_f32) {
+                emit_int_binop(mut f, "and", .I64, v, "4294967295")
+            } else {
+                v
+            }
+            store_local_i64(mut f, mut ctx, dst, out)
+        }
+        .FloatFromBits { dst, src, is_f32 } => {
+            let v = load_local_i64(mut f, mut ctx, src)
+            let out = if (is_f32) {
+                emit_int_binop(mut f, "and", .I64, v, "4294967295")
+            } else {
+                v
+            }
+            store_local_i64(mut f, mut ctx, dst, out)
+        }
+        .FloatCast { dst, src, to_f32 } => {
+            let v = load_local_i64(mut f, mut ctx, src)
+            let out = if (to_f32) {
+                let d = emit_cast(mut f, "bitcast", .I64, v, .Double)
+                let fv = emit_cast(mut f, "fptrunc", .Double, d, .Float)
+                float_to_bits_i64(mut f, fv, true)
+            } else {
+                let fv = bits_i64_to_float(mut f, v, true)
+                let d = emit_cast(mut f, "fpext", .Float, fv, .Double)
+                float_to_bits_i64(mut f, d, false)
+            }
+            store_local_i64(mut f, mut ctx, dst, out)
+        }
+        .CallDirect { dst, symbol, args } => {
+            let dst_sz = get_local_size(ctx, dst)
+            let callee_ret_sz = fn_ret_sizes.lookup(symbol) ?? dst_sz
+            let callee_arity = fn_param_counts.lookup(symbol) ?? args.len()
+            let callee_ret_ty = ret_ty_for_size(callee_ret_sz)
+            let callee_ret_words = ret_words_for_size(callee_ret_sz)
+
+            if (!fn_ret_sizes.contains(symbol)) {
+                let decl_params: Vec<LlvmTy> = Vec.with_capacity(callee_arity)
+                for _i in 0..callee_arity {
+                    decl_params.push(.I64)
+                }
+                add_decl(mut m, symbol, callee_ret_ty, decl_params, false)
+            }
+
+            let call_args: Vec<LlvmCallArg> = Vec.with_capacity(callee_arity)
+            for i in 0..callee_arity {
+                let val = if (i < args.len()) {
+                    load_local_i64(mut f, mut ctx, args[i])
+                } else {
+                    "0"
+                }
+                call_args.push(LlvmCallArg { ty: .I64, val: val })
+            }
+            let ret_v = emit_call(mut f, callee_ret_ty, symbol, call_args)
+            unpack_ret_to_local(mut f, mut ctx, dst, ret_v, callee_ret_words, callee_ret_ty)
+        }
+        .CallExtern { dst, symbol, args, arg_is_float, ret_is_float } => {
+            let decl_params: Vec<LlvmTy> = Vec.with_capacity(args.len())
+            let call_args: Vec<LlvmCallArg> = Vec.with_capacity(args.len())
+            for i in 0..args.len() {
+                let is_f = if (i < arg_is_float.len()) { arg_is_float[i] } else { false }
+                let raw_v = load_local_i64(mut f, mut ctx, args[i])
+                if (is_f) {
+                    let dv = emit_cast(mut f, "bitcast", .I64, raw_v, .Double)
+                    decl_params.push(.Double)
+                    call_args.push(LlvmCallArg { ty: .Double, val: dv })
+                } else {
+                    decl_params.push(.I64)
+                    call_args.push(LlvmCallArg { ty: .I64, val: raw_v })
+                }
+            }
+            let ret_ty = if (ret_is_float) { LlvmTy.Double } else { LlvmTy.I64 }
+            add_decl(mut m, symbol, ret_ty, decl_params, false)
+            let raw_ret = emit_call(mut f, ret_ty, symbol, call_args)
+            let out = if (ret_is_float) {
+                emit_cast(mut f, "bitcast", .Double, raw_ret, .I64)
+            } else {
+                raw_ret
+            }
+            store_local_i64(mut f, mut ctx, dst, out)
+        }
+        .CallIndirect { dst, fn_ptr, env_ptr, args } => {
+            let fp = emit_cast(mut f, "inttoptr", .I64, load_local_i64(mut f, mut ctx, fn_ptr), .Ptr)
+            let call_args: Vec<LlvmCallArg> = Vec.with_capacity(args.len() + 1)
+            call_args.push(LlvmCallArg { ty: .I64, val: load_local_i64(mut f, mut ctx, env_ptr) })
+            for i in 0..args.len() {
+                call_args.push(LlvmCallArg { ty: .I64, val: load_local_i64(mut f, mut ctx, args[i]) })
+            }
+            let ret_v = emit_call_indirect(mut f, .I64, fp, call_args)
+            store_local_i64(mut f, mut ctx, dst, ret_v)
+        }
+        .DropCall { local, symbol } => {
+            if (!fn_ret_sizes.contains(symbol)) {
+                return
+            }
+            let callee_ret_sz = fn_ret_sizes.lookup(symbol) ?? 8
+            let callee_arity = fn_param_counts.lookup(symbol) ?? 1
+            let lp = get_local_ptr(mut f, mut ctx, local)
+            let addr = emit_cast(mut f, "ptrtoint", .Ptr, lp, .I64)
+            let call_args: Vec<LlvmCallArg> = Vec.with_capacity(callee_arity)
+            for i in 0..callee_arity {
+                let val = if (i == 0) { addr.clone() } else { "0" }
+                call_args.push(LlvmCallArg { ty: .I64, val: val })
+            }
+            let _ = emit_call(mut f, ret_ty_for_size(callee_ret_sz), symbol, call_args)
+        }
+        .PrintStr { rodata_id, len } => {
+            if (len == 0) {
+                return
+            }
+            ensure_write_decl(mut m)
+            let sym = rodata_syms.lookup(rodata_id) ?? ".str.missing"
+            let gsym = format_global_sym(sym)
+            let _ = emit_call(mut f, .I64, "write", [
+                LlvmCallArg { ty: .I32, val: "1" },
+                LlvmCallArg { ty: .Ptr, val: gsym },
+                LlvmCallArg { ty: .I64, val: "$len" },
+            ])
+        }
+        .PrintInt { src } => {
+            ensure_printf_decl(mut m)
+            let fmt_bytes: Vec<u8> = [37, 108, 108, 100, 0]
+            let fmt_sym = add_rodata_bytes(mut m, FMT_I64_SYM, fmt_bytes.view_of())
+            let gfmt = format_global_sym(fmt_sym)
+            let v = load_local_i64(mut f, mut ctx, src)
+            let _ = emit_call_varargs(mut f, .I32, "printf", [.Ptr], [
+                LlvmCallArg { ty: .Ptr, val: gfmt },
+                LlvmCallArg { ty: .I64, val: v },
+            ])
+        }
+        .PrintNewline => {
+            ensure_write_decl(mut m)
+            let nl_bytes: Vec<u8> = [10]
+            let nl_sym = add_rodata_bytes(mut m, NEWLINE_SYM, nl_bytes.view_of())
+            let gnl = format_global_sym(nl_sym)
+            let _ = emit_call(mut f, .I64, "write", [
+                LlvmCallArg { ty: .I32, val: "1" },
+                LlvmCallArg { ty: .Ptr, val: gnl },
+                LlvmCallArg { ty: .I64, val: "1" },
+            ])
+        }
+        .Nop => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Terminator Lowering
+// ---------------------------------------------------------------------------
+
+priv fn lower_term(
+    mut f: LlvmFnBuilder,
+    mut ctx: FuncCtx,
+    term: quarz_mir_codegen.MirTerm,
+    ret_sz: u64,
+) {
+    match (term) {
+        .Goto { target } => {
+            emit_br(mut f, bb_label(target))
+        }
+        .Branch { cond, then_bb, else_bb } => {
+            let cv = load_local_i64(mut f, mut ctx, cond)
+            let b = emit_icmp(mut f, "ne", .I64, cv, "0")
+            emit_cond_br(mut f, b, bb_label(then_bb), bb_label(else_bb))
+        }
+        .SwitchInt { discr, arms, otherwise } => {
+            let dv = load_local_i64(mut f, mut ctx, discr)
+            let cases: Vec<LlvmSwitchCase> = Vec.with_capacity(arms.len())
+            let seen: Set<i64> = Set.new()
+            for i in 0..arms.len() {
+                let arm = arms[i]
+                if (!seen.contains(arm.val)) {
+                    seen.insert(arm.val)
+                    cases.push(LlvmSwitchCase {
+                        val: "${arm.val}",
+                        label: bb_label(arm.target),
+                    })
+                }
+            }
+            emit_switch(mut f, .I64, dv, bb_label(otherwise), cases)
+        }
+        .Ret { val } => {
+            match (val) {
+                .None => emit_zero_ret(mut f, ret_sz)
+                .Some(vid) => {
+                    let words = ret_words_for_size(ret_sz)
+                    let vp = get_local_ptr(mut f, mut ctx, vid)
+                    let vsz = get_local_size(ctx, vid)
+                    if (words == 1) {
+                        let w0 = emit_load_aligned(mut f, .I64, vp, 8)
+                        emit_ret(mut f, .I64, w0)
+                    } else if (words == 2) {
+                        let agg_ty = LlvmTy.Struct { fields: [.I64, .I64], packed: false }
+                        let w0 = emit_load_aligned(mut f, .I64, vp, 8)
+                        let w1 = if (vsz >= 16) {
+                            let p8 = emit_gep_byte_offset(mut f, vp, "8")
+                            emit_load_aligned(mut f, .I64, p8, 8)
+                        } else {
+                            "0"
+                        }
+                        let a0 = emit_insertvalue(mut f, agg_ty, "undef", .I64, w0, 0)
+                        let a1 = emit_insertvalue(mut f, agg_ty, a0, .I64, w1, 1)
+                        emit_ret(mut f, agg_ty, a1)
+                    } else {
+                        let agg_ty = LlvmTy.Struct { fields: [.I64, .I64, .I64], packed: false }
+                        let w0 = emit_load_aligned(mut f, .I64, vp, 8)
+                        let w1 = if (vsz >= 16) {
+                            let p8 = emit_gep_byte_offset(mut f, vp, "8")
+                            emit_load_aligned(mut f, .I64, p8, 8)
+                        } else {
+                            "0"
+                        }
+                        let w2 = if (vsz >= 24) {
+                            let p16 = emit_gep_byte_offset(mut f, vp, "16")
+                            emit_load_aligned(mut f, .I64, p16, 8)
+                        } else {
+                            "0"
+                        }
+                        let a0 = emit_insertvalue(mut f, agg_ty, "undef", .I64, w0, 0)
+                        let a1 = emit_insertvalue(mut f, agg_ty, a0, .I64, w1, 1)
+                        let a2 = emit_insertvalue(mut f, agg_ty, a1, .I64, w2, 2)
+                        emit_ret(mut f, agg_ty, a2)
+                    }
+                }
+            }
+        }
+        .Unreachable => {
+            emit_unreachable(mut f)
+        }
+    }
+}
