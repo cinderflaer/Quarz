@@ -1,22 +1,22 @@
 # Quarz Blood Workspace (`blood/`)
 
 Standalone compiler modules, developer/CLI tools, reusable ecosystem libraries, and C-ABI staticlib bundles written in pure Blood `0.0.23` (`#304e45c1`, store vintage `#ce5d0f30`).
-All **91** member packages (**97,497** lines of `.blood`) share `/blood/workspace.blood` and keep zero dependencies on `/compiler/src/` or `/packages/`.
+All **107** member packages share `/blood/workspace.blood` and form the 100% Pure-Blood `v0.0.23` Quarz repository (legacy Zig history is archived at tag `archive/zig-v0.17.1-final`).
 
 ## Workspace Summary
 
 | Group | Packages | Highlights |
 |---|---:|---|
-| Root (`blood/*`) | 5 | `quarz_rules`, `quarz_replay`, `quarz_daemon_test`, `quarz_doctor`, `quarz_ffi` (`libquarz_ffi.a`, `644 KiB`) |
-| `blood/pkg/*` | 17 | Rust lexer/CST/AST/cfg, manifest/lock/deps/pins, SemVer, glob, LZ4, hash, CAS, bundle, watch, diag renderer |
+| Root (`blood/*`) | 6 | `quarz_blood_driver` (unified `quarz` CLI), `quarz_rules`, `quarz_replay`, `quarz_daemon_test`, `quarz_doctor`, `quarz_ffi` |
+| `blood/pkg/*` | 17 | Rust lexer/CST/AST/cfg, manifest/lock/deps/pins, SemVer, glob, LZ4, hash, CAS (v2 compact), bundle, `inotify` watch, diag renderer |
 | `blood/utils/*` | 11 | `quarz_bench`, `quarz_daemon_client`, `quarz_diag_parse`, `quarz_diff`, `quarz_find`, `quarz_fmt`, `quarz_lsp_core`, `quarz_perf_suite`, `quarz_scaffold`, `quarz_store_gc`, `quarz_union_find` |
 | `blood/tools_extra/*` | 2 | `quarz_mcp`, `quarz_store_audit` |
-| `blood/compiler/*` | 20 | Rust frontend/semantic (10), IR/opt (4), ELF64/Mach-O64/PE64/x86_64/AArch64/WASM object & codegen (6) — **151/151** isolated tests, **0** lint findings |
-| `blood/tools/*` | 16 | Daemon session, extent/journal/flate/flow-ok store codecs, lint core/cli, pkg solve/targets/workspace, `nm`, `ar`, test runner, doc gen, CLI router, `quarz_staticlib_bundle` (`libquarz_blood.a`, `673 KB`) — **121/121** isolated tests, **0** lint findings |
-| `blood/libs/*` | 20 | `ansi`, `args`, `base64`, `bitset`, `bpe`, `crc`, `csv`, `graph`, `hex`, `ini`, `interner`, `json_patch`, `lru`, `regex`, `rope`, `tar`, `toml`, `utf8`, `varint`, `zip` — **113/113** isolated tests, **0** lint findings |
-| **Total** | **91** | **97,497 lines of `.blood`**, **0** scripts, **0** `..` markdown links |
+| `blood/compiler/*` | 20 | Rust 2024 frontend/semantic (10), MIR/SSA/opt/mono (4), ELF64/Mach-O64/PE64/x86_64/AArch64/WASM object & codegen (6) |
+| `blood/tools/*` | 21 | `quarz_lsp_server`, `quarz_daemon_server`, `quarz_daemon_session`, `quarz_cargo_ops`, `quarz_build_host`, `quarz_fuzz_bench`, `quarz_lint_core` (82 rules), `quarz_lint_cli`, `quarz_pkg_{solve,targets,workspace}`, store codecs, `nm`, `ar`, `test_runner`, `doc_gen`, `cli_router`, `quarz_staticlib_bundle` |
+| `blood/libs/*` | 30 | `quarz_par` (`std.sys.Threads`), `quarz_blake3`, `quarz_aead`, `quarz_ed25519`, `quarz_zstd`, `quarz_http`, `quarz_sql`, `quarz_elf_link`, `quarz_wasm_vm`, `quarz_dwarf`, plus `ansi`, `args`, `base64`, `bitset`, `bpe`, `crc`, `csv`, `graph`, `hex`, `ini`, `interner`, `json_patch`, `lru`, `regex`, `rope`, `tar`, `toml`, `utf8`, `varint`, `zip` |
+| **Total** | **107** | **100% Pure Blood `v0.0.23`**, **0** `.zig`/`.py`/`.js`/`.c`/`.rs` files, **0** lint findings |
 
-## Complete Package Inventory (91 Packages)
+## Complete Package Inventory (107 Packages)
 
 ### Root (`blood/*` — 5 packages)
 - `quarz_daemon_test` — Unix-socket daemon E2E test runner (replaces `/compiler/tools/daemon/main.zig`)
@@ -75,19 +75,18 @@ Every `.blood` file in this workspace **must** declare `namespace <pkg_name>` on
 
 For isolated single-package checks while sibling packages are changing, stage the package directory into a temporary folder with a **fresh** `--db /tmp/bs-<pkg>` directory (reusing a `--db` previously bound to `blood/` warns and redirects back to the workspace root).
 
-## What Is Rewritten in Blood vs. What Stays Zig
+## Architecture (100% Pure Blood `0.0.23`)
 
 | Layer | Language | Rationale |
 |---|---|---|
-| Standalone dev/test CLIs (`blood/*`, `blood/utils/*`, `blood/tools_extra/*`) | Pure Blood `0.0.23` | Zero coupling to internal compiler tables; clean `std.sys` capability scoping and lint gates |
-| Reusable ecosystem & companion libraries (`blood/pkg/*`, `blood/libs/*`) | Pure Blood `0.0.23` | Self-contained, tested, zero-RC safe data structures, parsers, codecs, and Rust-tooling primitives |
-| Clean-room compiler modules & core tool ports (`blood/compiler/*`, `blood/tools/*`) | Pure Blood `0.0.23` | Verified standalone modules and `libquarz_blood.a` C-ABI bundle |
-| Production Rust compiler runtime (`/compiler/src/`), live daemon integration, and `/compiler/library.patch` | Zig (+ patched Rust stdlib) | Tightly coupled query/type/borrow/codegen graph under active parity and performance work |
+| Unified CLI & standalone dev/test CLIs (`blood/*`, `blood/utils/*`, `blood/tools_extra/*`) | Pure Blood `0.0.23` | Single `quarz` binary (`quarz_blood_driver`) with clean `std.sys` capability scoping and 0 lint findings |
+| Reusable ecosystem & companion libraries (`blood/pkg/*`, `blood/libs/*`) | Pure Blood `0.0.23` | Self-contained, tested, zero-RC safe data structures, codecs, `inotify` watcher, and `std.sys.Threads` parallelism |
+| Compiler pipeline, LSP, resident daemon & Cargo-ops (`blood/compiler/*`, `blood/tools/*`) | Pure Blood `0.0.23` | Full pure-Blood Rust compiler pipeline, LSP server, Unix-socket daemon, 82-rule linter, formatter, and fuzz/bench suite |
 
 ## Rules Hygiene
 
-- No `.py`, `.sh`, or `#!` script files under `blood/`.
+- No `.zig`, `.py`, `.js`, `.c`, `.rs`, `.sh`, or `#!` script files under `blood/`.
 - No `..` segments in Markdown links (use repo-root paths such as `/blood/workspace.blood`).
-- `/compiler/tools/bin/dev rules` must remain `EXIT=0`.
+- `blood check`, `blood lint` (0 findings), and `blood test --all-reaching` must remain 100% green.
 
 See `/blood/BENCHMARKS.md` for all measured `--release --opt 3` throughput and latency numbers.

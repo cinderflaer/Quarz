@@ -61,7 +61,7 @@ Every figure below is either directly measured on this machine or copied verbati
    - **SemVer parse + match (200k iters):** zero-alloc `quarz_semver` hits **`38.30M ops/s`** (`5.22 ms`, `@budget(max_heap_allocs: 0)`) — **`2.16×` faster** than Zig (`17.77M ops/s`).
    - Standalone Blood binaries stay tiny (**158 KB – 482 KB** for single tools, **176 KB** for `quarz_hash`, **863 KB** for the 15-symbol `libquarz_blood.a` staticlib).
 2. **Remaining Zig Advantages:** hardware SHA-NI `Sha256` (`1,766.4` vs scalar `351.2 MB/s`, `5.03×`), AVX2 `Blake3` (`4,398.61` vs scalar `679.95 MB/s`, `6.47×`), and SIMD-lane `XxHash64` (`20,003.7` vs `15,603.1 MB/s` @ 256 MiB, `1.28×`). Framed `quarz_lz4` (`1,131 / 1,134 MB/s`) is limited by its bit-identical serial `fnv1a_32` checksum.
-3. **Architecture Boundary:** Blood `0.0.22` cleanly delivers zero-RC, zero-lint, memory-safe standalone CLIs, codecs, and C-ABI libraries linkable from both Clang 21 and Zig `0.17.1`, while Zig remains the right implementation for the tightly coupled `/compiler/src/` production compiler core and hardware-accelerated SIMD/SHA-NI paths.
+3. **Historical Architecture Boundary (Pre-Cutover, `archive/zig-v0.17.1-final`):** Prior to the Wave 14 100% Pure-Blood cutover (`archive/zig-v0.17.1-final`), Blood `0.0.22` delivered zero-RC, zero-lint, memory-safe standalone CLIs, codecs, and C-ABI libraries linkable from both Clang 21 and Zig `0.17.1`, while Zig hosted the legacy `/compiler/src/` runtime. As of Wave 14 (`feat/b14-pure-blood-unified`), the repository is 100% Pure Blood `0.0.23` with zero Zig source files.
 
 ## 5. `v0.0.23` Re-Benchmark Delta (Interleaved A/B, `--release --opt 3`)
 
