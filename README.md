@@ -1,5 +1,7 @@
 <p align="center"><img src="docs/assets/quarz-header.png" alt="Quarz: a stupidly fast Rust toolchain written in Blood" width="100%"></p>
 
+<p align="center"><strong>Live benchmarks &amp; scoreboard:</strong> <a href="https://quarz.xenoo.dev">https://quarz.xenoo.dev</a></p>
+
 # Quarz
 
 [![Pure Blood v0.0.23](https://img.shields.io/badge/Pure%20Blood-v0.0.23-b85c38)](/nix/blood.nix)
@@ -11,19 +13,33 @@ Quarz is an experimental, ultra-fast Rust compiler, formatter, linter, LSP serve
 
 > **Status note:** Quarz is an active engineering project, not yet a drop-in replacement for `rustc`/`cargo` on arbitrary Rust workspaces. Standalone tooling (`fmt`, `lint`, `check`, `lsp`, `loc`, `doc`, `audit`, `sbom`, `daemon`) works on real corpora today, while full multi-crate dependency graphs, proc-macros, and complex generics remain in progress.
 
-## Verified Numbers (Wave 29)
+## Verified Benchmarks (Wave 29)
 
-Measured on Linux 7.3.10 x86-64 (AMD Ryzen 5 7600, 12 logical CPUs) with the `--release --opt 3` Pure Blood binary (`quarz 0.1.0 (pure blood v0.0.23)`, `13 MB`, **2,252/2,252** native tests, **918/918** live E2E, **0** lint findings) against `rustc 1.95.0`. Full raw tables live in [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) and [`/blood/BENCHMARKS.md`](/blood/BENCHMARKS.md).
+Interactive charts and scoreboard: **[quarz.xenoo.dev](https://quarz.xenoo.dev)** · Full breakdown: [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md) · Raw tables: [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) and [`/blood/BENCHMARKS.md`](/blood/BENCHMARKS.md).
 
-| Benchmark | Quarz (Wave 29) | Reference (`rustc 1.95.0` / corpus) | Result |
+Host: Linux 7.3.10 x86-64 (AMD Ryzen 5 7600, 12 logical CPUs) · `quarz 0.1.0 (pure blood v0.0.23)` (`13 MB`, `--release --opt 3`, **2,252/2,252** native tests, **918/918** live E2E, **0** lint findings) vs `rustc 1.95.0` / `rustfmt 1.9.0`.
+
+| Task | Quarz | Upstream Tool | Result |
 | :--- | :--- | :--- | :--- |
-| **Unmodified crates.io (canonical 12)** | `5/12` `NATIVE_BUILD`, `4/12` `RUN_PARITY` (`6-22 ms` build, `55 ms` total, `4.6-27.0 KB` ELF64) | `rustc 1.95.0`: `136-214 ms` (`854 ms` total), `545-559 KB` bins | **`18.09x` mean speedup** (`22.7x` peak), **`82.95x` smaller** |
-| **Extended 18-crate scoreboard** (`--extended --check-rustfmt --verify-rustc`) | `FETCH 18/18`, **`CHECK 18/18`**, **`LINT 18/18`**, **`FMT 16/18` (`0 FMT_MISMATCH`)**, `NATIVE_BUILD 6/18`, `RUN_PARITY 4/18` | `RUSTC_ORACLE 18/18` | **`100%` CHECK/LINT/ORACLE + `0` `FMT_MISMATCH` across all 18 crates** |
-| **`quarz fmt`** (`bench 1024`, 488 RO files) | `356.60 MB/s` (W29) / `369.16 MB/s` (W27 peak) | `rustfmt` across `ripgrep`, `serde`, `Alagaësia: World` | **`0/488` false diffs** |
-| **`quarz lint`** (300 Clippy rules, `bench 500`) | `117.5 MB/s` (W29) / `128.4 MB/s` (W27 peak) | `18/18` extended crates.io `PASS` | `0` workspace findings |
-| **`quarz lsp`** (62 LSP 3.17 methods + SSR, 12T) | `10.09 MB` RSS (`ripgrep`), `10.80 MB` RSS (`Alagaësia: World`) | Cold scan `13.6 ms` / `22.4 ms` | `comp` `21.18 µs`, `def` `820 ns` |
-| **Dynamic ELF64 `libm.so.6`** (zero `gcc`/`ld`, W24) | `14.86 ms` compile, `19.9 MB` RSS, `8,464 B` bin, `0.836 ms` run | `rustc -O`: `131.86 ms`, `145.4 MB`, `571.9 KB`, `0.936 ms` | **`8.9x` faster compile**, **`1.12x` faster run**, **`67.6x` smaller** |
-| **Resident daemon** (`QRZD` v1, `daemon bench-pipe`) | `1.6 µs` p50 / `1.9 µs` p99 pipelined RPC | Unix socket + LZ4/BLAKE3 persistent cache | Sub-2 µs warm round-trip |
+| **Build unmodified crates.io crate** (`cfg-if 1.0.0`) | **`6 ms`** | `rustc 1.95.0`: `136 ms` | **`22.7x faster`** |
+| **Binary size** (`cfg-if 1.0.0` ELF64) | **`4.6 KB`** (`4,616 B`) | `rustc 1.95.0`: `545 KB` (`545,200 B`) | **`118.1x smaller`** |
+| **Code formatting** (`ripgrep` / `serde` / `Alagaësia`) | **`5.71-12.19 ms`** (`0/488` diffs) | `rustfmt`: `441.75-1,180.39 ms` | **`67-97x faster`** |
+| **Standalone linting** (`300` rules) | **`1.05 ms`** (`117.5-128.4 MB/s`) | `cargo clippy` cold: `269.86 ms` | **`257x faster`** |
+| **LSP server memory** (`ripgrep` / `Alagaësia`, 62 methods) | **`10.09-10.80 MB` RSS** | `rust-analyzer`: `~1,200 MB` | **`~100x less RAM`** |
+| **Native execution** (`3D physics 10k ticks`, `-O3`) | **`0.243 ms`** | `rustc -O`: `0.598 ms` | **`2.46x faster`** |
+
+```text
+Quarz vs Upstream Baseline  (█ = Quarz, ░ = baseline 100%, min 1 block)
+
+crates.io build (cfg-if)     █░░░░░░░░░░░░░░░░░░░░░░░   22.7x faster   (6 ms vs 136 ms)
+ELF64 binary size (cfg-if)   █░░░░░░░░░░░░░░░░░░░░░░░  118.1x smaller  (4.6 KB vs 545 KB)
+fmt check (Alagaësia 175f)   █░░░░░░░░░░░░░░░░░░░░░░░   96.8x faster   (12.19 ms vs 1,180 ms)
+lint cold (standalone)       █░░░░░░░░░░░░░░░░░░░░░░░  257.0x faster   (1.05 ms vs 269.86 ms)
+LSP RAM (ripgrep 105f)       █░░░░░░░░░░░░░░░░░░░░░░░  ~119x less RAM  (10.09 MB vs ~1,200 MB)
+runtime -O3 (3D physics)     ██████████░░░░░░░░░░░░░░    2.46x faster  (0.243 ms vs 0.598 ms)
+```
+
+Canonical 12-crate scoreboard: `FETCH 12/12`, `CHECK 12/12`, `LINT 12/12`, `FMT 10/12` (`0 FMT_MISMATCH`), `NATIVE_BUILD 5/12`, `RUN_PARITY 4/12`, `RUSTC_ORACLE 12/12` (**`18.09x`** mean speedup, **`82.95x`** smaller). Extended 18-crate: `CHECK 18/18`, `LINT 18/18`, `FMT 16/18` (`0 FMT_MISMATCH`), `NATIVE_BUILD 6/18`, `RUN_PARITY 4/18`, `RUSTC_ORACLE 18/18` (**`16.78x`** mean speedup, **`71.07x`** smaller).
 
 ### Live Crates.io Head-to-Head (`4/12` Full `RUN_PARITY`, `6/18` `NATIVE_BUILD`)
 
