@@ -1,0 +1,599 @@
+namespace quarz_workspace_builder
+
+// Workspace build orchestrator for quarz_workspace_builder.
+// Drives real Cargo workspaces (via quarz_cargo_graph) and synthetic in-memory
+// workspaces through build_script_bridge, macro_expand_bridge,
+// symbol_link_bridge, and quarz_crate_cache.
+
+pub struct WorkspaceBuildRequest {
+    pub workspace_dir: str
+    pub cache_dir: str
+    pub target_triple: str
+    pub opt_level: i64
+    pub cli_features: Vec<str>
+    pub all_features: bool
+    pub no_default_features: bool
+    pub dry_run: bool
+}
+
+pub struct WorkspaceBuildReport {
+    pub workspace_dir: str
+    pub total_packages: i64
+    pub total_waves: i64
+    pub total_units: i64
+    pub proc_macro_units: i64
+    pub build_script_units: i64
+    pub lib_units: i64
+    pub bin_units: i64
+    pub cache_hits: i64
+    pub rebuilt: i64
+    pub derives_expanded: i64
+    pub build_scripts_run: i64
+    pub resolved_shlibs: Vec<str>
+    pub link_order: Vec<str>
+    pub final_bin_path: str
+    pub final_bin_bytes: i64
+    pub dry_run: bool
+}
+
+priv fn orch_default_target_triple(target_triple: str) -> str {
+    if target_triple.trim().is_empty() {
+        return "x86_64-unknown-linux-gnu"
+    }
+    target_triple.clone()
+}
+
+priv fn orch_default_cache_dir(req: WorkspaceBuildRequest) -> str {
+    if !req.cache_dir.trim().is_empty() {
+        return req.cache_dir.clone()
+    }
+    if !req.workspace_dir.trim().is_empty() {
+        return std.path.join(req.workspace_dir, ".quarz-cache")
+    }
+    ".quarz-cache"
+}
+
+priv fn orch_push_unique(mut items: Vec<str>, mut seen: Set<str>, val: str) {
+    if val.is_empty() {
+        return
+    }
+    if seen.insert(val.clone()) {
+        items.push(val.clone())
+    }
+}
+
+priv fn orch_merge_unique(mut items: Vec<str>, mut seen: Set<str>, extra: [str]) {
+    for i in 0..extra.len() {
+        orch_push_unique(mut items, mut seen, extra[i])
+    }
+}
+
+priv fn orch_append_str_vec(mut dst: Vec<str>, extra: [str]) {
+    let seen: Set<str> = Set.new()
+    for i in 0..dst.len() {
+        seen.insert(dst[i].clone())
+    }
+    for i in 0..extra.len() {
+        orch_push_unique(mut dst, mut seen, extra[i])
+    }
+}
+
+priv fn orch_meta_item_count(meta: quarz_crate_cache.CrateMeta) -> u64 {
+    meta.fns.len() + meta.structs.len() + meta.enums.len() + meta.consts.len() + meta.traits.len() + meta.macros.len()
+}
+
+priv fn orch_resolve_base_shlibs(extra_link_libs: Vec<str>, target_triple: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let inp = CrateLinkInput {
+        crate_name: "workspace_link",
+        crate_version: "0.0.0",
+        sources: [],
+        upstream_metas: [],
+        extra_link_libs: extra_link_libs.clone(),
+        target_triple: target_triple.clone(),
+    }
+    let res = resolve_crate_symbols_and_shlibs(inp)
+    res.resolved_shlibs
+}
+
+priv fn orch_read_unit_sources(unit: quarz_cargo_graph.CompileUnit) -> Vec<quarz_crate_cache.SourceFileEntry> needs { std.sys.Fs } {
+    let out: Vec<quarz_crate_cache.SourceFileEntry> = []
+    if unit.source_root.is_empty() {
+        return out
+    }
+    let exists = try { std.sys.Fs.exists(unit.source_root)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return out
+    }
+    let content = try { std.sys.Fs.read_text(unit.source_root)? } catch {
+        std.sys.IoError { .. } => return out,
+        std.Malformed { .. } => return out,
+    }
+    out.push(quarz_crate_cache.SourceFileEntry {
+        rel_path: unit.source_root.clone(),
+        content: content,
+    })
+    out
+}
+
+priv fn orch_build_script_path_for_unit(unit: quarz_cargo_graph.CompileUnit) -> str {
+    if unit.source_root.ends_with(".rs") {
+        return unit.source_root.clone()
+    }
+    if !unit.manifest_dir.is_empty() {
+        return std.path.join(unit.manifest_dir, "build.rs")
+    }
+    ""
+}
+
+priv fn orch_compute_synthetic_waves(crates: [quarz_crate_cache.WorkspaceCrateSpec]) -> i64 {
+    if crates.is_empty() {
+        return 0
+    }
+    let idx_by_name: Map<str, u64> = Map.new()
+    for i in 0..crates.len() {
+        idx_by_name.insert(crates[i].crate_name.clone(), i)
+    }
+    let depth: Vec<i64> = Vec.filled(crates.len(), 1)
+    let changed = true
+    let iter: u64 = 0
+    while changed && iter < crates.len() {
+        changed = false
+        for i in 0..crates.len() {
+            let best: i64 = 1
+            for d in 0..crates[i].dep_names.len() {
+                if idx_by_name.lookup(crates[i].dep_names[d]) is .Some(di) {
+                    let cand = depth[di] + 1
+                    if cand > best {
+                        best = cand
+                    }
+                }
+            }
+            if best > depth[i] {
+                depth[i] = best
+                changed = true
+            }
+        }
+        iter += 1
+    }
+    let max_wave: i64 = 1
+    for i in 0..depth.len() {
+        if depth[i] > max_wave {
+            max_wave = depth[i]
+        }
+    }
+    max_wave
+}
+
+pub fn build_cargo_workspace(
+    req: WorkspaceBuildRequest,
+) -> Result<WorkspaceBuildReport, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if req.workspace_dir.trim().is_empty() {
+        return .Err("workspace_dir must not be empty")
+    }
+    let target_triple = orch_default_target_triple(req.target_triple)
+    let cache_dir = orch_default_cache_dir(req)
+
+    let feat_req = quarz_cargo_graph.FeatureRequest {
+        root_pkg_ids: [],
+        cli_features: req.cli_features.clone(),
+        all_features: req.all_features,
+        no_default_features: req.no_default_features,
+    }
+    let target_ctx = quarz_cargo_graph.default_target_cfg_context()
+    let plan = match quarz_cargo_graph.build_workspace_plan_from_dir(req.workspace_dir, feat_req, target_ctx) {
+        .Ok(p) => p,
+        .Err(msg) => { return .Err(msg) },
+    }
+
+    let seen_pkgs: Set<str> = Set.new()
+    let link_order: Vec<str> = []
+    let seen_links: Set<str> = Set.new()
+    let extra_link_libs: Vec<str> = []
+    let seen_libs: Set<str> = Set.new()
+
+    if req.dry_run {
+        for wi in 0..plan.waves.len() {
+            let wave = plan.waves[wi]
+            for ui in 0..wave.units.len() {
+                let unit = wave.units[ui]
+                seen_pkgs.insert(unit.pkg_id.clone())
+                match unit.kind {
+                    .BuildScript => {},
+                    .ProcMacro => orch_push_unique(mut link_order, mut seen_links, unit.crate_name),
+                    .Lib => orch_push_unique(mut link_order, mut seen_links, unit.crate_name),
+                    .Bin => orch_push_unique(mut link_order, mut seen_links, unit.crate_name),
+                }
+            }
+        }
+        let shlibs = orch_resolve_base_shlibs(extra_link_libs, target_triple)
+        return .Ok(WorkspaceBuildReport {
+            workspace_dir: req.workspace_dir.clone(),
+            total_packages: seen_pkgs.len().to_i64(),
+            total_waves: plan.waves.len().to_i64(),
+            total_units: plan.total_units.to_i64(),
+            proc_macro_units: plan.proc_macro_count.to_i64(),
+            build_script_units: plan.build_script_count.to_i64(),
+            lib_units: plan.lib_count.to_i64(),
+            bin_units: plan.bin_count.to_i64(),
+            cache_hits: 0,
+            rebuilt: 0,
+            derives_expanded: 0,
+            build_scripts_run: 0,
+            resolved_shlibs: shlibs,
+            link_order: link_order,
+            final_bin_path: "",
+            final_bin_bytes: 0,
+            dry_run: true,
+        })
+    }
+
+    let cfg_by_pkg: Map<str, Vec<str>> = Map.new()
+    let proc_macro_sources: Vec<str> = []
+    let specs: Vec<quarz_crate_cache.WorkspaceCrateSpec> = []
+    let derives_expanded: i64 = 0
+    let build_scripts_run: i64 = 0
+
+    for wi in 0..plan.waves.len() {
+        let wave = plan.waves[wi]
+        for ui in 0..wave.units.len() {
+            let unit = wave.units[ui]
+            seen_pkgs.insert(unit.pkg_id.clone())
+            match unit.kind {
+                .BuildScript => {
+                    let bs_req = BuildScriptRequest {
+                        crate_name: unit.crate_name.clone(),
+                        crate_version: unit.pkg_version.clone(),
+                        manifest_dir: unit.manifest_dir.clone(),
+                        build_script_path: orch_build_script_path_for_unit(unit),
+                        out_dir: unit.out_dir.clone(),
+                        target_triple: target_triple.clone(),
+                        dry_run: false,
+                    }
+                    match run_crate_build_script(bs_req) {
+                        .Ok(outcome) => {
+                            if outcome.ran {
+                                build_scripts_run += 1
+                            }
+                            if !outcome.cfg_flags.is_empty() {
+                                cfg_by_pkg.insert(unit.pkg_id.clone(), outcome.cfg_flags)
+                            }
+                            orch_merge_unique(mut extra_link_libs, mut seen_libs, outcome.link_libs.view_of())
+                        },
+                        .Err(msg) => { return .Err(msg) },
+                    }
+                },
+                .ProcMacro => {
+                    let raw_sources = orch_read_unit_sources(unit)
+                    for si in 0..raw_sources.len() {
+                        proc_macro_sources.push(raw_sources[si].content.clone())
+                    }
+                    let meta = extract_crate_exports_from_sources(unit.crate_name, unit.pkg_version, raw_sources)
+                    let dep_names: Vec<str> = []
+                    for di in 0..unit.extern_crates.len() {
+                        dep_names.push(unit.extern_crates[di].crate_name.clone())
+                    }
+                    specs.push(quarz_crate_cache.WorkspaceCrateSpec {
+                        crate_name: unit.crate_name.clone(),
+                        crate_version: unit.pkg_version.clone(),
+                        is_bin: false,
+                        sources: raw_sources,
+                        cfg_flags: unit.cfg_flags.clone(),
+                        dep_names: dep_names,
+                        meta: meta,
+                    })
+                },
+                .Lib => {
+                    let raw_sources = orch_read_unit_sources(unit)
+                    let macro_req = MacroExpandRequest {
+                        crate_name: unit.crate_name.clone(),
+                        sources: raw_sources,
+                        proc_macro_crates: proc_macro_sources.clone(),
+                        dry_run: false,
+                    }
+                    let macro_out = match expand_crate_proc_macros(macro_req) {
+                        .Ok(o) => o,
+                        .Err(msg) => { return .Err(msg) },
+                    }
+                    derives_expanded += macro_out.derives_expanded
+                    let cfgs = unit.cfg_flags.clone()
+                    if cfg_by_pkg.lookup(unit.pkg_id) is .Some(bs_cfgs) {
+                        orch_append_str_vec(mut cfgs, bs_cfgs.view_of())
+                    }
+                    let meta = extract_crate_exports_from_sources(unit.crate_name, unit.pkg_version, macro_out.expanded_sources)
+                    let dep_names: Vec<str> = []
+                    for di in 0..unit.extern_crates.len() {
+                        dep_names.push(unit.extern_crates[di].crate_name.clone())
+                    }
+                    specs.push(quarz_crate_cache.WorkspaceCrateSpec {
+                        crate_name: unit.crate_name.clone(),
+                        crate_version: unit.pkg_version.clone(),
+                        is_bin: false,
+                        sources: macro_out.expanded_sources,
+                        cfg_flags: cfgs,
+                        dep_names: dep_names,
+                        meta: meta,
+                    })
+                },
+                .Bin => {
+                    let raw_sources = orch_read_unit_sources(unit)
+                    let macro_req = MacroExpandRequest {
+                        crate_name: unit.crate_name.clone(),
+                        sources: raw_sources,
+                        proc_macro_crates: proc_macro_sources.clone(),
+                        dry_run: false,
+                    }
+                    let macro_out = match expand_crate_proc_macros(macro_req) {
+                        .Ok(o) => o,
+                        .Err(msg) => { return .Err(msg) },
+                    }
+                    derives_expanded += macro_out.derives_expanded
+                    let cfgs = unit.cfg_flags.clone()
+                    if cfg_by_pkg.lookup(unit.pkg_id) is .Some(bs_cfgs) {
+                        orch_append_str_vec(mut cfgs, bs_cfgs.view_of())
+                    }
+                    let meta = extract_crate_exports_from_sources(unit.crate_name, unit.pkg_version, macro_out.expanded_sources)
+                    let dep_names: Vec<str> = []
+                    for di in 0..unit.extern_crates.len() {
+                        dep_names.push(unit.extern_crates[di].crate_name.clone())
+                    }
+                    specs.push(quarz_crate_cache.WorkspaceCrateSpec {
+                        crate_name: unit.crate_name.clone(),
+                        crate_version: unit.pkg_version.clone(),
+                        is_bin: true,
+                        sources: macro_out.expanded_sources,
+                        cfg_flags: cfgs,
+                        dep_names: dep_names,
+                        meta: meta,
+                    })
+                },
+            }
+        }
+    }
+
+    let cache_opts = quarz_crate_cache.CacheBuildOptions {
+        cache_dir: cache_dir,
+        target_triple: target_triple.clone(),
+        opt_level: req.opt_level,
+        compiler_abi_version: "quarz-w31-v1",
+    }
+    let build_res = match quarz_crate_cache.execute_workspace_build(specs, cache_opts) {
+        .Ok(r) => r,
+        .Err(msg) => { return .Err(msg) },
+    }
+
+    let upstream_metas: Vec<quarz_crate_cache.CrateMeta> = []
+    for ai in 0..build_res.artifacts.len() {
+        upstream_metas.push(build_res.artifacts[ai].meta.clone())
+    }
+    let shlibs: Vec<str> = []
+    let seen_shlibs: Set<str> = Set.new()
+    if specs.is_empty() {
+        let base_shlibs = orch_resolve_base_shlibs(extra_link_libs, target_triple)
+        orch_merge_unique(mut shlibs, mut seen_shlibs, base_shlibs.view_of())
+    } else {
+        for si in 0..specs.len() {
+            let link_inp = CrateLinkInput {
+                crate_name: specs[si].crate_name.clone(),
+                crate_version: specs[si].crate_version.clone(),
+                sources: specs[si].sources.clone(),
+                upstream_metas: upstream_metas.clone(),
+                extra_link_libs: extra_link_libs.clone(),
+                target_triple: target_triple.clone(),
+            }
+            let link_res = resolve_crate_symbols_and_shlibs(link_inp)
+            orch_merge_unique(mut shlibs, mut seen_shlibs, link_res.resolved_shlibs.view_of())
+        }
+    }
+
+    .Ok(WorkspaceBuildReport {
+        workspace_dir: req.workspace_dir.clone(),
+        total_packages: seen_pkgs.len().to_i64(),
+        total_waves: plan.waves.len().to_i64(),
+        total_units: plan.total_units.to_i64(),
+        proc_macro_units: plan.proc_macro_count.to_i64(),
+        build_script_units: plan.build_script_count.to_i64(),
+        lib_units: plan.lib_count.to_i64(),
+        bin_units: plan.bin_count.to_i64(),
+        cache_hits: build_res.cache_hits,
+        rebuilt: build_res.rebuilt,
+        derives_expanded: derives_expanded,
+        build_scripts_run: build_scripts_run,
+        resolved_shlibs: shlibs,
+        link_order: build_res.link_order,
+        final_bin_path: build_res.final_bin_path,
+        final_bin_bytes: build_res.final_bin_bundle_bytes,
+        dry_run: false,
+    })
+}
+
+pub fn build_synthetic_workspace(
+    crates: Vec<quarz_crate_cache.WorkspaceCrateSpec>,
+    extra_build_scripts: Vec<BuildScriptRequest>,
+    req: WorkspaceBuildRequest,
+) -> Result<WorkspaceBuildReport, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let target_triple = orch_default_target_triple(req.target_triple)
+    let cache_dir = orch_default_cache_dir(req)
+
+    let cfg_by_crate: Map<str, Vec<str>> = Map.new()
+    let extra_link_libs: Vec<str> = []
+    let seen_libs: Set<str> = Set.new()
+    let build_scripts_run: i64 = 0
+
+    for bi in 0..extra_build_scripts.len() {
+        let bs = extra_build_scripts[bi]
+        let bs_req = BuildScriptRequest {
+            crate_name: bs.crate_name.clone(),
+            crate_version: bs.crate_version.clone(),
+            manifest_dir: bs.manifest_dir.clone(),
+            build_script_path: bs.build_script_path.clone(),
+            out_dir: bs.out_dir.clone(),
+            target_triple: if bs.target_triple.is_empty() { target_triple.clone() } else { bs.target_triple.clone() },
+            dry_run: req.dry_run || bs.dry_run,
+        }
+        let outcome = match run_crate_build_script(bs_req) {
+            .Ok(o) => o,
+            .Err(msg) => { return .Err(msg) },
+        }
+        if outcome.ran {
+            build_scripts_run += 1
+        }
+        if !outcome.cfg_flags.is_empty() {
+            let existing = match cfg_by_crate.lookup(bs.crate_name) {
+                .Some(prev) => prev,
+                .None => [],
+            }
+            orch_append_str_vec(mut existing, outcome.cfg_flags.view_of())
+            cfg_by_crate.insert(bs.crate_name.clone(), existing)
+        }
+        orch_merge_unique(mut extra_link_libs, mut seen_libs, outcome.link_libs.view_of())
+    }
+
+    let proc_macro_sources: Vec<str> = []
+    for ci in 0..crates.len() {
+        for si in 0..crates[ci].sources.len() {
+            let src = crates[ci].sources[si].content
+            if src.contains("#[proc_macro") {
+                proc_macro_sources.push(src.clone())
+            }
+        }
+    }
+
+    let processed: Vec<quarz_crate_cache.WorkspaceCrateSpec> = []
+    let seen_pkgs: Set<str> = Set.new()
+    let lib_units: i64 = 0
+    let bin_units: i64 = 0
+    let derives_expanded: i64 = 0
+    let dry_link_order: Vec<str> = []
+
+    for ci in 0..crates.len() {
+        let spec = crates[ci]
+        seen_pkgs.insert(spec.crate_name.clone())
+        if spec.is_bin {
+            bin_units += 1
+        } else {
+            lib_units += 1
+        }
+        dry_link_order.push(spec.crate_name.clone())
+
+        let macro_req = MacroExpandRequest {
+            crate_name: spec.crate_name.clone(),
+            sources: spec.sources.clone(),
+            proc_macro_crates: proc_macro_sources.clone(),
+            dry_run: req.dry_run,
+        }
+        let macro_out = match expand_crate_proc_macros(macro_req) {
+            .Ok(o) => o,
+            .Err(msg) => { return .Err(msg) },
+        }
+        derives_expanded += macro_out.derives_expanded
+
+        let cfgs = spec.cfg_flags.clone()
+        if cfg_by_crate.lookup(spec.crate_name) is .Some(bs_cfgs) {
+            orch_append_str_vec(mut cfgs, bs_cfgs.view_of())
+        }
+
+        let extracted_meta = extract_crate_exports_from_sources(
+            spec.crate_name,
+            spec.crate_version,
+            macro_out.expanded_sources,
+        )
+        let chosen_meta = if orch_meta_item_count(extracted_meta) >= orch_meta_item_count(spec.meta) {
+            extracted_meta
+        } else {
+            spec.meta.clone()
+        }
+
+        processed.push(quarz_crate_cache.WorkspaceCrateSpec {
+            crate_name: spec.crate_name.clone(),
+            crate_version: spec.crate_version.clone(),
+            is_bin: spec.is_bin,
+            sources: macro_out.expanded_sources,
+            cfg_flags: cfgs,
+            dep_names: spec.dep_names.clone(),
+            meta: chosen_meta,
+        })
+    }
+
+    let total_waves = orch_compute_synthetic_waves(crates.view_of())
+    let bs_count = extra_build_scripts.len().to_i64()
+
+    if req.dry_run {
+        let shlibs = orch_resolve_base_shlibs(extra_link_libs, target_triple)
+        return .Ok(WorkspaceBuildReport {
+            workspace_dir: req.workspace_dir.clone(),
+            total_packages: seen_pkgs.len().to_i64(),
+            total_waves: total_waves,
+            total_units: crates.len().to_i64() + bs_count,
+            proc_macro_units: 0,
+            build_script_units: bs_count,
+            lib_units: lib_units,
+            bin_units: bin_units,
+            cache_hits: 0,
+            rebuilt: 0,
+            derives_expanded: derives_expanded,
+            build_scripts_run: build_scripts_run,
+            resolved_shlibs: shlibs,
+            link_order: dry_link_order,
+            final_bin_path: "",
+            final_bin_bytes: 0,
+            dry_run: true,
+        })
+    }
+
+    let cache_opts = quarz_crate_cache.CacheBuildOptions {
+        cache_dir: cache_dir,
+        target_triple: target_triple.clone(),
+        opt_level: req.opt_level,
+        compiler_abi_version: "quarz-w31-v1",
+    }
+    let build_res = match quarz_crate_cache.execute_workspace_build(processed, cache_opts) {
+        .Ok(r) => r,
+        .Err(msg) => { return .Err(msg) },
+    }
+
+    let upstream_metas: Vec<quarz_crate_cache.CrateMeta> = []
+    for ai in 0..build_res.artifacts.len() {
+        upstream_metas.push(build_res.artifacts[ai].meta.clone())
+    }
+    let shlibs: Vec<str> = []
+    let seen_shlibs: Set<str> = Set.new()
+    if processed.is_empty() {
+        let base_shlibs = orch_resolve_base_shlibs(extra_link_libs, target_triple)
+        orch_merge_unique(mut shlibs, mut seen_shlibs, base_shlibs.view_of())
+    } else {
+        for si in 0..processed.len() {
+            let link_inp = CrateLinkInput {
+                crate_name: processed[si].crate_name.clone(),
+                crate_version: processed[si].crate_version.clone(),
+                sources: processed[si].sources.clone(),
+                upstream_metas: upstream_metas.clone(),
+                extra_link_libs: extra_link_libs.clone(),
+                target_triple: target_triple.clone(),
+            }
+            let link_res = resolve_crate_symbols_and_shlibs(link_inp)
+            orch_merge_unique(mut shlibs, mut seen_shlibs, link_res.resolved_shlibs.view_of())
+        }
+    }
+
+    .Ok(WorkspaceBuildReport {
+        workspace_dir: req.workspace_dir.clone(),
+        total_packages: seen_pkgs.len().to_i64(),
+        total_waves: total_waves,
+        total_units: crates.len().to_i64() + bs_count,
+        proc_macro_units: 0,
+        build_script_units: bs_count,
+        lib_units: lib_units,
+        bin_units: bin_units,
+        cache_hits: build_res.cache_hits,
+        rebuilt: build_res.rebuilt,
+        derives_expanded: derives_expanded,
+        build_scripts_run: build_scripts_run,
+        resolved_shlibs: shlibs,
+        link_order: build_res.link_order,
+        final_bin_path: build_res.final_bin_path,
+        final_bin_bytes: build_res.final_bin_bundle_bytes,
+        dry_run: false,
+    })
+}
