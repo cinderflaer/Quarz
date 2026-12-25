@@ -5,9 +5,10 @@ namespace quarz_lsp_core
 // workspace scanning via `std.sys.Threads`.
 
 priv const MAX_SCAN_DEPTH: u64 = 24
-priv const MAX_THREADS: u64 = 32
+priv const MAX_THREADS: u64 = 4
 priv const MAX_SCAN_FILES: u64 = 20_000
-priv const SCAN_BATCH_SIZE: u64 = 16
+priv const SCAN_BATCH_SIZE: u64 = 128
+priv const PARALLEL_MIN_FILES: u64 = 512
 
 priv fn clamp_u32(v: u64) -> u32 {
     if v > 4_294_967_295 { 4_294_967_295 } else { v.to_u32() }
@@ -441,7 +442,7 @@ priv fn parse_params_str(params_str: view str) -> Vec<ParamInfo> {
     out
 }
 
-priv fn parse_fn_sig(line: view str, after_name: u64) -> (Vec<ParamInfo>, str, str) {
+priv fn parse_fn_sig(line: view str, after_name: u64, capture_sig: bool) -> (Vec<ParamInfo>, str, str, u64, u64) {
     let n = line.len()
     let p0 = skip_ws_from(line, after_name)
     let p1 = if p0 < n && line.byte(p0) == '<' {
@@ -485,8 +486,8 @@ priv fn parse_fn_sig(line: view str, after_name: u64) -> (Vec<ParamInfo>, str, s
         continue(j + 1)
     }
     let (fs, fe) = trim_span(line, sig_s, sig_end)
-    let sig = if fe > fs { line[fs..fe].clone() } else { "" }
-    (params, ret_ty, sig)
+    let sig = if capture_sig && fe > fs { line[fs..fe].clone() } else { "" }
+    (params, ret_ty, sig, fs, fe)
 }
 
 priv fn parse_type_after_colon(line: view str, after_name: u64) -> str {
@@ -504,7 +505,31 @@ priv fn parse_type_after_colon(line: view str, after_name: u64) -> str {
     if e > s { line[s..e] } else { "" }
 }
 
-priv fn parse_impl_target(line: view str, after_impl: u64) -> (str, u64, u64) {
+priv fn parse_path_leaf(line: view str, start: u64, limit: u64) -> (str, u64, u64) {
+    let p0 = skip_ws_from(line, start)
+    let p1 = if p0 < limit && line.byte(p0) == '!' { skip_ws_from(line, p0 + 1) } else { p0 }
+    let name_start = p1
+    let name_end = p1
+    loop (p: u64 = p1) {
+        let s = skip_ws_from(line, p)
+        if s >= limit || !idx_is_ident_start(line.byte(s)) { break }
+        let e = scan_ident_end(line, s)
+        let clipped_e = if e > limit { limit } else { e }
+        name_start = s
+        name_end = clipped_e
+        if clipped_e + 1 < limit && line.byte(clipped_e) == ':' && line.byte(clipped_e + 1) == ':' {
+            continue(clipped_e + 2)
+        }
+        break
+    }
+    if name_end > name_start {
+        (line[name_start..name_end].clone(), name_start, name_end)
+    } else {
+        ("", p1, p1)
+    }
+}
+
+priv fn parse_impl_header(line: view str, after_impl: u64) -> (str, str, u64, u64) {
     let n = line.len()
     let p0 = skip_ws_from(line, after_impl)
     let p1 = if p0 < n && line.byte(p0) == '<' {
@@ -513,6 +538,7 @@ priv fn parse_impl_target(line: view str, after_impl: u64) -> (str, u64, u64) {
         p0
     }
     // Check for `impl Trait for Target`.
+    let for_kw: Option<u64> = .None
     let for_pos: Option<u64> = .None
     let depth: u64 = 0
     for j in p1..n {
@@ -524,33 +550,25 @@ priv fn parse_impl_target(line: view str, after_impl: u64) -> (str, u64, u64) {
             depth -= 1
         } else if depth == 0 && c == 'f' && j + 4 <= n && line[j..j + 4] == "for " {
             if j == p1 || idx_is_ws(line.byte(j - 1)) || line.byte(j - 1) == '>' {
+                for_kw = .Some(j)
                 for_pos = .Some(j + 4)
+                break
             }
         }
+    }
+    let trait_name = match for_kw {
+        .Some(fk) => {
+            let (tn, _, _) = parse_path_leaf(line, p1, fk)
+            tn
+        },
+        .None => "",
     }
     let target_start = match for_pos {
         .Some(fp) => skip_ws_from(line, fp),
         .None => p1,
     }
-    // Walk past any path qualifiers `foo::bar::Type`.
-    let name_start = target_start
-    let name_end = target_start
-    loop (p: u64 = target_start) {
-        let s = skip_ws_from(line, p)
-        if s >= n || !idx_is_ident_start(line.byte(s)) { break }
-        let e = scan_ident_end(line, s)
-        name_start = s
-        name_end = e
-        if e + 1 < n && line.byte(e) == ':' && line.byte(e + 1) == ':' {
-            continue(e + 2)
-        }
-        break
-    }
-    if name_end > name_start {
-        (line[name_start..name_end].clone(), name_start, name_end)
-    } else {
-        ("", target_start, target_start)
-    }
+    let (target, name_start, name_end) = parse_path_leaf(line, target_start, n)
+    (trait_name, target, name_start, name_end)
 }
 
 priv fn push_import_path(mut out: Vec<ImportEntry>, uri: str, full_path: str, line_no: u64, start_col: u64, end_col: u64) {
@@ -679,6 +697,7 @@ priv fn scan_line_refs_and_braces(
     line: view str,
     line_no: u64,
     start_in_comment: bool,
+    keep_uri: bool,
 ) -> (i64, bool) {
     let in_block_comment = start_in_comment
     let n = line.len()
@@ -791,9 +810,10 @@ priv fn scan_line_refs_and_braces(
                 let is_call = (after_ws < n && line.byte(after_ws) == '(') ||
                     (after_ws + 2 < n && line.byte(after_ws) == ':' && line.byte(after_ws + 1) == ':' && line.byte(after_ws + 2) == '<')
                 let qual = prev_qualifier(line, i)
+                let ref_uri = if keep_uri { uri.clone() } else { "" }
                 out.push(RefEntry {
                     name: word_view.to_owned(),
-                    uri: uri.clone(),
+                    uri: ref_uri,
                     range: make_line_range(line_no, col, col + wlen),
                     is_call,
                     qualifier: qual,
@@ -885,10 +905,18 @@ pub fn index_file(input: IndexInput) -> FileIndex {
         path: input.path.clone(),
         module_path: input.module_path.clone(),
         text: input.text.clone(),
-    })
+    }, false)
 }
 
-priv fn index_file_owned(move input: IndexInput) -> FileIndex {
+priv fn doc_span_len(has_doc: bool, start: u64, end: u64) -> u16 {
+    if !has_doc || end <= start { 0 } else { clamp_u16(end - start) }
+}
+
+priv fn doc_span_off(has_doc: bool, start: u64) -> u32 {
+    if !has_doc { 0 } else { clamp_u32(start) }
+}
+
+priv fn index_file_owned(move input: IndexInput, lazy_spans: bool) -> FileIndex {
     let uri = input.uri
     let path = input.path
     let module_path = input.module_path
@@ -898,11 +926,16 @@ priv fn index_file_owned(move input: IndexInput) -> FileIndex {
     let imports: Vec<ImportEntry> = []
     let refs: Vec<RefEntry> = []
     let doc_lines: Vec<str> = []
+    let has_doc = false
+    let doc_start_byte: u64 = 0
+    let doc_end_byte: u64 = 0
     let scopes: Vec<ScopeFrame> = []
     let depth: u64 = 0
     let in_comment = false
     let line_no: u64 = 0
     let pos: u64 = 0
+    let sym_uri_tmpl: str = if lazy_spans { "" } else { uri.clone() }
+    let sym_mod_tmpl: str = if lazy_spans { "" } else { module_path.clone() }
 
     while pos < text_len {
         let nl = find_byte_in(text, pos, text_len, '\n')
@@ -913,14 +946,21 @@ priv fn index_file_owned(move input: IndexInput) -> FileIndex {
         let trimmed: view str = line[ws_end..n]
 
         // Single-pass scan for references and brace depth delta.
-        let (delta, next_comment) = scan_line_refs_and_braces(mut refs, uri, line, line_no, in_comment)
+        let (delta, next_comment) = scan_line_refs_and_braces(mut refs, uri, line, line_no, in_comment, !lazy_spans)
         in_comment = next_comment
 
         // Collect `///` doc comments.
         if n >= ws_end + 3 && line.byte(ws_end) == '/' && line.byte(ws_end + 1) == '/' && line.byte(ws_end + 2) == '/' {
-            let doc_start = if ws_end + 3 < n && line.byte(ws_end + 3) == ' ' { ws_end + 4 } else { ws_end + 3 }
-            let (_, de) = trim_span(line, doc_start, n)
-            doc_lines.push(if de >= doc_start { line[doc_start..de].clone() } else { "" })
+            if !has_doc {
+                doc_start_byte = pos + ws_end
+                has_doc = true
+            }
+            doc_end_byte = line_end
+            if !lazy_spans {
+                let doc_start = if ws_end + 3 < n && line.byte(ws_end + 3) == ' ' { ws_end + 4 } else { ws_end + 3 }
+                let (_, de) = trim_span(line, doc_start, n)
+                doc_lines.push(if de >= doc_start { line[doc_start..de].clone() } else { "" })
+            }
             line_no += 1
             pos = if nl < text_len { nl + 1 } else { text_len }
             continue
@@ -937,31 +977,37 @@ priv fn index_file_owned(move input: IndexInput) -> FileIndex {
             let first_ch: u8 = if item_pos < n { line.byte(item_pos) } else { 0 }
 
             if first_ch == 'u' && (after_mods.starts_with("use ") || after_mods.starts_with("use\t")) {
-                extract_use_imports(mut imports, uri, line, item_pos + 3, line_no)
+                extract_use_imports(mut imports, sym_uri_tmpl, line, item_pos + 3, line_no)
                 matched_item = true
             } else if first_ch == 'f' && (after_mods.starts_with("fn ") || after_mods.starts_with("fn\t")) {
                 let ns = skip_ws_from(line, item_pos + 2)
                 let ne = scan_ident_end(line, ns)
                 if ne > ns {
                     let name = line[ns..ne].clone()
-                    let (params, ret_ty, sig) = parse_fn_sig(line, ne)
+                    let (params, ret_ty, sig, fs, fe) = parse_fn_sig(line, ne, !lazy_spans)
                     let kind: SymbolKind = if scope_kind == .ImplOrTrait { .Method } else { .Function }
                     let container = if scope_kind == .ImplOrTrait { scope_name.clone() } else { "" }
                     let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
                     let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                    let sig_off = if fe > fs { clamp_u32(pos + fs) } else { 0 }
+                    let sig_len = if fe > fs { clamp_u16(fe - fs) } else { 0 }
                     symbols.push(SymbolEntry {
                         name,
                         kind,
-                        uri: uri.clone(),
-                        module_path: module_path.clone(),
+                        uri: sym_uri_tmpl.clone(),
+                        module_path: sym_mod_tmpl.clone(),
                         container,
                         signature: sig,
                         return_type: ret_ty,
-                        doc: join_docs(doc_lines),
+                        doc: if lazy_spans { "" } else { join_docs(doc_lines) },
                         params,
                         range: full_rg,
                         selection_range: sel_rg,
                         is_pub,
+                        sig_off,
+                        sig_len,
+                        doc_off: doc_span_off(has_doc, doc_start_byte),
+                        doc_len: doc_span_len(has_doc, doc_start_byte, doc_end_byte),
                     })
                     matched_item = true
                 }
@@ -976,16 +1022,20 @@ priv fn index_file_owned(move input: IndexInput) -> FileIndex {
                     symbols.push(SymbolEntry {
                         name: name.clone(),
                         kind: .Struct,
-                        uri: uri.clone(),
-                        module_path: module_path.clone(),
+                        uri: sym_uri_tmpl.clone(),
+                        module_path: sym_mod_tmpl.clone(),
                         container: "",
-                        signature: if sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
+                        signature: if !lazy_spans && sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
                         return_type: "",
-                        doc: join_docs(doc_lines),
+                        doc: if lazy_spans { "" } else { join_docs(doc_lines) },
                         params: [],
                         range: full_rg,
                         selection_range: sel_rg,
                         is_pub,
+                        sig_off: if sig_e > sig_s { clamp_u32(pos + sig_s) } else { 0 },
+                        sig_len: if sig_e > sig_s { clamp_u16(sig_e - sig_s) } else { 0 },
+                        doc_off: doc_span_off(has_doc, doc_start_byte),
+                        doc_len: doc_span_len(has_doc, doc_start_byte, doc_end_byte),
                     })
                     if line_has_byte(line, '{') && !line_has_byte(line, '}') {
                         scopes.push(ScopeFrame { kind: .StructBody, name, depth: depth + 1 })
@@ -1003,16 +1053,20 @@ priv fn index_file_owned(move input: IndexInput) -> FileIndex {
                     symbols.push(SymbolEntry {
                         name: name.clone(),
                         kind: .Enum,
-                        uri: uri.clone(),
-                        module_path: module_path.clone(),
+                        uri: sym_uri_tmpl.clone(),
+                        module_path: sym_mod_tmpl.clone(),
                         container: "",
-                        signature: if sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
+                        signature: if !lazy_spans && sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
                         return_type: "",
-                        doc: join_docs(doc_lines),
+                        doc: if lazy_spans { "" } else { join_docs(doc_lines) },
                         params: [],
                         range: full_rg,
                         selection_range: sel_rg,
                         is_pub,
+                        sig_off: if sig_e > sig_s { clamp_u32(pos + sig_s) } else { 0 },
+                        sig_len: if sig_e > sig_s { clamp_u16(sig_e - sig_s) } else { 0 },
+                        doc_off: doc_span_off(has_doc, doc_start_byte),
+                        doc_len: doc_span_len(has_doc, doc_start_byte, doc_end_byte),
                     })
                     if line_has_byte(line, '{') && !line_has_byte(line, '}') {
                         scopes.push(ScopeFrame { kind: .EnumBody, name, depth: depth + 1 })
@@ -1030,16 +1084,20 @@ priv fn index_file_owned(move input: IndexInput) -> FileIndex {
                     symbols.push(SymbolEntry {
                         name: name.clone(),
                         kind: .Trait,
-                        uri: uri.clone(),
-                        module_path: module_path.clone(),
+                        uri: sym_uri_tmpl.clone(),
+                        module_path: sym_mod_tmpl.clone(),
                         container: "",
-                        signature: if sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
+                        signature: if !lazy_spans && sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
                         return_type: "",
-                        doc: join_docs(doc_lines),
+                        doc: if lazy_spans { "" } else { join_docs(doc_lines) },
                         params: [],
                         range: full_rg,
                         selection_range: sel_rg,
                         is_pub,
+                        sig_off: if sig_e > sig_s { clamp_u32(pos + sig_s) } else { 0 },
+                        sig_len: if sig_e > sig_s { clamp_u16(sig_e - sig_s) } else { 0 },
+                        doc_off: doc_span_off(has_doc, doc_start_byte),
+                        doc_len: doc_span_len(has_doc, doc_start_byte, doc_end_byte),
                     })
                     if line_has_byte(line, '{') && !line_has_byte(line, '}') {
                         scopes.push(ScopeFrame { kind: .ImplOrTrait, name, depth: depth + 1 })
@@ -1047,24 +1105,29 @@ priv fn index_file_owned(move input: IndexInput) -> FileIndex {
                     matched_item = true
                 }
             } else if first_ch == 'i' && (after_mods.starts_with("impl ") || after_mods.starts_with("impl<") || after_mods.starts_with("impl\t")) {
-                let (target, ns, ne) = parse_impl_target(line, item_pos + 4)
+                let (trait_name, target, ns, ne) = parse_impl_header(line, item_pos + 4)
                 if !target.is_empty() {
                     let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
                     let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
                     let (sig_s, sig_e) = trim_span(line, ws_end, n)
+                    let sym_name = if !trait_name.is_empty() { trait_name } else { target.clone() }
                     symbols.push(SymbolEntry {
-                        name: target.clone(),
+                        name: sym_name,
                         kind: .Impl,
-                        uri: uri.clone(),
-                        module_path: module_path.clone(),
+                        uri: sym_uri_tmpl.clone(),
+                        module_path: sym_mod_tmpl.clone(),
                         container: target.clone(),
-                        signature: if sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
+                        signature: if !lazy_spans && sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
                         return_type: "",
-                        doc: join_docs(doc_lines),
+                        doc: if lazy_spans { "" } else { join_docs(doc_lines) },
                         params: [],
                         range: full_rg,
                         selection_range: sel_rg,
                         is_pub: false,
+                        sig_off: if sig_e > sig_s { clamp_u32(pos + sig_s) } else { 0 },
+                        sig_len: if sig_e > sig_s { clamp_u16(sig_e - sig_s) } else { 0 },
+                        doc_off: doc_span_off(has_doc, doc_start_byte),
+                        doc_len: doc_span_len(has_doc, doc_start_byte, doc_end_byte),
                     })
                     if line_has_byte(line, '{') && !line_has_byte(line, '}') {
                         scopes.push(ScopeFrame { kind: .ImplOrTrait, name: target, depth: depth + 1 })
@@ -1078,19 +1141,24 @@ priv fn index_file_owned(move input: IndexInput) -> FileIndex {
                     let name = line[ns..ne].clone()
                     let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
                     let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                    let (sig_s, sig_e) = trim_span(line, ws_end, n)
                     symbols.push(SymbolEntry {
                         name,
                         kind: .Module,
-                        uri: uri.clone(),
-                        module_path: module_path.clone(),
+                        uri: sym_uri_tmpl.clone(),
+                        module_path: sym_mod_tmpl.clone(),
                         container: "",
-                        signature: trimmed.trim_view().to_owned(),
+                        signature: if !lazy_spans && sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
                         return_type: "",
-                        doc: join_docs(doc_lines),
+                        doc: if lazy_spans { "" } else { join_docs(doc_lines) },
                         params: [],
                         range: full_rg,
                         selection_range: sel_rg,
                         is_pub,
+                        sig_off: if sig_e > sig_s { clamp_u32(pos + sig_s) } else { 0 },
+                        sig_len: if sig_e > sig_s { clamp_u16(sig_e - sig_s) } else { 0 },
+                        doc_off: doc_span_off(has_doc, doc_start_byte),
+                        doc_len: doc_span_len(has_doc, doc_start_byte, doc_end_byte),
                     })
                     matched_item = true
                 }
@@ -1102,19 +1170,24 @@ priv fn index_file_owned(move input: IndexInput) -> FileIndex {
                     let ty = parse_type_after_colon(line, ne)
                     let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
                     let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                    let (sig_s, sig_e) = trim_span(line, ws_end, n)
                     symbols.push(SymbolEntry {
                         name,
                         kind: .Constant,
-                        uri: uri.clone(),
-                        module_path: module_path.clone(),
+                        uri: sym_uri_tmpl.clone(),
+                        module_path: sym_mod_tmpl.clone(),
                         container: if scope_kind == .ImplOrTrait { scope_name.clone() } else { "" },
-                        signature: trimmed.trim_view().to_owned(),
+                        signature: if !lazy_spans && sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
                         return_type: ty,
-                        doc: join_docs(doc_lines),
+                        doc: if lazy_spans { "" } else { join_docs(doc_lines) },
                         params: [],
                         range: full_rg,
                         selection_range: sel_rg,
                         is_pub,
+                        sig_off: if sig_e > sig_s { clamp_u32(pos + sig_s) } else { 0 },
+                        sig_len: if sig_e > sig_s { clamp_u16(sig_e - sig_s) } else { 0 },
+                        doc_off: doc_span_off(has_doc, doc_start_byte),
+                        doc_len: doc_span_len(has_doc, doc_start_byte, doc_end_byte),
                     })
                     matched_item = true
                 }
@@ -1131,19 +1204,24 @@ priv fn index_file_owned(move input: IndexInput) -> FileIndex {
                     let ty = parse_type_after_colon(line, ne)
                     let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
                     let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                    let (sig_s, sig_e) = trim_span(line, ws_end, n)
                     symbols.push(SymbolEntry {
                         name,
                         kind: .Static,
-                        uri: uri.clone(),
-                        module_path: module_path.clone(),
+                        uri: sym_uri_tmpl.clone(),
+                        module_path: sym_mod_tmpl.clone(),
                         container: "",
-                        signature: trimmed.trim_view().to_owned(),
+                        signature: if !lazy_spans && sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
                         return_type: ty,
-                        doc: join_docs(doc_lines),
+                        doc: if lazy_spans { "" } else { join_docs(doc_lines) },
                         params: [],
                         range: full_rg,
                         selection_range: sel_rg,
                         is_pub,
+                        sig_off: if sig_e > sig_s { clamp_u32(pos + sig_s) } else { 0 },
+                        sig_len: if sig_e > sig_s { clamp_u16(sig_e - sig_s) } else { 0 },
+                        doc_off: doc_span_off(has_doc, doc_start_byte),
+                        doc_len: doc_span_len(has_doc, doc_start_byte, doc_end_byte),
                     })
                     matched_item = true
                 }
@@ -1154,19 +1232,24 @@ priv fn index_file_owned(move input: IndexInput) -> FileIndex {
                     let name = line[ns..ne].clone()
                     let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
                     let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                    let (sig_s, sig_e) = trim_span(line, ws_end, n)
                     symbols.push(SymbolEntry {
                         name,
                         kind: .TypeAlias,
-                        uri: uri.clone(),
-                        module_path: module_path.clone(),
+                        uri: sym_uri_tmpl.clone(),
+                        module_path: sym_mod_tmpl.clone(),
                         container: if scope_kind == .ImplOrTrait { scope_name.clone() } else { "" },
-                        signature: trimmed.trim_view().to_owned(),
+                        signature: if !lazy_spans && sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
                         return_type: "",
-                        doc: join_docs(doc_lines),
+                        doc: if lazy_spans { "" } else { join_docs(doc_lines) },
                         params: [],
                         range: full_rg,
                         selection_range: sel_rg,
                         is_pub,
+                        sig_off: if sig_e > sig_s { clamp_u32(pos + sig_s) } else { 0 },
+                        sig_len: if sig_e > sig_s { clamp_u16(sig_e - sig_s) } else { 0 },
+                        doc_off: doc_span_off(has_doc, doc_start_byte),
+                        doc_len: doc_span_len(has_doc, doc_start_byte, doc_end_byte),
                     })
                     matched_item = true
                 }
@@ -1177,19 +1260,24 @@ priv fn index_file_owned(move input: IndexInput) -> FileIndex {
                     let name = line[ns..ne].clone()
                     let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
                     let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                    let (sig_s, sig_e) = trim_span(line, ws_end, n)
                     symbols.push(SymbolEntry {
                         name,
                         kind: .Macro,
-                        uri: uri.clone(),
-                        module_path: module_path.clone(),
+                        uri: sym_uri_tmpl.clone(),
+                        module_path: sym_mod_tmpl.clone(),
                         container: "",
-                        signature: trimmed.trim_view().to_owned(),
+                        signature: if !lazy_spans && sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
                         return_type: "",
-                        doc: join_docs(doc_lines),
+                        doc: if lazy_spans { "" } else { join_docs(doc_lines) },
                         params: [],
                         range: full_rg,
                         selection_range: sel_rg,
                         is_pub,
+                        sig_off: if sig_e > sig_s { clamp_u32(pos + sig_s) } else { 0 },
+                        sig_len: if sig_e > sig_s { clamp_u16(sig_e - sig_s) } else { 0 },
+                        doc_off: doc_span_off(has_doc, doc_start_byte),
+                        doc_len: doc_span_len(has_doc, doc_start_byte, doc_end_byte),
                     })
                     matched_item = true
                 }
@@ -1204,19 +1292,24 @@ priv fn index_file_owned(move input: IndexInput) -> FileIndex {
                             let ty = parse_type_after_colon(line, ne)
                             let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
                             let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                            let (sig_s, sig_e) = trim_span(line, ws_end, n)
                             symbols.push(SymbolEntry {
                                 name: name_view.to_owned(),
                                 kind: .Field,
-                                uri: uri.clone(),
-                                module_path: module_path.clone(),
+                                uri: sym_uri_tmpl.clone(),
+                                module_path: sym_mod_tmpl.clone(),
                                 container: scope_name.clone(),
-                                signature: trimmed.trim_view().to_owned(),
+                                signature: if !lazy_spans && sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
                                 return_type: ty,
-                                doc: join_docs(doc_lines),
+                                doc: if lazy_spans { "" } else { join_docs(doc_lines) },
                                 params: [],
                                 range: full_rg,
                                 selection_range: sel_rg,
                                 is_pub,
+                                sig_off: if sig_e > sig_s { clamp_u32(pos + sig_s) } else { 0 },
+                                sig_len: if sig_e > sig_s { clamp_u16(sig_e - sig_s) } else { 0 },
+                                doc_off: doc_span_off(has_doc, doc_start_byte),
+                                doc_len: doc_span_len(has_doc, doc_start_byte, doc_end_byte),
                             })
                             matched_item = true
                         }
@@ -1230,19 +1323,24 @@ priv fn index_file_owned(move input: IndexInput) -> FileIndex {
                     if !is_rust_keyword_view(name_view) {
                         let full_rg = make_line_range(line_no, utf16_col_at_byte(line, ws_end), utf16_col_at_byte(line, n))
                         let sel_rg = make_line_range(line_no, utf16_col_at_byte(line, ns), utf16_col_at_byte(line, ne))
+                        let (sig_s, sig_e) = trim_span(line, ws_end, n)
                         symbols.push(SymbolEntry {
                             name: name_view.to_owned(),
                             kind: .Variant,
-                            uri: uri.clone(),
-                            module_path: module_path.clone(),
+                            uri: sym_uri_tmpl.clone(),
+                            module_path: sym_mod_tmpl.clone(),
                             container: scope_name.clone(),
-                            signature: trimmed.trim_view().to_owned(),
+                            signature: if !lazy_spans && sig_e > sig_s { line[sig_s..sig_e].clone() } else { "" },
                             return_type: "",
-                            doc: join_docs(doc_lines),
+                            doc: if lazy_spans { "" } else { join_docs(doc_lines) },
                             params: [],
                             range: full_rg,
                             selection_range: sel_rg,
                             is_pub: true,
+                            sig_off: if sig_e > sig_s { clamp_u32(pos + sig_s) } else { 0 },
+                            sig_len: if sig_e > sig_s { clamp_u16(sig_e - sig_s) } else { 0 },
+                            doc_off: doc_span_off(has_doc, doc_start_byte),
+                            doc_len: doc_span_len(has_doc, doc_start_byte, doc_end_byte),
                         })
                         matched_item = true
                     }
@@ -1251,7 +1349,12 @@ priv fn index_file_owned(move input: IndexInput) -> FileIndex {
         }
 
         if matched_item || (!is_attr && !is_blank) {
-            doc_lines.clear()
+            has_doc = false
+            doc_start_byte = 0
+            doc_end_byte = 0
+            if !lazy_spans {
+                doc_lines.clear()
+            }
         }
 
         let next_depth = if delta >= 0 {
@@ -1427,6 +1530,10 @@ pub fn WorkspaceIndex.upsert_file(mut idx: WorkspaceIndex, move fi: FileIndex) {
             params_len,
             kind: kind_u8,
             flags,
+            sig_off: s.sig_off,
+            sig_len: s.sig_len,
+            doc_off: s.doc_off,
+            doc_len: s.doc_len,
         }
         let sym_id = clamp_u32(idx.sym_pool.len())
         idx.sym_pool.push(rec)
@@ -1587,7 +1694,82 @@ pub fn WorkspaceIndex.materialize_symbol(idx: WorkspaceIndex, sym_idx: u32) -> S
         range: sym_rec_range(sr),
         selection_range: sym_rec_sel_range(sr),
         is_pub: (sr.flags & SYM_FLAG_PUB) != 0,
+        sig_off: sr.sig_off,
+        sig_len: sr.sig_len,
+        doc_off: sr.doc_off,
+        doc_len: sr.doc_len,
     }
+}
+
+priv fn slice_utf8_span(text: view str, off: u32, len: u16) -> str {
+    let tlen = text.len()
+    let start0 = off.to_u64()
+    if start0 >= tlen || len == 0 { return "" }
+    let raw_end = start0 + len.to_u64()
+    let end0 = if raw_end > tlen { tlen } else { raw_end }
+    let s = text.floor_char_boundary(start0)
+    let e = text.floor_char_boundary(end0)
+    if e <= s { return "" }
+    text[s..e].clone()
+}
+
+priv fn strip_doc_comment_prefixes(raw: str) -> str {
+    if raw.is_empty() { return "" }
+    let lines = raw.lines()
+    let cleaned: Vec<str> = Vec.with_capacity(lines.len())
+    for line in lines {
+        let n = line.len()
+        let ws = skip_ws_from(line, 0)
+        if n >= ws + 3 && line.byte(ws) == '/' && line.byte(ws + 1) == '/' &&
+            (line.byte(ws + 2) == '/' || line.byte(ws + 2) == '!') {
+            let start = if ws + 3 < n && line.byte(ws + 3) == ' ' { ws + 4 } else { ws + 3 }
+            let (_, end) = trim_span(line, start, n)
+            cleaned.push(if end >= start { line[start..end].clone() } else { "" })
+        } else {
+            let (s, e) = trim_span(line, ws, n)
+            if e > s {
+                cleaned.push(line[s..e].clone())
+            }
+        }
+    }
+    join_docs(cleaned)
+}
+
+priv fn load_sym_span(idx: WorkspaceIndex, sr: SymRec, open_uri: str, open_text: str, off: u32, len: u16) -> str needs { std.sys.Fs } {
+    if len == 0 { return "" }
+    let fidx = sr.file_id.to_u64()
+    if fidx >= idx.file_recs.len() { return "" }
+    let frec = idx.file_recs[fidx]
+    let uri = StringTable.get(idx.strings, frec.uri_id)
+    if !open_uri.is_empty() && uri == open_uri && !open_text.is_empty() {
+        return slice_utf8_span(open_text, off, len)
+    }
+    let path = StringTable.get(idx.strings, frec.path_id)
+    if path.is_empty() { return "" }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return "",
+        std.Malformed { .. } => return "",
+    }
+    slice_utf8_span(text, off, len)
+}
+
+/// Returns the symbol signature, lazily slicing from `open_text` or disk when `sr.sig_id == STR_EMPTY`.
+pub fn load_sym_sig(idx: WorkspaceIndex, sr: SymRec, open_uri: str, open_text: str) -> str needs { std.sys.Fs } {
+    if sr.sig_id != STR_EMPTY {
+        return StringTable.get(idx.strings, sr.sig_id)
+    }
+    load_sym_span(idx, sr, open_uri, open_text, sr.sig_off, sr.sig_len)
+}
+
+/// Returns the symbol doc comment (with leading `///`/`//!` stripped), lazily slicing from `open_text` or disk when `sr.doc_id == STR_EMPTY`.
+pub fn load_sym_doc(idx: WorkspaceIndex, sr: SymRec, open_uri: str, open_text: str) -> str needs { std.sys.Fs } {
+    if sr.doc_id != STR_EMPTY {
+        return StringTable.get(idx.strings, sr.doc_id)
+    }
+    let raw = load_sym_span(idx, sr, open_uri, open_text, sr.doc_off, sr.doc_len)
+    strip_doc_comment_prefixes(raw)
 }
 
 pub fn WorkspaceIndex.find_symbols(idx: WorkspaceIndex, name: str) -> Vec<SymbolEntry> {
@@ -1676,7 +1858,7 @@ priv fn index_raw_chunk(mut items: Vec<RawFileInput>) -> Vec<FileIndex> {
             path: item.path,
             module_path: item.module_path,
             text: item.text,
-        }))
+        }, true))
     }
     out
 }
@@ -1705,7 +1887,38 @@ pub fn WorkspaceIndex.scan_workspace(root_dir: str, num_threads: u64) -> Workspa
     let total_paths = paths.len()
     if total_paths == 0 { return idx }
 
-    let want = if num_threads == 0 { 1 } else if num_threads > MAX_THREADS { MAX_THREADS } else { num_threads }
+    let want = if total_paths < PARALLEL_MIN_FILES || num_threads <= 1 {
+        1
+    } else if num_threads > MAX_THREADS {
+        MAX_THREADS
+    } else {
+        num_threads
+    }
+
+    // Fast low-memory streaming path: read, index, and upsert one file at a time
+    // to avoid per-thread glibc malloc arena bloat and multi-file source buffers.
+    if want <= 1 {
+        for i in 0..total_paths {
+            let p = paths[i]
+            let text = try {
+                std.sys.Fs.read_text(p)?
+            } catch {
+                std.sys.IoError { .. } => continue,
+                std.Malformed { .. } => continue,
+            }
+            let uri = path_to_uri(p)
+            let mod_path = derive_module_path(root_dir, p)
+            let fi = index_file_owned(IndexInput {
+                uri,
+                path: p.clone(),
+                module_path: mod_path,
+                text,
+            }, true)
+            WorkspaceIndex.upsert_file(mut idx, move fi)
+        }
+        return idx
+    }
+
     let offset: u64 = 0
     while offset < total_paths {
         let batch_end = if offset + SCAN_BATCH_SIZE < total_paths { offset + SCAN_BATCH_SIZE } else { total_paths }
