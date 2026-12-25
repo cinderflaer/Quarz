@@ -398,6 +398,19 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 | **`fmt bench 1024`** & **`lint --bench 500`** | **`358.98 MB/s`** (`0/488` RO diffs, `893 ms`) · **`118.9 MB/s`** (`98 ms`) | `359.59 MB/s` · `129.0 MB/s` | `0/488` RO diffs + `0` `FMT_MISMATCH` on 18 crates |
 | **Test & E2E Suites** | **`2,417/2,417` native tests** · **`918/918` live E2E** · **`0` lint findings** | `2,387/2,387` native · `918/918` E2E | **2,400+ native test milestone (+30 native tests)!** |
 
+## Wave 33: Live Multi-Crate `mir-elf64` `.rlib` Linking (`exit_code=58`), `17/17` Live `quarz_mir_codegen` (3D `Vec3`/`Mat4` + Cross-Crate `.o`), `29/29` Bevy Waves 0-10 `check` (`23/29` `stub-meta` `.rlib`) & `2,443/2,443` Native Tests
+
+Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 logical CPUs), **Blood `0.0.23`**, quiet host, unified `--release --opt 3` binary (`15 MB`, **2,443/2,443 native tests passing, 0 lint findings, 918/918 master E2E suite passing**).
+
+| Benchmark | `quarz` (Wave 33) | `rustc 1.95.0` / Wave 32 | Delta / Milestone |
+|---|---|---|---|
+| **Multi-Crate `mir-elf64` `.rlib` + `quarz_mir_codegen`** | **`17/17` LIVE x86-64 ELF64 tests** (3D `Vec3`/`Mat4` SSE2 + two-crate `ET_REL` `.o` link) + **4-crate `mir-elf64` diamond executable (`exit_code=58`)** | W32: `14/14` live MIR, `stub-meta` only | **First real machine-code `.rlib` + multi-crate ELF64 executable!** |
+| **Bevy 0.19 + `Alagaësia: World` Waves 0-10 Probe** (`--waves-4-10`) | **`29/29` `check` PASS (100%)**, **`23/29` `stub-meta` `.rlib` `build` PASS** (`11/11` Wave 0-3 incl. `bevy_ecs` 154/154 files 0 parse errs, `8/11` Wave 4-9, `4/7` Wave 10; `.qmeta` + ELF64 `.o` symbol/`ret` stubs) | W32: `11/11` check, `10/11` Wave 0-3 build | **100% Wave 0-3 (`bevy_ecs` 0 parse errors) + 23/29 Waves 0-10!** |
+| **Canonical 12-Crate Scoreboard** (`6/12` `NATIVE_BUILD`, `6/12` `RUN_PARITY`) | **`82 ms` total build** (`8`/`9`/`11`/`19`/`23`/`12 ms`), **`4.6-27.0 KB` ELF64**, **`6/6 RUN_PARITY: PASS`** | `rustc 1.95.0`: `1,148 ms` total, `545-559 KB` bins | **`15.43x` mean speedup (`18.9x` peak)**, **`80.00x` mean smaller** |
+| **Extended 18-Crate Scoreboard** (`--extended --check-rustfmt --verify-rustc`) | **FETCH `18/18`**, **CHECK `18/18`**, **LINT `18/18`**, **FMT `16/18` (`0 FMT_MISMATCH`)**, **`NATIVE_BUILD 7/18`**, **`RUN_PARITY 7/18`**, **RUSTC_ORACLE `18/18`** | W32: `7/18` BUILD, `7/18` PARITY | **`14.69x` mean speedup, `70.22x` smaller** + 10 target blockers cleared |
+| **`fmt bench 1024`** & **`lint --bench 500`** | **`344.83 MB/s`** (`0/488` RO diffs, `768 ms`) · **`117.6 MB/s`** (`99 ms`) | `358.98 MB/s` · `118.9 MB/s` | `0/488` RO diffs + `0` `FMT_MISMATCH` on 18 crates |
+| **Test & E2E Suites** | **`2,443/2,443` native tests** · **`918/918` live E2E** · **`0` lint findings** | `2,417/2,417` native · `918/918` E2E | **+26 native tests (0 failed, 0 lint)!** |
+
 ## Reproducing a Benchmark
 
 In `/nix/blood.nix`, `build-quarz-blood [OUT] [BLOOD_DIR]` builds `quarz_blood_driver` cleanly inside `nix develop` using an isolated temp `--db` and `--release --opt 3` (pure Nix build sandboxes without `nix-ld` cannot invoke `blood` through `ld-linux-x86-64.so.2`, because `/proc/self/exe` points to the loader and fails Blood's `std-store` K2 sysroot check).

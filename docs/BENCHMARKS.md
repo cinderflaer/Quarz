@@ -2,7 +2,7 @@
 
 Interactive charts and scoreboard: **[quarz.xenoo.dev](https://quarz.xenoo.dev)**
 
-Verified `--release --opt 3` measurements from `quarz 0.1.0 (pure blood v0.0.23)` (`14 MB` binary, 0 LLVM, 0 external linker, **2,417/2,417** native tests, **918/918** live E2E scenarios, **0** lint findings).
+Verified `--release --opt 3` measurements from `quarz 0.1.0 (pure blood v0.0.23)` (`15 MB` binary, 0 LLVM, 0 external linker, **2,443/2,443** native tests, **918/918** live E2E scenarios, **0** lint findings).
 
 **Host:** Linux 7.3.10 x86-64 · AMD Ryzen 5 7600 (6-Core / 12 logical CPUs) · compared against `rustc 1.95.0`, `cargo 1.95.0`, `rustfmt 1.9.0`.
 **Raw records:** [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) · [`/blood/BENCHMARKS.md`](/blood/BENCHMARKS.md) · [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md)
@@ -11,17 +11,17 @@ Verified `--release --opt 3` measurements from `quarz 0.1.0 (pure blood v0.0.23)
 
 | Task | Quarz | Upstream Tool | Result |
 | :--- | :--- | :--- | :--- |
-| **Build unmodified crates.io crate** (`cfg-if 1.0.0`) | **`6 ms`** | `rustc 1.95.0`: `134 ms` | **`22.3x faster`** |
+| **Build unmodified crates.io crate** (`once_cell 1.21.3`) | **`12 ms`** | `rustc 1.95.0`: `227 ms` | **`18.9x faster`** |
 | **Binary size** (`cfg-if 1.0.0` ELF64) | **`4.6 KB`** (`4,616 B`) | `rustc 1.95.0`: `545 KB` (`545,200 B`) | **`118.1x smaller`** |
 | **Code formatting** (`ripgrep` / `serde` / `Alagaësia`) | **`5.71-12.19 ms`** (`0/488` diffs) | `rustfmt`: `441.75-1,180.39 ms` | **`67-97x faster`** |
-| **Standalone linting** (`300` rules) | **`1.05 ms`** (`118.9-129.0 MB/s`) | `cargo clippy` cold: `269.86 ms` | **`257x faster`** |
+| **Standalone linting** (`300` rules) | **`1.05 ms`** (`117.6-129.0 MB/s`) | `cargo clippy` cold: `269.86 ms` | **`257x faster`** |
 | **LSP server memory** (`ripgrep` / `Alagaësia`, 62 methods) | **`10.09-10.80 MB` RSS** | `rust-analyzer`: `~1,200 MB` | **`~100x less RAM`** |
 | **Native execution** (`3D physics 10k ticks`, `-O3`) | **`0.243 ms`** | `rustc -O`: `0.598 ms` | **`2.46x faster`** |
 
 ```text
 Quarz vs Upstream Baseline  (█ = Quarz, ░ = baseline 100%, min 1 block)
 
-crates.io build (cfg-if)     █░░░░░░░░░░░░░░░░░░░░░░░   22.3x faster   (6 ms vs 134 ms)
+crates.io build (once_cell)  █░░░░░░░░░░░░░░░░░░░░░░░   18.9x faster   (12 ms vs 227 ms)
 ELF64 binary size (cfg-if)   █░░░░░░░░░░░░░░░░░░░░░░░  118.1x smaller  (4.6 KB vs 545 KB)
 fmt check (Alagaësia 175f)   █░░░░░░░░░░░░░░░░░░░░░░░   96.8x faster   (12.19 ms vs 1,180 ms)
 lint cold (standalone)       █░░░░░░░░░░░░░░░░░░░░░░░  257.0x faster   (1.05 ms vs 269.86 ms)
@@ -33,20 +33,20 @@ runtime -O3 (3D physics)     ██████████░░░░░░░
 
 ## 1. Real Unmodified Crates.io Compilation (`Quarz` vs `rustc 1.95.0`)
 
-Across the **canonical 12-crate suite**: `FETCH 12/12`, `CHECK 12/12`, `LINT 12/12`, `FMT 10/12` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 6/12`**, **`RUN_PARITY 6/12`**, `RUSTC_ORACLE 12/12`. Mean build speedup across the 6 full-green builds is **`16.28x`** (`74 ms` vs `1,064 ms`), mean binary size ratio is **`80.00x`**.
+Across the **canonical 12-crate suite**: `FETCH 12/12`, `CHECK 12/12`, `LINT 12/12`, `FMT 10/12` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 6/12`**, **`RUN_PARITY 6/12`**, `RUSTC_ORACLE 12/12`. Mean build speedup across the 6 full-green builds is **`15.43x`** (`82 ms` vs `1,148 ms`), mean binary size ratio is **`80.00x`**.
 
-Across the **extended 18-crate suite**: `FETCH 18/18`, `CHECK 18/18`, `LINT 18/18`, `FMT 16/18` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 7/18`**, **`RUN_PARITY 7/18`**, `RUSTC_ORACLE 18/18`. Mean build speedup across the 7 full-green builds is **`14.32x`** (`118 ms` vs `1,311 ms`), mean binary size ratio is **`70.22x`**.
+Across the **extended 18-crate suite**: `FETCH 18/18`, `CHECK 18/18`, `LINT 18/18`, `FMT 16/18` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 7/18`**, **`RUN_PARITY 7/18`**, `RUSTC_ORACLE 18/18`. Mean build speedup across the 7 full-green builds is **`14.69x`** (`129 ms` vs `1,365 ms`), mean binary size ratio is **`70.22x`**.
 
 ### Build Time (`█` = Quarz, `░` = `rustc 1.95.0`)
 
 ```text
-cfg-if 1.0.0                 █░░░░░░░░░░░░░░░░░░░░░░░   6 ms  vs  134 ms   (22.3x faster)
-once_cell 1.21.3             █░░░░░░░░░░░░░░░░░░░░░░░  11 ms  vs  210 ms   (19.1x faster)
-fnv 1.0.7                    █░░░░░░░░░░░░░░░░░░░░░░░   8 ms  vs  145 ms   (18.1x faster)
-adler2 2.0.0                 █░░░░░░░░░░░░░░░░░░░░░░░  10 ms  vs  167 ms   (16.7x faster)
-bitflags 2.9.0               ██░░░░░░░░░░░░░░░░░░░░░░  18 ms  vs  250 ms   (13.9x faster)
-unicode-ident 1.0.18         ███░░░░░░░░░░░░░░░░░░░░░  21 ms  vs  158 ms   ( 7.5x faster)
-byteorder 1.5.0              ████░░░░░░░░░░░░░░░░░░░░  39 ms  vs  218 ms   ( 5.6x faster)
+once_cell 1.21.3             █░░░░░░░░░░░░░░░░░░░░░░░  12 ms  vs  227 ms   (18.9x faster)
+cfg-if 1.0.0                 █░░░░░░░░░░░░░░░░░░░░░░░   8 ms  vs  149 ms   (18.6x faster)
+fnv 1.0.7                    █░░░░░░░░░░░░░░░░░░░░░░░   9 ms  vs  154 ms   (17.1x faster)
+adler2 2.0.0                 █░░░░░░░░░░░░░░░░░░░░░░░  11 ms  vs  182 ms   (16.5x faster)
+bitflags 2.9.0               ██░░░░░░░░░░░░░░░░░░░░░░  19 ms  vs  266 ms   (14.0x faster)
+unicode-ident 1.0.18         ███░░░░░░░░░░░░░░░░░░░░░  23 ms  vs  170 ms   ( 7.4x faster)
+byteorder 1.5.0              █████░░░░░░░░░░░░░░░░░░░  51 ms  vs  234 ms   ( 4.6x faster)
 ```
 
 ### Binary Size (`█` = Quarz ELF64, `░` = `rustc 1.95.0`)
@@ -66,13 +66,13 @@ byteorder 1.5.0              ██░░░░░░░░░░░░░░░
 
 | Crate | Version | Tier | Build (Quarz / `rustc`) | Speedup | Binary (Quarz / `rustc`) | Size Ratio | Parity |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `cfg-if` | `1.0.0` | 1 | `6 / 134 ms` | **`22.3x`** | `4,616 / 545,200 B` | **`118.1x`** | `PASS` |
-| `once_cell` | `1.21.3` | 2 | `11 / 210 ms` | **`19.1x`** | `5,600 / 552,336 B` | **`98.6x`** | `PASS` |
-| `fnv` | `1.0.7` | 1 | `8 / 145 ms` | **`18.1x`** | `5,160 / 545,880 B` | **`105.8x`** | `PASS` |
-| `adler2` | `2.0.0` | 1 | `10 / 167 ms` | **`16.7x`** | `9,152 / 557,008 B` | **`60.9x`** | `PASS` |
-| `bitflags` | `2.9.0` | 2 | `18 / 250 ms` | **`13.9x`** | `7,200 / 546,264 B` | **`75.9x`** | `PASS` |
-| `unicode-ident` | `1.0.18` | 2 | `21 / 158 ms` | **`7.5x`** | `26,960 / 559,080 B` | **`20.7x`** | `PASS` |
-| `byteorder` | `1.5.0` | 4 | `39 / 218 ms` | **`5.6x`** | `47,688 / 551,904 B` | **`11.6x`** | `PASS` |
+| `once_cell` | `1.21.3` | 2 | `12 / 227 ms` | **`18.9x`** | `5,600 / 552,336 B` | **`98.6x`** | `PASS` |
+| `cfg-if` | `1.0.0` | 1 | `8 / 149 ms` | **`18.6x`** | `4,616 / 545,200 B` | **`118.1x`** | `PASS` |
+| `fnv` | `1.0.7` | 1 | `9 / 154 ms` | **`17.1x`** | `5,160 / 545,880 B` | **`105.8x`** | `PASS` |
+| `adler2` | `2.0.0` | 1 | `11 / 182 ms` | **`16.5x`** | `9,152 / 557,008 B` | **`60.9x`** | `PASS` |
+| `bitflags` | `2.9.0` | 2 | `19 / 266 ms` | **`14.0x`** | `7,200 / 546,264 B` | **`75.9x`** | `PASS` |
+| `unicode-ident` | `1.0.18` | 2 | `23 / 170 ms` | **`7.4x`** | `26,960 / 559,080 B` | **`20.7x`** | `PASS` |
+| `byteorder` | `1.5.0` | 4 | `51 / 234 ms` | **`4.6x`** | `47,688 / 551,904 B` | **`11.6x`** | `PASS` |
 
 See [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) for all 18 crates (including the 11 crates currently failing `NATIVE_BUILD`).
 
@@ -124,8 +124,8 @@ LSP RAM (Alagaësia, 4,335)    █░░░░░░░░░░░░░░░�
 | **`quarz fmt` (`ripgrep`, 105f / 1.99 MB)** | **`7.15 ms`** (`0/105` diffs) | `rustfmt`: `480.09 ms` | **`67.2x faster`** |
 | **`quarz fmt` (`serde`, 208f / 1.24 MB)** | **`5.71 ms`** (`0/208` diffs) | `rustfmt`: `441.75 ms` | **`77.4x faster`** |
 | **`quarz fmt` (`Alagaësia`, 175f / 2.21 MB)** | **`12.19 ms`** (`0/175` diffs) | `rustfmt`: `1,180.39 ms` | **`96.8x faster`** |
-| **`quarz fmt` throughput (`bench 1024`)** | **`359.0 MB/s`** (`369.2 MB/s` peak) | `rustfmt`: `~4.1 MB/s` | **`~88x faster`**, `0/488` false diffs |
-| **`quarz lint` (`300` rules, standalone)** | **`1.05 ms`** (`118.9-129.0 MB/s`) | `cargo clippy` cold: `269.86 ms` | **`257x faster`**, `0` workspace findings |
+| **`quarz fmt` throughput (`bench 1024`)** | **`344.8 MB/s`** (`369.2 MB/s` peak) | `rustfmt`: `~4.1 MB/s` | **`~84x faster`**, `0/488` false diffs |
+| **`quarz lint` (`300` rules, standalone)** | **`1.05 ms`** (`117.6-129.0 MB/s`) | `cargo clippy` cold: `269.86 ms` | **`257x faster`**, `0` workspace findings |
 | **`quarz audit` (`576` pkgs RustSec)** | **`4.35 ms`** (`6.47 MB` RSS) | typical cold audit | **sub-5 ms** |
 | **`quarz lsp` RAM (`ripgrep`, 105f)** | **`10.09 MB` RSS** | `rust-analyzer`: `~1,200 MB` | **`~119x less RAM`**, `5,201` symbols |
 | **`quarz lsp` RAM (`Alagaësia`, 175f)** | **`10.80 MB` RSS** | `rust-analyzer`: `~1,200 MB` | **`~111x less RAM`**, `4,335` symbols |

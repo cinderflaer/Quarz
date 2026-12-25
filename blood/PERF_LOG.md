@@ -5,6 +5,25 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ---
 
+## Wave 33: Live 4-Crate `mir-elf64` Diamond Executable (`exit_code=58`), `17/17` Live `quarz_mir_codegen`, `29/29` Bevy Waves 0-10 `check` (`23/29` `stub-meta` `.rlib`) & 2,443 Native Tests (`feat/w33-unified`, Blood `v0.0.23`)
+
+- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,443/2,443 passed (0 failed)** · `quarz e2e-test run` **918/918 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs** (`768 ms`).
+- **Binaries:** `quarz` (`15 MB`, `--release --opt 3`) + `quarz_bevy_probe` (`677 KB`).
+- **Key Wave 33 breakthroughs:** First live 4-crate diamond workspace compiled in `mode=mir-elf64` (real `quarz_mir_codegen` `ET_REL` `.o` inside `.rlib`) and linked via `quarz_elf_link` into a runnable Linux x86-64 ELF64 binary (`exit_code=58`), `17/17` LIVE `quarz_mir_codegen` tests (3D `Vec3`/`Mat4` SSE2 + two-crate `ET_REL` `.o` cross-crate linking), **`29/29` Bevy 0.19 + `Alagaësia: World` Waves 0-10 `quarz check` PASS** + **`23/29` `mode=stub-meta` `.rlib` `quarz build` PASS** (`11/11` Wave 0-3 incl. `bevy_ecs` 154/154 raw `.rs` files with `0` parse errors, `8/11` Wave 4-9, `4/7` Wave 10; `.qmeta` + ELF64 `.o` symbol/`ret` stubs), and `2,443/2,443` native tests.
+
+| Metric | Wave 32 (`12338de249`) | Wave 33 (`feat/w33-unified`) | Delta / Milestone |
+|---|---:|---:|---|
+| **Multi-Crate `mir-elf64` & `quarz_mir_codegen`** | `14/14` live MIR, `stub-meta` only | **`17/17` live MIR + 4-crate `mir-elf64` diamond (`exit_code=58`)** | **Real machine-code `.rlib` + cross-crate ELF64 link live!** |
+| **Bevy 0.19 + `Alagaësia` Waves 0-10 (`quarz_bevy_probe`)** | `11/11` check, `10/11` W0-3 `stub-meta` | **`29/29` check · `23/29` `stub-meta` `.rlib` (`11/11` W0-3, `8/11` W4-9, `4/7` W10)** | **`bevy_ecs` 154/154 files 0 parse errors (100% Wave 0-3)!** |
+| **Canonical 12-Crate `NATIVE_BUILD` / `RUN_PARITY`** | `6/12` / `6/12` (`16.28x`) | **`6/12` / `6/12`** (`15.43x` speedup, `80.00x` smaller) | 6/6 full-green preserved |
+| **Extended 18-Crate Scoreboard (`--extended`)** | `7/18` BUILD, `7/18` PARITY | **`18/18` CHECK · `18/18` LINT · `0 FMT_MISMATCH` · `7/18` BUILD · `7/18` PARITY · `18/18` ORACLE** | 7/7 full-green preserved + 10 target blockers cleared |
+| **`quarz fmt bench 1024`** / 488 RO `--check` | `358.98 MB/s` | **`344.83 MB/s`** (`29 ms`) · **`0/488` RO diffs** (`768 ms`) | `0/488` RO diffs + `0` `FMT_MISMATCH` on 18 crates |
+| **`quarz lint --bench 500`** (300 Clippy rules) | `118.9 MB/s` | **`117.6 MB/s`** (`99 ms`, `18/18` crates.io `PASS`) | 0 workspace lint findings |
+| Master E2E suite (`quarz e2e-test run`) | `918/918` | **`918/918`** | 100% live E2E pass |
+| Native workspace test suite (`--all-reaching --engine native`) | `2,417/2,417` | **`2,443/2,443`** | **+26 native tests (0 failed, 0 lint)** |
+
+---
+
 ## Wave 32: `11/11` Bevy 0.19 `check` + `10/11` `.rlib` (`.qmeta` + `.o` stub) `build`, `14/14` Live `quarz_mir_codegen` & 2,417 Native Tests (`feat/w32-unified`, Blood `v0.0.23`)
 
 - **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,417/2,417 passed (0 failed)** · `quarz e2e-test run` **918/918 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs** (`893 ms`).
