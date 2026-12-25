@@ -40,6 +40,8 @@
               pkgs.git
               pkgs.jq
               pkgs.pkg-config
+              pkgs.lld
+              pkgs.llvm
             ];
             inherit (bloodEnv) shellHook;
           };
