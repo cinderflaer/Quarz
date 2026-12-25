@@ -166,6 +166,14 @@ priv fn run_e2e_client(sock_path: str, cd: [u8; 32], ed: [u8; 32]) -> Result<(),
         assert decode_status_reply(st_frame.payload.view_of()) is .Ok(s) &&
             s.requests == 1 && s.cache_hits == 1 && s.workspaces == 1 && s.compiler_digest == cd
 
+        // 4b. Stats -> StatsReply
+        write_all_framed(fd, FrameHeader { version: PROTOCOL_VERSION, kind: .Stats, flags: 0, len: 0, seq: 14 }, empty)?
+        let stats_frame = recv_frame(fd)?
+        assert stats_frame.header.kind == .StatsReply
+        assert decode_stats_reply(stats_frame.payload.view_of()) is .Ok(st) &&
+            st.requests == 1 && st.warm_hits == 1 && st.hot_workspaces == 1 && st.cold_workspaces == 0 &&
+            (!std.os.linux() || (st.vmrss_bytes > 0 && st.vmhwm_bytes >= st.vmrss_bytes))
+
         // 5. Malformed frame -> Err(.BadFrame) and server closes desynchronized connection
         let garbage = std.bytes.Bytes.with_capacity(HEADER_SIZE)
         garbage.push_str("XXXX000000000000")
@@ -846,5 +854,104 @@ test "diamond DAG check_workspace_with_dirty tracks crates_rechecked/skipped and
         assert mgr.last_crates_rechecked == 2
         assert mgr.last_crates_skipped == 3
         assert r5.stderr.contains("E0061")
+    }
+}
+
+test "Stats and StatsReply wire protocol preserves 0..12 and roundtrips exact fields" {
+    assert kind_to_u8(.Hello) == 0
+    assert kind_to_u8(.Err) == 12
+    assert kind_to_u8(.Stats) == 13
+    assert kind_to_u8(.StatsReply) == 14
+    assert kind_from_u8(13) == .Ok(.Stats)
+    assert kind_from_u8(14) == .Ok(.StatsReply)
+    assert kind_from_u8(15) is .Err(_)
+
+    let stats = StatsReply {
+        pid: 4242,
+        uptime_s: 99,
+        hot_workspaces: 3,
+        cold_workspaces: 2,
+        requests: 1001,
+        warm_hits: 950,
+        crates_skipped_total: 4200,
+        crates_rechecked_total: 120,
+        evictions: 4,
+        cold_demotions: 7,
+        vmrss_bytes: 2_500_000,
+        vmhwm_bytes: 3_100_000,
+        p50_us: 1,
+        p99_us: 12,
+    }
+    let encoded = encode_stats_reply(stats)
+    assert encoded.len() == STATS_REPLY_SIZE
+    assert decode_stats_reply(encoded.view_of()) == .Ok(stats)
+
+    let short: [u8; 4] = [0; 4]
+    assert decode_stats_reply(short) is .Err(_)
+}
+
+test "latency ring buffer wraps at 256 and computes p50/p99 microseconds" {
+    let state = ServerState {}
+    assert server_state_latency_percentiles_us(state) == (0, 0)
+
+    for i in 0..300 {
+        // Fill first 44 slots with high values that get overwritten by wrap-around.
+        let dur_ns: u64 = if i < 44 { 999_000_000 } else { (i - 43) * 1_000 }
+        server_state_record_latency(mut state, dur_ns)
+    }
+    assert state.lat_ring_len == LATENCY_RING_CAP
+    let (p50, p99) = server_state_latency_percentiles_us(state)
+    // Surviving 256 entries are 1us..=256us sorted.
+    assert p50 == 129
+    assert p99 == 254
+}
+
+test "cli arg parsing handles stats with and without --json" {
+    assert parse_cli_args(["stats"]) is .Ok(c) && c.command == "stats" && !c.json
+    assert parse_cli_args(["--socket", "/tmp/s.sock", "stats", "--json"]) is .Ok(c) &&
+        c.command == "stats" && c.socket_override == "/tmp/s.sock" && c.json
+}
+
+test "workspace manager telemetry tracks hot/cold counts, warm_hits, and crate totals" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, quarz_watch.InotifyLibc } {
+        let tmp = std.r#test.TempDir.with_prefix("qrzd-stats-ws")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let cas = std.path.join(tmp.path(), "cas")
+        let ws1 = std.path.join(tmp.path(), "ws1")
+        let ws2 = std.path.join(tmp.path(), "ws2")
+        for ws in [ws1.clone(), ws2.clone()] {
+            let src = std.path.join(ws, "alpha/src")
+            std.sys.Fs.make_dir_all(src)?
+            std.sys.write_text(std.path.join(src, "lib.rs"), "pub fn k(x: i64) -> i64 {\n    x\n}\n")?
+        }
+
+        let mgr = workspace_manager_default(cas)
+        defer { workspace_manager_close(mut mgr) }
+        workspace_manager_set_max_rss_bytes(mut mgr, 0)
+
+        let _ = check_workspace_dir(mut mgr, ws1)
+        let _ = check_workspace_dir(mut mgr, ws2)
+        assert workspace_manager_counts(mgr) == (2, 0)
+        assert mgr.warm_hits == 0
+        assert mgr.crates_rechecked_total == 2
+        assert mgr.crates_skipped_total == 0
+
+        let r_warm = check_workspace_dir(mut mgr, ws1)
+        assert r_warm.cached_hit
+        assert mgr.warm_hits == 1
+        assert mgr.crates_skipped_total == 1
+
+        // Demote inactive ws2 to cold and verify counts report (1 hot, 1 cold).
+        let .Some(idx2) = mgr.entry_index.lookup(ws2) else { assert false; return }
+        assert demote_workspace_to_cold(mut mgr.entries_vec[idx2])
+        assert workspace_manager_counts(mgr) == (1, 1)
+
+        // Checking cold ws2 rehydrates it and records a warm hit.
+        let r_rehyd = check_workspace_dir(mut mgr, ws2)
+        assert r_rehyd.cached_hit
+        assert workspace_manager_counts(mgr) == (2, 0)
+        assert mgr.warm_hits == 2
+        assert mgr.crates_skipped_total == 2
     }
 }

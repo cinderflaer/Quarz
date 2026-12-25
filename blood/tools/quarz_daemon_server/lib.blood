@@ -18,6 +18,8 @@ pub struct RunResult {
     pub cached_hit: bool = false
 }
 
+pub const LATENCY_RING_CAP: u64 = 256
+
 pub struct ServerState {
     pub pid: u32 = 0
     pub started_at_ns: u64 = 0
@@ -29,6 +31,35 @@ pub struct ServerState {
     pub compiler_digest: [u8; 32] = [0; 32]
     pub env_digest: [u8; 32] = [0; 32]
     pub seen_dirs: Set<str> = Set.new()
+    pub lat_ring_ns: [u64; 256] = [0; 256]
+    pub lat_ring_pos: u64 = 0
+    pub lat_ring_len: u64 = 0
+}
+
+/// Records a `.Run` duration in nanoseconds into the fixed 256-slot ring (zero heap allocs).
+pub fn server_state_record_latency(mut state: ServerState, dur_ns: u64) {
+    state.lat_ring_ns[state.lat_ring_pos] = dur_ns
+    let next = state.lat_ring_pos + 1
+    state.lat_ring_pos = if next >= LATENCY_RING_CAP { 0 } else { next }
+    if state.lat_ring_len < LATENCY_RING_CAP {
+        state.lat_ring_len += 1
+    }
+}
+
+/// Computes `(p50_us, p99_us)` from the fixed-size latency ring buffer.
+pub fn server_state_latency_percentiles_us(state: ServerState) -> (u64, u64) {
+    let n = state.lat_ring_len
+    if n == 0 { return (0, 0) }
+    let samples: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        samples.push(state.lat_ring_ns[i])
+    }
+    samples.sort()
+    let p50_idx = (n * 50) / 100
+    let p50_c = if p50_idx >= n { n - 1 } else { p50_idx }
+    let p99_idx = (n * 99) / 100
+    let p99_c = if p99_idx >= n { n - 1 } else { p99_idx }
+    (samples[p50_c] / 1_000, samples[p99_c] / 1_000)
 }
 
 pub struct ServerConfig {
@@ -196,11 +227,66 @@ priv fn check_idle_expired(state: std.sync.Shared<std.sync.Mutex<ServerState>>, 
     }
 }
 
-priv fn record_run(state: std.sync.Shared<std.sync.Mutex<ServerState>>, dir: str, cached_hit: bool, now_ns: u64) {
+priv fn make_stats_reply(state: std.sync.Shared<std.sync.Mutex<ServerState>>, now_ns: u64) -> StatsReply needs { std.sys.Fs } {
+    let vmrss_bytes = read_self_rss_bytes()
+    let vmhwm_bytes = read_self_vmhwm_bytes()
+    std.sync.Shared.with_mutex(state) { mut s =>
+        let uptime_s = if now_ns >= s.started_at_ns {
+            (now_ns - s.started_at_ns) / 1_000_000_000
+        } else {
+            0
+        }
+        let (p50_us, p99_us) = server_state_latency_percentiles_us(s)
+        StatsReply {
+            pid: s.pid,
+            uptime_s,
+            hot_workspaces: s.workspaces,
+            cold_workspaces: 0,
+            requests: s.requests,
+            warm_hits: s.cache_hits,
+            crates_skipped_total: 0,
+            crates_rechecked_total: 0,
+            evictions: 0,
+            cold_demotions: 0,
+            vmrss_bytes,
+            vmhwm_bytes,
+            p50_us,
+            p99_us,
+        }
+    }
+}
+
+priv fn make_local_stats_reply(state: ServerState, now_ns: u64) -> StatsReply needs { std.sys.Fs } {
+    let uptime_s = if now_ns >= state.started_at_ns {
+        (now_ns - state.started_at_ns) / 1_000_000_000
+    } else {
+        0
+    }
+    let (p50_us, p99_us) = server_state_latency_percentiles_us(state)
+    StatsReply {
+        pid: state.pid,
+        uptime_s,
+        hot_workspaces: state.workspaces,
+        cold_workspaces: 0,
+        requests: state.requests,
+        warm_hits: state.cache_hits,
+        crates_skipped_total: 0,
+        crates_rechecked_total: 0,
+        evictions: 0,
+        cold_demotions: 0,
+        vmrss_bytes: read_self_rss_bytes(),
+        vmhwm_bytes: read_self_vmhwm_bytes(),
+        p50_us,
+        p99_us,
+    }
+}
+
+priv fn record_run(state: std.sync.Shared<std.sync.Mutex<ServerState>>, dir: str, cached_hit: bool, dur_ns: u64, now_ns: u64) {
     std.sync.Shared.with_mutex(state) { mut s =>
         s.last_activity_ns = now_ns
         s.requests += 1
         if cached_hit { s.cache_hits += 1 }
+        server_state_record_latency(mut s, dur_ns)
         if !dir.is_empty() && !s.seen_dirs.contains(dir) {
             s.seen_dirs.insert(dir.clone())
             s.workspaces = s.seen_dirs.len().to_u32()
@@ -268,6 +354,15 @@ priv fn handle_client_frame(
             frame_conn_flush(mut conn, fd)?
             true
         },
+        .Stats => {
+            touch_activity(state, now_ns)
+            let st = make_stats_reply(state, now_ns)
+            conn.tx_buf.clear()
+            append_header_unchecked(mut conn.tx_buf, .StatsReply, STATS_REPLY_SIZE.to_u32(), seq)
+            encode_stats_reply_into(mut conn.tx_buf, st)
+            frame_conn_flush(mut conn, fd)?
+            true
+        },
         .Stop => {
             request_stop(state, now_ns)
             frame_conn_send_done(mut conn, fd, seq, DoneReply { exit_code: 0, cached_hit: false, elapsed_us: 0 })?
@@ -285,8 +380,9 @@ priv fn handle_client_frame(
                     let t0 = std.sys.Clock.now()
                     let res = dispatch(req)
                     let t1 = std.sys.Clock.now()
-                    let elapsed_us = if t1 >= t0 { (t1 - t0) / 1_000 } else { 0 }
-                    record_run(state, req.dir, res.cached_hit, t1)
+                    let dur_ns = if t1 >= t0 { t1 - t0 } else { 0 }
+                    let elapsed_us = dur_ns / 1_000
+                    record_run(state, req.dir, res.cached_hit, dur_ns, t1)
                     frame_conn_send_run_reply(mut conn, fd, seq, res.stdout, res.stderr, DoneReply {
                         exit_code: res.exit_code,
                         cached_hit: res.cached_hit,
@@ -381,6 +477,16 @@ priv fn handle_local_frame(
             frame_conn_flush(mut conn, fd)?
             true
         },
+        .Stats => {
+            let now_ns = std.sys.Clock.now()
+            state.last_activity_ns = now_ns
+            let st = make_local_stats_reply(state, now_ns)
+            conn.tx_buf.clear()
+            append_header_unchecked(mut conn.tx_buf, .StatsReply, STATS_REPLY_SIZE.to_u32(), seq)
+            encode_stats_reply_into(mut conn.tx_buf, st)
+            frame_conn_flush(mut conn, fd)?
+            true
+        },
         .Stop => {
             if idle_ns > 0 { state.last_activity_ns = std.sys.Clock.now() }
             state.stop_flag = true
@@ -399,10 +505,12 @@ priv fn handle_local_frame(
                     let t0 = std.sys.Clock.now()
                     let res = dispatch(req)
                     let t1 = std.sys.Clock.now()
-                    let elapsed_us = if t1 >= t0 { (t1 - t0) / 1_000 } else { 0 }
+                    let dur_ns = if t1 >= t0 { t1 - t0 } else { 0 }
+                    let elapsed_us = dur_ns / 1_000
                     state.last_activity_ns = t1
                     state.requests += 1
                     if res.cached_hit { state.cache_hits += 1 }
+                    server_state_record_latency(mut state, dur_ns)
                     if !req.dir.is_empty() && !state.seen_dirs.contains(req.dir) {
                         let _ = state.seen_dirs.insert(req.dir.clone())
                         state.workspaces = state.seen_dirs.len().to_u32()
@@ -497,6 +605,14 @@ priv fn handle_local_frame_queued(
             encode_status_reply_into(mut conn.tx_buf, st)
             true
         },
+        .Stats => {
+            let now_ns = std.sys.Clock.now()
+            state.last_activity_ns = now_ns
+            let st = make_local_stats_reply(state, now_ns)
+            append_header_unchecked(mut conn.tx_buf, .StatsReply, STATS_REPLY_SIZE.to_u32(), seq)
+            encode_stats_reply_into(mut conn.tx_buf, st)
+            true
+        },
         .Stop => {
             if idle_ns > 0 { state.last_activity_ns = std.sys.Clock.now() }
             state.stop_flag = true
@@ -517,7 +633,9 @@ priv fn handle_local_frame_queued(
                     let elapsed_us = if idle_ns > 0 {
                         let t1 = std.sys.Clock.now()
                         state.last_activity_ns = t1
-                        if t1 >= t0 { (t1 - t0) / 1_000 } else { 0 }
+                        let dur_ns = if t1 >= t0 { t1 - t0 } else { 0 }
+                        server_state_record_latency(mut state, dur_ns)
+                        dur_ns / 1_000
                     } else {
                         0
                     }
@@ -582,7 +700,9 @@ priv fn dispatch_workspace_span_queued(
                 let elapsed_us = if idle_ns > 0 {
                     let t1 = std.sys.Clock.now()
                     state.last_activity_ns = t1
-                    if t1 >= t0 { (t1 - t0) / 1_000 } else { 0 }
+                    let dur_ns = if t1 >= t0 { t1 - t0 } else { 0 }
+                    server_state_record_latency(mut state, dur_ns)
+                    dur_ns / 1_000
                 } else {
                     0
                 }
@@ -606,6 +726,35 @@ priv fn dispatch_workspace_span_queued(
                 let _ = frame_conn_queue_err(mut conn, seq, .BadRequest, msg)
             },
         }
+        true
+    } else if span.header.kind == .Stats {
+        let now_ns = std.sys.Clock.now()
+        state.last_activity_ns = now_ns
+        let uptime_s = if now_ns >= state.started_at_ns {
+            (now_ns - state.started_at_ns) / 1_000_000_000
+        } else {
+            0
+        }
+        let (hot_workspaces, cold_workspaces) = workspace_manager_counts(mgr)
+        let (p50_us, p99_us) = server_state_latency_percentiles_us(state)
+        let st = StatsReply {
+            pid: state.pid,
+            uptime_s,
+            hot_workspaces,
+            cold_workspaces,
+            requests: state.requests,
+            warm_hits: mgr.warm_hits,
+            crates_skipped_total: mgr.crates_skipped_total,
+            crates_rechecked_total: mgr.crates_rechecked_total,
+            evictions: mgr.evictions,
+            cold_demotions: mgr.cold_demotions,
+            vmrss_bytes: read_self_rss_bytes(),
+            vmhwm_bytes: read_self_vmhwm_bytes(),
+            p50_us,
+            p99_us,
+        }
+        append_header_unchecked(mut conn.tx_buf, .StatsReply, STATS_REPLY_SIZE.to_u32(), span.header.seq)
+        encode_stats_reply_into(mut conn.tx_buf, st)
         true
     } else {
         handle_local_frame_queued(mut conn, fd, span, mut state, idle_ns, default_dispatch_run)?
@@ -1080,7 +1229,7 @@ pub fn parse_cli_args(args: Vec<str>) -> Result<CliConfig, str> {
     loop (i: u64 = 0) {
         if i >= n {
             if cfg.command.is_empty() {
-                break .Err("usage: quarz-daemon-server [--socket PATH] [--idle-secs N] [--json] <start|stop|status|__serve|bench|bench-pipe|bench-rss>")
+                break .Err("usage: quarz-daemon-server [--socket PATH] [--idle-secs N] [--json] <start|stop|status|stats|__serve|bench|bench-pipe|bench-rss>")
             }
             break .Ok(cfg)
         }
@@ -1098,7 +1247,7 @@ pub fn parse_cli_args(args: Vec<str>) -> Result<CliConfig, str> {
             cfg.json = true
             continue(i + 1)
         } else if a == "-h" || a == "--help" {
-            break .Err("usage: quarz-daemon-server [--socket PATH] [--idle-secs N] [--json] <start|stop|status|__serve|bench|bench-pipe|bench-rss>")
+            break .Err("usage: quarz-daemon-server [--socket PATH] [--idle-secs N] [--json] <start|stop|status|stats|__serve|bench|bench-pipe|bench-rss>")
         } else if a.starts_with("-") {
             break .Err("unknown flag: $a")
         } else if cfg.command.is_empty() {
@@ -1213,6 +1362,28 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys
                     },
                     .Err(e) => {
                         std.sys.Stdio.eprintln("bad status reply: $e")
+                        1
+                    },
+                }
+            } else {
+                std.sys.Stdio.eprintln("unexpected reply: ${reply.header.kind}")
+                1
+            }
+        } else if cfg.command == "stats" {
+            let reply = run_control_rpc(sock_path, .Stats)?
+            if reply.header.kind == .StatsReply {
+                match decode_stats_reply(reply.payload.view_of()) {
+                    .Ok(s) => {
+                        let line = if cfg.json {
+                            "{\"running\":true,\"pid\":${s.pid},\"uptime_s\":${s.uptime_s},\"hot_workspaces\":${s.hot_workspaces},\"cold_workspaces\":${s.cold_workspaces},\"requests\":${s.requests},\"warm_hits\":${s.warm_hits},\"crates_skipped_total\":${s.crates_skipped_total},\"crates_rechecked_total\":${s.crates_rechecked_total},\"evictions\":${s.evictions},\"cold_demotions\":${s.cold_demotions},\"vmrss_bytes\":${s.vmrss_bytes},\"vmhwm_bytes\":${s.vmhwm_bytes},\"p50_us\":${s.p50_us},\"p99_us\":${s.p99_us}}\n"
+                        } else {
+                            "running pid=${s.pid} uptime=${s.uptime_s}s hot=${s.hot_workspaces} cold=${s.cold_workspaces} requests=${s.requests} warm_hits=${s.warm_hits} skipped=${s.crates_skipped_total} rechecked=${s.crates_rechecked_total} evictions=${s.evictions} demotions=${s.cold_demotions} vmrss=${s.vmrss_bytes}B vmhwm=${s.vmhwm_bytes}B p50=${s.p50_us}us p99=${s.p99_us}us\n"
+                        }
+                        std.sys.Stdio.write_out(line)?
+                        0
+                    },
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("bad stats reply: $e")
                         1
                     },
                 }
