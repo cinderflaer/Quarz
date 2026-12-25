@@ -5,15 +5,15 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ---
 
-## Wave 32: `11/11` Bevy 0.19 `check` + `10/11` `.rlib` `build` (`294k` LOC), `14/14` Live `quarz_mir_codegen` & 2,417 Native Tests (`feat/w32-unified`, Blood `v0.0.23`)
+## Wave 32: `11/11` Bevy 0.19 `check` + `10/11` `.rlib` (`.qmeta` + `.o` stub) `build`, `14/14` Live `quarz_mir_codegen` & 2,417 Native Tests (`feat/w32-unified`, Blood `v0.0.23`)
 
 - **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,417/2,417 passed (0 failed)** · `quarz e2e-test run` **918/918 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs** (`893 ms`).
 - **Binaries:** `quarz` (`14 MB`, `--release --opt 3`) + `quarz_bevy_probe` (`607 KB`).
-- **Key Wave 32 breakthroughs:** **`11/11` Bevy 0.19 Wave 0-3 `quarz check` PASS** + **`10/11` real `.rlib` `quarz build` PASS** (`bytemuck`, `fixedbitset`, `foldhash`, `glam` 228k LOC, `thiserror` `OUT_DIR`, `hashbrown`, `bevy_ptr`, `bevy_platform`, `bevy_utils`, `bevy_math`; only `bevy_ecs` remaining with `parse_errors=43`), `quarz check --workspace` live on 570-pkg / 30-wave Bevy workspace, **`14/14` LIVE `quarz_mir_codegen`** ELF64 tests (incl. FNV-1a, Adler32, Bitflags, Byteorder+`?`, `Vec`/`String`, dynamic `libm.so.6` FFI), and **2,400+ native test milestone** (`2,417/2,417`).
+- **Key Wave 32 breakthroughs:** **`11/11` Bevy 0.19 Wave 0-3 `quarz check` PASS** + **`10/11` `.rlib` `quarz build` PASS** (Unix `!<arch>` archives bundling parsed `.qmeta` export metadata + ELF64 `.o` symbol/`ret` stubs across `294,123` LOC parsed for `bytemuck`, `fixedbitset`, `foldhash`, `glam`, `thiserror`, `hashbrown`, `bevy_ptr`, `bevy_platform`, `bevy_utils`, `bevy_math`, not yet full compiled x86-64 function bodies; only `bevy_ecs` remaining with `parse_errors=43`), `quarz check --workspace` live on 570-pkg / 30-wave Bevy workspace, **`14/14` LIVE `quarz_mir_codegen`** ELF64 tests (incl. FNV-1a, Adler32, Bitflags, Byteorder+`?`, `Vec`/`String`, dynamic `libm.so.6` FFI), and **2,400+ native test milestone** (`2,417/2,417`).
 
 | Metric | Wave 31 (`54d1d56340`) | Wave 32 (`feat/w32-unified`) | Delta / Milestone |
 |---|---:|---:|---|
-| **Bevy 0.19 Wave 0-3 Probe (`quarz_bevy_probe`)** | `10/11` check, `0/11` build | **`11/11` check · `10/11` `.rlib` build (`294,123` LOC)** | **100% Waves 0-2 `.rlib` green + `570`-unit workspace check!** |
+| **Bevy 0.19 Wave 0-3 Probe (`quarz_bevy_probe`)** | `10/11` check, `0/11` build | **`11/11` check · `10/11` `.rlib` (`.qmeta` + `.o` stub) build** | **100% Waves 0-2 `.rlib` metadata+stub green + `570`-unit workspace check!** |
 | **`quarz_mir_codegen` Live ELF64 Tests** | `8/8` | **`14/14`** (incl. `libm.so.6` FFI) | **+6 real-crate & dynamic FFI live tests!** |
 | **Canonical 12-Crate `NATIVE_BUILD` / `RUN_PARITY`** | `6/12` / `6/12` (`16.21x`) | **`6/12` / `6/12`** (`16.28x` speedup, `80.00x` smaller) | 6/6 full-green preserved (`cfg-if` `22.3x`) |
 | **Extended 18-Crate Scoreboard (`--extended`)** | `7/18` BUILD, `7/18` PARITY | **`18/18` CHECK · `18/18` LINT · `0 FMT_MISMATCH` · `7/18` BUILD · `7/18` PARITY · `18/18` ORACLE** | 7/7 full-green preserved + 10 target blockers cleared |

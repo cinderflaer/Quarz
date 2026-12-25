@@ -385,13 +385,13 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 | **`lint --bench 500`** (300 Clippy Rules) | **`129.0 MB/s`** (`90 ms`, `280,000` findings, `72,000` autofixes) | `125.6 MB/s` (`93 ms`) | **New peak `129.0 MB/s` (+2.7%!)**, `18/18` extended crates.io `PASS` |
 | **Test & E2E Suites** | **`2,387/2,387` native tests** · **`918/918` live E2E** · **`0` lint findings** | `2,352/2,352` native · `918/918` E2E | **+35 native tests (`quarz_workspace_builder`, `quarz_mir_codegen`, `quarz_elf_link`, `quarz_bevy_probe`)!** |
 
-## Wave 32: `11/11` Bevy 0.19 `check` + `10/11` `.rlib` `build` (`294k` LOC), `14/14` Live `quarz_mir_codegen` (incl. `libm.so.6` FFI) & `2,417/2,417` Native Tests
+## Wave 32: `11/11` Bevy 0.19 `check` + `10/11` `.rlib` (`.qmeta` + `.o` stub) `build`, `14/14` Live `quarz_mir_codegen` (incl. `libm.so.6` FFI) & `2,417/2,417` Native Tests
 
 Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 logical CPUs), **Blood `0.0.23`**, quiet host, unified `--release --opt 3` binary (`14 MB`, **2,417/2,417 native tests passing, 0 lint findings, 918/918 master E2E suite passing**).
 
 | Benchmark | `quarz` (Wave 32) | `rustc 1.95.0` / Wave 31 | Delta / Milestone |
 |---|---|---|---|
-| **Bevy 0.19 Wave 0-3 Foundation Probe** (`quarz_bevy_probe`) | **`11/11` `check` PASS**, **`10/11` `.rlib` `build` PASS** (`294,123` LOC: `bytemuck`, `fixedbitset`, `foldhash`, `glam`, `thiserror`, `hashbrown`, `bevy_ptr`, `bevy_platform`, `bevy_utils`, `bevy_math`) | W31: `10/11` check, `0/11` build | **100% Waves 0-2 `.rlib` builds + `570`-unit workspace check!** |
+| **Bevy 0.19 Wave 0-3 Foundation Probe** (`quarz_bevy_probe`) | **`11/11` `check` PASS**, **`10/11` `.rlib` `build` PASS** (Unix `!<arch>` with `.qmeta` exports + ELF64 `.o` symbol/`ret` stubs across `294,123` LOC parsed: `bytemuck`, `fixedbitset`, `foldhash`, `glam`, `thiserror`, `hashbrown`, `bevy_ptr`, `bevy_platform`, `bevy_utils`, `bevy_math`; full machine-code bodies in progress) | W31: `10/11` check, `0/11` build | **100% Waves 0-2 `.rlib` metadata+stub builds + `570`-unit workspace check!** |
 | **`quarz_mir_codegen` Zero-String-Rewrite Backend** | **`14/14` LIVE Linux x86-64 ELF64 tests** (FNV-1a, Adler32, Bitflags, Byteorder+`?`, `Vec`/`String`, live `libm.so.6` FFI) | W31: `8/8` live tests | **+6 real-crate & dynamic FFI live ELF64 tests!** |
 | **Canonical 12-Crate Scoreboard** (`6/12` `NATIVE_BUILD`, `6/12` `RUN_PARITY`) | **`74 ms` total build** (`6`/`8`/`10`/`18`/`21`/`11 ms`), **`4.6-27.0 KB` ELF64**, **`6/6 RUN_PARITY: PASS`** | `rustc 1.95.0`: `1,064 ms` total, `545-559 KB` bins | **`16.28x` mean speedup (`22.3x` peak)**, **`80.00x` mean smaller** |
 | **Extended 18-Crate Scoreboard** (`--extended --check-rustfmt --verify-rustc`) | **FETCH `18/18`**, **CHECK `18/18`**, **LINT `18/18`**, **FMT `16/18` (`0 FMT_MISMATCH`)**, **`NATIVE_BUILD 7/18`**, **`RUN_PARITY 7/18`**, **RUSTC_ORACLE `18/18`** | W31: `7/18` BUILD, `7/18` PARITY | **`14.32x` mean speedup, `70.22x` smaller** + 10 target blockers cleared |

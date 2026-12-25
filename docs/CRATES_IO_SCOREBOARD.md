@@ -4,7 +4,7 @@ Live timed scoreboard of `quarz` (`quarz 0.1.0 (pure blood v0.0.23)`, Wave 32 un
 
 - **Wave 32 Unified Build:** `feat/w32-unified` (**2,417/2,417** native tests, **918/918** live E2E, **0** lint findings, `14 MB` binary)
 - **Flags:** `--check-rustfmt --verify-rustc` (+ `--extended` 18-crate Tier-4 preview: `CHECK 18/18`, `LINT 18/18`, `0 FMT_MISMATCH` across all 18 crates, **`NATIVE_BUILD 7/18`**, **`RUN_PARITY 7/18`**, `RUSTC_ORACLE 18/18`)
-- **Bevy 0.19 Foundation Probe (Waves 0-3):** **`11/11` `quarz check` PASS**, **`10/11` `quarz build` `.rlib` PASS** (`294,123` LOC across `bytemuck`, `fixedbitset`, `foldhash`, `glam`, `thiserror`, `hashbrown`, `bevy_ptr`, `bevy_platform`, `bevy_utils`, `bevy_math`; only Wave 3 `bevy_ecs` remaining with `parse_errors=43`).
+- **Bevy 0.19 Foundation Probe (Waves 0-3):** **`11/11` `quarz check` PASS**, **`10/11` `quarz build` `.rlib` PASS** (`294,123` LOC parsed across `bytemuck`, `fixedbitset`, `foldhash`, `glam`, `thiserror`, `hashbrown`, `bevy_ptr`, `bevy_platform`, `bevy_utils`, `bevy_math` into Unix `!<arch>` `.rlib` archives containing `.qmeta` export metadata + ELF64 `.o` symbol/`ret` stubs, not yet full compiled x86-64 function bodies; only Wave 3 `bevy_ecs` remaining with `parse_errors=43`).
 - **Offline mode:** `false` (live sparse-index fetch + SHA-256 verification via `quarz_registry`)
 
 ## Wave 26 -> Wave 32 Progression (Canonical 12-Crate)
@@ -15,7 +15,7 @@ Live timed scoreboard of `quarz` (`quarz 0.1.0 (pure blood v0.0.23)`, Wave 32 un
 | **CHECK** | `12/12` | `12/12` | `12/12` | `12/12` | `12/12` | `12/12` | **`12/12`** | 100% (`18/18` extended + `11/11` Bevy 0.19) |
 | **LINT** | `12/12` | `12/12` | `12/12` | `12/12` | `12/12` | `12/12` | **`12/12`** | 100% (`18/18` extended) |
 | **FMT** | `10/12` | `10/12` | `10/12` | `10/12` | `10/12` | `10/12` | **`10/12`** | `0 FMT_MISMATCH` across all 18 crates |
-| **NATIVE_BUILD** | `1/12` | `4/12` | `4/12` | `5/12` | `6/12` | `6/12` | **`6/12`** (`7/18` extended) | +`10/11` Bevy 0.19 Waves 0-2 `.rlib` builds! |
+| **NATIVE_BUILD** | `1/12` | `4/12` | `4/12` | `5/12` | `6/12` | `6/12` | **`6/12`** (`7/18` extended) | +`10/11` Bevy 0.19 Waves 0-2 `.rlib` (`.qmeta` + `.o` symbol/`ret` stubs) |
 | **RUN_PARITY** | `1/12` | `4/12` | `4/12` | `4/12` | `6/12` | `6/12` | **`6/12`** (`7/18` extended) | `cfg-if`, `fnv`, `adler2`, `bitflags`, `unicode-ident`, `once_cell`, `byteorder` |
 | **RUSTC_ORACLE** | `12/12` | `12/12` | `12/12` | `12/12` | `12/12` | `12/12` | **`12/12`** (`18/18` extended) | 100% live `rustc 1.95.0` oracle |
 
