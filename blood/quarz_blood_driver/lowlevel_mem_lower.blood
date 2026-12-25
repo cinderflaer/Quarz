@@ -624,17 +624,26 @@ priv fn llm_parse_maybe_uninit_type(ty: str) -> Option<str> {
     .Some(inner)
 }
 
+priv fn llm_starts_with_at(src: str, pos: u64, pat: str) -> bool {
+    let plen = pat.len()
+    if pos + plen > src.len() { return false }
+    for k in 0..plen {
+        if src.byte(pos + k) != pat.byte(k) { return false }
+    }
+    true
+}
+
 // Try matching `MaybeUninit::...` / `core::mem::MaybeUninit::...` / `std::mem::MaybeUninit::...`
 // starting at `pos`. Returns `Some((method_name, generic_arg, open_paren_pos, close_paren_pos))`.
 priv fn llm_match_maybe_uninit_call(src: str, pos: u64) -> Option<(str, str, u64, u64)> {
     let n = src.len()
     let p = pos
-    if llm_slice(src, p, p + 11) == "core::mem::" {
+    if llm_starts_with_at(src, p, "core::mem::") {
         p += 11
-    } else if llm_slice(src, p, p + 10) == "std::mem::" {
+    } else if llm_starts_with_at(src, p, "std::mem::") {
         p += 10
     }
-    if llm_slice(src, p, p + 11) != "MaybeUninit" {
+    if !llm_starts_with_at(src, p, "MaybeUninit") {
         return .None
     }
     p += 11
@@ -1104,7 +1113,7 @@ priv fn llm_try_lower_array_lit(mut st: LlmState, src: str, open_pos: u64) -> Op
     if llm_find_top_byte(inner, ';') is .Some(semi) {
         let elem = llm_slice(inner, 0, semi).trim()
         let count = llm_slice(inner, semi + 1, inner.len()).trim()
-        if llm_is_prim_type_name(elem) {
+        if llm_is_prim_type_name(elem) || llm_parse_maybe_uninit_type(elem) is .Some(_) {
             return .None
         }
         if !elem.is_empty() && !count.is_empty() {
@@ -1276,6 +1285,80 @@ priv fn llm_is_bstr_ffi_chain(src: str, end_pos: u64) -> bool {
     mname == "as_ptr" || mname == "as_bytes"
 }
 
+// Preserve `type Name ... = ...;` alias declarations verbatim so RHS array types
+// like `type Buffer = [MaybeUninit<u8>; 4];` are never rewritten as value literals.
+priv fn llm_try_skip_type_alias(src: str, pos: u64) -> Option<u64> {
+    if pos >= 2 && src.byte(pos - 2) == 'r' && src.byte(pos - 1) == '#' {
+        return .None
+    }
+    let n = src.len()
+    let p = llm_skip_ws_and_comments(src, pos + 4)
+    let name_end = llm_scan_ident(src, p)
+    if name_end == p { return .None }
+    let j = name_end
+    let p_depth: u64 = 0
+    let b_depth: u64 = 0
+    let c_depth: u64 = 0
+    let a_depth: u64 = 0
+    let saw_eq = false
+    while j < n {
+        let ch = src.byte(j)
+        if j + 1 < n && ch == '/' && src.byte(j + 1) == '/' {
+            j = llm_scan_line_comment(src, j)
+            continue
+        }
+        if j + 1 < n && ch == '/' && src.byte(j + 1) == '*' {
+            j = llm_scan_block_comment(src, j)
+            continue
+        }
+        let rend = llm_scan_raw_str(src, j)
+        if rend > j {
+            j = rend
+            continue
+        }
+        if ch == 'b' && j + 1 < n && src.byte(j + 1) == '"' {
+            j = llm_scan_str_lit(src, j + 1)
+            continue
+        }
+        if ch == '"' {
+            j = llm_scan_str_lit(src, j)
+            continue
+        }
+        if ch == '\'' {
+            j = llm_scan_char_lit(src, j)
+            continue
+        }
+        if ch == '(' { p_depth += 1 }
+        else if ch == ')' && p_depth > 0 { p_depth -= 1 }
+        else if ch == '[' { b_depth += 1 }
+        else if ch == ']' && b_depth > 0 { b_depth -= 1 }
+        else if ch == '{' { c_depth += 1 }
+        else if ch == '}' {
+            if c_depth == 0 { return .None }
+            c_depth -= 1
+        }
+        else if ch == '<' && p_depth == 0 && b_depth == 0 && c_depth == 0 { a_depth += 1 }
+        else if ch == '>' && p_depth == 0 && b_depth == 0 && c_depth == 0 && a_depth > 0 {
+            if !(j > 0 && (src.byte(j - 1) == '-' || src.byte(j - 1) == '=')) {
+                a_depth -= 1
+            }
+        }
+        else if ch == '=' && p_depth == 0 && b_depth == 0 && c_depth == 0 && a_depth == 0 {
+            if !(j + 1 < n && src.byte(j + 1) == '>') {
+                saw_eq = true
+            }
+        }
+        else if ch == ';' && p_depth == 0 && b_depth == 0 && c_depth == 0 && a_depth == 0 {
+            if saw_eq {
+                return .Some(j + 1)
+            }
+            return .None
+        }
+        j += 1
+    }
+    .None
+}
+
 priv fn llm_lower_inner(mut st: LlmState, src: str) -> str {
     let out = ""
     let n = src.len()
@@ -1297,12 +1380,15 @@ priv fn llm_lower_inner(mut st: LlmState, src: str) -> str {
             i = end
             continue
         }
+        let at_tok_start = i == 0 || !llm_is_ident_cont(src.byte(i - 1))
         // Preserve raw strings (`r"..."`, `r#"..."#`, `br#"..."#`).
-        let raw_end = llm_scan_raw_str(src, i)
-        if raw_end > i {
-            out.push(llm_slice(src, i, raw_end))
-            i = raw_end
-            continue
+        if at_tok_start {
+            let raw_end = llm_scan_raw_str(src, i)
+            if raw_end > i {
+                out.push(llm_slice(src, i, raw_end))
+                i = raw_end
+                continue
+            }
         }
         // Preserve normal string literals.
         if ch == '"' {
@@ -1325,7 +1411,7 @@ priv fn llm_lower_inner(mut st: LlmState, src: str) -> str {
             i = bend
             continue
         }
-        if ch == 'b' && i + 1 < n && src.byte(i + 1) == '"' {
+        if at_tok_start && ch == 'b' && i + 1 < n && src.byte(i + 1) == '"' {
             let bend = llm_scan_str_lit(src, i + 1)
             if !llm_is_bstr_ffi_chain(src, bend) {
                 let body = llm_slice(src, i + 2, bend - 1)
@@ -1344,16 +1430,18 @@ priv fn llm_lower_inner(mut st: LlmState, src: str) -> str {
             continue
         }
         // Byte char literal `b'x'` inside value expressions.
-        let bc_end = llm_scan_byte_char_lit(src, i)
-        if bc_end > i {
-            if llm_decode_byte_char(llm_slice(src, i, bc_end)) is .Some(bv) {
-                out.push("$bv")
+        if at_tok_start {
+            let bc_end = llm_scan_byte_char_lit(src, i)
+            if bc_end > i {
+                if llm_decode_byte_char(llm_slice(src, i, bc_end)) is .Some(bv) {
+                    out.push("$bv")
+                    i = bc_end
+                    continue
+                }
+                out.push(llm_slice(src, i, bc_end))
                 i = bc_end
                 continue
             }
-            out.push(llm_slice(src, i, bc_end))
-            i = bc_end
-            continue
         }
         // Preserve char literals (and skip lifetimes cleanly).
         if ch == '\'' {
@@ -1465,6 +1553,13 @@ priv fn llm_lower_inner(mut st: LlmState, src: str) -> str {
         if llm_is_ident_start(ch) {
             let end = llm_scan_ident(src, i)
             let ident = llm_slice(src, i, end)
+            if ident == "type" {
+                if llm_try_skip_type_alias(src, i) is .Some(end_pos) {
+                    out.push(llm_slice(src, i, end_pos))
+                    i = end_pos
+                    continue
+                }
+            }
             if ident == "const" || ident == "static" {
                 if llm_match_const_bstr_decl(src, i) is .Some(end_pos) {
                     out.push(llm_slice(src, i, end_pos))
