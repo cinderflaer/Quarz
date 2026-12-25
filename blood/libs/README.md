@@ -89,7 +89,7 @@ Every `.blood` file declares `namespace <pkg_name>` on line 1. All packages decl
 
 | Package | Role | Status |
 |---|---|---|
-| [`quarz_codedb`](/blood/libs/quarz_codedb/) | Code-in-a-Database library: BLAKE3 content-addressed semantic store of Rust items, call-graph edges, LZ4-compressed binary snapshots, semantic diffing, bidirectional import/export, and Wave 17 `git-import`/`git-diff` (**`8,044 kB` / `7.86 MB`** Peak RSS on `Alagaësia: World` 175f RO). Wave 18 Stream 6 adds `db symbols` and `db blame` (targeting `< 6.5 MB` Peak RSS). | Shipped (W16–W17); W18 in progress |
+| [`quarz_codedb`](/blood/libs/quarz_codedb/) | Code-in-a-Database library: BLAKE3 content-addressed semantic store of Rust items, call-graph edges, LZ4-compressed binary snapshots, semantic diffing, bidirectional import/export, Wave 17 `git-import`/`git-diff` (`7.86 MB` Peak RSS on `Alagaësia: World` 175f RO), and Wave 18 `db symbols`/`db blame`. | Shipped (W16–W18) |
 
 ## Related Documentation
 

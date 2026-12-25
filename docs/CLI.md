@@ -1,6 +1,6 @@
 # CLI Reference (`quarz-blood`)
 
-`quarz-blood` (also reported as `quarz 0.1.0 (pure blood v0.0.23)`) is built from [`/blood/quarz_blood_driver/`](/blood/quarz_blood_driver/). Every command, flag, and default below is verified against `blood/quarz_blood_driver/lib.blood`, `cli_cmds.blood`, `w16_cmds.blood`, `daemon_check.blood`, and the delegated tool entrypoints on base commit `ee2d0eb86b`.
+`quarz-blood` (also reported as `quarz 0.1.0 (pure blood v0.0.23)`) is built from [`/blood/quarz_blood_driver/`](/blood/quarz_blood_driver/). Every command, flag, and default below is verified against `blood/quarz_blood_driver/lib.blood`, `cli_cmds.blood`, `w16_cmds.blood`, `daemon_check.blood`, and the delegated tool entrypoints on base commit `ec7c79add8`.
 
 ```sh
 quarz-blood <command> [args...]
@@ -10,9 +10,9 @@ quarz-blood <command> [args...]
 
 | Command | Usage & Flags |
 |---|---|
-| `run` | `quarz-blood run <file.rs\|dir\|Cargo.toml>` — expands `mod` declarations, supports virtual Cargo workspaces, compiles to ELF64 in a temp path, executes, and forwards stdout/stderr/exit code. |
-| `build` | `quarz-blood build <file.rs\|dir\|Cargo.toml> [-o <out>] [--emit elf64\|wasm\|aarch64\|pe64\|mir\|ssa\|ast] [--target TRIPLE] [--link-mode single\|multi-obj]` — defaults to `--emit elf64` and `--link-mode single`. Auto-detects virtual Cargo workspaces for `--emit elf64` (`build_cargo_workspace_multi_obj`). `--emit pe64` / `--target x86_64-pc-windows-msvc` emits a validated standalone Windows x86-64 PE32+ executable (`quarz_pe64`). `--link-mode=multi-obj` only supports `--emit elf64`. |
-| `test` | `quarz-blood test [--no-skip\|--all] <file.rs\|dir\|Cargo.toml>` — extracts `#[test] fn` items, uses `quarz_test_runner` transitive BLAKE3 skip cache (bypass with `--no-skip` or `--all`), compiles to ELF64, and reports `passed` / `failed` / `skipped`. |
+| `run` | `quarz-blood run [--release\|-O0..-O3] <file.rs\|dir\|Cargo.toml>` — expands `mod` declarations, supports virtual Cargo workspaces, compiles to ELF64 in a temp path (`--release` sets `-O3`), executes, and forwards stdout/stderr/exit code. |
+| `build` | `quarz-blood build <file.rs\|dir\|Cargo.toml> [-o <out>] [--release\|-O0..-O3] [--emit elf64\|wasm\|aarch64\|pe64\|mir\|ssa\|ast] [--target TRIPLE] [--link-mode single\|multi-obj]` — defaults to `--emit elf64`, `-O0`, and `--link-mode single` (`--release` sets `-O3` for ELF64 optimizing codegen). Auto-detects virtual Cargo workspaces for `--emit elf64` (`build_cargo_workspace_multi_obj`). `--emit pe64` / `--target x86_64-pc-windows-msvc` emits a validated standalone Windows x86-64 PE32+ executable (`quarz_pe64`). `--link-mode=multi-obj` only supports `--emit elf64`. |
+| `test` | `quarz-blood test [--doc\|--no-skip\|--all] <file.rs\|dir\|Cargo.toml>` — extracts `#[test] fn` items, uses `quarz_test_runner` transitive BLAKE3 skip cache (bypass with `--no-skip` or `--all`), compiles to ELF64, and reports `passed` / `failed` / `skipped`. `--doc` executes fenced Rust doctests via `quarz_doc_gen`. |
 | `check` | `quarz-blood check [path] [--no-daemon] [--socket PATH]` — defaults to `.`. Attempts the resident `QRZD` daemon unless `--no-daemon` is set; otherwise runs the compiler frontend/borrow check and `quarz_lint_cli` across up to 10,000 `.rs` files (max depth 32, skipping `.git`, `target`, `.blood`, `.quarz`). |
 | `compile` | `quarz-blood compile <file.rs> [--emit ast\|mir\|ssa\|elf64\|wasm\|aarch64\|pe64] [--target TRIPLE] [-o out]` — defaults to `--emit ast`. Binary targets (`elf64`, `wasm`, `aarch64`, `pe64`) require `-o <output-path>`. |
 
@@ -20,30 +20,30 @@ quarz-blood <command> [args...]
 
 | Command | Usage & Flags |
 |---|---|
-| `lsp` | `quarz-blood lsp [serve\|bench <DIR> [--threads N]\|self-test]` — defaults to `serve` when called with no arguments (**33** routed LSP 3.17 methods). See [`/docs/LSP.md`](/docs/LSP.md). |
+| `lsp` | `quarz-blood lsp [serve\|bench <DIR> [--threads N]\|self-test]` — defaults to `serve` when called with no arguments (**37** routed LSP 3.17 methods). See [`/docs/LSP.md`](/docs/LSP.md). |
 | `daemon` | `quarz-blood daemon <start\|stop\|status\|__serve\|ping\|bench> [--socket PATH] [--idle-secs N] [--json]` — `ping` delegates to `quarz_daemon_client`; all other verbs delegate to `quarz_daemon_server`. |
-| `watch` | `quarz-blood watch <DIR> [--cmd check\|lint\|fmt\|test] [--debounce-ms N] [--once]` — Linux `inotify` watcher (`quarz_watch`). Default debounce is `50` ms. |
+| `watch` | `quarz-blood watch <DIR> [--cmd check\|lint\|fmt\|test] [--debounce-ms N] [--once] [--json]` — Linux `inotify` watcher (`quarz_watch`, daemon-connected via `run_watch_cmd_cli_with_daemon`). Default debounce is `50` ms. |
 
 ## Formatting, Linting, Docs & E2E
 
 | Command | Usage & Flags |
 |---|---|
 | `fmt` | `quarz-blood fmt [--check] [--diff] [--stdin] [--emit stdout\|files] [--json] [--jobs N\|-j N] [--config FILE] [--edition 2021\|2024] [--tab-spaces N] [--max-width N] [bench [KB] \| FILE\|DIR...]` — `--diff` forwards to `quarz_cargo_ops fmt-diff`. Passing a single `.rs` file formats directly to stdout. |
-| `lint`, `clippy` | `quarz-blood lint [--list\|--rules] [--bench [ITERS]] [--fix] [--dry-run] [--deny-warnings] [--allow\|--warn\|--deny\|--forbid NAME] [--json] <file.rs\|dir...>` — runs all **105** rules in `quarz_lint_core` (`RULE_COUNT = 105`). Defaults target to `.` and `--bench` iterations to `12`. Exits `1` if any `Deny` or `Forbid` finding occurs. |
-| `doc` | `quarz-blood doc <file.rs> [--format html\|md]` — extracts doc comments via `quarz_doc_gen` and renders HTML (default) or Markdown. |
-| `e2e-test` | `quarz-blood e2e-test run <quarz-bin> [--json] [--filter <subcmd>]` — executes `quarz_e2e_suite` against a compiled `quarz` binary inside isolated `TempDir` directories (**50/50** passing in W17). |
+| `lint`, `clippy` | `quarz-blood lint [--list\|--rules] [--bench [ITERS]] [--fix] [--dry-run] [--deny-warnings] [--allow\|--warn\|--deny\|--forbid NAME] [--json] <file.rs\|dir...>` — runs all **130** rules in `quarz_lint_core` (`RULE_COUNT = 130`). Defaults target to `.` and `--bench` iterations to `12`. Exits `1` if any `Deny` or `Forbid` finding occurs. |
+| `doc` | `quarz-blood doc <file.rs\|dir> [--format html\|md] [--out DIR] [--name NAME]` — extracts `//!`/`///` doc comments via `quarz_doc_gen`. Passing a directory or `--out DIR` generates a multi-file HTML site (`index.html`, inline CSS, `search-index.json`, default `target/doc`). |
+| `e2e-test` | `quarz-blood e2e-test run <quarz-bin> [--json] [--filter <subcmd>]` — executes `quarz_e2e_suite` against a compiled `quarz` binary inside isolated `TempDir` directories (**124/124** passing in W18; expanding to **180+** in W19). |
 | `rules` | `quarz-blood rules [repo_dir]` — runs `git ls-files` in `repo_dir` (default `.`) and reports tracked file count. |
 
 ## Registry, Cargo & Build Host Operations
 
 | Command | Delegated Package | Notes |
 |---|---|---|
-| `fetch`, `update`, `vendor`, `search` | `quarz_registry` | RFC 2789 crates.io sparse registry client, SHA-256 + gzip/tar safe unpacker, `--manifest-path P` support on `fetch`/`update`, and offline `vendor [DIR]`. |
+| `fetch`, `update`, `vendor`, `search`, `remove`, `tree`, `extern-crates` | `quarz_registry` | RFC 2789 crates.io sparse registry client, SHA-256 + gzip/tar safe unpacker, `--manifest-path P` on `fetch`/`update`, `--backtrack` on `update`, offline `vendor [DIR]`, `remove`, `tree`, and `extern-crates`. |
 | `add` | `quarz_registry` / `quarz_cargo_ops` | Auto-resolves latest version via `quarz_registry` by default; forwards to `quarz_cargo_ops` when `--path`, `--git`, `--version`, or `@` is present. |
-| `tree`, `remove`, `expand`, `audit`, `bloat` | `quarz_cargo_ops` | Forwarded directly with remaining arguments. |
+| `expand`, `audit`, `bloat` | `quarz_cargo_ops` | Forwarded directly with remaining arguments. |
 | `metadata` | `quarz_build_host` | Forwarded as `quarz-build-host metadata [args...]`. |
 | `plan` | `quarz_build_host` | Virtual workspace topological build DAG (`--root DIR`, `--target-dir DIR`, `-p PKG`, `--workspace`, `--lib\|--bins\|--bin NAME`, `--features F\|--all-features\|--no-default-features`, `--release`, `--json`). |
-| `db` | `quarz_codedb` | Content-addressed AST/call-graph code database (`db import\|query\|diff\|export\|git-import\|git-diff`). |
+| `db` | `quarz_codedb` | Content-addressed AST/call-graph code database (`db import\|query\|symbols\|blame\|diff\|export\|git-import\|git-diff`). |
 | `mem-profile` | `quarz_blood_driver` | Reports live Linux `VmRSS` / `VmHWM` from `/proc/self/status` (`--json`, optional LSP dir workload) and proc-macro derive count (`22` built-in derives). |
 
 ## Store, Scaffolding & Diagnostics
@@ -67,14 +67,13 @@ quarz-blood <command> [args...]
 | `version`, `--version` | Prints `quarz 0.1.0 (pure blood v0.0.23)`. |
 | `help`, `-h`, `--help` | Prints concise usage text and exits `0`. |
 
-## Wave 18 Stream 6 Extensions (In Progress)
+## Wave 19 Additions (In Progress)
 
-Being integrated on sibling `w18/doc-*` branches (not yet merged on `ee2d0eb86b`):
+Planned on Wave 19 feature branches (not yet merged on `ec7c79add8`):
 
-- `quarz-blood doc` (`quarz_doc_gen`) — multi-file crate/workspace `//!`/`///` extraction, self-contained HTML site (`index.html`, per-module HTML, inline CSS, client-side `search-index.json`), strict HTML escaping, and doctest extraction/execution (`ignore`, `no_run`, `compile_fail`, hidden `# ` lines; honors `QUARZ_BIN`).
-- `quarz-blood db symbols <db> [query]` — direct snapshot symbol lookup without writing files to disk.
-- `quarz-blood db blame <db> <path>` — line-origin commit attribution across git-imported snapshot history.
-- `quarz-blood e2e-test` (`quarz_e2e_suite`) — expansion from `50` to `100+` live compiled-binary E2E tests covering every command and error path.
+- `quarz_loc` (`/blood/tools/quarz_loc/`) — streaming `.gitignore`-aware code/comment/blank/cyclomatic counter (`tokei`/`scc` replacement) with `--json`, `--files`, and `--sort code|lines|files|bytes`.
+- `quarz_e2e_suite` — expansion from **124** to **180+** live compiled-binary E2E tests.
+- See [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md) for the full ecosystem replacement status.
 
 ## Environment Variables
 

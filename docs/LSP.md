@@ -15,12 +15,12 @@ quarz-blood lsp self-test                   # built-in initialize -> didOpen -> 
 - **Core state & index (`quarz_lsp_core`):** Tracks server lifecycle (`Uninitialized`, `Initialized`, `ShuttingDown`, `Exited`), open UTF-16 documents, diagnostics, and `WorkspaceIndex`.
 - **Workspace scanning:** `initialize` reads `rootUri`, `rootPath`, or `workspaceFolders[0].uri` and runs `WorkspaceIndex.scan_workspace(root_dir, 12)` (`DEFAULT_SCAN_THREADS = 12`).
 - **Incremental sync:** Advertises `textDocumentSync: { openClose: true, change: 2, save: { includeText: true } }`. Every `didOpen`, `didChange`, and `didSave` re-indexes the document and pushes `textDocument/publishDiagnostics`.
-- **Formatting & lint integration:** Uses `quarz_fmt` (**0 diffs** across 175 files on `Alagaësia: World`) for document/range formatting and `quarz_lint_core` (**105** rules) for diagnostics.
+- **Formatting & lint integration:** Uses `quarz_fmt` (**0 diffs** across 105 `ripgrep`, 208 `serde`, and 175 `Alagaësia: World` files) for document/range formatting and `quarz_lint_core` (**130** rules) for diagnostics.
 - **Cancellation:** Honors `$/cancelRequest` and returns JSON-RPC error `-32800` for cancelled requests.
 
-## Supported LSP Methods (33 Routed)
+## Supported LSP Methods (37 Routed)
 
-Verified directly against `route_message` in `/blood/tools/quarz_lsp_server/main.blood` on base commit `ee2d0eb86b`:
+Verified directly against `route_message` in `/blood/tools/quarz_lsp_server/main.blood` on base commit `ec7c79add8`:
 
 | Category | Method | Server Capability / Notes |
 |---|---|---|
@@ -53,10 +53,14 @@ Verified directly against `route_message` in `/blood/tools/quarz_lsp_server/main
 | Structure | `textDocument/documentHighlight` | Same-symbol highlights in active document |
 | Structure | `textDocument/foldingRange` | Collapsible block/item folding ranges |
 | Structure | `textDocument/selectionRange` | Nested syntactic selection expansion |
+| Structure | `textDocument/linkedEditingRange` | Synchronized editing ranges for local symbols |
 | Lens | `textDocument/codeLens` | Item code lenses |
 | Hierarchy | `textDocument/prepareCallHierarchy` | Resolves call hierarchy item at cursor |
 | Hierarchy | `callHierarchy/incomingCalls` | Incoming callers across workspace index |
 | Hierarchy | `callHierarchy/outgoingCalls` | Outgoing callees from item |
+| Hierarchy | `textDocument/prepareTypeHierarchy` | Resolves type hierarchy item at cursor |
+| Hierarchy | `typeHierarchy/supertypes` | Supertraits / parent types |
+| Hierarchy | `typeHierarchy/subtypes` | Subtypes / implementors |
 
 Semantic token types: `namespace`, `type`, `class`, `enum`, `interface`, `struct`, `typeParameter`, `parameter`, `variable`, `property`, `enumMember`, `function`, `method`, `macro`, `keyword`, `comment`, `string`, `number`, `operator`.
 Semantic token modifiers: `declaration`, `definition`, `readonly`, `static`, `deprecated`, `public`.
@@ -64,6 +68,13 @@ Semantic token modifiers: `declaration`, `definition`, `readonly`, `static`, `de
 ## Verified Latency & Memory (`--release --opt 3`)
 
 Measured on Linux 7.3.10 x86_64 (AMD Ryzen 5 7600, 12T) via `quarz lsp bench`:
+
+### Wave 18 Quiet-Host `lsp bench` (12T)
+
+| Corpus | Cold Index | `VmRSS / VmHWM` | `RSS Δ` | `definition` | `hover` | `docSym` | `didChange` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `ripgrep` (105f, 5,201 sym) | **`13 ms`** | **`10.7 MB`** (`10,972 kB`) | **`7.13 MB`** | **`970 ns`** | `2.52 µs` | `1.98 µs` | `131 µs` |
+| `Alagaësia: World` (175f RO, 4,335 sym) | **`20 ms`** | **`11.4 MB`** (`11,664 kB`) | **`7.89 MB`** (**-82.8% vs W15**) | **`520 ns`** | `1.33 µs` | `1.49 µs` | `247 µs` |
 
 ### Wave 17 RAM Reduction (vs. Wave 15 & Wave 16)
 
