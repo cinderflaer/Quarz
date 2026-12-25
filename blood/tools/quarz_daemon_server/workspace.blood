@@ -1,15 +1,37 @@
 namespace quarz_daemon_server
 
 // Workspace integration wiring `quarz_daemon_session` (`UpperSession`),
-// `quarz_watch` (`InotifyWatcher`), and `quarz_cas` (compact v2 + 4 GiB quota)
-// into the resident pure-Blood daemon server.
+// `quarz_watch` (`InotifyWatcher`), `quarz_lz4` (cold RAM snapshots),
+// and `quarz_cas` (compact v2 + 4 GiB quota) into the resident pure-Blood daemon server.
 
 priv const MAX_DISCOVERED_FILES: u64 = 4_096
+priv const SNAPSHOT_MAGIC: u32 = 0x5357_5A51 // "QZWS" LE
+priv const SNAPSHOT_VERSION: u8 = 1
+priv const MAX_SNAPSHOT_RAW_BYTES: u64 = 64 * 1024 * 1024
+
+pub const DEFAULT_MAX_RSS_MB: u64 = 64
+pub const DEFAULT_MAX_RSS_BYTES: u64 = 67_108_864
+
+/// LZ4-compressed cold snapshot of a workspace's metadata and cached check outcome.
+pub struct CompressedSnapshot {
+    pub raw_len: u64
+    pub lz4_bytes: Vec<u8>
+}
+
+/// Decoded snapshot payload restored when rehydrating a cold workspace.
+pub struct WorkspaceSnapshot {
+    pub crates: Vec<quarz_daemon_session.CrateSpec>
+    pub known_files: Set<str>
+    pub cas_key: str
+    pub last_outcome_stdout: str
+    pub last_outcome_stderr: str
+    pub last_outcome_exit: u8
+}
 
 priv struct WorkspaceEntry {
     root_dir: str
     crates: Vec<quarz_daemon_session.CrateSpec>
-    file_cache: Map<str, str>
+    known_files: Set<str>
     session: quarz_daemon_session.UpperSession
     watcher: quarz_watch.InotifyWatcher
     cas_key: str = ""
@@ -17,6 +39,9 @@ priv struct WorkspaceEntry {
     last_outcome_stderr: str = ""
     last_outcome_exit: u8 = 0
     warm: bool = false
+    cold_snapshot: Option<CompressedSnapshot> = .None
+    is_cold: bool = false
+    last_used_seq: u64 = 0
 }
 
 pub struct WorkspaceManager {
@@ -24,10 +49,31 @@ pub struct WorkspaceManager {
     priv entry_index: Map<str, u64>
     priv cas_root: str
     priv quota: quarz_cas.CasQuotaConfig
+    pub max_rss_bytes: u64 = DEFAULT_MAX_RSS_BYTES
+    pub lru_clock: u64 = 0
+    pub evictions: u64 = 0
+    pub cold_demotions: u64 = 0
     pub last_path_kind: quarz_daemon_session.CheckPathKind = .Cold
     pub last_files_parsed: u64 = 0
     pub last_files_checked: u64 = 0
     pub last_cas_key: str = ""
+}
+
+/// Parses `QUARZ_DAEMON_MAX_RSS_MB` value, defaulting to `DEFAULT_MAX_RSS_MB` on empty/invalid/zero.
+pub fn parse_max_rss_mb(raw: str) -> u64 {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return DEFAULT_MAX_RSS_MB }
+    let parsed = (try std.num.parse_u64(trimmed)).ok() ?? return DEFAULT_MAX_RSS_MB
+    if parsed == 0 { DEFAULT_MAX_RSS_MB } else { parsed }
+}
+
+/// Reads `QUARZ_DAEMON_MAX_RSS_MB` from the environment and converts to bytes (default 64 MiB).
+pub fn max_rss_bytes_from_env() -> u64 needs { std.sys.Env } {
+    let raw = std.sys.Env.var("QUARZ_DAEMON_MAX_RSS_MB") ?? ""
+    let mb = parse_max_rss_mb(raw)
+    let max_mb = std.u64.MAX / (1024 * 1024)
+    let clamped = if mb > max_mb { max_mb } else { mb }
+    clamped * 1024 * 1024
 }
 
 pub fn workspace_manager_new(cas_root: str, max_cache_bytes: u64) -> WorkspaceManager {
@@ -43,8 +89,20 @@ pub fn workspace_manager_default(cas_root: str) -> WorkspaceManager {
     workspace_manager_new(cas_root, quarz_cas.DEFAULT_CACHE_MAX_BYTES)
 }
 
+pub fn workspace_manager_set_max_rss_bytes(mut mgr: WorkspaceManager, bytes: u64) {
+    mgr.max_rss_bytes = bytes
+}
+
 pub fn workspace_manager_count(mgr: WorkspaceManager) -> u32 {
     mgr.entries_vec.len().to_u32()
+}
+
+priv fn workspace_manager_is_cold(mgr: WorkspaceManager, dir: str) -> bool {
+    let norm_dir = if dir.is_empty() { "." } else { dir }
+    match mgr.entry_index.lookup(norm_dir) {
+        .Some(idx) => mgr.entries_vec[idx].is_cold,
+        .None => false,
+    }
 }
 
 pub fn workspace_manager_close(mut mgr: WorkspaceManager) needs { quarz_watch.InotifyLibc } {
@@ -53,6 +111,267 @@ pub fn workspace_manager_close(mut mgr: WorkspaceManager) needs { quarz_watch.In
     }
     mgr.entries_vec.clear()
     mgr.entry_index = Map.new()
+}
+
+// ---------- LZ4 cold snapshot encoding / decoding ----------
+
+priv fn snap_push_str(mut buf: std.bytes.Bytes, s: str) {
+    buf.push_u32_le(s.len().to_u32())
+    buf.push_str(s)
+}
+
+priv fn snap_read_u32(data: [u8], mut pos: u64) -> Result<u32, str> {
+    if pos > data.len() || data.len() - pos < 4 {
+        return .Err("snapshot truncated reading u32")
+    }
+    let v = std.bytes.load_u32_le(data, pos)
+    pos += 4
+    .Ok(v)
+}
+
+priv fn snap_read_str(data: [u8], mut pos: u64) -> Result<str, str> {
+    let n = snap_read_u32(data, mut pos)?.to_u64()
+    if pos > data.len() || data.len() - pos < n {
+        return .Err("snapshot truncated reading str")
+    }
+    let s = match try std.text.from_utf8_slice(data[pos..pos + n]) {
+        .Ok(t) => t,
+        .Err(_) => return .Err("snapshot contains invalid utf-8"),
+    }
+    pos += n
+    .Ok(s)
+}
+
+/// Encodes workspace metadata and cached outcome into a compact binary buffer and LZ4-compresses it.
+pub fn compress_workspace_snapshot(
+    crates: Vec<quarz_daemon_session.CrateSpec>,
+    known_files: Set<str>,
+    cas_key: str,
+    last_outcome_stdout: str,
+    last_outcome_stderr: str,
+    last_outcome_exit: u8,
+) -> Result<CompressedSnapshot, str> {
+    let buf = std.bytes.Bytes.with_capacity(256 + last_outcome_stdout.len() + last_outcome_stderr.len())
+    buf.push_u32_le(SNAPSHOT_MAGIC)
+    buf.push_byte(SNAPSHOT_VERSION)
+    buf.push_byte(last_outcome_exit)
+    buf.push_u32_le(crates.len().to_u32())
+    for c in crates {
+        snap_push_str(mut buf, c.name)
+        snap_push_str(mut buf, c.root_dir)
+        buf.push_u32_le(c.files.len().to_u32())
+        for f in c.files {
+            snap_push_str(mut buf, f)
+        }
+        buf.push_u32_le(c.deps.len().to_u32())
+        for d in c.deps {
+            snap_push_str(mut buf, d)
+        }
+    }
+    snap_push_str(mut buf, cas_key)
+    snap_push_str(mut buf, last_outcome_stdout)
+    snap_push_str(mut buf, last_outcome_stderr)
+    buf.push_u32_le(known_files.len().to_u32())
+    for p in known_files.items_view() {
+        snap_push_str(mut buf, p)
+    }
+
+    let raw_view = buf.view_of()
+    let raw_len = raw_view.len()
+    if raw_len > MAX_SNAPSHOT_RAW_BYTES {
+        return .Err("snapshot exceeds max raw size")
+    }
+    let comp = quarz_lz4.new_compressor()
+    let lz4_bytes: Vec<u8> = []
+    match try quarz_lz4.compress_block_into(mut comp, raw_view, mut lz4_bytes) {
+        .Ok(()) => .Ok(CompressedSnapshot { raw_len, lz4_bytes }),
+        .Err(e) => .Err("lz4 compress failed: $e"),
+    }
+}
+
+/// Decompresses and validates an LZ4-compressed workspace snapshot.
+pub fn decompress_workspace_snapshot(snap: CompressedSnapshot) -> Result<WorkspaceSnapshot, str> {
+    if snap.raw_len == 0 || snap.raw_len > MAX_SNAPSHOT_RAW_BYTES {
+        return .Err("snapshot raw_len out of bounds")
+    }
+    let raw: Vec<u8> = []
+    match try quarz_lz4.decompress_block_into(snap.lz4_bytes.view_of(), snap.raw_len, mut raw) {
+        .Ok(()) => {},
+        .Err(e) => return .Err("lz4 decompress failed: $e"),
+    }
+    if raw.len() != snap.raw_len {
+        return .Err("snapshot length mismatch after decompress")
+    }
+    let data = raw.view_of()
+    let pos: u64 = 0
+    let magic = snap_read_u32(data, mut pos)?
+    if magic != SNAPSHOT_MAGIC {
+        return .Err("bad snapshot magic")
+    }
+    if pos > data.len() || data.len() - pos < 2 {
+        return .Err("snapshot truncated reading header")
+    }
+    let ver = data[pos]
+    pos += 1
+    if ver != SNAPSHOT_VERSION {
+        return .Err("unsupported snapshot version: $ver")
+    }
+    let exit_code = data[pos]
+    pos += 1
+
+    let crate_count = snap_read_u32(data, mut pos)?.to_u64()
+    let crates: Vec<quarz_daemon_session.CrateSpec> = Vec.with_capacity(crate_count)
+    for _ in 0..crate_count {
+        let name = snap_read_str(data, mut pos)?
+        let root_dir = snap_read_str(data, mut pos)?
+        let file_count = snap_read_u32(data, mut pos)?.to_u64()
+        let files: Vec<str> = Vec.with_capacity(file_count)
+        for _ in 0..file_count {
+            files.push(snap_read_str(data, mut pos)?)
+        }
+        let dep_count = snap_read_u32(data, mut pos)?.to_u64()
+        let deps: Vec<str> = Vec.with_capacity(dep_count)
+        for _ in 0..dep_count {
+            deps.push(snap_read_str(data, mut pos)?)
+        }
+        crates.push(quarz_daemon_session.CrateSpec { name, root_dir, files, deps })
+    }
+
+    let cas_key = snap_read_str(data, mut pos)?
+    let last_outcome_stdout = snap_read_str(data, mut pos)?
+    let last_outcome_stderr = snap_read_str(data, mut pos)?
+    let known_count = snap_read_u32(data, mut pos)?.to_u64()
+    let known_files: Set<str> = Set.new()
+    for _ in 0..known_count {
+        let _ = known_files.insert(snap_read_str(data, mut pos)?)
+    }
+    if pos != data.len() {
+        return .Err("snapshot has trailing bytes")
+    }
+    .Ok(WorkspaceSnapshot {
+        crates,
+        known_files,
+        cas_key,
+        last_outcome_stdout,
+        last_outcome_stderr,
+        last_outcome_exit: exit_code,
+    })
+}
+
+priv fn demote_workspace_to_cold(mut entry: WorkspaceEntry) -> bool {
+    if entry.is_cold { return false }
+    let snap = match compress_workspace_snapshot(
+        entry.crates,
+        entry.known_files,
+        entry.cas_key,
+        entry.last_outcome_stdout,
+        entry.last_outcome_stderr,
+        entry.last_outcome_exit,
+    ) {
+        .Ok(s) => s,
+        .Err(_) => return false,
+    }
+    entry.cold_snapshot = .Some(move snap)
+    entry.session = quarz_daemon_session.UpperSession.new()
+    entry.crates = []
+    entry.known_files = Set.new()
+    entry.last_outcome_stdout = ""
+    entry.last_outcome_stderr = ""
+    entry.is_cold = true
+    true
+}
+
+priv fn rehydrate_workspace_from_cold(mut entry: WorkspaceEntry) -> bool {
+    if !entry.is_cold { return true }
+    let snap_opt = std.mem.replace(mut entry.cold_snapshot, .None)
+    let .Some(snap) = snap_opt else {
+        entry.is_cold = false
+        return false
+    }
+    match decompress_workspace_snapshot(snap) {
+        .Ok(ws) => {
+            entry.crates = ws.crates
+            entry.known_files = ws.known_files
+            entry.cas_key = ws.cas_key
+            entry.last_outcome_stdout = ws.last_outcome_stdout
+            entry.last_outcome_stderr = ws.last_outcome_stderr
+            entry.last_outcome_exit = ws.last_outcome_exit
+            entry.is_cold = false
+            true
+        },
+        .Err(_) => {
+            entry.is_cold = false
+            false
+        },
+    }
+}
+
+priv fn rebuild_entry_index(mut mgr: WorkspaceManager) {
+    let idx: Map<str, u64> = Map.new()
+    for i in 0..mgr.entries_vec.len() {
+        idx.insert(mgr.entries_vec[i].root_dir.clone(), i)
+    }
+    mgr.entry_index = idx
+}
+
+/// Enforces `mgr.max_rss_bytes`:
+/// 1. Demotes inactive warm workspaces (oldest `last_used_seq` first) to LZ4-compressed cold snapshots.
+/// 2. If still over budget and more than 1 workspace is tracked, evicts the LRU inactive workspace
+///    (closing its `InotifyWatcher` cleanly) and increments `mgr.evictions`.
+pub fn enforce_rss_budget(
+    mut mgr: WorkspaceManager,
+    current_rss_bytes: u64,
+    active_dir: str,
+) needs { quarz_watch.InotifyLibc } {
+    if mgr.max_rss_bytes == 0 || current_rss_bytes <= mgr.max_rss_bytes {
+        return
+    }
+    // Phase 1: demote inactive warm workspaces oldest-first.
+    loop {
+        let found = false
+        let oldest_idx: u64 = 0
+        let oldest_seq: u64 = std.u64.MAX
+        for i in 0..mgr.entries_vec.len() {
+            let e = mgr.entries_vec[i]
+            if !e.is_cold && e.root_dir != active_dir && e.last_used_seq <= oldest_seq {
+                oldest_seq = e.last_used_seq
+                oldest_idx = i
+                found = true
+            }
+        }
+        if !found { break }
+        if demote_workspace_to_cold(mut mgr.entries_vec[oldest_idx]) {
+            mgr.cold_demotions += 1
+        } else {
+            break
+        }
+    }
+    // Phase 2: if still over budget and multiple workspaces exist, evict LRU inactive workspace.
+    if mgr.entries_vec.len() > 1 && current_rss_bytes > mgr.max_rss_bytes {
+        let found = false
+        let oldest_idx: u64 = 0
+        let oldest_seq: u64 = std.u64.MAX
+        for i in 0..mgr.entries_vec.len() {
+            let e = mgr.entries_vec[i]
+            if e.root_dir != active_dir && e.last_used_seq <= oldest_seq {
+                oldest_seq = e.last_used_seq
+                oldest_idx = i
+                found = true
+            }
+        }
+        if found {
+            quarz_watch.watcher_close(mut mgr.entries_vec[oldest_idx].watcher)
+            let last = mgr.entries_vec.len() - 1
+            let tail_opt: Option<WorkspaceEntry> = try mgr.entries_vec.pop()
+            if tail_opt is .Some(tail) {
+                if oldest_idx < last {
+                    mgr.entries_vec[oldest_idx] = move tail
+                }
+            }
+            rebuild_entry_index(mut mgr)
+            mgr.evictions += 1
+        }
+    }
 }
 
 priv fn collect_rs_files(dir: str, mut out_files: Vec<str>, mut out_dirs: Vec<str>) needs { std.sys.Fs } {
@@ -148,6 +467,16 @@ priv fn discover_crates_and_dirs(root_dir: str) -> (Vec<quarz_daemon_session.Cra
     (crates, watch_dirs)
 }
 
+priv fn build_known_files(crates: Vec<quarz_daemon_session.CrateSpec>) -> Set<str> {
+    let known: Set<str> = Set.new()
+    for c in crates {
+        for f in c.files {
+            let _ = known.insert(f.clone())
+        }
+    }
+    known
+}
+
 priv fn store_outcome_cas(
     cas_root: str,
     quota: quarz_cas.CasQuotaConfig,
@@ -186,16 +515,47 @@ priv fn read_all_crate_files(crates: Vec<quarz_daemon_session.CrateSpec>) -> Map
     cache
 }
 
-priv fn entry_check_cold(mut entry: WorkspaceEntry) -> quarz_daemon_session.CheckOutcome {
+priv fn read_paths_temp(paths: Vec<str>) -> Map<str, str> needs { std.sys.Fs } {
+    let cache: Map<str, str> = Map.new()
+    for p in paths {
+        let res: Option<str> = try std.sys.Fs.read_text(p)
+        if res is .Some(text) {
+            cache.insert(p.clone(), text)
+        }
+    }
+    cache
+}
+
+priv fn entry_check_cold(mut entry: WorkspaceEntry) -> quarz_daemon_session.CheckOutcome needs { std.sys.Fs } {
+    let temp_cache = read_all_crate_files(entry.crates)
     let session = std.mem.replace(mut entry.session, quarz_daemon_session.UpperSession.new())
-    let outcome = session.check_cold(entry.crates) { p => entry.file_cache.lookup(p) }
+    let outcome = session.check_cold(entry.crates) { p => temp_cache.lookup(p) }
     entry.session = session
     outcome
 }
 
-priv fn entry_check_incremental(mut entry: WorkspaceEntry, dirty_rs: Vec<str>) -> quarz_daemon_session.CheckOutcome {
+priv fn entry_check_incremental(
+    mut entry: WorkspaceEntry,
+    dirty_rs: Vec<str>,
+) -> quarz_daemon_session.CheckOutcome needs { std.sys.Fs } {
     let session = std.mem.replace(mut entry.session, quarz_daemon_session.UpperSession.new())
-    let outcome = session.check_incremental(dirty_rs) { p => entry.file_cache.lookup(p) }
+    if dirty_rs.is_empty() && session.is_warm() {
+        let outcome = session.check_incremental([]) { _ => .None }
+        entry.session = session
+        return outcome
+    }
+    let temp_cache = if session.is_warm() && !dirty_rs.is_empty() {
+        let dirty_map = read_paths_temp(dirty_rs)
+        let needs_full = session.would_sig_invalidate(dirty_rs) { p => dirty_map.lookup(p) }
+        if needs_full {
+            read_all_crate_files(entry.crates)
+        } else {
+            dirty_map
+        }
+    } else {
+        read_all_crate_files(entry.crates)
+    }
+    let outcome = session.check_incremental(dirty_rs) { p => temp_cache.lookup(p) }
     entry.session = session
     outcome
 }
@@ -221,14 +581,25 @@ priv fn update_cas_if_changed(
 }
 
 /// Checks `dir` using watch-then-scan (`InotifyWatcher`) + in-RAM `UpperSession`
-/// incremental body-only splicing + compact v2 `quarz_cas` artifact caching.
+/// incremental body-only splicing (without retaining raw `.rs` source text) +
+/// LZ4 cold snapshots + `QUARZ_DAEMON_MAX_RSS_MB` LRU eviction + compact v2 `quarz_cas`.
 pub fn check_workspace_dir(
     mut mgr: WorkspaceManager,
     dir: str,
 ) -> RunResult needs { std.sys.Fs, quarz_watch.InotifyLibc } {
     let norm_dir = if dir.is_empty() { "." } else { dir }
-    match mgr.entry_index.lookup(norm_dir) {
+    mgr.lru_clock += 1
+    let seq = mgr.lru_clock
+    let result = match mgr.entry_index.lookup(norm_dir) {
         .Some(idx) => {
+            mgr.entries_vec[idx].last_used_seq = seq
+            let was_cold = mgr.entries_vec[idx].is_cold
+            let rehydrated_ok = if was_cold {
+                rehydrate_workspace_from_cold(mut mgr.entries_vec[idx])
+            } else {
+                true
+            }
+
             // Drain kernel inotify queue without blocking.
             let batch = match try quarz_watch.drain_events(mut mgr.entries_vec[idx].watcher) {
                 .Ok(b) => b,
@@ -238,57 +609,95 @@ pub fn check_workspace_dir(
                 },
             }
 
-            if batch.overflow {
-                mgr.entries_vec[idx].session.mark_overflow()
-                mgr.entries_vec[idx].file_cache = read_all_crate_files(mgr.entries_vec[idx].crates)
-                let outcome = entry_check_incremental(mut mgr.entries_vec[idx], [])
-                let new_cas = update_cas_if_changed(mut mgr.entries_vec[idx], mgr.cas_root, mgr.quota, outcome)
-                mgr.last_path_kind = outcome.path_kind
-                mgr.last_files_parsed = outcome.files_parsed
-                mgr.last_files_checked = outcome.files_checked
-                mgr.last_cas_key = new_cas
-                return outcome_to_run_result(outcome, false)
-            }
-
-            let dirty_rs: Vec<str> = []
-            let has_new_rs = false
-            for p in batch.dirty_files.items_view() {
-                if p.ends_with(".rs") {
-                    if !mgr.entries_vec[idx].file_cache.contains(p) {
-                        has_new_rs = true
+            if was_cold && rehydrated_ok && !batch.overflow {
+                let any_dirty_rs = for p in batch.dirty_files.items_view() {
+                    if p.ends_with(".rs") {
+                        break true
                     }
-                    dirty_rs.push(p.clone())
-                    let res: Option<str> = try std.sys.Fs.read_text(p)
-                    match res {
-                        .Some(text) => mgr.entries_vec[idx].file_cache.insert(p.clone(), text),
-                        .None => { let _ = mgr.entries_vec[idx].file_cache.remove(p) },
-                    }
+                } else {
+                    false
                 }
-            }
-
-            let outcome = if has_new_rs {
+                if !any_dirty_rs {
+                    mgr.last_path_kind = .WarmHit
+                    mgr.last_files_parsed = 0
+                    mgr.last_files_checked = 0
+                    mgr.last_cas_key = mgr.entries_vec[idx].cas_key.clone()
+                    RunResult {
+                        stdout: mgr.entries_vec[idx].last_outcome_stdout.clone(),
+                        stderr: mgr.entries_vec[idx].last_outcome_stderr.clone(),
+                        exit_code: mgr.entries_vec[idx].last_outcome_exit,
+                        cached_hit: true,
+                    }
+                } else {
+                    let (new_crates, watch_dirs) = discover_crates_and_dirs(norm_dir)
+                    match try quarz_watch.watch_probe_dirs(mut mgr.entries_vec[idx].watcher, watch_dirs) {
+                        .Ok(_) => {},
+                        .Err(_) => {},
+                    }
+                    mgr.entries_vec[idx].known_files = build_known_files(new_crates)
+                    mgr.entries_vec[idx].crates = new_crates
+                    let outcome = entry_check_cold(mut mgr.entries_vec[idx])
+                    let next_cas = update_cas_if_changed(mut mgr.entries_vec[idx], mgr.cas_root, mgr.quota, outcome)
+                    mgr.last_path_kind = outcome.path_kind
+                    mgr.last_files_parsed = outcome.files_parsed
+                    mgr.last_files_checked = outcome.files_checked
+                    mgr.last_cas_key = next_cas
+                    outcome_to_run_result(outcome, false)
+                }
+            } else if was_cold || batch.overflow {
+                if batch.overflow {
+                    mgr.entries_vec[idx].session.mark_overflow()
+                }
                 let (new_crates, watch_dirs) = discover_crates_and_dirs(norm_dir)
                 match try quarz_watch.watch_probe_dirs(mut mgr.entries_vec[idx].watcher, watch_dirs) {
                     .Ok(_) => {},
                     .Err(_) => {},
                 }
+                mgr.entries_vec[idx].known_files = build_known_files(new_crates)
                 mgr.entries_vec[idx].crates = new_crates
-                mgr.entries_vec[idx].file_cache = read_all_crate_files(mgr.entries_vec[idx].crates)
-                entry_check_cold(mut mgr.entries_vec[idx])
+                let outcome = entry_check_cold(mut mgr.entries_vec[idx])
+                let new_cas = update_cas_if_changed(mut mgr.entries_vec[idx], mgr.cas_root, mgr.quota, outcome)
+                mgr.last_path_kind = outcome.path_kind
+                mgr.last_files_parsed = outcome.files_parsed
+                mgr.last_files_checked = outcome.files_checked
+                mgr.last_cas_key = new_cas
+                outcome_to_run_result(outcome, false)
             } else {
-                entry_check_incremental(mut mgr.entries_vec[idx], dirty_rs)
+                let dirty_rs: Vec<str> = []
+                let has_new_rs = false
+                for p in batch.dirty_files.items_view() {
+                    if p.ends_with(".rs") {
+                        if !mgr.entries_vec[idx].known_files.contains(p) {
+                            has_new_rs = true
+                        }
+                        dirty_rs.push(p.clone())
+                    }
+                }
+
+                let outcome = if has_new_rs {
+                    let (new_crates, watch_dirs) = discover_crates_and_dirs(norm_dir)
+                    match try quarz_watch.watch_probe_dirs(mut mgr.entries_vec[idx].watcher, watch_dirs) {
+                        .Ok(_) => {},
+                        .Err(_) => {},
+                    }
+                    mgr.entries_vec[idx].known_files = build_known_files(new_crates)
+                    mgr.entries_vec[idx].crates = new_crates
+                    entry_check_cold(mut mgr.entries_vec[idx])
+                } else {
+                    entry_check_incremental(mut mgr.entries_vec[idx], dirty_rs)
+                }
+                let is_warm_hit = outcome.path_kind == .WarmHit
+                let next_cas = if !is_warm_hit {
+                    update_cas_if_changed(mut mgr.entries_vec[idx], mgr.cas_root, mgr.quota, outcome)
+                } else {
+                    mgr.entries_vec[idx].cas_key.clone()
+                }
+                mgr.last_path_kind = outcome.path_kind
+                mgr.last_files_parsed = outcome.files_parsed
+                mgr.last_files_checked = outcome.files_checked
+                mgr.last_cas_key = next_cas
+                outcome_to_run_result(outcome, is_warm_hit)
             }
-            let is_warm_hit = outcome.path_kind == .WarmHit
-            let next_cas = if !is_warm_hit {
-                update_cas_if_changed(mut mgr.entries_vec[idx], mgr.cas_root, mgr.quota, outcome)
-            } else {
-                mgr.entries_vec[idx].cas_key.clone()
-            }
-            mgr.last_path_kind = outcome.path_kind
-            mgr.last_files_parsed = outcome.files_parsed
-            mgr.last_files_checked = outcome.files_checked
-            mgr.last_cas_key = next_cas
-            outcome_to_run_result(outcome, is_warm_hit)
         },
         .None => {
             // Watch-then-scan: arm kernel inotify watches BEFORE reading files to avoid races.
@@ -309,9 +718,10 @@ pub fn check_workspace_dir(
                 .Err(_) => {},
             }
 
-            let file_cache = read_all_crate_files(crates)
+            let known_files = build_known_files(crates)
+            let temp_cache = read_all_crate_files(crates)
             let session = quarz_daemon_session.UpperSession.new()
-            let outcome = session.check_cold(crates) { p => file_cache.lookup(p) }
+            let outcome = session.check_cold(crates) { p => temp_cache.lookup(p) }
             let cas_key = store_outcome_cas(mgr.cas_root, mgr.quota, outcome)
             mgr.last_path_kind = outcome.path_kind
             mgr.last_files_parsed = outcome.files_parsed
@@ -321,7 +731,7 @@ pub fn check_workspace_dir(
             let entry = WorkspaceEntry {
                 root_dir: norm_dir.clone(),
                 crates,
-                file_cache,
+                known_files,
                 session,
                 watcher,
                 cas_key,
@@ -329,6 +739,7 @@ pub fn check_workspace_dir(
                 last_outcome_stderr: outcome.stderr.clone(),
                 last_outcome_exit: outcome.exit_code,
                 warm: true,
+                last_used_seq: seq,
             }
             let idx = mgr.entries_vec.len()
             mgr.entries_vec.push(move entry)
@@ -336,6 +747,8 @@ pub fn check_workspace_dir(
             outcome_to_run_result(outcome, false)
         },
     }
+    enforce_rss_budget(mut mgr, read_self_rss_bytes(), norm_dir)
+    result
 }
 
 priv fn pct(samples: Vec<u64>, p: u64) -> u64 {
@@ -358,6 +771,14 @@ priv fn fmt_us_1(ns: u64) -> str {
     "$whole.$frac"
 }
 
+priv fn fmt_mb_2(bytes: u64) -> str {
+    let mb_x100 = (bytes * 100) / (1024 * 1024)
+    let whole = mb_x100 / 100
+    let frac = mb_x100 % 100
+    let pad = if frac < 10 { "0" } else { "" }
+    "$whole.$pad$frac"
+}
+
 priv fn make_bench_workspace(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(std.path.join(root, "crate_a/src"))?
     std.sys.Fs.make_dir_all(std.path.join(root, "crate_b/src"))?
@@ -369,6 +790,62 @@ priv fn make_bench_workspace(root: str) -> str needs { std.sys.Fs } fails { std.
     std.sys.write_text(std.path.join(root, "crate_c/src/lib.rs"), "pub fn scale(x: i64) -> i64 {\n    x + 1\n}\n")?
     std.sys.write_text(std.path.join(root, "crate_d/src/lib.rs"), "pub fn total(x: i64) -> i64 {\n    x - 1\n}\n")?
     lib_a
+}
+
+priv fn make_rss_bench_workspace(root: str, ws_idx: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for c in 0..4 {
+        let csrc = std.path.join(root, "crate_$c/src")
+        std.sys.Fs.make_dir_all(csrc)?
+        for f in 0..5 {
+            let fname = if f == 0 { "lib.rs" } else { "mod_$f.rs" }
+            let src = "pub fn compute_${ws_idx}_${c}_${f}(x: i64, y: i64) -> i64 {\n    let a = x + y;\n    let b = a * 2;\n    return b;\n}\n"
+            std.sys.write_text(std.path.join(csrc, fname), src)?
+        }
+    }
+}
+
+/// Benchmarks resident memory (`VmRSS`/`VmHWM`) across `num_workspaces` workspaces (20 `.rs` files each).
+pub fn run_rss_bench(
+    num_workspaces: u64,
+) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, quarz_watch.InotifyLibc } fails { std.sys.IoError } {
+    let n_ws = if num_workspaces == 0 { 10 } else { num_workspaces }
+    let pid = std.os.current_pid()
+    let base = "/tmp/qrzd-rss-bench-$pid"
+    let cas_root = std.path.join(base, "cas")
+    defer {
+        match try std.sys.Fs.remove_tree(base) { .Ok(()) => {}, .Err(_) => {} }
+    }
+    match try std.sys.Fs.remove_tree(base) { .Ok(()) => {}, .Err(_) => {} }
+    std.sys.Fs.make_dir_all(cas_root)?
+
+    let ws_dirs: Vec<str> = Vec.with_capacity(n_ws)
+    for i in 0..n_ws {
+        let ws = std.path.join(base, "ws_$i")
+        make_rss_bench_workspace(ws, i)?
+        ws_dirs.push(ws)
+    }
+
+    let mgr = workspace_manager_default(cas_root)
+    workspace_manager_set_max_rss_bytes(mut mgr, max_rss_bytes_from_env())
+    defer { workspace_manager_close(mut mgr) }
+
+    let t0 = std.sys.Clock.now()
+    for ws in ws_dirs {
+        let _ = check_workspace_dir(mut mgr, ws)
+    }
+    let cold_ns = std.sys.Clock.now() - t0
+
+    let warm_samples: Vec<u64> = Vec.with_capacity(n_ws)
+    for ws in ws_dirs {
+        let s0 = std.sys.Clock.now()
+        let _ = check_workspace_dir(mut mgr, ws)
+        warm_samples.push(std.sys.Clock.now() - s0)
+    }
+    warm_samples.sort()
+    let wp50 = pct(warm_samples, 50)
+    let rss = read_self_rss_bytes()
+    let hwm = read_self_vmhwm_bytes()
+    "quarz-daemon-server bench-rss (workspaces=$n_ws, files_per_ws=20): cold_ms=${fmt_ms_3(cold_ns)} warm_p50_us=${fmt_us_1(wp50)} VmRSS=${fmt_mb_2(rss)}MB (${rss}B) VmHWM=${fmt_mb_2(hwm)}MB (${hwm}B) cold_demotions=${mgr.cold_demotions} evictions=${mgr.evictions}\n"
 }
 
 priv fn send_bench_run(mut conn: FrameConn, fd: std.os.Fd, dir: str, seq: u32) -> DoneReply needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {

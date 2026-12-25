@@ -268,3 +268,145 @@ test "v2 cas_put_compact dedup and cas_get_compact header-digest mismatch" {
         assert(saw_mismatch)
     }
 }
+
+
+priv fn write_shard_file(path: str, size: u64, fill: u8) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = Vec.filled<u8>(size, fill)
+    std.sys.Fs.write_atomic(path, data.view_of())?
+}
+
+priv fn touch_with_mtime(path: str, stamp: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("touch")
+    cmd.args.push("-d")
+    cmd.args.push(stamp.clone())
+    cmd.args.push(path.clone())
+    let _out = std.sys.Process.run(cmd)?
+}
+
+test "streaming GC pass-1 fast-exit leaves all files intact when under quota" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("quarz-cas-gc-fast-")?
+        defer { tmp.close() catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cleanup warning") } }
+        let root = tmp.path()
+
+        let quota = CasQuotaConfig { max_bytes: DEFAULT_CACHE_MAX_BYTES }
+        let k1 = cas_put_compact(root, Vec.filled<u8>(128, 65u8).view_of(), .Raw, quota)?
+        let k2 = cas_put_compact(root, Vec.filled<u8>(128, 66u8).view_of(), .Raw, quota)?
+        let (objs, bytes) = cas_disk_usage(root)
+        assert(objs == 2)
+
+        let evicted = enforce_cache_quota(root, bytes)?
+        assert(evicted == 0)
+        assert(std.sys.Fs.exists(compact_object_path(root, k1)?)?)
+        assert(std.sys.Fs.exists(compact_object_path(root, k2)?)?)
+    }
+}
+
+test "streaming GC evicts exact oldest-first across top shards and artifacts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("quarz-cas-gc-order-")?
+        defer { tmp.close() catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cleanup warning") } }
+        let root = tmp.path()
+
+        let s00 = std.path.join(root, "00")
+        let sff = std.path.join(root, "ff")
+        let sa0 = std.path.join(std.path.join(root, "artifacts"), "0a")
+        std.sys.Fs.make_dir_all(s00)?
+        std.sys.Fs.make_dir_all(sff)?
+        std.sys.Fs.make_dir_all(sa0)?
+
+        let p_old_top = std.path.join(sff, "oldest")
+        let p_mid_art = std.path.join(sa0, "middle.qzobj")
+        let p_new_top = std.path.join(s00, "newest")
+        write_shard_file(p_old_top, 100, 1u8)?
+        write_shard_file(p_mid_art, 100, 2u8)?
+        write_shard_file(p_new_top, 100, 3u8)?
+
+        touch_with_mtime(p_old_top, "2020-01-01T00:00:01Z")?
+        touch_with_mtime(p_mid_art, "2020-01-01T00:00:02Z")?
+        touch_with_mtime(p_new_top, "2020-01-01T00:00:03Z")?
+
+        let evicted = enforce_cache_quota(root, 150)?
+        assert(evicted == 200)
+        assert(!(std.sys.Fs.exists(p_old_top)?))
+        assert(!(std.sys.Fs.exists(p_mid_art)?))
+        assert(std.sys.Fs.exists(p_new_top)?)
+    }
+}
+
+test "streaming GC multi-batch eviction preserves global oldest-first order" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("quarz-cas-gc-batch-")?
+        defer { tmp.close() catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cleanup warning") } }
+        let root = tmp.path()
+
+        let shards = ["01", "22", "5a", "af", "b0", "fe"]
+        let paths: Vec<str> = []
+        for i in 0..20 {
+            let is_art = (i % 4) == 0
+            let sh = shards[i % shards.len()]
+            let dir = if (is_art) {
+                std.path.join(std.path.join(root, "artifacts"), sh)
+            } else {
+                std.path.join(root, sh)
+            }
+            std.sys.Fs.make_dir_all(dir)?
+            let p = std.path.join(dir, "obj_$i")
+            write_shard_file(p, 100, i.to_u8())?
+            // Reverse index order so obj_19 is oldest and obj_0 is newest.
+            let sec = 30 - i
+            let stamp = if (sec < 10) { "2021-01-01T00:00:0${sec}Z" } else { "2021-01-01T00:00:${sec}Z" }
+            touch_with_mtime(p, stamp)?
+            paths.push(p)
+        }
+
+        // Keep only the 5 newest (obj_0..obj_4 = 500 bytes) using batch cap = 4 across multiple passes.
+        let evicted = enforce_cache_quota_batched(root, 500, 4)?
+        assert(evicted == 1500)
+        for i in 0..5 {
+            assert(std.sys.Fs.exists(paths[i])?)
+        }
+        for i in 5..20 {
+            assert(!(std.sys.Fs.exists(paths[i])?))
+        }
+    }
+}
+
+test "streaming GC never removes symlinks escaping store root" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("quarz-cas-gc-sym-")?
+        defer { tmp.close() catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cleanup warning") } }
+        let root = std.path.join(tmp.path(), "store")
+        let outside = std.path.join(tmp.path(), "secret.txt")
+        std.sys.Fs.make_dir_all(std.path.join(root, "aa"))?
+        write_shard_file(outside, 200, 99u8)?
+
+        let link_path = std.path.join(std.path.join(root, "aa"), "escape")
+        let ln_cmd = std.sys.command("ln")
+        ln_cmd.args.push("-s")
+        ln_cmd.args.push(outside.clone())
+        ln_cmd.args.push(link_path)
+        let _out = std.sys.Process.run(ln_cmd)?
+
+        // Symlinked shard directory pointing outside root.
+        let outside_dir = std.path.join(tmp.path(), "ext_shard")
+        std.sys.Fs.make_dir_all(outside_dir)?
+        let outside_file = std.path.join(outside_dir, "keep_me")
+        write_shard_file(outside_file, 200, 88u8)?
+        let dir_link = std.path.join(root, "bb")
+        let ln_dir_cmd = std.sys.command("ln")
+        ln_dir_cmd.args.push("-s")
+        ln_dir_cmd.args.push(outside_dir)
+        ln_dir_cmd.args.push(dir_link)
+        let _out2 = std.sys.Process.run(ln_dir_cmd)?
+
+        let real_file = std.path.join(std.path.join(root, "aa"), "real_obj")
+        write_shard_file(real_file, 200, 77u8)?
+
+        let evicted = enforce_cache_quota(root, 0)?
+        assert(evicted == 200)
+        assert(!(std.sys.Fs.exists(real_file)?))
+        assert(std.sys.Fs.exists(outside)?)
+        assert(std.sys.Fs.exists(outside_file)?)
+    }
+}
