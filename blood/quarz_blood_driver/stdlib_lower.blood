@@ -1,0 +1,759 @@
+namespace quarz_blood_driver
+
+// Source-to-source lowering for stdlib collections, slice sub-ranges, and
+// string line/whitespace iterators. Runs identically ahead of both
+// `compile_x86_64_elf_opt` (ELF64) and `compile_rust_to_wasm` (WASM 1.0):
+//
+// - `HashSet<i64>` backed by native `HashMap<i64, i64>`
+// - Sorted `BTreeMap<i64, i64>` backed by parallel sorted `Vec<i64>` buffers
+// - Slice sub-ranges `&v[a..b]`, `&v[..b]`, `&v[a..]` lowered to `Vec<i64>` copies
+// - `for x in s.iter()` / `for &x in s.iter()` lowered to indexed `0..s.len()` loops
+// - `for line in s.lines()` and `for word in s.split_whitespace()` yielding `String`
+
+priv struct StdlibLowerState {
+    counter: u64
+    hashsets: Vec<str>
+    btreemaps: Vec<str>
+}
+
+priv fn sl_new_state() -> StdlibLowerState {
+    StdlibLowerState {
+        counter: 0,
+        hashsets: [],
+        btreemaps: [],
+    }
+}
+
+priv fn sl_next_id(mut st: StdlibLowerState) -> u64 {
+    let id = st.counter
+    st.counter += 1
+    id
+}
+
+priv fn sl_has_name(xs: Vec<str>, name: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == name { return true }
+    }
+    false
+}
+
+priv fn sl_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn sl_is_ident_cont(b: u8) -> bool {
+    sl_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn sl_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn sl_skip_ws(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    let i = pos
+    while i < n && sl_is_ws(src.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn sl_skip_ws_and_comments(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    let i = pos
+    while i < n {
+        if sl_is_ws(src.byte(i)) {
+            i += 1
+            continue
+        }
+        if i + 1 < n && src.byte(i) == '/' && src.byte(i + 1) == '/' {
+            i += 2
+            while i < n && src.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if i + 1 < n && src.byte(i) == '/' && src.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(src.byte(i) == '*' && src.byte(i + 1) == '/') { i += 1 }
+            if i + 1 < n { i += 2 } else { i = n }
+            continue
+        }
+        break
+    }
+    i
+}
+
+priv fn sl_scan_ident(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    if pos >= n || !sl_is_ident_start(src.byte(pos)) { return pos }
+    let i = pos + 1
+    while i < n && sl_is_ident_cont(src.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn sl_scan_str_lit(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    if pos >= n || src.byte(pos) != '"' { return pos }
+    let i = pos + 1
+    while i < n {
+        let b = src.byte(i)
+        if b == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if b == '"' {
+            return i + 1
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn sl_scan_char_lit(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    if pos >= n || src.byte(pos) != '\'' { return pos }
+    let i = pos + 1
+    if i < n && src.byte(i) == '\\' {
+        i += 2
+    } else if i < n {
+        i += 1
+    }
+    if i < n && src.byte(i) == '\'' {
+        return i + 1
+    }
+    // Likely a lifetime like `'static`, not a char literal.
+    pos + 1
+}
+
+priv fn sl_scan_balanced(src: str, open_pos: u64, open_ch: u8, close_ch: u8) -> u64 {
+    let n = src.len()
+    if open_pos >= n || src.byte(open_pos) != open_ch { return open_pos }
+    let depth: u64 = 1
+    let i = open_pos + 1
+    while i < n && depth > 0 {
+        let b = src.byte(i)
+        if b == '"' {
+            i = sl_scan_str_lit(src, i)
+            continue
+        }
+        if b == '\'' {
+            i = sl_scan_char_lit(src, i)
+            continue
+        }
+        if i + 1 < n && b == '/' && src.byte(i + 1) == '/' {
+            i += 2
+            while i < n && src.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if i + 1 < n && b == '/' && src.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(src.byte(i) == '*' && src.byte(i + 1) == '/') { i += 1 }
+            if i + 1 < n { i += 2 } else { i = n }
+            continue
+        }
+        if b == open_ch {
+            depth += 1
+        } else if b == close_ch {
+            depth -= 1
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn sl_slice(src: str, start: u64, end: u64) -> str {
+    let n = src.len()
+    let s = if start < n { start } else { n }
+    let e = if end < n { end } else { n }
+    if e <= s { return "" }
+    src[s..e].clone()
+}
+
+priv fn sl_strip_leading_ref(s: str) -> str {
+    let t = s.trim()
+    if t.starts_with("&") {
+        let rest = t[1..].trim()
+        if rest.starts_with("mut ") {
+            return rest[4..].trim()
+        }
+        return rest
+    }
+    t
+}
+
+priv fn sl_split_top_args(args: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = args.len()
+    let start: u64 = 0
+    let p_depth: u64 = 0
+    let b_depth: u64 = 0
+    let c_depth: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let ch = args.byte(i)
+        if ch == '"' {
+            i = sl_scan_str_lit(args, i)
+            continue
+        }
+        if ch == '\'' {
+            i = sl_scan_char_lit(args, i)
+            continue
+        }
+        if ch == '(' { p_depth += 1 }
+        else if ch == ')' && p_depth > 0 { p_depth -= 1 }
+        else if ch == '[' { b_depth += 1 }
+        else if ch == ']' && b_depth > 0 { b_depth -= 1 }
+        else if ch == '{' { c_depth += 1 }
+        else if ch == '}' && c_depth > 0 { c_depth -= 1 }
+        else if ch == ',' && p_depth == 0 && b_depth == 0 && c_depth == 0 {
+            let part = sl_slice(args, start, i).trim()
+            if !part.is_empty() { out.push(part.clone()) }
+            start = i + 1
+        }
+        i += 1
+    }
+    let tail = sl_slice(args, start, n).trim()
+    if !tail.is_empty() { out.push(tail.clone()) }
+    out
+}
+
+// Find top-level `..` inside a bracket expression `[a..b]`, `[..b]`, `[a..]`.
+// Returns `Option<(lo, hi)>` if this is a range slice (not `..=`), else `.None`.
+priv fn sl_parse_slice_range(inner: str) -> Option<(str, str)> {
+    let n = inner.len()
+    let p_depth: u64 = 0
+    let b_depth: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let ch = inner.byte(i)
+        if ch == '"' {
+            i = sl_scan_str_lit(inner, i)
+            continue
+        }
+        if ch == '(' { p_depth += 1 }
+        else if ch == ')' && p_depth > 0 { p_depth -= 1 }
+        else if ch == '[' { b_depth += 1 }
+        else if ch == ']' && b_depth > 0 { b_depth -= 1 }
+        else if ch == '.' && i + 1 < n && inner.byte(i + 1) == '.' && p_depth == 0 && b_depth == 0 {
+            if i + 2 < n && inner.byte(i + 2) == '=' { return .None }
+            let lo = sl_slice(inner, 0, i).trim()
+            let hi = sl_slice(inner, i + 2, n).trim()
+            return .Some((lo, hi))
+        }
+        i += 1
+    }
+    .None
+}
+
+// Matches `HashSet::new()` or `std::collections::HashSet::new()` (with optional
+// whitespace). Returns end offset after `)` or 0 if not matched.
+priv fn sl_match_ctor_call(src: str, pos: u64, type_name: str) -> u64 {
+    let p = sl_skip_ws_and_comments(src, pos)
+    let id_end = sl_scan_ident(src, p)
+    if id_end == p { return 0 }
+    let first = sl_slice(src, p, id_end)
+    let cur = id_end
+    if first == "std" {
+        cur = sl_skip_ws(src, cur)
+        if cur + 1 >= src.len() || src.byte(cur) != ':' || src.byte(cur + 1) != ':' { return 0 }
+        cur = sl_skip_ws(src, cur + 2)
+        let e2 = sl_scan_ident(src, cur)
+        if sl_slice(src, cur, e2) != "collections" { return 0 }
+        cur = sl_skip_ws(src, e2)
+        if cur + 1 >= src.len() || src.byte(cur) != ':' || src.byte(cur + 1) != ':' { return 0 }
+        cur = sl_skip_ws(src, cur + 2)
+        let e3 = sl_scan_ident(src, cur)
+        if sl_slice(src, cur, e3) != type_name { return 0 }
+        cur = e3
+    } else if first != type_name {
+        return 0
+    }
+    cur = sl_skip_ws(src, cur)
+    if cur + 1 >= src.len() || src.byte(cur) != ':' || src.byte(cur + 1) != ':' { return 0 }
+    cur = sl_skip_ws(src, cur + 2)
+    let m_end = sl_scan_ident(src, cur)
+    if sl_slice(src, cur, m_end) != "new" { return 0 }
+    cur = sl_skip_ws(src, m_end)
+    if cur >= src.len() || src.byte(cur) != '(' { return 0 }
+    let rp = sl_scan_balanced(src, cur, '(', ')')
+    if rp <= cur { return 0 }
+    rp
+}
+
+priv fn sl_emit_btm_bsearch(mut out: str, id: u64, map_name: str, key_expr: str, key_tmp: str) {
+    out.push("let $key_tmp = $key_expr; ")
+    out.push("let mut __btm_lo_$id: i64 = 0; ")
+    out.push("let mut __btm_hi_$id = __btm_k_$map_name.len(); ")
+    out.push("while __btm_lo_$id < __btm_hi_$id { ")
+    out.push("let __btm_mid_$id = __btm_lo_$id + (__btm_hi_$id - __btm_lo_$id) / 2; ")
+    out.push("if __btm_k_$map_name[__btm_mid_$id] < $key_tmp { __btm_lo_$id = __btm_mid_$id + 1; } ")
+    out.push("else { __btm_hi_$id = __btm_mid_$id; } ")
+    out.push("} ")
+}
+
+priv struct SliceLoopSpec {
+    dst_var: str
+    vec_name: str
+    lo: str
+    hi: str
+}
+
+priv fn sl_emit_slice_loop(mut out: str, id: u64, spec: SliceLoopSpec) {
+    let lo_expr = if spec.lo.is_empty() { "0" } else { spec.lo }
+    let hi_expr = if spec.hi.is_empty() { "${spec.vec_name}.len()" } else { spec.hi }
+    out.push("let mut ${spec.dst_var}: Vec<i64> = Vec::new(); ")
+    out.push("let __sl_lo_$id = $lo_expr; ")
+    out.push("let __sl_hi_$id = $hi_expr; ")
+    out.push("let mut __sl_i_$id = __sl_lo_$id; ")
+    out.push("while __sl_i_$id < __sl_hi_$id { ${spec.dst_var}.push(${spec.vec_name}[__sl_i_$id]); __sl_i_$id += 1; }")
+}
+
+// Try to lower a `let` declaration starting at `pos` (where `src[pos..]` starts with `let`).
+// Returns `Option<(next_pos, replacement)>`.
+priv fn sl_try_lower_let(mut st: StdlibLowerState, src: str, pos: u64) -> Option<(u64, str)> {
+    let p = sl_skip_ws(src, pos + 3)
+    let mut_end = sl_scan_ident(src, p)
+    if sl_slice(src, p, mut_end) == "mut" {
+        p = sl_skip_ws(src, mut_end)
+    }
+    let name_end = sl_scan_ident(src, p)
+    if name_end == p { return .None }
+    let var_name = sl_slice(src, p, name_end)
+    p = sl_skip_ws(src, name_end)
+
+    // Optional type annotation `: ...`
+    if p < src.len() && src.byte(p) == ':' {
+        p += 1
+        while p < src.len() && src.byte(p) != '=' && src.byte(p) != ';' {
+            if src.byte(p) == '<' {
+                p = sl_scan_balanced(src, p, '<', '>')
+                continue
+            }
+            if src.byte(p) == '[' {
+                p = sl_scan_balanced(src, p, '[', ']')
+                continue
+            }
+            p += 1
+        }
+    }
+    if p >= src.len() || src.byte(p) != '=' { return .None }
+    let rhs_start = sl_skip_ws(src, p + 1)
+
+    // Case 1: `let [mut] s [: HashSet<i64>] = [std::collections::]HashSet::new();`
+    let hs_end = sl_match_ctor_call(src, rhs_start, "HashSet")
+    if hs_end > 0 {
+        let after = sl_skip_ws(src, hs_end)
+        let semi = if after < src.len() && src.byte(after) == ';' { after + 1 } else { after }
+        if !sl_has_name(st.hashsets, var_name) {
+            st.hashsets.push(var_name.clone())
+        }
+        return .Some((semi, "let mut $var_name: HashMap<i64, i64> = HashMap::new();"))
+    }
+
+    // Case 2: `let [mut] m [: BTreeMap<i64, i64>] = [std::collections::]BTreeMap::new();`
+    let btm_end = sl_match_ctor_call(src, rhs_start, "BTreeMap")
+    if btm_end > 0 {
+        let after = sl_skip_ws(src, btm_end)
+        let semi = if after < src.len() && src.byte(after) == ';' { after + 1 } else { after }
+        if !sl_has_name(st.btreemaps, var_name) {
+            st.btreemaps.push(var_name.clone())
+        }
+        return .Some((semi, "let mut __btm_k_$var_name: Vec<i64> = Vec::new(); let mut __btm_v_$var_name: Vec<i64> = Vec::new();"))
+    }
+
+    // Case 3: `let [mut] s [: &[i64]] = &v[a..b];`
+    if rhs_start < src.len() && src.byte(rhs_start) == '&' {
+        let vp = sl_skip_ws(src, rhs_start + 1)
+        let v_end = sl_scan_ident(src, vp)
+        if v_end > vp {
+            let v_name = sl_slice(src, vp, v_end)
+            let br_p = sl_skip_ws(src, v_end)
+            if br_p < src.len() && src.byte(br_p) == '[' {
+                let br_end = sl_scan_balanced(src, br_p, '[', ']')
+                if br_end > br_p + 1 {
+                    let inner = sl_slice(src, br_p + 1, br_end - 1)
+                    if sl_parse_slice_range(inner) is .Some((lo, hi)) {
+                        let after = sl_skip_ws(src, br_end)
+                        if after < src.len() && src.byte(after) == ';' {
+                            let id = sl_next_id(mut st)
+                            let lo_l = lower_inner(mut st, lo)
+                            let hi_l = lower_inner(mut st, hi)
+                            let buf = ""
+                            sl_emit_slice_loop(mut buf, id, SliceLoopSpec { dst_var: var_name, vec_name: v_name, lo: lo_l, hi: hi_l })
+                            return .Some((after + 1, move buf))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    .None
+}
+
+// Try to lower a `for` loop starting at `pos` (where `src[pos..]` starts with `for`).
+// Handles:
+// - `for (k, v) in m.iter() { body }` (BTreeMap)
+// - `for k in m.keys() { body }` (BTreeMap)
+// - `for x in v.iter() { body }` / `for &x in v.iter() { body }`
+// - `for line in s.lines() { body }`
+// - `for word in s.split_whitespace() { body }`
+priv fn sl_try_lower_for(mut st: StdlibLowerState, src: str, pos: u64) -> Option<(u64, str)> {
+    let p = sl_skip_ws(src, pos + 3)
+    if p >= src.len() { return .None }
+
+    // Parse loop pattern: either `(k, v)` or `[&]name`.
+    let pat_is_tuple = false
+    let pat_a = ""
+    let pat_b = ""
+    if src.byte(p) == '(' {
+        let rp = sl_scan_balanced(src, p, '(', ')')
+        if rp <= p + 1 { return .None }
+        let parts = sl_split_top_args(sl_slice(src, p + 1, rp - 1))
+        if parts.len() != 2 { return .None }
+        pat_is_tuple = true
+        pat_a = sl_strip_leading_ref(parts[0]).clone()
+        pat_b = sl_strip_leading_ref(parts[1]).clone()
+        p = sl_skip_ws(src, rp)
+    } else {
+        if src.byte(p) == '&' {
+            p = sl_skip_ws(src, p + 1)
+        }
+        let pe = sl_scan_ident(src, p)
+        if pe == p { return .None }
+        pat_a = sl_slice(src, p, pe).clone()
+        p = sl_skip_ws(src, pe)
+    }
+
+    // Expect keyword `in`.
+    let in_end = sl_scan_ident(src, p)
+    if sl_slice(src, p, in_end) != "in" { return .None }
+    p = sl_skip_ws(src, in_end)
+
+    // Receiver: either string literal `"..."` or identifier `recv`.
+    let recv_is_lit = false
+    let recv = ""
+    if p < src.len() && src.byte(p) == '"' {
+        let se = sl_scan_str_lit(src, p)
+        recv_is_lit = true
+        recv = sl_slice(src, p, se).clone()
+        p = sl_skip_ws(src, se)
+    } else {
+        let re = sl_scan_ident(src, p)
+        if re == p { return .None }
+        recv = sl_slice(src, p, re).clone()
+        p = sl_skip_ws(src, re)
+    }
+
+    // Expect `.method()`.
+    if p >= src.len() || src.byte(p) != '.' { return .None }
+    p = sl_skip_ws(src, p + 1)
+    let m_end = sl_scan_ident(src, p)
+    if m_end == p { return .None }
+    let mname = sl_slice(src, p, m_end)
+    p = sl_skip_ws(src, m_end)
+    if p >= src.len() || src.byte(p) != '(' { return .None }
+    let rp = sl_scan_balanced(src, p, '(', ')')
+    if rp <= p { return .None }
+    p = sl_skip_ws(src, rp)
+    if p >= src.len() || src.byte(p) != '{' { return .None }
+    let body_end = sl_scan_balanced(src, p, '{', '}')
+    if body_end <= p + 1 { return .None }
+    let body_raw = sl_slice(src, p + 1, body_end - 1)
+    let body = lower_inner(mut st, body_raw)
+
+    // BTreeMap `.iter()` / `.keys()`
+    if !recv_is_lit && sl_has_name(st.btreemaps, recv) {
+        if mname == "iter" && pat_is_tuple {
+            let id = sl_next_id(mut st)
+            return .Some((body_end, "for __btm_i_$id in 0..__btm_k_$recv.len() { let $pat_a = __btm_k_$recv[__btm_i_$id]; let $pat_b = __btm_v_$recv[__btm_i_$id]; $body }"))
+        }
+        if mname == "keys" && !pat_is_tuple {
+            let id = sl_next_id(mut st)
+            return .Some((body_end, "for __btm_i_$id in 0..__btm_k_$recv.len() { let $pat_a = __btm_k_$recv[__btm_i_$id]; $body }"))
+        }
+    }
+
+    // Generic Vec/slice `.iter()`
+    if !recv_is_lit && mname == "iter" && !pat_is_tuple {
+        let id = sl_next_id(mut st)
+        return .Some((body_end, "for __it_$id in 0..$recv.len() { let $pat_a = $recv[__it_$id]; $body }"))
+    }
+
+    // String/str `.lines()`
+    if mname == "lines" && !pat_is_tuple {
+        let id = sl_next_id(mut st)
+        let out = ""
+        out.push("{ ")
+        let s_expr = if recv_is_lit {
+            out.push("let __ln_s_$id = $recv; ")
+            "__ln_s_$id"
+        } else {
+            recv
+        }
+        out.push("let __ln_len_$id = $s_expr.len(); ")
+        out.push("let mut __ln_i_$id: i64 = 0; ")
+        out.push("while __ln_i_$id < __ln_len_$id { ")
+        out.push("let mut $pat_a = String::new(); ")
+        out.push("while __ln_i_$id < __ln_len_$id { ")
+        out.push("let __ln_b_$id = $s_expr.as_bytes()[__ln_i_$id]; ")
+        out.push("if __ln_b_$id == 10 { __ln_i_$id += 1; break; } ")
+        out.push("if __ln_b_$id == 13 { __ln_i_$id += 1; if __ln_i_$id < __ln_len_$id && $s_expr.as_bytes()[__ln_i_$id] == 10 { __ln_i_$id += 1; } break; } ")
+        out.push("$pat_a.push(__ln_b_$id); __ln_i_$id += 1; ")
+        out.push("} ")
+        out.push(body)
+        out.push(" } }")
+        return .Some((body_end, move out))
+    }
+
+    // String/str `.split_whitespace()`
+    if mname == "split_whitespace" && !pat_is_tuple {
+        let id = sl_next_id(mut st)
+        let out = ""
+        out.push("{ ")
+        let s_expr = if recv_is_lit {
+            out.push("let __sw_s_$id = $recv; ")
+            "__sw_s_$id"
+        } else {
+            recv
+        }
+        out.push("let __sw_len_$id = $s_expr.len(); ")
+        out.push("let mut __sw_i_$id: i64 = 0; ")
+        out.push("while __sw_i_$id < __sw_len_$id { ")
+        out.push("while __sw_i_$id < __sw_len_$id { ")
+        out.push("let __sw_wb_$id = $s_expr.as_bytes()[__sw_i_$id]; ")
+        out.push("if __sw_wb_$id == 32 || __sw_wb_$id == 9 || __sw_wb_$id == 10 || __sw_wb_$id == 13 { __sw_i_$id += 1; } else { break; } ")
+        out.push("} ")
+        out.push("if __sw_i_$id >= __sw_len_$id { break; } ")
+        out.push("let mut $pat_a = String::new(); ")
+        out.push("while __sw_i_$id < __sw_len_$id { ")
+        out.push("let __sw_b_$id = $s_expr.as_bytes()[__sw_i_$id]; ")
+        out.push("if __sw_b_$id == 32 || __sw_b_$id == 9 || __sw_b_$id == 10 || __sw_b_$id == 13 { break; } ")
+        out.push("$pat_a.push(__sw_b_$id); __sw_i_$id += 1; ")
+        out.push("} ")
+        out.push(body)
+        out.push(" } }")
+        return .Some((body_end, move out))
+    }
+
+    .None
+}
+
+// Try to lower a method call on a tracked `HashSet` or `BTreeMap` variable.
+priv fn sl_try_lower_method(mut st: StdlibLowerState, src: str, ident: str, dot_pos: u64) -> Option<(u64, str)> {
+    let is_hs = sl_has_name(st.hashsets, ident)
+    let is_btm = sl_has_name(st.btreemaps, ident)
+    if !is_hs && !is_btm { return .None }
+
+    let p = sl_skip_ws(src, dot_pos + 1)
+    let m_end = sl_scan_ident(src, p)
+    if m_end == p { return .None }
+    let mname = sl_slice(src, p, m_end)
+    let lp = sl_skip_ws(src, m_end)
+    if lp >= src.len() || src.byte(lp) != '(' { return .None }
+    let rp = sl_scan_balanced(src, lp, '(', ')')
+    if rp <= lp { return .None }
+    let args_raw = sl_slice(src, lp + 1, rp - 1)
+    let args = sl_split_top_args(args_raw)
+
+    if is_hs {
+        if mname == "insert" && args.len() == 1 {
+            let id = sl_next_id(mut st)
+            let v = lower_inner(mut st, sl_strip_leading_ref(args[0]))
+            return .Some((rp, "{ let __hs_k_$id = $v; let __hs_was_$id = $ident.contains_key(__hs_k_$id); $ident.insert(__hs_k_$id, 1); !__hs_was_$id }"))
+        }
+        if mname == "contains" && args.len() == 1 {
+            let v = lower_inner(mut st, sl_strip_leading_ref(args[0]))
+            return .Some((rp, "$ident.contains_key($v)"))
+        }
+        if mname == "remove" && args.len() == 1 {
+            let v = lower_inner(mut st, sl_strip_leading_ref(args[0]))
+            return .Some((rp, "$ident.remove($v).is_some()"))
+        }
+        // `.len()` and `.is_empty()` pass through natively to HashMap.
+        return .None
+    }
+
+    if is_btm {
+        if mname == "len" && args.is_empty() {
+            return .Some((rp, "__btm_k_$ident.len()"))
+        }
+        if mname == "is_empty" && args.is_empty() {
+            return .Some((rp, "__btm_k_$ident.is_empty()"))
+        }
+        if mname == "contains_key" && args.len() == 1 {
+            let id = sl_next_id(mut st)
+            let k = lower_inner(mut st, sl_strip_leading_ref(args[0]))
+            let out = ""
+            out.push("{ ")
+            sl_emit_btm_bsearch(mut out, id, ident, k, "__btm_ck_$id")
+            out.push("__btm_lo_$id < __btm_k_$ident.len() && __btm_k_$ident[__btm_lo_$id] == __btm_ck_$id }")
+            return .Some((rp, move out))
+        }
+        if mname == "get" && args.len() == 1 {
+            let id = sl_next_id(mut st)
+            let k = lower_inner(mut st, sl_strip_leading_ref(args[0]))
+            let out = ""
+            out.push("{ ")
+            sl_emit_btm_bsearch(mut out, id, ident, k, "__btm_gk_$id")
+            out.push("if __btm_lo_$id < __btm_k_$ident.len() && __btm_k_$ident[__btm_lo_$id] == __btm_gk_$id { Option::Some(__btm_v_$ident[__btm_lo_$id]) } else { Option::None } }")
+            return .Some((rp, move out))
+        }
+        if mname == "insert" && args.len() == 2 {
+            let id = sl_next_id(mut st)
+            let k = lower_inner(mut st, args[0])
+            let v = lower_inner(mut st, args[1])
+            let out = ""
+            out.push("{ ")
+            out.push("let __btm_iv_$id = $v; ")
+            sl_emit_btm_bsearch(mut out, id, ident, k, "__btm_ik_$id")
+            out.push("if __btm_lo_$id < __btm_k_$ident.len() && __btm_k_$ident[__btm_lo_$id] == __btm_ik_$id { ")
+            out.push("let __btm_old_$id = __btm_v_$ident[__btm_lo_$id]; ")
+            out.push("__btm_v_$ident[__btm_lo_$id] = __btm_iv_$id; ")
+            out.push("Option::Some(__btm_old_$id) ")
+            out.push("} else { ")
+            out.push("__btm_k_$ident.push(0); __btm_v_$ident.push(0); ")
+            out.push("let mut __btm_j_$id = __btm_k_$ident.len() - 1; ")
+            out.push("while __btm_j_$id > __btm_lo_$id { ")
+            out.push("__btm_k_$ident[__btm_j_$id] = __btm_k_$ident[__btm_j_$id - 1]; ")
+            out.push("__btm_v_$ident[__btm_j_$id] = __btm_v_$ident[__btm_j_$id - 1]; ")
+            out.push("__btm_j_$id -= 1; } ")
+            out.push("__btm_k_$ident[__btm_lo_$id] = __btm_ik_$id; ")
+            out.push("__btm_v_$ident[__btm_lo_$id] = __btm_iv_$id; ")
+            out.push("Option::None } }")
+            return .Some((rp, move out))
+        }
+        if mname == "remove" && args.len() == 1 {
+            let id = sl_next_id(mut st)
+            let k = lower_inner(mut st, sl_strip_leading_ref(args[0]))
+            let out = ""
+            out.push("{ ")
+            sl_emit_btm_bsearch(mut out, id, ident, k, "__btm_rk_$id")
+            out.push("if __btm_lo_$id < __btm_k_$ident.len() && __btm_k_$ident[__btm_lo_$id] == __btm_rk_$id { ")
+            out.push("let __btm_old_$id = __btm_v_$ident[__btm_lo_$id]; ")
+            out.push("let mut __btm_j_$id = __btm_lo_$id; ")
+            out.push("let __btm_last_$id = __btm_k_$ident.len() - 1; ")
+            out.push("while __btm_j_$id < __btm_last_$id { ")
+            out.push("__btm_k_$ident[__btm_j_$id] = __btm_k_$ident[__btm_j_$id + 1]; ")
+            out.push("__btm_v_$ident[__btm_j_$id] = __btm_v_$ident[__btm_j_$id + 1]; ")
+            out.push("__btm_j_$id += 1; } ")
+            out.push("__btm_k_$ident.pop(); __btm_v_$ident.pop(); ")
+            out.push("Option::Some(__btm_old_$id) ")
+            out.push("} else { Option::None } }")
+            return .Some((rp, move out))
+        }
+    }
+
+    .None
+}
+
+priv fn lower_inner(mut st: StdlibLowerState, src: str) -> str {
+    let out = ""
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = src.byte(i)
+
+        // Preserve line comments.
+        if i + 1 < n && ch == '/' && src.byte(i + 1) == '/' {
+            let start = i
+            i += 2
+            while i < n && src.byte(i) != '\n' { i += 1 }
+            out.push(sl_slice(src, start, i))
+            continue
+        }
+        // Preserve block comments.
+        if i + 1 < n && ch == '/' && src.byte(i + 1) == '*' {
+            let start = i
+            i += 2
+            while i + 1 < n && !(src.byte(i) == '*' && src.byte(i + 1) == '/') { i += 1 }
+            if i + 1 < n { i += 2 } else { i = n }
+            out.push(sl_slice(src, start, i))
+            continue
+        }
+        // Preserve string literals.
+        if ch == '"' {
+            let end = sl_scan_str_lit(src, i)
+            out.push(sl_slice(src, i, end))
+            i = end
+            continue
+        }
+        // Preserve char literals (avoid breaking lifetimes).
+        if ch == '\'' {
+            let end = sl_scan_char_lit(src, i)
+            out.push(sl_slice(src, i, end))
+            i = end
+            continue
+        }
+
+        // Expression-position slice sub-range `&v[a..b]`, `&v[..b]`, `&v[a..]`.
+        if ch == '&' {
+            let vp = sl_skip_ws(src, i + 1)
+            let v_end = sl_scan_ident(src, vp)
+            if v_end > vp {
+                let v_name = sl_slice(src, vp, v_end)
+                let br_p = sl_skip_ws(src, v_end)
+                if br_p < n && src.byte(br_p) == '[' {
+                    let br_end = sl_scan_balanced(src, br_p, '[', ']')
+                    if br_end > br_p + 1 {
+                        let inner = sl_slice(src, br_p + 1, br_end - 1)
+                        if sl_parse_slice_range(inner) is .Some((lo, hi)) {
+                            let id = sl_next_id(mut st)
+                            let lo_l = lower_inner(mut st, lo)
+                            let hi_l = lower_inner(mut st, hi)
+                            out.push("{ ")
+                            sl_emit_slice_loop(mut out, id, SliceLoopSpec { dst_var: "__sl_$id", vec_name: v_name, lo: lo_l, hi: hi_l })
+                            out.push(" __sl_$id }")
+                            i = br_end
+                            continue
+                        }
+                    }
+                }
+            }
+            out.push("&")
+            i += 1
+            continue
+        }
+
+        // Identifiers & keywords.
+        if sl_is_ident_start(ch) {
+            let end = sl_scan_ident(src, i)
+            let ident = sl_slice(src, i, end)
+            if ident == "let" {
+                if sl_try_lower_let(mut st, src, i) is .Some((next_pos, repl)) {
+                    out.push(repl)
+                    i = next_pos
+                    continue
+                }
+            }
+            if ident == "for" {
+                if sl_try_lower_for(mut st, src, i) is .Some((next_pos, repl)) {
+                    out.push(repl)
+                    i = next_pos
+                    continue
+                }
+            }
+            let after_id = sl_skip_ws(src, end)
+            if after_id < n && src.byte(after_id) == '.' {
+                if sl_try_lower_method(mut st, src, ident, after_id) is .Some((next_pos, repl)) {
+                    out.push(repl)
+                    i = next_pos
+                    continue
+                }
+            }
+            out.push(ident)
+            i = end
+            continue
+        }
+
+        out.push(sl_slice(src, i, i + 1))
+        i += 1
+    }
+    out
+}
+
+priv fn lower_stdlib_collections_and_slices(src: str) -> str {
+    let st = sl_new_state()
+    lower_inner(mut st, src)
+}
