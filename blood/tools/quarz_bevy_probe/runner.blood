@@ -1,0 +1,496 @@
+namespace quarz_bevy_probe
+
+priv fn bp_join_path(base: str, rel: str) -> str {
+    if base.is_empty() {
+        return rel.clone()
+    }
+    if rel.is_empty() {
+        return base.clone()
+    }
+    if base.ends_with("/") {
+        return "$base$rel"
+    }
+    "$base/$rel"
+}
+
+priv fn bp_fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn bp_clamp_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let end = s.floor_char_boundary(max_bytes)
+    s[0..end].clone()
+}
+
+priv fn bp_first_diag_line(stderr: str, stdout: str) -> str {
+    let primary = if !stderr.trim().is_empty() { stderr } else { stdout }
+    let lines = primary.lines()
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if !t.is_empty() {
+            return bp_clamp_utf8(t, 240)
+        }
+    }
+    ""
+}
+
+priv fn bp_parse_u64_prefix(s: str) -> u64 {
+    let n = s.len()
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            break
+        }
+        val = val * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    val
+}
+
+priv fn bp_split_core_version(v: str) -> (u64, u64, u64, str) {
+    let core = v.clone()
+    let pre = ""
+    let dash_pos = v.len()
+    for i in 0..v.len() {
+        let b = v.byte(i)
+        if b == '-' || b == '+' {
+            dash_pos = i
+            break
+        }
+    }
+    if dash_pos < v.len() {
+        core = v[0..dash_pos].clone()
+        pre = v[dash_pos..v.len()].clone()
+    }
+    let parts = core.split(".")
+    let major: u64 = if parts.len() > 0 { bp_parse_u64_prefix(parts[0]) } else { 0 }
+    let minor: u64 = if parts.len() > 1 { bp_parse_u64_prefix(parts[1]) } else { 0 }
+    let patch: u64 = if parts.len() > 2 { bp_parse_u64_prefix(parts[2]) } else { 0 }
+    (major, minor, patch, pre)
+}
+
+priv fn bp_semver_gt(a: str, b: str) -> bool {
+    if b.is_empty() {
+        return !a.is_empty()
+    }
+    if a.is_empty() {
+        return false
+    }
+    let (am, an, ap, apre) = bp_split_core_version(a)
+    let (bm, bn, bp_v, bpre) = bp_split_core_version(b)
+    if am != bm {
+        return am > bm
+    }
+    if an != bn {
+        return an > bn
+    }
+    if ap != bp_v {
+        return ap > bp_v
+    }
+    if apre.is_empty() && !bpre.is_empty() {
+        return true
+    }
+    if !apre.is_empty() && bpre.is_empty() {
+        return false
+    }
+    a > b
+}
+
+priv fn bp_is_digit_start(s: str) -> bool {
+    !s.is_empty() && s.byte(0) >= '0' && s.byte(0) <= '9'
+}
+
+priv fn bp_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let txt = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => { return .None }
+        std.Malformed { .. } => { return .None }
+    }
+    .Some(txt)
+}
+
+/// Discovers locked versions for target crates by read-only parsing `<workspace_dir>/Cargo.lock`.
+/// Picks the highest semver if multiple versions of a crate appear in the lockfile.
+pub fn discover_locked_versions(workspace_dir: str, targets: [TargetCrateSpec]) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let best: Map<str, str> = Map.new()
+    if !workspace_dir.is_empty() {
+        let lock_path = bp_join_path(workspace_dir, "Cargo.lock")
+        if bp_read_text_opt(lock_path) is .Some(lock_txt) && !lock_txt.is_empty() {
+            match quarz_cargo_graph.parse_cargo_lock(lock_txt) {
+                .Ok(lock) => {
+                    for i in 0..lock.packages.len() {
+                        let pkg = lock.packages[i]
+                        let cur = match best.lookup(pkg.name) {
+                            .Some(v) => v,
+                            .None => "",
+                        }
+                        if bp_semver_gt(pkg.version, cur) {
+                            best.insert(pkg.name.clone(), pkg.version.clone())
+                        }
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+
+    let out: Vec<(str, str)> = []
+    for i in 0..targets.len() {
+        let t = targets[i]
+        let ver = match best.lookup(t.name) {
+            .Some(v) => v,
+            .None => "",
+        }
+        out.push((t.name.clone(), ver))
+    }
+    out
+}
+
+priv fn bp_check_crate_dir_in_base(base_dir: str, name: str, version: str) -> Option<str> needs { std.sys.Fs } {
+    if !version.is_empty() {
+        let exact = bp_join_path(base_dir, "${name}-${version}")
+        if bp_fs_exists(bp_join_path(exact, "src/lib.rs")) {
+            return .Some(exact)
+        }
+    }
+
+    let entries = std.sys.Fs.list(base_dir) catch {
+        std.sys.IoError { .. } => { return .None }
+    }
+    let prefix = "${name}-"
+    let best_ver = ""
+    let best_dir = ""
+    for e in move entries {
+        if !(e.kind is .Dir) {
+            continue
+        }
+        if !e.name.starts_with(prefix) {
+            continue
+        }
+        let suffix = e.name[prefix.len()..e.name.len()].clone()
+        if !bp_is_digit_start(suffix) {
+            continue
+        }
+        let cand = bp_join_path(base_dir, e.name)
+        if !bp_fs_exists(bp_join_path(cand, "src/lib.rs")) {
+            continue
+        }
+        if best_dir.is_empty() || bp_semver_gt(suffix, best_ver) {
+            best_ver = suffix
+            best_dir = cand
+        }
+    }
+    if best_dir.is_empty() {
+        return .None
+    }
+    .Some(best_dir)
+}
+
+/// Locates `<name>-<version>/src/lib.rs` under `registry_src` or its `index.crates.io-*` subdirs.
+/// Falls back to a `<name>-*` prefix match (highest semver) if the exact version is absent.
+pub fn locate_crate_dir(registry_src: str, name: str, version: str) -> Option<str> needs { std.sys.Fs } {
+    if registry_src.is_empty() || !bp_fs_exists(registry_src) {
+        return .None
+    }
+    match bp_check_crate_dir_in_base(registry_src, name, version) {
+        .Some(dir) => { return .Some(dir) }
+        .None => {}
+    }
+    let entries = std.sys.Fs.list(registry_src) catch {
+        std.sys.IoError { .. } => { return .None }
+    }
+    for e in move entries {
+        if !(e.kind is .Dir) {
+            continue
+        }
+        if !e.name.starts_with("index.crates.io-") {
+            continue
+        }
+        let sub = bp_join_path(registry_src, e.name)
+        match bp_check_crate_dir_in_base(sub, name, version) {
+            .Some(dir) => { return .Some(dir) }
+            .None => {}
+        }
+    }
+    .None
+}
+
+/// Counts `.rs` files and total lines across `<crate_dir>/src`.
+pub fn count_crate_rust_stats(crate_dir: str) -> (u64, u64) needs { std.sys.Fs } {
+    let src_dir = bp_join_path(crate_dir, "src")
+    if !bp_fs_exists(src_dir) {
+        return (0, 0)
+    }
+    let file_count: u64 = 0
+    let loc_count: u64 = 0
+    let stack: Vec<str> = [src_dir]
+    while (try stack.pop()).ok() is .Some(cur) {
+        let entries = std.sys.Fs.list(cur) catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for e in move entries {
+            let full = bp_join_path(cur, e.name)
+            if e.kind is .Dir {
+                stack.push(full)
+            } else if e.kind is .File && e.name.ends_with(".rs") {
+                file_count += 1
+                if bp_read_text_opt(full) is .Some(txt) && !txt.is_empty() {
+                    loc_count += txt.lines().len()
+                }
+            }
+        }
+    }
+    (file_count, loc_count)
+}
+
+priv fn bp_run_cmd(bin: str, args: [str]) -> (bool, i32, str) needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(res) => {
+            let code: i32 = match res.status {
+                .Code { code } => code.to_i32(),
+                .Signal { number } => 0i32 - number.to_i32(),
+                .Unknown => -1,
+            }
+            let ok = code == 0
+            let diag = if ok { "" } else { bp_first_diag_line(res.stderr, res.stdout) }
+            (ok, code, diag)
+        }
+        .Err(e) => (false, -1, bp_clamp_utf8("${e.path}: ${e.kind}", 240)),
+    }
+}
+
+priv fn bp_cleanup_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || !bp_fs_exists(path) {
+        return true
+    }
+    let removed = true
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { .. } => {
+            removed = false
+        }
+    }
+    removed
+}
+
+priv fn bp_ensure_dir(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return true
+    }
+    let ok = true
+    std.sys.Fs.make_dir_all(path) catch {
+        std.sys.IoError { .. } => {
+            ok = false
+        }
+    }
+    ok
+}
+
+/// Resolved target crate reference passed into `probe_single_crate`.
+pub struct CrateTargetRef {
+    pub spec: TargetCrateSpec,
+    pub version: str,
+    pub crate_dir: str,
+}
+
+/// Execution options for probing a single crate.
+pub struct ProbeRunOptions {
+    pub quarz_bin: str,
+    pub scratch_dir: str,
+    pub dry_run: bool,
+}
+
+/// Configuration for running the full Wave 0-3 Bevy foundation probe.
+pub struct ProbeWorkspaceConfig {
+    pub workspace_dir: str,
+    pub registry_src: str,
+    pub quarz_bin: str,
+    pub scratch_dir: str,
+    pub dry_run: bool,
+}
+
+priv fn bp_blocker_summary(category: str, outcome: ProbeOutcome) -> str {
+    if outcome.check_ok && outcome.build_ok {
+        return "check and build succeeded"
+    }
+    if category == "missing_source" {
+        return if !outcome.check_diag.is_empty() { outcome.check_diag.clone() } else { "crate source not found" }
+    }
+    if !outcome.check_ok {
+        let detail = if !outcome.check_diag.is_empty() { outcome.check_diag } else { "check failed without diagnostic" }
+        return bp_clamp_utf8("check failed: $detail", 240)
+    }
+    let detail = if !outcome.build_diag.is_empty() { outcome.build_diag } else { "build failed without diagnostic" }
+    bp_clamp_utf8("build failed: $detail", 240)
+}
+
+/// Probes a single crate with read-only `quarz check` and `quarz build -o <scratch>/<name>.bin`.
+/// Removes any generated scratch binary after probing.
+pub fn probe_single_crate(
+    target: CrateTargetRef,
+    opts: ProbeRunOptions,
+) -> CrateProbeResult needs { std.sys.Fs, std.sys.Process } {
+    let spec = target.spec
+    let entry_file = if target.crate_dir.is_empty() {
+        ""
+    } else {
+        bp_join_path(target.crate_dir, "src/lib.rs")
+    }
+    if target.crate_dir.is_empty() || !bp_fs_exists(entry_file) {
+        let msg = if target.crate_dir.is_empty() {
+            "missing source directory for ${spec.name}"
+        } else {
+            "missing lib.rs at $entry_file"
+        }
+        return CrateProbeResult {
+            name: spec.name.clone(),
+            version: target.version.clone(),
+            wave: spec.wave,
+            role: spec.role.clone(),
+            crate_dir: target.crate_dir.clone(),
+            entry_file: entry_file,
+            rs_file_count: 0,
+            loc_count: 0,
+            check_ok: false,
+            check_exit: -1,
+            check_diag: msg.clone(),
+            build_ok: false,
+            build_exit: -1,
+            build_diag: msg.clone(),
+            blocker_category: "missing_source",
+            blocker_summary: msg,
+        }
+    }
+
+    let (rs_files, loc_count) = count_crate_rust_stats(target.crate_dir)
+
+    if opts.dry_run {
+        return CrateProbeResult {
+            name: spec.name.clone(),
+            version: target.version.clone(),
+            wave: spec.wave,
+            role: spec.role.clone(),
+            crate_dir: target.crate_dir.clone(),
+            entry_file: entry_file,
+            rs_file_count: rs_files,
+            loc_count: loc_count,
+            check_ok: false,
+            check_exit: -1,
+            check_diag: "dry-run: skipped",
+            build_ok: false,
+            build_exit: -1,
+            build_diag: "dry-run: skipped",
+            blocker_category: "other_error",
+            blocker_summary: "dry-run: skipped",
+        }
+    }
+
+    let eff_quarz = if opts.quarz_bin.is_empty() { "quarz" } else { opts.quarz_bin }
+    let (check_ok, check_exit, check_diag) = bp_run_cmd(eff_quarz, ["check", entry_file.clone()])
+
+    let build_ok = false
+    let build_exit: i32 = -1
+    let build_diag = ""
+    if bp_ensure_dir(opts.scratch_dir) {
+        let out_bin = bp_join_path(opts.scratch_dir, "${spec.name}.bin")
+        let (b_ok, b_exit, b_diag) = bp_run_cmd(eff_quarz, ["build", entry_file.clone(), "-o", out_bin.clone()])
+        let _cleaned = bp_cleanup_file(out_bin)
+        build_ok = b_ok
+        build_exit = b_exit
+        build_diag = b_diag
+    } else {
+        build_diag = bp_clamp_utf8("failed to create scratch directory: ${opts.scratch_dir}", 240)
+    }
+
+    let outcome = ProbeOutcome {
+        check_ok: check_ok,
+        build_ok: build_ok,
+        check_diag: check_diag.clone(),
+        build_diag: build_diag.clone(),
+    }
+    let category = classify_blocker(outcome)
+    let summary = bp_blocker_summary(category, outcome)
+
+    CrateProbeResult {
+        name: spec.name.clone(),
+        version: target.version.clone(),
+        wave: spec.wave,
+        role: spec.role.clone(),
+        crate_dir: target.crate_dir.clone(),
+        entry_file: entry_file,
+        rs_file_count: rs_files,
+        loc_count: loc_count,
+        check_ok: check_ok,
+        check_exit: check_exit,
+        check_diag: check_diag,
+        build_ok: build_ok,
+        build_exit: build_exit,
+        build_diag: build_diag,
+        blocker_category: category,
+        blocker_summary: summary,
+    }
+}
+
+/// Runs the full Wave 0-3 Bevy foundation probe and returns the aggregated matrix report.
+pub fn run_bevy_foundation_probe(
+    cfg: ProbeWorkspaceConfig,
+) -> ProbeMatrixReport needs { std.sys.Fs, std.sys.Process } {
+    let targets = bevy_foundation_targets()
+    let versions = discover_locked_versions(cfg.workspace_dir, targets.view_of())
+    let results: Vec<CrateProbeResult> = []
+    let found_crates: u64 = 0
+    let check_passed: u64 = 0
+    let build_passed: u64 = 0
+    let opts = ProbeRunOptions {
+        quarz_bin: cfg.quarz_bin.clone(),
+        scratch_dir: cfg.scratch_dir.clone(),
+        dry_run: cfg.dry_run,
+    }
+
+    for i in 0..targets.len() {
+        let spec = targets[i]
+        let ver = if i < versions.len() { versions[i].1 } else { "" }
+        let crate_dir = match locate_crate_dir(cfg.registry_src, spec.name, ver) {
+            .Some(d) => d,
+            .None => "",
+        }
+        if !crate_dir.is_empty() {
+            found_crates += 1
+        }
+        let target_ref = CrateTargetRef {
+            spec: spec.clone(),
+            version: ver.clone(),
+            crate_dir: crate_dir,
+        }
+        let res = probe_single_crate(target_ref, opts)
+        if res.check_ok {
+            check_passed += 1
+        }
+        if res.build_ok {
+            build_passed += 1
+        }
+        results.push(res)
+    }
+
+    ProbeMatrixReport {
+        workspace_dir: cfg.workspace_dir.clone(),
+        quarz_bin: cfg.quarz_bin.clone(),
+        total_crates: targets.len(),
+        found_crates: found_crates,
+        check_passed: check_passed,
+        build_passed: build_passed,
+        results: results,
+    }
+}
