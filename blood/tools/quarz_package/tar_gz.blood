@@ -1,0 +1,260 @@
+namespace quarz_package
+
+// Deterministic POSIX ustar `.tar` + RFC 1952 gzip encoder for reproducible `.crate` archives.
+// Normalizes mtime=0, uid=0, gid=0, uname="", gname="", devmajor=0, devminor=0,
+// sorts entries lexicographically by byte order, supports POSIX ustar prefix splitting
+// for paths longer than 100 bytes (failing cleanly when un-splittable), and strictly
+// rejects tar-slip paths (`..`, leading `/`, backslashes, NUL bytes, embedded `.`, empty segments).
+
+pub const TAR_BLOCK_SIZE: u64 = 512
+pub const USTAR_NAME_MAX: u64 = 100
+pub const USTAR_PREFIX_MAX: u64 = 155
+pub const DEFAULT_FILE_MODE: u32 = 420 // 0o644
+
+pub struct TarFileEntry {
+    pub path: str
+    pub data: Vec<u8>
+    pub mode: u32 = DEFAULT_FILE_MODE
+}
+
+priv fn cmp_str_bytes(a: str, b: str) -> Ordering {
+    let al = a.len()
+    let bl = b.len()
+    let n = if al < bl { al } else { bl }
+    for i in 0..n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb {
+            return .Less
+        }
+        if ab > bb {
+            return .Greater
+        }
+    }
+    if al < bl {
+        .Less
+    } else if al > bl {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Validates an archive entry path against tar-slip and path-traversal hazards.
+pub fn validate_archive_path(path: str) fails { PackageError } {
+    if path.is_empty() {
+        fail .UnsafePath { path: path.clone(), detail: "empty archive path" }
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == 0 {
+            fail .UnsafePath { path: path.clone(), detail: "NUL byte in archive path" }
+        }
+        if b == '\\' {
+            fail .UnsafePath { path: path.clone(), detail: "backslash in archive path" }
+        }
+    }
+    if path.starts_with("/") {
+        fail .UnsafePath { path: path.clone(), detail: "absolute path forbidden in archive" }
+    }
+    if path.ends_with("/") {
+        fail .UnsafePath { path: path.clone(), detail: "trailing slash forbidden for file entry" }
+    }
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() {
+            fail .UnsafePath { path: path.clone(), detail: "empty path segment forbidden in archive" }
+        }
+        if seg == ".." {
+            fail .UnsafePath { path: path.clone(), detail: "parent directory traversal forbidden in archive" }
+        }
+        if seg == "." {
+            fail .UnsafePath { path: path.clone(), detail: "dot segment forbidden in archive" }
+        }
+    }
+}
+
+/// Splits a validated path into POSIX ustar `(prefix, name)` fields without truncation.
+/// Returns `PathTooLong` if no valid split exists with `prefix.len() <= 155` and `name.len() <= 100`.
+pub fn split_ustar_path(path: str) -> (str, str) fails { PackageError } {
+    let n = path.len()
+    if n <= USTAR_NAME_MAX {
+        return ("", path.clone())
+    }
+    // Search from the rightmost '/' so `name` stays <= 100 and `prefix` stays <= 155.
+    let best: Option<u64> = .None
+    let i = n
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            let name_len = n - (i + 1)
+            let prefix_len = i
+            if name_len > 0 && name_len <= USTAR_NAME_MAX && prefix_len <= USTAR_PREFIX_MAX {
+                best = .Some(i)
+                break
+            }
+        }
+    }
+    match best {
+        .Some(slash) => {
+            let prefix = path[0..slash].clone()
+            let name = path[(slash + 1)..n].clone()
+            (prefix, name)
+        }
+        .None => fail .PathTooLong {
+            path: path.clone(),
+            detail: "path exceeds POSIX ustar limits (name<=100, prefix<=155)",
+        }
+    }
+}
+
+priv fn write_bytes_at(mut buf: Vec<u8>, off: u64, src: [u8]) {
+    for i in 0..src.len() {
+        buf[off + i] = src[i]
+    }
+}
+
+priv fn write_str_at(mut buf: Vec<u8>, off: u64, s: str) {
+    for i in 0..s.len() {
+        buf[off + i] = s.byte(i)
+    }
+}
+
+priv fn write_octal_field(mut buf: Vec<u8>, off: u64, width: u64, val: u64) fails { PackageError } {
+    // Format `val` in octal, zero-padded to `width - 1` digits, followed by NUL.
+    if width < 2 {
+        fail .ArchiveError { detail: "octal field width too small" }
+    }
+    let digits_len = width - 1
+    let v = val
+    let i = digits_len
+    while i > 0 {
+        i -= 1
+        let d = (v & 7).to_u8()
+        buf[off + i] = '0' + d
+        v = v >> 3
+    }
+    if v != 0 {
+        fail .ArchiveError { detail: "numeric value overflows ustar octal field" }
+    }
+    buf[off + digits_len] = 0
+}
+
+priv fn write_chksum_field(mut buf: Vec<u8>, sum: u64) {
+    // Standard ustar checksum: 6 octal digits, NUL, space.
+    let v = sum
+    let i: u64 = 6
+    while i > 0 {
+        i -= 1
+        let d = (v & 7).to_u8()
+        buf[148 + i] = '0' + d
+        v = v >> 3
+    }
+    buf[154] = 0
+    buf[155] = ' '
+}
+
+priv fn build_ustar_header(entry_path: str, file_size: u64, mode: u32) -> Vec<u8> fails { PackageError } {
+    validate_archive_path(entry_path)?
+    let (prefix, name) = split_ustar_path(entry_path)?
+    let hdr = Vec.filled<u8>(TAR_BLOCK_SIZE, 0)
+
+    write_str_at(mut hdr, 0, name)
+    // Normalized deterministic metadata: mode (default 0o644), uid=0, gid=0, mtime=0.
+    let safe_mode = mode & 511 // 0o777
+    write_octal_field(mut hdr, 100, 8, safe_mode.to_u64())?
+    write_octal_field(mut hdr, 108, 8, 0)?
+    write_octal_field(mut hdr, 116, 8, 0)?
+    write_octal_field(mut hdr, 124, 12, file_size)?
+    write_octal_field(mut hdr, 136, 12, 0)?
+
+    // Fill checksum field with 8 spaces before summing unsigned bytes.
+    for i in 0..8 {
+        hdr[148 + i] = ' '
+    }
+
+    // Regular file typeflag '0'.
+    hdr[156] = '0'
+
+    // POSIX ustar magic "ustar\0" and version "00".
+    let magic = "ustar"
+    write_str_at(mut hdr, 257, magic)
+    hdr[262] = 0
+    hdr[263] = '0'
+    hdr[264] = '0'
+
+    // Normalized devmajor=0, devminor=0.
+    write_octal_field(mut hdr, 329, 8, 0)?
+    write_octal_field(mut hdr, 337, 8, 0)?
+
+    if !prefix.is_empty() {
+        write_str_at(mut hdr, 345, prefix)
+    }
+
+    let sum: u64 = 0
+    for i in 0..TAR_BLOCK_SIZE {
+        sum += hdr[i].to_u64()
+    }
+    write_chksum_field(mut hdr, sum)
+    hdr
+}
+
+/// Encodes regular file entries into a deterministic POSIX ustar `.tar` byte buffer.
+/// Entries are sorted lexicographically by `path`; duplicate paths are rejected.
+pub fn encode_deterministic_tar(entries: Vec<TarFileEntry>) -> std.bytes.Bytes fails { PackageError } {
+    let n = entries.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        validate_archive_path(entries[i].path)?
+        order.push(i)
+    }
+    // Sort index permutation lexicographically by entry path bytes.
+    order.sort_by { ia, ib => cmp_str_bytes(entries[ia].path, entries[ib].path) }
+
+    // Reject duplicate paths after sorting.
+    for i in 1..n {
+        let prev = entries[order[i - 1]].path
+        let cur = entries[order[i]].path
+        if prev == cur {
+            fail .ArchiveError { detail: "duplicate archive path: $cur" }
+        }
+    }
+
+    let estimated: u64 = (n + 2) * TAR_BLOCK_SIZE
+    for i in 0..n {
+        estimated += ((entries[i].data.len() + TAR_BLOCK_SIZE - 1) / TAR_BLOCK_SIZE) * TAR_BLOCK_SIZE
+    }
+    let out = std.bytes.Bytes.with_capacity(estimated)
+
+    for i in 0..n {
+        let idx = order[i]
+        let entry = entries[idx]
+        let data_len = entry.data.len()
+        let hdr = build_ustar_header(entry.path, data_len, entry.mode)?
+        out.push_bytes(hdr.view_of())
+        if data_len > 0 {
+            out.push_bytes(entry.data.view_of())
+            let rem = data_len % TAR_BLOCK_SIZE
+            if rem != 0 {
+                let pad = TAR_BLOCK_SIZE - rem
+                for _p in 0..pad {
+                    out.push_byte(0)
+                }
+            }
+        }
+    }
+
+    // Standard two 512-byte EOF zero blocks.
+    let eof = Vec.filled<u8>(TAR_BLOCK_SIZE * 2, 0)
+    out.push_bytes(eof.view_of())
+    out
+}
+
+/// Encodes entries into a deterministic, reproducible `.crate` (POSIX ustar `.tar` + RFC 1952 gzip).
+/// `quarz_store_flate.gzip_compress` writes deterministic header fields (`MTIME=0`, `XFL=0`, `OS=255`).
+pub fn encode_deterministic_crate(entries: Vec<TarFileEntry>) -> Vec<u8> fails { PackageError } {
+    let tar = encode_deterministic_tar(entries)?
+    let gz = quarz_store_flate.gzip_compress(tar.view_of())
+    std.bytes.Bytes.into_vec(move gz)
+}

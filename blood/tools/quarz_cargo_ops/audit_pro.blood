@@ -1,0 +1,1219 @@
+namespace quarz_cargo_ops
+
+/// Severity level for a security audit finding.
+@derive(Copy, Eq, Show)
+pub enum AuditSeverity {
+    Critical
+    High
+    Medium
+    Low
+    Warning
+}
+
+/// Parsed RustSec advisory rule (from a local advisory DB `.md`/TOML file or built-in ruleset).
+@derive(Eq, Show)
+pub struct AdvisoryRule {
+    pub id: str
+    pub pkg: str
+    pub title: str
+    pub severity: AuditSeverity
+    pub informational: str
+    pub patched: Vec<str>
+    pub unaffected: Vec<str>
+    pub url: str
+}
+
+/// Single security, integrity, or hygiene finding emitted by `run_audit_pro`.
+@derive(Eq, Show)
+pub struct SecurityFinding {
+    pub id: str
+    pub kind: str
+    pub severity: AuditSeverity
+    pub pkg: str
+    pub version: str
+    pub title: str
+    pub patched: str
+    pub url: str
+}
+
+/// Configuration options for the RustSec & lockfile security auditor.
+pub struct AuditProOptions {
+    pub db_dir: str = ""
+    pub index_dir: str = ""
+    pub ignore_ids: Vec<str>
+    pub deny_warnings: bool = false
+    pub json: bool = false
+    pub check_builtin: bool = true
+}
+
+/// Combined security audit report across lockfile, advisories, sparse index, licenses, and `unsafe`.
+pub struct AuditProReport {
+    pub lock_version: u64 = 0
+    pub packages_scanned: u64 = 0
+    pub advisories_loaded: u64 = 0
+    pub vulnerabilities: u64 = 0
+    pub warnings: u64 = 0
+    pub ignored: u64 = 0
+    pub db_errors: Vec<str>
+    pub findings: Vec<SecurityFinding>
+    pub duplicates: Vec<DuplicateEntry>
+    pub license_findings: Vec<LicenseFinding>
+    pub unsafe_stats: UnsafeStats
+}
+
+priv fn severity_label(s: AuditSeverity) -> str {
+    match s {
+        .Critical => "critical"
+        .High => "high"
+        .Medium => "medium"
+        .Low => "low"
+        .Warning => "warning"
+    }
+}
+
+priv fn severity_rank(s: AuditSeverity) -> u8 {
+    match s {
+        .Critical => 0
+        .High => 1
+        .Medium => 2
+        .Low => 3
+        .Warning => 4
+    }
+}
+
+priv fn is_warning_finding(kind: str, sev: AuditSeverity) -> bool {
+    sev == .Warning
+        || kind == "unmaintained"
+        || kind == "unsound"
+        || kind == "notice"
+        || kind == "yanked"
+        || kind == "missing_checksum"
+        || kind == "unpinned_git"
+}
+
+priv fn is_lower_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+}
+
+priv fn is_any_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_valid_sha256(s: str) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    for i in 0..64 {
+        if !is_lower_hex(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { Malformed => s.clone() }
+}
+
+priv fn is_safe_component(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 0 || b == '/' || b == '\\' || b < 0x20 || b == 0x7f {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_parent_segment(path: str) -> bool {
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg == ".." {
+            return true
+        }
+        let back_parts = seg.split("\\")
+        for j in 0..back_parts.len() {
+            if back_parts[j] == ".." {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Strictly validates a user-supplied RustSec advisory DB path before filesystem access.
+/// Rejects empty paths, control/null bytes, and `..` traversal segments.
+pub fn validate_db_path(raw: str) -> Option<str> {
+    let p = raw.trim()
+    if p.is_empty() || p.len() > 1024 {
+        return .Some("invalid --db path: empty or too long")
+    }
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if b == 0 || b < 0x20 || b == 0x7f {
+            return .Some("invalid --db path: contains control or null character")
+        }
+    }
+    if has_parent_segment(p) {
+        return .Some("invalid --db path: parent traversal ('..') is forbidden")
+    }
+    .None
+}
+
+priv fn strip_toml_comment(line: str) -> str {
+    let n = line.len()
+    let in_sq = false
+    let in_dq = false
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if in_dq {
+            if b == '\\' && i + 1 < n {
+                i += 2
+                continue
+            }
+            if b == '"' {
+                in_dq = false
+            }
+            i += 1
+            continue
+        }
+        if in_sq {
+            if b == '\'' {
+                in_sq = false
+            }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_dq = true
+            i += 1
+            continue
+        }
+        if b == '\'' {
+            in_sq = true
+            i += 1
+            continue
+        }
+        if b == '#' {
+            return line[0..i].trim()
+        }
+        i += 1
+    }
+    line.trim()
+}
+
+priv fn unquote_toml_str(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 2 && t.byte(0) == '"' && t.byte(t.len() - 1) == '"' {
+        let out = std.bytes.Bytes.with_capacity(t.len() - 2)
+        let i: u64 = 1
+        let end = t.len() - 1
+        while i < end {
+            let b = t.byte(i)
+            if b == '\\' && i + 1 < end {
+                let esc = t.byte(i + 1)
+                if esc == '"' { out.push_byte('"') }
+                else if esc == '\\' { out.push_byte('\\') }
+                else if esc == 'n' { out.push_byte('\n') }
+                else if esc == 't' { out.push_byte('\t') }
+                else { out.push_byte(esc) }
+                i += 2
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        }
+        return out.to_str() catch { Malformed => t[1..end].clone() }
+    }
+    if t.len() >= 2 && t.byte(0) == '\'' && t.byte(t.len() - 1) == '\'' {
+        return t[1..t.len() - 1].clone()
+    }
+    t
+}
+
+priv fn parse_toml_str_array(lines: [str], start_idx: u64, rest_first: str) -> (Vec<str>, u64) {
+    let out: Vec<str> = []
+    let li = start_idx
+    let cur = rest_first.trim()
+    if !cur.starts_with("[") {
+        let single = unquote_toml_str(cur)
+        if !single.is_empty() {
+            out.push(single)
+        }
+        return (out, li)
+    }
+    let pos: u64 = 1
+    while true {
+        while pos < cur.len() {
+            let b = cur.byte(pos)
+            if b == ' ' || b == '\t' || b == '\r' || b == ',' {
+                pos += 1
+            } else {
+                break
+            }
+        }
+        if pos >= cur.len() {
+            li += 1
+            if li >= lines.len() {
+                break
+            }
+            cur = strip_toml_comment(lines[li])
+            pos = 0
+            continue
+        }
+        let b = cur.byte(pos)
+        if b == ']' {
+            break
+        }
+        if b == '"' || b == '\'' {
+            let quote = b
+            let qstart = pos + 1
+            let j = qstart
+            while j < cur.len() {
+                if quote == '"' && cur.byte(j) == '\\' && j + 1 < cur.len() {
+                    j += 2
+                    continue
+                }
+                if cur.byte(j) == quote {
+                    break
+                }
+                j += 1
+            }
+            let item = cur[qstart..j].trim()
+            if !item.is_empty() {
+                out.push(item)
+            }
+            pos = if j < cur.len() { j + 1 } else { j }
+            continue
+        }
+        let start = pos
+        while pos < cur.len() && cur.byte(pos) != ',' && cur.byte(pos) != ']' {
+            pos += 1
+        }
+        let tok = unquote_toml_str(cur[start..pos])
+        if !tok.is_empty() {
+            out.push(tok)
+        }
+    }
+    (out, li)
+}
+
+priv fn extract_toml_frontmatter(text: str) -> str {
+    let lines = text.lines()
+    let in_fence = false
+    let found_fence = false
+    let buf = ""
+    for i in 0..lines.len() {
+        let t = lines[i].trim()
+        if !in_fence {
+            if t == "```toml" || t == "```TOML" {
+                in_fence = true
+                found_fence = true
+            }
+            continue
+        }
+        if t == "```" {
+            break
+        }
+        buf.push(lines[i])
+        buf.push("\n")
+    }
+    if found_fence {
+        buf
+    } else {
+        text.clone()
+    }
+}
+
+/// Parses a RustSec advisory `.md` file (with ```toml frontmatter) or raw advisory TOML.
+pub fn parse_advisory_toml(text: str) -> Option<AdvisoryRule> {
+    let body = extract_toml_frontmatter(text)
+    let lines = body.lines()
+    let section = ""
+    let id = ""
+    let pkg = ""
+    let title = ""
+    let url = ""
+    let informational = ""
+    let patched: Vec<str> = []
+    let unaffected: Vec<str> = []
+    let cvss_raw = ""
+
+    loop (i: u64 = 0) {
+        if i >= lines.len() { break }
+        let line = strip_toml_comment(lines[i])
+        if line.is_empty() {
+            continue(i + 1)
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            section = line[1..line.len() - 1].trim()
+            continue(i + 1)
+        }
+        let eq = line.find("=") catch { NotFound => continue(i + 1) }
+        let key = line[0..eq].trim()
+        let val = line[(eq + 1)..line.len()].trim()
+        if section == "advisory" {
+            if key == "id" { id = unquote_toml_str(val) }
+            else if key == "package" { pkg = unquote_toml_str(val) }
+            else if key == "title" { title = unquote_toml_str(val) }
+            else if key == "url" { url = unquote_toml_str(val) }
+            else if key == "informational" { informational = to_ascii_lower(unquote_toml_str(val)) }
+            else if key == "cvss" { cvss_raw = unquote_toml_str(val) }
+            continue(i + 1)
+        }
+        if section == "versions" {
+            if key == "patched" {
+                let (arr, last_i) = parse_toml_str_array(lines.view_of(), i, val)
+                patched = arr
+                continue(last_i + 1)
+            }
+            if key == "unaffected" {
+                let (arr, last_i) = parse_toml_str_array(lines.view_of(), i, val)
+                unaffected = arr
+                continue(last_i + 1)
+            }
+            continue(i + 1)
+        }
+        continue(i + 1)
+    }
+
+    if id.is_empty() || pkg.is_empty() {
+        return .None
+    }
+    if title.is_empty() {
+        title = if !informational.is_empty() {
+            "Advisory ($informational) for $pkg"
+        } else {
+            "Security advisory for $pkg"
+        }
+    }
+    if url.is_empty() && id.starts_with("RUSTSEC-") {
+        url = "https://rustsec.org/advisories/$id.html"
+    }
+    let sev: AuditSeverity = if !informational.is_empty() {
+        if informational == "unsound" { .Medium } else { .Warning }
+    } else if cvss_raw.contains("/AV:N/") && cvss_raw.contains("/C:H/I:H/A:H") {
+        .Critical
+    } else {
+        .High
+    }
+    .Some(AdvisoryRule {
+        id: id,
+        pkg: pkg,
+        title: title,
+        severity: sev,
+        informational: informational,
+        patched: patched,
+        unaffected: unaffected,
+        url: url,
+    })
+}
+
+priv fn mk_rule(
+    id: str,
+    pkg: str,
+    title: str,
+    severity: AuditSeverity,
+    informational: str,
+    patched: Vec<str>,
+    unaffected: Vec<str>,
+) -> AdvisoryRule {
+    AdvisoryRule {
+        id: id.clone(),
+        pkg: pkg.clone(),
+        title: title.clone(),
+        severity: severity,
+        informational: informational.clone(),
+        patched: patched.clone(),
+        unaffected: unaffected.clone(),
+        url: "https://rustsec.org/advisories/$id.html",
+    }
+}
+
+/// Curated offline high-severity RustSec advisory and maintenance ruleset.
+pub fn builtin_advisories() -> Vec<AdvisoryRule> {
+    [
+        mk_rule("RUSTSEC-2020-0071", "time", "Potential segfault in the time crate (localtime_r)", .High, "", [">=0.2.23"], ["<0.2.0"]),
+        mk_rule("RUSTSEC-2020-0159", "chrono", "Potential segfault in localtime_r invocations", .High, "", [">=0.4.20"], ["<0.4.0"]),
+        mk_rule("RUSTSEC-2021-0078", "hyper", "Multiple HTTP request smuggling bugs", .High, "", [">=0.14.10"], ["<0.14.0"]),
+        mk_rule("RUSTSEC-2021-0079", "hyper", "Integer overflow in hyper header parsing", .High, "", [">=0.14.10"], ["<0.14.0"]),
+        mk_rule("RUSTSEC-2021-0124", "tokio", "Data race when sending and receiving after closing a oneshot channel", .Medium, "unsound", [">=1.8.4"], ["<1.0.0"]),
+        mk_rule("RUSTSEC-2022-0013", "regex", "Regex crate vulnerable to exponential time complexity (ReDoS)", .High, "", [">=1.5.5"], []),
+        mk_rule("RUSTSEC-2021-0003", "smallvec", "Buffer overflow in SmallVec::insert_many", .Critical, "", [">=1.6.1", ">=0.6.14, <1.0.0"], ["<0.6.0"]),
+        mk_rule("RUSTSEC-2020-0036", "failure", "failure is officially deprecated/unmaintained", .Warning, "unmaintained", [], []),
+        mk_rule("RUSTSEC-2019-0034", "error-chain", "error-chain is unmaintained", .Warning, "unmaintained", [], []),
+        mk_rule("RUSTSEC-2021-0141", "dotenv", "dotenv is unmaintained", .Warning, "unmaintained", [], []),
+        mk_rule("RUSTSEC-2020-0016", "net2", "net2 crate has been deprecated in favor of socket2", .Warning, "unmaintained", [], []),
+        mk_rule("RUSTSEC-2021-0145", "atty", "Potential unaligned read in atty on Windows", .Warning, "unsound", [], []),
+        mk_rule("RUSTSEC-2024-0320", "yaml-rust", "yaml-rust is unmaintained", .Warning, "unmaintained", [], []),
+        mk_rule("RUSTSEC-2024-0370", "proc-macro-error", "proc-macro-error is unmaintained", .Warning, "unmaintained", [], []),
+        mk_rule("RUSTSEC-2024-0384", "instant", "instant is unmaintained", .Warning, "unmaintained", [], []),
+        mk_rule("RUSTSEC-2024-0388", "derivative", "derivative is unmaintained", .Warning, "unmaintained", [], []),
+        mk_rule("RUSTSEC-2024-0436", "paste", "paste is no longer maintained", .Warning, "unmaintained", [], []),
+        mk_rule("RUSTSEC-2023-0018", "remove_dir_all", "Race condition enabling symlink-following arbitrary file deletion", .High, "", [">=0.8.0"], ["<0.5.0"]),
+        mk_rule("RUSTSEC-2022-0090", "libsqlite3-sys", "Bundled SQLite vulnerable to memory corruption", .High, "", [">=0.25.2"], []),
+        mk_rule("RUSTSEC-2023-0071", "rsa", "Marvin Attack: potential key recovery through timing sidechannels", .Medium, "", [], []),
+        mk_rule("RUSTSEC-2024-0003", "h2", "Resource exhaustion in h2 HTTP/2 CONTINUATION/RST_STREAM", .High, "", [">=0.3.24", ">=0.4.1"], []),
+        mk_rule("RUSTSEC-2024-0336", "rustls", "Infinite loop in rustls rustls::ConnectionCommon::complete_io", .High, "", [">=0.23.5", ">=0.22.4, <0.23.0", ">=0.21.11, <0.22.0"], []),
+        mk_rule("RUSTSEC-2024-0421", "idna", "idna acceptspunycode labels producing invalid Unicode", .Medium, "", [">=1.0.0"], []),
+        mk_rule("RUSTSEC-2024-0363", "sqlx", "Binary protocol misinterpretation in sqlx", .High, "", [">=0.8.1"], ["<0.7.0"]),
+        mk_rule("RUSTSEC-2023-0044", "openssl", "Use-after-free in X509StoreContextRef / ssl::SslAcceptor", .High, "", [">=0.10.55"], []),
+        mk_rule("RUSTSEC-2024-0357", "mio", "Named pipes on Windows could return invalid tokens", .High, "", [">=0.8.11"], ["<0.8.0"]),
+        mk_rule("RUSTSEC-2022-0061", "bumpalo", "Soundness bug in bumpalo::collections::Vec", .Medium, "unsound", [">=3.11.1"], ["<3.0.0"]),
+        mk_rule("RUSTSEC-2021-0119", "nix", "Out-of-bounds write in nix::unistd::getgrouplist", .High, "", [">=0.23.0"], []),
+        mk_rule("RUSTSEC-2024-0019", "zip", "Potential directory traversal or DoS in zip archive extraction", .High, "", [">=0.6.6"], []),
+        mk_rule("RUSTSEC-2025-0020", "pyo3", "Buffer overflow in PyString::from_object", .High, "", [">=0.24.1"], []),
+        mk_rule("RUSTSEC-2025-0021", "tokio", "Race condition / use-after-free in tokio::io::ReadBuf", .High, "", [">=1.44.2", ">=1.38.2, <1.39.0"], []),
+        mk_rule("RUSTSEC-2025-0001", "openssl", "SSL_check_private_key / X509 chain verification issues", .High, "", [">=0.10.70"], []),
+    ]
+}
+
+priv fn req_matches_version(req_str: str, v: quarz_semver.Version) -> bool {
+    let req = quarz_semver.parse_req(req_str) catch {
+        quarz_semver.SemverError.Empty
+        | quarz_semver.SemverError.InvalidVersion
+        | quarz_semver.SemverError.InvalidReq
+        | quarz_semver.SemverError.Overflow
+        | quarz_semver.SemverError.TooManyIds
+        | quarz_semver.SemverError.TooManyComparators => return false
+    }
+    quarz_semver.matches(req, v)
+}
+
+/// Evaluates whether `version_str` is affected by `rule` using `quarz_semver` SemVer 2.0 matching.
+pub fn is_version_affected(version_str: str, rule: AdvisoryRule) -> bool {
+    let v = quarz_semver.parse_version(version_str) catch {
+        quarz_semver.SemverError.Empty
+        | quarz_semver.SemverError.InvalidVersion
+        | quarz_semver.SemverError.InvalidReq
+        | quarz_semver.SemverError.Overflow
+        | quarz_semver.SemverError.TooManyIds
+        | quarz_semver.SemverError.TooManyComparators => return false
+    }
+    for i in 0..rule.unaffected.len() {
+        if req_matches_version(rule.unaffected[i], v) {
+            return false
+        }
+    }
+    if rule.patched.is_empty() {
+        return true
+    }
+    for i in 0..rule.patched.len() {
+        if req_matches_version(rule.patched[i], v) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn index_relative_path(crate_name: str) -> str {
+    let lower = to_ascii_lower(crate_name)
+    let n = lower.len()
+    if n == 0 {
+        return ""
+    }
+    if n == 1 {
+        return "1/$lower"
+    }
+    if n == 2 {
+        return "2/$lower"
+    }
+    if n == 3 {
+        let p0 = lower[0..1]
+        return "3/$p0/$lower"
+    }
+    let p0 = lower[0..2]
+    let p1 = lower[2..4]
+    "$p0/$p1/$lower"
+}
+
+priv fn is_yanked_in_index_text(index_text: str, version: str) -> bool {
+    let needle = "\"vers\":\"$version\""
+    let needle_sp = "\"vers\": \"$version\""
+    let lines = index_text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.contains(needle) || line.contains(needle_sp) {
+            if line.contains("\"yanked\":true") || line.contains("\"yanked\": true") {
+                return true
+            }
+            return false
+        }
+    }
+    false
+}
+
+priv fn parse_yanked_versions(index_text: str) -> Set<str> {
+    let yanked: Set<str> = Set.new()
+    let lines = index_text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if !line.contains("\"yanked\":true") && !line.contains("\"yanked\": true") {
+            continue
+        }
+        let pos = line.find("\"vers\":\"") catch {
+            NotFound => {
+                let p2 = line.find("\"vers\": \"") catch { NotFound => continue }
+                p2 + 9
+            }
+        }
+        let start = if line[pos..line.len()].starts_with("\"vers\":\"") { pos + 8 } else { pos }
+        let end = line.find_from("\"", start) catch { NotFound => continue }
+        if end > start {
+            let _ = yanked.insert(line[start..end].clone())
+        }
+    }
+    yanked
+}
+
+priv fn is_git_sha_pinned(source: str) -> bool {
+    let hash_pos = source.find("#") catch { NotFound => return false }
+    let frag = source[(hash_pos + 1)..source.len()].trim()
+    if frag.len() < 7 || frag.len() > 64 {
+        return false
+    }
+    for i in 0..frag.len() {
+        if !is_any_hex(frag.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn load_local_advisories_for_pkg(
+    db_dir: str,
+    pkg_name: str,
+    mut db_errors: Vec<str>,
+) -> Vec<AdvisoryRule> needs { std.sys.Fs } {
+    let rules: Vec<AdvisoryRule> = []
+    if db_dir.is_empty() || !is_safe_component(pkg_name) {
+        return rules
+    }
+    let dir_path = std.path.join(std.path.join(db_dir, "crates"), pkg_name)
+    let st = std.sys.Fs.lstat(dir_path) catch {
+        std.sys.IoError { .. } => return rules
+    }
+    if st.kind is .Symlink {
+        db_errors.push("refusing to follow symlinked advisory dir for $pkg_name")
+        return rules
+    }
+    if !(st.kind is .Dir) {
+        return rules
+    }
+    let entries = std.sys.Fs.list(dir_path) catch {
+        std.sys.IoError { .. } => {
+            db_errors.push("failed to list advisory dir for $pkg_name")
+            return rules
+        }
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if !(e.kind is .File) { continue }
+        if !e.name.ends_with(".md") && !e.name.ends_with(".toml") { continue }
+        if !is_safe_component(e.name) { continue }
+        let file_path = std.path.join(dir_path, e.name)
+        let text = std.sys.Fs.read_text(file_path) catch {
+            std.sys.IoError { .. } | Malformed => {
+                db_errors.push("failed to read advisory file $file_path")
+                continue
+            }
+        }
+        if parse_advisory_toml(text) is .Some(rule) {
+            rules.push(rule)
+        }
+    }
+    rules
+}
+
+priv fn slice_contains(xs: [str], needle: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_lock_sources_and_checksums(
+    p: quarz_lock.LockPackage,
+    ignore_ids: [str],
+    mut findings: Vec<SecurityFinding>,
+    mut ignored: u64,
+) {
+    let src = match p.source {
+        .Some(s) => s
+        .None => return
+    }
+    if src.starts_with("registry+") {
+        if src.starts_with("registry+http://") {
+            let id = "LOCK-INSECURE-REGISTRY"
+            if slice_contains(ignore_ids, id) {
+                ignored += 1
+            } else {
+                findings.push(SecurityFinding {
+                    id: id,
+                    kind: "insecure_source",
+                    severity: .High,
+                    pkg: p.name.clone(),
+                    version: p.version.clone(),
+                    title: "Non-HTTPS registry source: $src",
+                    patched: "use registry+https://",
+                    url: "",
+                })
+            }
+        }
+        match p.checksum {
+            .None => {
+                let id = "LOCK-MISSING-CHECKSUM"
+                if slice_contains(ignore_ids, id) {
+                    ignored += 1
+                } else {
+                    findings.push(SecurityFinding {
+                        id: id,
+                        kind: "missing_checksum",
+                        severity: .Warning,
+                        pkg: p.name.clone(),
+                        version: p.version.clone(),
+                        title: "Registry package is missing SHA-256 checksum",
+                        patched: "regenerate Cargo.lock with checksums",
+                        url: "",
+                    })
+                }
+            }
+            .Some(cs) => {
+                if !is_valid_sha256(cs) {
+                    let id = "LOCK-BAD-CHECKSUM"
+                    if slice_contains(ignore_ids, id) {
+                        ignored += 1
+                    } else {
+                        findings.push(SecurityFinding {
+                            id: id,
+                            kind: "bad_checksum",
+                            severity: .High,
+                            pkg: p.name.clone(),
+                            version: p.version.clone(),
+                            title: "Malformed SHA-256 checksum (expected 64 lowercase hex digits)",
+                            patched: "regenerate Cargo.lock",
+                            url: "",
+                        })
+                    }
+                }
+            }
+        }
+        return
+    }
+    if src.starts_with("git+") {
+        if src.starts_with("git+http://") || src.starts_with("git+git://") {
+            let id = "LOCK-INSECURE-GIT"
+            if slice_contains(ignore_ids, id) {
+                ignored += 1
+            } else {
+                findings.push(SecurityFinding {
+                    id: id,
+                    kind: "insecure_source",
+                    severity: .High,
+                    pkg: p.name.clone(),
+                    version: p.version.clone(),
+                    title: "Insecure non-HTTPS git source: $src",
+                    patched: "use git+https://",
+                    url: "",
+                })
+            }
+        }
+        if !is_git_sha_pinned(src) {
+            let id = "LOCK-UNPINNED-GIT"
+            if slice_contains(ignore_ids, id) {
+                ignored += 1
+            } else {
+                findings.push(SecurityFinding {
+                    id: id,
+                    kind: "unpinned_git",
+                    severity: .Warning,
+                    pkg: p.name.clone(),
+                    version: p.version.clone(),
+                    title: "Git dependency is not pinned to a commit SHA: $src",
+                    patched: "pin with rev = \"<commit-sha>\"",
+                    url: "",
+                })
+            }
+        }
+    }
+}
+
+priv fn rule_kind(rule: AdvisoryRule) -> str {
+    if rule.informational == "unmaintained" { "unmaintained" }
+    else if rule.informational == "unsound" { "unsound" }
+    else if !rule.informational.is_empty() { rule.informational.clone() }
+    else { "vulnerability" }
+}
+
+priv fn format_patched_summary(patched: [str]) -> str {
+    if patched.len() == 0 {
+        return "no fixed version"
+    }
+    let out = ""
+    for i in 0..patched.len() {
+        if i > 0 { out.push(" OR ") }
+        out.push(patched[i])
+    }
+    out
+}
+
+/// Runs the full RustSec + lockfile + sparse-index + license + `unsafe` security audit.
+pub fn run_audit_pro(
+    lock_text: str,
+    manifest_text: str,
+    rs_sources: [str],
+    policy: LicensePolicy,
+    opts: AuditProOptions,
+) -> AuditProReport needs { std.sys.Fs } {
+    let license_findings: Vec<LicenseFinding> = []
+    if !manifest_text.is_empty() {
+        let (name, lic) = extract_manifest_license(manifest_text)
+        if check_spdx_license(name, lic, policy) is .Some(f) {
+            license_findings.push(f)
+        }
+    }
+    let total_unsafe = UnsafeStats {}
+    for i in 0..rs_sources.len() {
+        let s = scan_unsafe_source(rs_sources[i])
+        total_unsafe.total_lines += s.total_lines
+        total_unsafe.unsafe_total += s.unsafe_total
+        total_unsafe.unsafe_fn += s.unsafe_fn
+        total_unsafe.unsafe_block += s.unsafe_block
+        total_unsafe.unsafe_impl += s.unsafe_impl
+        total_unsafe.unsafe_trait += s.unsafe_trait
+    }
+    if total_unsafe.total_lines > 0 {
+        total_unsafe.per_kloc = (total_unsafe.unsafe_total.to_f64() * 1000.0) / total_unsafe.total_lines.to_f64()
+    }
+    let report = AuditProReport {
+        db_errors: [],
+        findings: [],
+        duplicates: [],
+        license_findings: license_findings,
+        unsafe_stats: total_unsafe,
+    }
+
+    // Validate local RustSec DB directory if supplied.
+    let db_ok = false
+    if !opts.db_dir.is_empty() {
+        if validate_db_path(opts.db_dir) is .Some(err) {
+            report.db_errors.push(err)
+        } else {
+            let st = std.sys.Fs.lstat(opts.db_dir) catch {
+                std.sys.IoError { .. } => {
+                    report.db_errors.push("advisory DB directory does not exist: ${opts.db_dir}")
+                    std.sys.Stat {
+                        kind: .File,
+                        len: 0,
+                        modified: std.time.Timestamp { ns: 0 },
+                        inode: 0,
+                    }
+                }
+            }
+            if st.kind is .Symlink {
+                report.db_errors.push("advisory DB path must not be a symlink: ${opts.db_dir}")
+            } else if st.kind is .Dir {
+                db_ok = true
+            } else if report.db_errors.is_empty() {
+                report.db_errors.push("advisory DB path is not a directory: ${opts.db_dir}")
+            }
+        }
+    }
+
+    let index_ok = false
+    if !opts.index_dir.is_empty() && !has_parent_segment(opts.index_dir) {
+        let st = std.sys.Fs.stat(opts.index_dir) catch {
+            std.sys.IoError { .. } => std.sys.Stat {
+                kind: .File,
+                len: 0,
+                modified: std.time.Timestamp { ns: 0 },
+                inode: 0,
+            }
+        }
+        if st.kind is .Dir {
+            index_ok = true
+        }
+    }
+
+    // Index built-in advisories by crate name for O(1) lookup.
+    let rules_by_pkg: Map<str, Vec<AdvisoryRule>> = Map.new()
+    if opts.check_builtin {
+        let builtins = builtin_advisories()
+        report.advisories_loaded += builtins.len()
+        for i in 0..builtins.len() {
+            let r = builtins[i].clone()
+            let key = r.pkg.clone()
+            let existing = rules_by_pkg.lookup(key)
+            match existing {
+                .Some(list) => {
+                    list.push(r)
+                    rules_by_pkg.insert(key, list)
+                }
+                .None => {
+                    rules_by_pkg.insert(key, [r])
+                }
+            }
+        }
+    }
+
+    if lock_text.trim().is_empty() {
+        return report
+    }
+
+    let lf = quarz_lock.parse_lock(lock_text) catch {
+        quarz_lock.LockError.Empty
+        | quarz_lock.LockError.UnsupportedVersion
+        | quarz_lock.LockError.InvalidLine
+        | quarz_lock.LockError.InvalidString
+        | quarz_lock.LockError.UnclosedArray
+        | quarz_lock.LockError.MissingField
+        | quarz_lock.LockError.TooManyPackages => {
+            report.db_errors.push("failed to parse Cargo.lock (expected v3 or v4)")
+            return report
+        }
+    }
+
+    report.lock_version = lf.version
+    report.packages_scanned = lf.packages.len()
+
+    let local_checked: Set<str> = Set.new()
+    let yanked_cache: Map<str, Set<str>> = Map.new()
+    let versions_by_pkg: Map<str, Vec<str>> = Map.new()
+    let ignore_view = opts.ignore_ids.view_of()
+
+    for i in 0..lf.packages.len() {
+        let p = lf.packages[i]
+
+        // 0. Track duplicate crate versions in O(N).
+        let ver_list: Vec<str> = match versions_by_pkg.lookup(p.name) {
+            .Some(vs) => {
+                let next = vs.clone()
+                if !next.contains(p.version) {
+                    next.push(p.version.clone())
+                }
+                next
+            }
+            .None => [p.version.clone()]
+        }
+        versions_by_pkg.insert(p.name.clone(), ver_list)
+
+        // 1. Check checksums & source URLs / git pinning.
+        check_lock_sources_and_checksums(p, ignore_view, mut report.findings, mut report.ignored)
+
+        // 2. Load local RustSec DB advisories on demand for this crate name.
+        if db_ok && local_checked.insert(p.name.clone()) {
+            let locals = load_local_advisories_for_pkg(opts.db_dir, p.name, mut report.db_errors)
+            report.advisories_loaded += locals.len()
+            for j in 0..locals.len() {
+                let r = locals[j].clone()
+                let key = r.pkg.clone()
+                let existing = rules_by_pkg.lookup(key)
+                match existing {
+                    .Some(list) => {
+                        list.push(r)
+                        rules_by_pkg.insert(key, list)
+                    }
+                    .None => {
+                        rules_by_pkg.insert(key, [r])
+                    }
+                }
+            }
+        }
+
+        // 3. Match advisories against this package version via `quarz_semver`.
+        if rules_by_pkg.lookup(p.name) is .Some(pkg_rules) {
+            for j in 0..pkg_rules.len() {
+                let rule = pkg_rules[j]
+                if is_version_affected(p.version, rule) {
+                    if opts.ignore_ids.contains(rule.id) {
+                        report.ignored += 1
+                    } else {
+                        report.findings.push(SecurityFinding {
+                            id: rule.id.clone(),
+                            kind: rule_kind(rule),
+                            severity: rule.severity,
+                            pkg: p.name.clone(),
+                            version: p.version.clone(),
+                            title: rule.title.clone(),
+                            patched: format_patched_summary(rule.patched.view_of()),
+                            url: rule.url.clone(),
+                        })
+                    }
+                }
+            }
+        }
+
+        // 4. Check cached sparse index for yanked versions (registry crates only).
+        if index_ok {
+            if p.source is .Some(src) {
+                if src.starts_with("registry+") && is_safe_component(p.name) {
+                    let cached = yanked_cache.lookup(p.name)
+                    let yanked_set = match cached {
+                        .Some(s) => s
+                        .None => {
+                            let rel = index_relative_path(p.name)
+                            let idx_path = std.path.join(opts.index_dir, rel)
+                            let idx_exists = std.sys.Fs.exists(idx_path) catch {
+                                std.sys.IoError { .. } => false
+                            }
+                            let parsed = if idx_exists {
+                                std.sys.Fs.read_text(idx_path) catch {
+                                    std.sys.IoError { .. } | Malformed => {
+                                        report.db_errors.push("failed to read cached index: $idx_path")
+                                        ""
+                                    }
+                                }
+                            } else {
+                                ""
+                            }
+                            let ys = if parsed.is_empty() {
+                                Set.new()
+                            } else {
+                                parse_yanked_versions(parsed)
+                            }
+                            yanked_cache.insert(p.name.clone(), ys.clone())
+                            ys
+                        }
+                    }
+                    if yanked_set.contains(p.version) {
+                        let id = "RUSTSEC-YANKED-${p.name}"
+                        if opts.ignore_ids.contains(id) || opts.ignore_ids.contains("yanked") {
+                            report.ignored += 1
+                        } else {
+                            report.findings.push(SecurityFinding {
+                                id: id,
+                                kind: "yanked",
+                                severity: .Warning,
+                                pkg: p.name.clone(),
+                                version: p.version.clone(),
+                                title: "Package version is yanked in cached sparse index",
+                                patched: "update to a non-yanked version",
+                                url: "",
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let dup_keys = versions_by_pkg.keys_view()
+    for i in 0..dup_keys.len() {
+        let k = dup_keys[i]
+        if versions_by_pkg.lookup(k) is .Some(vs) {
+            if vs.len() > 1 {
+                let sorted_vs = vs.clone()
+                sorted_vs.sort()
+                report.duplicates.push(DuplicateEntry { name: k.clone(), versions: sorted_vs })
+            }
+        }
+    }
+    report.duplicates.sort_by { a, b =>
+        if a.name < b.name { .Less }
+        else if a.name > b.name { .Greater }
+        else { .Equal }
+    }
+
+    report.findings.sort_by { a, b =>
+        let ra = severity_rank(a.severity)
+        let rb = severity_rank(b.severity)
+        if ra < rb { .Less }
+        else if ra > rb { .Greater }
+        else if a.pkg < b.pkg { .Less }
+        else if a.pkg > b.pkg { .Greater }
+        else if a.id < b.id { .Less }
+        else if a.id > b.id { .Greater }
+        else { .Equal }
+    }
+
+    for i in 0..report.findings.len() {
+        let f = report.findings[i]
+        if is_warning_finding(f.kind, f.severity) {
+            report.warnings += 1
+        } else {
+            report.vulnerabilities += 1
+        }
+    }
+
+    report
+}
+
+/// Computes the CLI exit code for an `AuditProReport`.
+pub fn audit_pro_exit_code(report: AuditProReport, deny_warnings: bool) -> u8 {
+    if report.vulnerabilities > 0 || report.license_findings.len() > 0 {
+        return 1
+    }
+    if deny_warnings && report.warnings > 0 {
+        return 1
+    }
+    0
+}
+
+/// Formats an `AuditProReport` as human-readable text or JSON.
+pub fn format_audit_pro_report(report: AuditProReport, json: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    if json {
+        out.push_str("{\"lock_version\":")
+        out.push_u64(report.lock_version)
+        out.push_str(",\"packages_scanned\":")
+        out.push_u64(report.packages_scanned)
+        out.push_str(",\"advisories_loaded\":")
+        out.push_u64(report.advisories_loaded)
+        out.push_str(",\"vulnerabilities\":")
+        out.push_u64(report.vulnerabilities)
+        out.push_str(",\"warnings\":")
+        out.push_u64(report.warnings)
+        out.push_str(",\"ignored\":")
+        out.push_u64(report.ignored)
+        out.push_str(",\"findings\":[")
+        for i in 0..report.findings.len() {
+            if i > 0 { out.push_str(",") }
+            let f = report.findings[i]
+            out.push_str("{\"id\":\"")
+            out.push_str(spdx_json_esc(f.id))
+            out.push_str("\",\"kind\":\"")
+            out.push_str(spdx_json_esc(f.kind))
+            out.push_str("\",\"severity\":\"")
+            out.push_str(severity_label(f.severity))
+            out.push_str("\",\"crate\":\"")
+            out.push_str(spdx_json_esc(f.pkg))
+            out.push_str("\",\"version\":\"")
+            out.push_str(spdx_json_esc(f.version))
+            out.push_str("\",\"title\":\"")
+            out.push_str(spdx_json_esc(f.title))
+            out.push_str("\",\"patched\":\"")
+            out.push_str(spdx_json_esc(f.patched))
+            out.push_str("\",\"url\":\"")
+            out.push_str(spdx_json_esc(f.url))
+            out.push_str("\"}")
+        }
+        out.push_str("],\"db_errors\":[")
+        for i in 0..report.db_errors.len() {
+            if i > 0 { out.push_str(",") }
+            out.push_str("\"")
+            out.push_str(spdx_json_esc(report.db_errors[i]))
+            out.push_str("\"")
+        }
+        out.push_str("],\"duplicates\":[")
+        for i in 0..report.duplicates.len() {
+            if i > 0 { out.push_str(",") }
+            out.push_str("{\"name\":\"")
+            out.push_str(spdx_json_esc(report.duplicates[i].name))
+            out.push_str("\",\"versions\":[")
+            for j in 0..report.duplicates[i].versions.len() {
+                if j > 0 { out.push_str(",") }
+                out.push_str("\"")
+                out.push_str(spdx_json_esc(report.duplicates[i].versions[j]))
+                out.push_str("\"")
+            }
+            out.push_str("]}")
+        }
+        out.push_str("],\"license_findings\":[")
+        for i in 0..report.license_findings.len() {
+            if i > 0 { out.push_str(",") }
+            let lf = report.license_findings[i]
+            out.push_str("{\"crate\":\"")
+            out.push_str(spdx_json_esc(lf.crate_name))
+            out.push_str("\",\"license\":\"")
+            out.push_str(spdx_json_esc(lf.license))
+            out.push_str("\",\"reason\":\"")
+            out.push_str(spdx_json_esc(lf.reason))
+            out.push_str("\"}")
+        }
+        out.push_str("],\"unsafe\":{\"total_lines\":")
+        out.push_u64(report.unsafe_stats.total_lines)
+        out.push_str(",\"total\":")
+        out.push_u64(report.unsafe_stats.unsafe_total)
+        out.push_str(",\"fn\":")
+        out.push_u64(report.unsafe_stats.unsafe_fn)
+        out.push_str(",\"block\":")
+        out.push_u64(report.unsafe_stats.unsafe_block)
+        out.push_str(",\"impl\":")
+        out.push_u64(report.unsafe_stats.unsafe_impl)
+        out.push_str(",\"trait\":")
+        out.push_u64(report.unsafe_stats.unsafe_trait)
+        out.push_str("}}\n")
+    } else {
+        out.push_str("Scanned ")
+        out.push_u64(report.packages_scanned)
+        out.push_str(" packages (Cargo.lock v")
+        out.push_u64(report.lock_version)
+        out.push_str(", ")
+        out.push_u64(report.advisories_loaded)
+        out.push_str(" advisories): ")
+        out.push_u64(report.vulnerabilities)
+        out.push_str(" vulnerabilities, ")
+        out.push_u64(report.warnings)
+        out.push_str(" warnings")
+        if report.ignored > 0 {
+            out.push_str(", ")
+            out.push_u64(report.ignored)
+            out.push_str(" ignored")
+        }
+        out.push_str("\n")
+        for i in 0..report.findings.len() {
+            let f = report.findings[i]
+            out.push_str("  [")
+            out.push_str(severity_label(f.severity))
+            out.push_str("] ")
+            out.push_str(f.id)
+            out.push_str(" ")
+            out.push_str(f.pkg)
+            out.push_str("@")
+            out.push_str(f.version)
+            out.push_str(" (")
+            out.push_str(f.kind)
+            out.push_str("): ")
+            out.push_str(f.title)
+            if !f.patched.is_empty() {
+                out.push_str(" [fix: ")
+                out.push_str(f.patched)
+                out.push_str("]")
+            }
+            out.push_str("\n")
+        }
+        for i in 0..report.db_errors.len() {
+            out.push_str("  [db-error] ")
+            out.push_str(report.db_errors[i])
+            out.push_str("\n")
+        }
+        out.push_str("Duplicates: ")
+        out.push_u64(report.duplicates.len())
+        out.push_str("\n")
+        out.push_str("License findings: ")
+        out.push_u64(report.license_findings.len())
+        out.push_str("\n")
+        for i in 0..report.license_findings.len() {
+            let lf = report.license_findings[i]
+            out.push_str("  - ")
+            out.push_str(lf.crate_name)
+            out.push_str(" (")
+            out.push_str(lf.license)
+            out.push_str("): ")
+            out.push_str(lf.reason)
+            out.push_str("\n")
+        }
+        out.push_str("Unsafe: ")
+        out.push_u64(report.unsafe_stats.unsafe_total)
+        out.push_str(" occurrences across ")
+        out.push_u64(report.unsafe_stats.total_lines)
+        out.push_str(" lines\n")
+    }
+    out.to_str() catch { Malformed => "<invalid-utf8>" }
+}
