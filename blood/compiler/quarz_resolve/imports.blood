@@ -1,0 +1,1160 @@
+namespace quarz_resolve
+
+// Pure Blood Rust `use` tree flattener, name mangler, and fixed-point scope resolver.
+// Supports grouped trees (`{self, a as b, sub::*}`), `pub use` transitive re-exports,
+// glob `*`, `crate::`/`super::`/`self::`/`::extern::`, `#![no_std]` preludes, and cycle checks.
+
+@derive(Copy)
+priv struct UseScanPos {
+    pos: u64
+}
+
+priv fn imp_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn imp_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn imp_is_ident_cont(b: u8) -> bool {
+    imp_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+// Advances past whitespace, `//` line comments, and nested `/* ... */` block comments.
+priv fn imp_skip_ws_and_comments(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = start
+    while i < n {
+        let b = src.byte(i)
+        if imp_is_ws(b) {
+            i += 1
+        } else if b == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            i += 2
+            while i < n && src.byte(i) != '\n' {
+                i += 1
+            }
+        } else if b == '/' && i + 1 < n && src.byte(i + 1) == '*' {
+            i += 2
+            let depth: u64 = 1
+            while i < n && depth > 0 {
+                if src.byte(i) == '/' && i + 1 < n && src.byte(i + 1) == '*' {
+                    depth += 1
+                    i += 2
+                } else if src.byte(i) == '*' && i + 1 < n && src.byte(i + 1) == '/' {
+                    depth -= 1
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+// Skips a quoted string literal starting at the opening `"` byte.
+priv fn skip_string_literal(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = start + 1
+    while i < n {
+        let b = src.byte(i)
+        if b == '\\' {
+            i += 2
+        } else if b == '"' {
+            return i + 1
+        } else {
+            i += 1
+        }
+    }
+    n
+}
+
+// Skips a raw string literal `r"..."`, `r#"..."#`, `br#"..."#` starting at the `r` byte.
+// Returns `start` if not a valid raw string prefix.
+priv fn imp_try_skip_raw_string(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = start
+    if i >= n || src.byte(i) != 'r' {
+        return start
+    }
+    i += 1
+    let hashes: u64 = 0
+    while i < n && src.byte(i) == '#' {
+        hashes += 1
+        i += 1
+    }
+    if i >= n || src.byte(i) != '"' {
+        return start
+    }
+    i += 1
+    while i < n {
+        if src.byte(i) == '"' {
+            let ok = true
+            let h: u64 = 0
+            while h < hashes {
+                if i + 1 + h >= n || src.byte(i + 1 + h) != '#' {
+                    ok = false
+                    break
+                }
+                h += 1
+            }
+            if ok {
+                return i + 1 + hashes
+            }
+        }
+        i += 1
+    }
+    n
+}
+
+// Skips a char literal (`'a'`, `'\n'`, `'\x41'`, `'\u{...}'`), while leaving lifetimes (`'a`) intact.
+priv fn imp_try_skip_char_literal(src: str, start: u64) -> u64 {
+    let n = src.len()
+    if start >= n || src.byte(start) != '\'' {
+        return start
+    }
+    let i = start + 1
+    if i >= n {
+        return start
+    }
+    if src.byte(i) == '\\' {
+        i += 1
+        if i >= n {
+            return n
+        }
+        if src.byte(i) == 'u' && i + 1 < n && src.byte(i + 1) == '{' {
+            i += 2
+            while i < n && src.byte(i) != '}' {
+                i += 1
+            }
+            if i < n {
+                i += 1
+            }
+        } else if src.byte(i) == 'x' {
+            i += 3
+        } else {
+            i += 1
+        }
+        if i < n && src.byte(i) == '\'' {
+            return i + 1
+        }
+        return start
+    }
+    // Single UTF-8 codepoint (1..=4 bytes) followed by closing `'`
+    let b0 = src.byte(i)
+    let step: u64 = 1
+    if (b0 & 0xE0) == 0xC0 {
+        step = 2
+    } else if (b0 & 0xF0) == 0xE0 {
+        step = 3
+    } else if (b0 & 0xF8) == 0xF0 {
+        step = 4
+    }
+    if i + step < n && src.byte(i + step) == '\'' {
+        return i + step + 1
+    }
+    start
+}
+
+// Skips a balanced delimiter group `(...)`, `[...]`, or `{...}` starting at `open_pos`.
+priv fn skip_balanced_group(src: str, open_pos: u64, open_ch: u8, close_ch: u8) -> u64 {
+    let n = src.len()
+    if open_pos >= n || src.byte(open_pos) != open_ch {
+        return open_pos
+    }
+    let i = open_pos + 1
+    let depth: u64 = 1
+    while i < n && depth > 0 {
+        let next = imp_skip_ws_and_comments(src, i)
+        if next != i {
+            i = next
+            continue
+        }
+        let b = src.byte(i)
+        if b == '"' {
+            i = skip_string_literal(src, i)
+            continue
+        }
+        if b == 'b' && i + 1 < n && src.byte(i + 1) == '"' {
+            i = skip_string_literal(src, i + 1)
+            continue
+        }
+        if b == 'b' && i + 1 < n && src.byte(i + 1) == 'r' {
+            let rs = imp_try_skip_raw_string(src, i + 1)
+            if rs != i + 1 {
+                i = rs
+                continue
+            }
+        }
+        if b == 'r' {
+            let rs = imp_try_skip_raw_string(src, i)
+            if rs != i {
+                i = rs
+                continue
+            }
+        }
+        if b == '\'' {
+            let cs = imp_try_skip_char_literal(src, i)
+            if cs != i {
+                i = cs
+                continue
+            }
+        }
+        if b == open_ch {
+            depth += 1
+        } else if b == close_ch {
+            depth -= 1
+        }
+        i += 1
+    }
+    i
+}
+
+priv struct IdentTok {
+    text: str
+    start: u64
+    end: u64
+}
+
+priv fn read_ident_tok(src: str, start: u64) -> Option<IdentTok> {
+    let i = imp_skip_ws_and_comments(src, start)
+    let n = src.len()
+    if i >= n {
+        return .None
+    }
+    if i + 2 < n && src.byte(i) == 'r' && src.byte(i + 1) == '#' && imp_is_ident_start(src.byte(i + 2)) {
+        let s_start = i + 2
+        let j = s_start + 1
+        while j < n && imp_is_ident_cont(src.byte(j)) {
+            j += 1
+        }
+        let v: view str = src[s_start..j]
+        return .Some(IdentTok { text: v.to_owned(), start: i, end: j })
+    }
+    if !imp_is_ident_start(src.byte(i)) {
+        return .None
+    }
+    let j = i + 1
+    while j < n && imp_is_ident_cont(src.byte(j)) {
+        j += 1
+    }
+    let v: view str = src[i..j]
+    .Some(IdentTok { text: v.to_owned(), start: i, end: j })
+}
+
+priv fn find_statement_end(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = start
+    while i < n {
+        let next = imp_skip_ws_and_comments(src, i)
+        if next != i {
+            i = next
+            continue
+        }
+        let b = src.byte(i)
+        if b == ';' {
+            return i + 1
+        }
+        if b == '{' {
+            i = skip_balanced_group(src, i, '{', '}')
+            continue
+        }
+        if b == '(' {
+            i = skip_balanced_group(src, i, '(', ')')
+            continue
+        }
+        if b == '[' {
+            i = skip_balanced_group(src, i, '[', ']')
+            continue
+        }
+        if b == '"' {
+            i = skip_string_literal(src, i)
+            continue
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn clone_str_vec(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+// Recursively flattens a Rust use-tree starting at `cursor.pos`.
+priv fn parse_use_tree(
+    src: str,
+    mut cursor: UseScanPos,
+    prefix: Vec<str>,
+    is_pub: bool,
+    stmt_start: u64,
+    stmt_end: u64,
+    depth: u64,
+    mut out: Vec<UseEntry>,
+) -> bool {
+    if depth > MAX_USE_DEPTH {
+        return false
+    }
+    let n = src.len()
+    let i = imp_skip_ws_and_comments(src, cursor.pos)
+    if i >= n {
+        cursor.pos = i
+        return false
+    }
+
+    // Leading `::` (e.g. `use ::serde::Deserialize;`) at root of the use tree.
+    if prefix.is_empty() && i + 1 < n && src.byte(i) == ':' && src.byte(i + 1) == ':' {
+        i = imp_skip_ws_and_comments(src, i + 2)
+        if i >= n {
+            cursor.pos = i
+            return false
+        }
+    }
+
+    // Glob `*`
+    if src.byte(i) == '*' {
+        cursor.pos = i + 1
+        if !prefix.is_empty() {
+            out.push(UseEntry {
+                path: clone_str_vec(prefix),
+                alias: "*",
+                is_glob: true,
+                is_pub: is_pub,
+                start_byte: stmt_start,
+                end_byte: stmt_end,
+            })
+        }
+        return true
+    }
+
+    // Brace group `{ ... }`
+    if src.byte(i) == '{' {
+        i += 1
+        while i < n {
+            i = imp_skip_ws_and_comments(src, i)
+            if i >= n {
+                cursor.pos = i
+                return false
+            }
+            if src.byte(i) == '}' {
+                cursor.pos = i + 1
+                return true
+            }
+            let sub = UseScanPos { pos: i }
+            let ok = parse_use_tree(
+                src,
+                mut sub,
+                prefix,
+                is_pub,
+                stmt_start,
+                stmt_end,
+                depth + 1,
+                mut out,
+            )
+            if !ok {
+                cursor.pos = sub.pos
+                return false
+            }
+            i = imp_skip_ws_and_comments(src, sub.pos)
+            if i < n && src.byte(i) == ',' {
+                i += 1
+            } else if i < n && src.byte(i) == '}' {
+                cursor.pos = i + 1
+                return true
+            } else {
+                cursor.pos = i
+                return false
+            }
+        }
+        cursor.pos = i
+        return false
+    }
+
+    // Path segment chain: ident (`::` ident)* (`::` (`*` | `{...}`))? (`as` alias)?
+    let cur_prefix = clone_str_vec(prefix)
+    let saw_self_leaf = false
+    while i < n {
+        let tok_opt = read_ident_tok(src, i)
+        let .Some(tok) = tok_opt else {
+            cursor.pos = i
+            return false
+        }
+        i = imp_skip_ws_and_comments(src, tok.end)
+        let has_colons = i + 1 < n && src.byte(i) == ':' && src.byte(i + 1) == ':'
+
+        if has_colons {
+            // Skip redundant `self::` inside a non-empty prefix, keep it at root.
+            if tok.text != "self" || cur_prefix.is_empty() {
+                cur_prefix.push(tok.text)
+            }
+            i = imp_skip_ws_and_comments(src, i + 2)
+            if i >= n {
+                cursor.pos = i
+                return false
+            }
+            if src.byte(i) == '*' {
+                cursor.pos = i + 1
+                out.push(UseEntry {
+                    path: cur_prefix,
+                    alias: "*",
+                    is_glob: true,
+                    is_pub: is_pub,
+                    start_byte: stmt_start,
+                    end_byte: stmt_end,
+                })
+                return true
+            }
+            if src.byte(i) == '{' {
+                let sub = UseScanPos { pos: i }
+                let ok = parse_use_tree(
+                    src,
+                    mut sub,
+                    cur_prefix,
+                    is_pub,
+                    stmt_start,
+                    stmt_end,
+                    depth + 1,
+                    mut out,
+                )
+                cursor.pos = sub.pos
+                return ok
+            }
+            continue
+        }
+
+        // Leaf segment
+        if tok.text == "self" && !cur_prefix.is_empty() {
+            saw_self_leaf = true
+        } else {
+            cur_prefix.push(tok.text)
+        }
+        break
+    }
+
+    // Optional `as <alias>` or `as _`
+    let alias = ""
+    if read_ident_tok(src, i) is .Some(as_tok) {
+        if as_tok.text == "as" {
+            if read_ident_tok(src, as_tok.end) is .Some(alias_tok) {
+                alias = alias_tok.text
+                i = imp_skip_ws_and_comments(src, alias_tok.end)
+            } else {
+                cursor.pos = as_tok.end
+                return false
+            }
+        }
+    }
+
+    cursor.pos = i
+    if !cur_prefix.is_empty() || saw_self_leaf {
+        out.push(UseEntry {
+            path: cur_prefix,
+            alias: alias,
+            is_glob: false,
+            is_pub: is_pub,
+            start_byte: stmt_start,
+            end_byte: stmt_end,
+        })
+        return true
+    }
+    false
+}
+
+// Parses all top-level Rust `use` statements in a module source string.
+// Skips comments (including nested block comments), strings, raw strings, char literals,
+// macro bodies, and brace-nested scopes (functions, impls, inline mods).
+pub fn parse_uses_in_source(src: str) -> Vec<UseEntry> {
+    let out: Vec<UseEntry> = []
+    let n = src.len()
+    let i: u64 = 0
+    let brace_depth: u64 = 0
+    let prev_was_dot_or_colon = false
+
+    while i < n {
+        let ws_next = imp_skip_ws_and_comments(src, i)
+        if ws_next != i {
+            i = ws_next
+            continue
+        }
+        let b = src.byte(i)
+        if b == '"' {
+            i = skip_string_literal(src, i)
+            prev_was_dot_or_colon = false
+            continue
+        }
+        if b == 'b' && i + 1 < n && src.byte(i + 1) == '"' {
+            i = skip_string_literal(src, i + 1)
+            prev_was_dot_or_colon = false
+            continue
+        }
+        if b == 'b' && i + 1 < n && src.byte(i + 1) == 'r' {
+            let rs = imp_try_skip_raw_string(src, i + 1)
+            if rs != i + 1 {
+                i = rs
+                prev_was_dot_or_colon = false
+                continue
+            }
+        }
+        if b == 'r' {
+            let rs = imp_try_skip_raw_string(src, i)
+            if rs != i {
+                i = rs
+                prev_was_dot_or_colon = false
+                continue
+            }
+        }
+        if b == '\'' {
+            let cs = imp_try_skip_char_literal(src, i)
+            if cs != i {
+                i = cs
+                prev_was_dot_or_colon = false
+                continue
+            }
+            i += 1
+            prev_was_dot_or_colon = false
+            continue
+        }
+        if b == '{' {
+            brace_depth += 1
+            i += 1
+            prev_was_dot_or_colon = false
+            continue
+        }
+        if b == '}' {
+            if brace_depth > 0 {
+                brace_depth -= 1
+            }
+            i += 1
+            prev_was_dot_or_colon = false
+            continue
+        }
+        if b == '.' || b == ':' {
+            prev_was_dot_or_colon = true
+            i += 1
+            continue
+        }
+        if imp_is_ident_start(b) {
+            let tok_opt = read_ident_tok(src, i)
+            let .Some(tok) = tok_opt else {
+                i += 1
+                prev_was_dot_or_colon = false
+                continue
+            }
+            // Skip macro definitions and invocations (`macro_rules! name { ... }`, `foo!{...}`)
+            let after_tok = imp_skip_ws_and_comments(src, tok.end)
+            if after_tok < n && src.byte(after_tok) == '!' {
+                let p = imp_skip_ws_and_comments(src, after_tok + 1)
+                if tok.text == "macro_rules" {
+                    if read_ident_tok(src, p) is .Some(mname) {
+                        p = imp_skip_ws_and_comments(src, mname.end)
+                    }
+                }
+                if p < n && src.byte(p) == '{' {
+                    i = skip_balanced_group(src, p, '{', '}')
+                    prev_was_dot_or_colon = false
+                    continue
+                }
+                if p < n && src.byte(p) == '(' {
+                    i = skip_balanced_group(src, p, '(', ')')
+                    prev_was_dot_or_colon = false
+                    continue
+                }
+                if p < n && src.byte(p) == '[' {
+                    i = skip_balanced_group(src, p, '[', ']')
+                    prev_was_dot_or_colon = false
+                    continue
+                }
+            }
+
+            if brace_depth == 0 && !prev_was_dot_or_colon {
+                if tok.text == "use" {
+                    let stmt_end = find_statement_end(src, after_tok)
+                    let empty_prefix: Vec<str> = []
+                    let cursor = UseScanPos { pos: after_tok }
+                    let _ = parse_use_tree(
+                        src,
+                        mut cursor,
+                        empty_prefix,
+                        false,
+                        tok.start,
+                        stmt_end,
+                        0,
+                        mut out,
+                    )
+                    i = stmt_end
+                    prev_was_dot_or_colon = false
+                    continue
+                }
+                if tok.text == "pub" {
+                    let is_pub = true
+                    let p = after_tok
+                    if p < n && src.byte(p) == '(' {
+                        // pub(crate), pub(super), pub(in ...) are crate/module scoped, not pub re-exports.
+                        let close_p = skip_balanced_group(src, p, '(', ')')
+                        p = imp_skip_ws_and_comments(src, close_p)
+                        is_pub = false
+                    }
+                    if read_ident_tok(src, p) is .Some(next_tok) {
+                        if next_tok.text == "use" {
+                            let use_body = imp_skip_ws_and_comments(src, next_tok.end)
+                            let stmt_end = find_statement_end(src, use_body)
+                            let empty_prefix: Vec<str> = []
+                            let cursor = UseScanPos { pos: use_body }
+                            let _ = parse_use_tree(
+                                src,
+                                mut cursor,
+                                empty_prefix,
+                                is_pub,
+                                tok.start,
+                                stmt_end,
+                                0,
+                                mut out,
+                            )
+                            i = stmt_end
+                            prev_was_dot_or_colon = false
+                            continue
+                        }
+                    }
+                }
+            }
+
+            i = tok.end
+            prev_was_dot_or_colon = false
+            continue
+        }
+
+        i += 1
+        prev_was_dot_or_colon = false
+    }
+    out
+}
+
+// Mangles a module path and item name into a collision-free Rust identifier.
+// Root ("crate") stays unmangled so `main` and root items keep clean names.
+pub fn mangle_item_path(mod_full_path: str, item_name: str) -> str {
+    if mod_full_path.is_empty() || mod_full_path == "crate" {
+        return item_name.clone()
+    }
+    let rel = if mod_full_path.starts_with("crate::") {
+        let v: view str = mod_full_path[7..mod_full_path.len()]
+        v.to_owned()
+    } else {
+        mod_full_path.clone()
+    }
+    let flat = rel.replace("::", "__")
+    "__qm_${flat}__${item_name}"
+}
+
+priv fn imp_join_path(parts: Vec<str>) -> str {
+    std.text.join(parts, "::")
+}
+
+priv fn mangle_external_path(full_path: str) -> str {
+    let flat = full_path.replace("::", "__")
+    "ext__${flat}"
+}
+
+priv fn last_segment(path: Vec<str>) -> str {
+    if path.is_empty() {
+        return ""
+    }
+    path[path.len() - 1].clone()
+}
+
+priv fn parent_mod_path_str(full_path: str) -> str {
+    let n = full_path.len()
+    let i = n
+    while i >= 2 {
+        if full_path.byte(i - 2) == ':' && full_path.byte(i - 1) == ':' {
+            let v: view str = full_path[0..i - 2]
+            return v.to_owned()
+        }
+        i -= 1
+    }
+    "crate"
+}
+
+priv fn insert_prelude(
+    mut scope: ModuleScope,
+    local_name: str,
+    canonical_path: str,
+    mangled_name: str,
+) {
+    if scope.bindings.contains(local_name) {
+        return
+    }
+    scope.bindings.insert(
+        local_name.clone(),
+        ResolvedBinding {
+            local_name: local_name.clone(),
+            canonical_path: canonical_path.clone(),
+            mangled_name: mangled_name.clone(),
+            is_pub: false,
+            is_external: true,
+            is_prelude: true,
+        },
+    )
+}
+
+priv fn seed_prelude(mut scope: ModuleScope, include_alloc: bool) {
+    insert_prelude(mut scope, "Option", "core::option::Option", "Option")
+    insert_prelude(mut scope, "Result", "core::result::Result", "Result")
+    insert_prelude(mut scope, "Some", "core::option::Option::Some", "Some")
+    insert_prelude(mut scope, "None", "core::option::Option::None", "None")
+    insert_prelude(mut scope, "Ok", "core::result::Result::Ok", "Ok")
+    insert_prelude(mut scope, "Err", "core::result::Result::Err", "Err")
+    if include_alloc {
+        insert_prelude(mut scope, "Vec", "alloc::vec::Vec", "Vec")
+        insert_prelude(mut scope, "String", "alloc::string::String", "String")
+        insert_prelude(mut scope, "Box", "alloc::boxed::Box", "Box")
+    }
+}
+
+priv fn resolve_module_prefix(tree: CrateTree, start_mod_id: u64, path: Vec<str>, count: u64) -> Option<u64> {
+    if start_mod_id >= tree.modules.len() {
+        return .None
+    }
+    let cur_id = start_mod_id
+    let pos: u64 = 0
+    if count == 0 {
+        return .Some(cur_id)
+    }
+
+    let first = path[0].clone()
+    if first == "crate" {
+        cur_id = tree.by_path.lookup("crate") ?? 0
+        pos = 1
+    } else if first == "self" {
+        pos = 1
+    } else if first == "super" {
+        while pos < count && path[pos] == "super" {
+            let p_opt = tree.modules[cur_id].parent_id
+            let .Some(pid) = p_opt else {
+                return .None
+            }
+            cur_id = pid
+            pos += 1
+        }
+    } else {
+        // Edition 2018+: check relative child first, then crate root.
+        let rel_key = "${tree.modules[cur_id].full_path}::${first}"
+        if tree.by_path.lookup(rel_key) is .Some(cid) {
+            cur_id = cid
+            pos = 1
+        } else {
+            let root_key = "crate::${first}"
+            if tree.by_path.lookup(root_key) is .Some(cid) {
+                cur_id = cid
+                pos = 1
+            } else {
+                return .None
+            }
+        }
+    }
+
+    while pos < count {
+        let seg = path[pos].clone()
+        let next_key = "${tree.modules[cur_id].full_path}::${seg}"
+        let next_opt = tree.by_path.lookup(next_key)
+        let .Some(nid) = next_opt else {
+            return .None
+        }
+        cur_id = nid
+        pos += 1
+    }
+    .Some(cur_id)
+}
+
+priv fn is_external_root(seg: str, extern_set: Set<str>) -> bool {
+    seg == "core" || seg == "alloc" || seg == "std" || extern_set.contains(seg)
+}
+
+priv fn local_binding_name(u: UseEntry) -> str {
+    if !u.alias.is_empty() {
+        return u.alias.clone()
+    }
+    last_segment(u.path)
+}
+
+priv struct ReexportEdge {
+    src_mod: u64
+    src_name: str
+    is_glob: bool
+}
+
+priv fn edge_key(mod_id: u64, name: str) -> str {
+    "${mod_id}::${name}"
+}
+
+// Detects cycles and excessive hop depth in `pub use` direct and glob re-export graphs.
+priv fn check_reexport_cycles(tree: CrateTree, scopes: Vec<ModuleScope>) -> Result<(), str> {
+    let direct_edges: Map<str, ReexportEdge> = Map.new()
+    let glob_edges: Map<u64, Vec<u64>> = Map.new()
+
+    // Collect local definitions so a `pub use` shadowing/coexisting with a real item isn't flagged as self-cycle.
+    let local_defs: Set<str> = Set.new()
+    for m_idx in 0..tree.modules.len() {
+        let m = tree.modules[m_idx]
+        for j in 0..m.items.len() {
+            let it = m.items[j]
+            if it.kind != .Impl && !it.name.is_empty() {
+                local_defs.insert(edge_key(m_idx, it.name))
+            }
+        }
+    }
+
+    for m_idx in 0..tree.modules.len() {
+        let m = tree.modules[m_idx]
+        for j in 0..m.uses.len() {
+            let u = m.uses[j]
+            if !u.is_pub || u.path.is_empty() || u.alias == "_" {
+                continue
+            }
+            if u.is_glob {
+                if resolve_module_prefix(tree, m_idx, u.path, u.path.len()) is .Some(src_id) {
+                    let list: Vec<u64> = glob_edges.lookup(m_idx) ?? []
+                    if !list.contains(src_id) {
+                        list.push(src_id)
+                    }
+                    glob_edges.insert(m_idx, list)
+                }
+                continue
+            }
+            if u.path.len() >= 2 {
+                let target_opt = resolve_module_prefix(tree, m_idx, u.path, u.path.len() - 1)
+                if target_opt is .Some(src_id) {
+                    let lname = local_binding_name(u)
+                    let tname = u.path[u.path.len() - 1].clone()
+                    let k = edge_key(m_idx, lname)
+                    if !local_defs.contains(k) {
+                        direct_edges.insert(
+                            k,
+                            ReexportEdge {
+                                src_mod: src_id,
+                                src_name: tname,
+                                is_glob: false,
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // Check direct `pub use` chains for cycles or hop overflow.
+    let keys = direct_edges.keys_view()
+    for i in 0..keys.len() {
+        let start_k = keys[i].clone()
+        let visited: Set<str> = Set.new()
+        let cur_k = start_k.clone()
+        let hops: u64 = 0
+        while true {
+            if visited.contains(cur_k) {
+                return .Err("cyclic pub use detected involving ${cur_k}")
+            }
+            visited.insert(cur_k.clone())
+            let e_opt = direct_edges.lookup(cur_k)
+            let .Some(edge) = e_opt else {
+                break
+            }
+            hops += 1
+            if hops > MAX_REEXPORT_HOPS {
+                return .Err("cyclic pub use detected: exceeded MAX_REEXPORT_HOPS from ${start_k}")
+            }
+            cur_k = edge_key(edge.src_mod, edge.src_name)
+        }
+    }
+
+    // Check glob `pub use ...::*;` graph for cycles using DFS.
+    for m_idx in 0..tree.modules.len() {
+        let stack: Vec<u64> = [m_idx]
+        let depths: Vec<u64> = [0]
+        while !stack.is_empty() {
+            let cur = stack.pop() catch { NotFound => break }
+            let d = depths.pop() catch { NotFound => break }
+            if d > MAX_REEXPORT_HOPS {
+                return .Err("cyclic pub use glob detected: exceeded MAX_REEXPORT_HOPS at ${scopes[cur].full_path}")
+            }
+            if glob_edges.lookup(cur) is .Some(nexts) {
+                for j in 0..nexts.len() {
+                    let nxt = nexts[j]
+                    if nxt == m_idx {
+                        return .Err("cyclic pub use glob detected involving ${scopes[m_idx].full_path}")
+                    }
+                    stack.push(nxt)
+                    depths.push(d + 1)
+                }
+            }
+        }
+    }
+
+    .Ok(())
+}
+
+// Fixed-point resolver for module items, `use` imports, `as` aliases, `pub use` re-exports,
+// glob `*`, `crate::`/`super::`/`self::`, `#![no_std]` preludes, and external crates.
+pub fn resolve_all_scopes(tree: CrateTree, extern_names: Vec<str>) -> Result<Vec<ModuleScope>, str> {
+    let extern_set: Set<str> = Set.new()
+    for i in 0..extern_names.len() {
+        extern_set.insert(extern_names[i].clone())
+    }
+    let include_alloc = tree.has_extern_alloc || !tree.is_no_std
+
+    let scopes: Vec<ModuleScope> = []
+    for m_idx in 0..tree.modules.len() {
+        let m = tree.modules[m_idx]
+        let scope = ModuleScope {
+            mod_id: m.id,
+            full_path: m.full_path.clone(),
+            bindings: Map.new(),
+            unresolved: [],
+        }
+        // Seed local module items.
+        for j in 0..m.items.len() {
+            let it = m.items[j]
+            if it.kind == .Impl || it.name.is_empty() {
+                continue
+            }
+            let canon = "${m.full_path}::${it.name}"
+            let mangled = mangle_item_path(m.full_path, it.name)
+            scope.bindings.insert(
+                it.name.clone(),
+                ResolvedBinding {
+                    local_name: it.name.clone(),
+                    canonical_path: canon,
+                    mangled_name: mangled,
+                    is_pub: it.vis == .Pub,
+                    is_external: false,
+                    is_prelude: false,
+                },
+            )
+        }
+        // Ensure child modules are visible by name even if not duplicated in `m.items`.
+        for j in 0..m.children.len() {
+            let cid = m.children[j]
+            if cid < tree.modules.len() {
+                let cm = tree.modules[cid]
+                if !scope.bindings.contains(cm.name) {
+                    scope.bindings.insert(
+                        cm.name.clone(),
+                        ResolvedBinding {
+                            local_name: cm.name.clone(),
+                            canonical_path: cm.full_path.clone(),
+                            mangled_name: mangle_item_path(m.full_path, cm.name),
+                            is_pub: true,
+                            is_external: false,
+                            is_prelude: false,
+                        },
+                    )
+                }
+            }
+        }
+        seed_prelude(mut scope, include_alloc)
+        scopes.push(scope)
+    }
+
+    if tree.modules.is_empty() {
+        return .Ok(scopes)
+    }
+
+    // Check for cyclic `pub use` chains before finalizing.
+    check_reexport_cycles(tree, scopes)?
+
+    // Track which (mod_id, local_name) entries were resolved by explicit `use`.
+    let resolved_use_flags: Vec<Vec<bool>> = []
+    for m_idx in 0..tree.modules.len() {
+        let flags: Vec<bool> = []
+        for _ in 0..tree.modules[m_idx].uses.len() {
+            flags.push(false)
+        }
+        resolved_use_flags.push(flags)
+    }
+
+    // Fixed-point propagation across modules.
+    let round: u64 = 0
+    while round < MAX_REEXPORT_HOPS {
+        let changed = false
+        for m_idx in 0..tree.modules.len() {
+            let m = tree.modules[m_idx]
+            for u_idx in 0..m.uses.len() {
+                let u = m.uses[u_idx]
+                if u.path.is_empty() || u.alias == "_" {
+                    resolved_use_flags[m_idx][u_idx] = true
+                    continue
+                }
+
+                // External / core / alloc / std import.
+                if is_external_root(u.path[0].clone(), extern_set) {
+                    if !u.is_glob {
+                        let lname = local_binding_name(u)
+                        let full_ext = imp_join_path(u.path)
+                        let mapped_opt = map_core_alloc_prelude(full_ext)
+                        let mangled = if mapped_opt is .Some(mp) {
+                            mp.clone()
+                        } else {
+                            mangle_external_path(full_ext)
+                        }
+                        let is_pre = mapped_opt.is_some()
+                        let need_insert = true
+                        if scopes[m_idx].bindings.lookup(lname) is .Some(existing) {
+                            if !existing.is_prelude {
+                                need_insert = false
+                            }
+                        }
+                        if need_insert {
+                            scopes[m_idx].bindings.insert(
+                                lname.clone(),
+                                ResolvedBinding {
+                                    local_name: lname,
+                                    canonical_path: full_ext,
+                                    mangled_name: mangled,
+                                    is_pub: u.is_pub,
+                                    is_external: true,
+                                    is_prelude: is_pre,
+                                },
+                            )
+                            changed = true
+                        }
+                    }
+                    resolved_use_flags[m_idx][u_idx] = true
+                    continue
+                }
+
+                // Glob import `use inner::*;` or `pub use inner::*;`.
+                if u.is_glob {
+                    if resolve_module_prefix(tree, m_idx, u.path, u.path.len()) is .Some(src_id) {
+                        let src_keys = scopes[src_id].bindings.keys_view()
+                        let copy_list: Vec<ResolvedBinding> = []
+                        for k_idx in 0..src_keys.len() {
+                            let key = src_keys[k_idx].clone()
+                            if scopes[src_id].bindings.lookup(key) is .Some(b) {
+                                if b.is_pub && !b.is_prelude {
+                                    copy_list.push(b)
+                                }
+                            }
+                        }
+                        for c_idx in 0..copy_list.len() {
+                            let b = copy_list[c_idx]
+                            let can_insert = true
+                            if scopes[m_idx].bindings.lookup(b.local_name) is .Some(existing) {
+                                if !existing.is_prelude {
+                                    can_insert = false
+                                }
+                            }
+                            if can_insert {
+                                scopes[m_idx].bindings.insert(
+                                    b.local_name.clone(),
+                                    ResolvedBinding {
+                                        local_name: b.local_name.clone(),
+                                        canonical_path: b.canonical_path.clone(),
+                                        mangled_name: b.mangled_name.clone(),
+                                        is_pub: u.is_pub,
+                                        is_external: b.is_external,
+                                        is_prelude: false,
+                                    },
+                                )
+                                changed = true
+                            }
+                        }
+                        resolved_use_flags[m_idx][u_idx] = true
+                    }
+                    continue
+                }
+
+                // Direct item or module import (with optional `as` alias).
+                let lname = local_binding_name(u)
+                let tname = last_segment(u.path)
+                let resolved_now = false
+
+                if u.path.len() >= 2 {
+                    if resolve_module_prefix(tree, m_idx, u.path, u.path.len() - 1) is .Some(src_id) {
+                        if scopes[src_id].bindings.lookup(tname) is .Some(b) {
+                            if !b.is_prelude {
+                                let should_set = true
+                                if scopes[m_idx].bindings.lookup(lname) is .Some(existing) {
+                                    if !existing.is_prelude && existing.canonical_path == b.canonical_path && existing.is_pub == u.is_pub {
+                                        should_set = false
+                                    }
+                                }
+                                if should_set {
+                                    scopes[m_idx].bindings.insert(
+                                        lname.clone(),
+                                        ResolvedBinding {
+                                            local_name: lname.clone(),
+                                            canonical_path: b.canonical_path.clone(),
+                                            mangled_name: b.mangled_name.clone(),
+                                            is_pub: u.is_pub,
+                                            is_external: b.is_external,
+                                            is_prelude: false,
+                                        },
+                                    )
+                                    changed = true
+                                }
+                                resolved_now = true
+                            }
+                        }
+                    }
+                }
+
+                // Fallback: `use a::b::{self};` or `use mod_a;` where full path is a module.
+                if !resolved_now {
+                    if resolve_module_prefix(tree, m_idx, u.path, u.path.len()) is .Some(target_mod_id) {
+                        let tm = tree.modules[target_mod_id]
+                        let parent_p = parent_mod_path_str(tm.full_path)
+                        let mangled = mangle_item_path(parent_p, tm.name)
+                        let should_set = true
+                        if scopes[m_idx].bindings.lookup(lname) is .Some(existing) {
+                            if !existing.is_prelude && existing.canonical_path == tm.full_path && existing.is_pub == u.is_pub {
+                                should_set = false
+                            }
+                        }
+                        if should_set {
+                            scopes[m_idx].bindings.insert(
+                                lname.clone(),
+                                ResolvedBinding {
+                                    local_name: lname,
+                                    canonical_path: tm.full_path.clone(),
+                                    mangled_name: mangled,
+                                    is_pub: u.is_pub,
+                                    is_external: false,
+                                    is_prelude: false,
+                                },
+                            )
+                            changed = true
+                        }
+                        resolved_now = true
+                    }
+                }
+
+                if resolved_now {
+                    resolved_use_flags[m_idx][u_idx] = true
+                }
+            }
+        }
+        round += 1
+        if !changed {
+            break
+        }
+    }
+
+    // Record remaining unresolved imports.
+    for m_idx in 0..tree.modules.len() {
+        let m = tree.modules[m_idx]
+        for u_idx in 0..m.uses.len() {
+            if !resolved_use_flags[m_idx][u_idx] {
+                let u = m.uses[u_idx]
+                let path_str = imp_join_path(u.path)
+                let label = if u.is_glob { "${path_str}::*" } else { path_str }
+                scopes[m_idx].unresolved.push(label)
+            }
+        }
+    }
+
+    .Ok(scopes)
+}
