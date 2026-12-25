@@ -5,6 +5,23 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ---
 
+## Wave 28 — 2,216 Native Tests, 854/854 E2E, `17.62×` Mean Speedup on 4/12 Live Green Crates & 18-Crate `--extended` Scoreboard (`feat/w28-unified`, Blood `v0.0.23`)
+
+- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,216/2,216 passed (0 failed)** · `quarz e2e-test run` **854/854 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs**.
+- **Binary:** `/home/cinder/.local/bin/{quarz,quarz-blood}` (`13 MB`, `--release --opt 3`).
+- **Key Wave 28 breakthroughs:** 2,200+ native test milestone (**2,216/2,216**) + 850+ E2E milestone (**854/854**), **`17.62×` mean speedup** (`42 ms` vs `615 ms` `rustc`, **`76.38×` smaller**) on 4/12 live green unmodified crates (`cfg-if` `23.0×`, `fnv` `20.6×`, `adler2` `18.7×`, `unicode-ident` `8.3×`), new 18-crate `--extended` Tier-4 ecosystem scoreboard (`FETCH 18/18`, `CHECK 17/18`, `LINT 18/18`, `FMT 15/18`, **`RUSTC_ORACLE 18/18`**), `tier3_serde_lower.blood` guard-wired, `match` ranges/OR/guards + `Option`/`Result` methods, and `itoa`/`hex`/`ryu`/`memchr`/`bitflags` cleared all parsing into codegen!
+
+| Metric | Wave 27 (`3410a691eb`) | Wave 28 (`feat/w28-unified`) | Delta / Milestone |
+|---|---:|---:|---|
+| **Live Crates.io `NATIVE_BUILD` / `RUN_PARITY`** | `4/12` (`49` vs `603 ms`, `16.30×`) | **`4/12`** (**`42` vs `615 ms`**, **`17.62×` mean speedup**, `76.38×` smaller) | **+8.1% faster compile (`49 -> 42 ms`)!** |
+| **Extended 18-Crate Scoreboard (`--extended`)** | — | **FETCH `18/18` · CHECK `17/18` · LINT `18/18` · FMT `15/18` · ORACLE `18/18`** | 6 new Tier-4 ecosystem crates live |
+| **`quarz fmt bench 1024`** / 488 RO `--check` | `369.16 MB/s` | **`353.33 MB/s`** (`28 ms`) · **`0/488` RO diffs** | `0/488` RO diffs + `0` canonical `FMT_MISMATCH` |
+| **`quarz lint --bench 500`** (300 Clippy rules) | `128.4 MB/s` | **`125.7 MB/s`** (`93 ms`, `18/18` crates.io `PASS`) | 0 workspace lint findings |
+| Master E2E suite (`quarz e2e-test run`) | `790/790` | **`854/854`** | **+64 live E2E cases (850+ milestone!)** |
+| Native workspace test suite (`--all-reaching --engine native`) | `2,185/2,185` | **`2,216/2,216`** | **+31 native tests (2,200+ milestone!)** |
+
+---
+
 ## Wave 27 — 4/12 Live Unmodified Crates.io `NATIVE_BUILD` + `RUN_PARITY` (`cfg-if`, `fnv`, `adler2`, `unicode-ident` — `16.30×` Mean Speedup / `76.38×` Smaller), 2,185 Tests & 790/790 E2E (`feat/w27-unified`, Blood `v0.0.23`)
 
 - **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,185/2,185 passed (0 failed)** · `quarz e2e-test run` **790/790 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs**.
