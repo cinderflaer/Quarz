@@ -200,6 +200,25 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 | `quarz_codedb` (`Alagaësia: World` 175f RO) | Peak RSS | `15,216 kB` (`14.86 MB`) | **`8,044 kB` (`7.86 MB`, -47.1%)** + `git-import`/`git-diff` |
 | `quarz e2e-test run` (`quarz_e2e_suite`) | live compiled `/home/cinder/.local/bin/quarz` | — | **`50/50 passed` (`0 failed`, `0 skipped`)** |
 
+## Wave 18: Optimizing Codegen (`-O3`), 278 MB/s `fmt`, 130 Clippy Rules, Sub-11MB LSP & Quiet-Host Head-to-Head (`quarz` vs `cargo`/`rustc`/`rustfmt`/`clippy`)
+
+Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 logical CPUs), **Blood `0.0.23`**, quiet host (`loadavg 3.50`), unified `--release --opt 3` binary (`6.7 MB`, **1,219/1,219 native tests passing, 0 lint findings, 124/124 master E2E suite passing**), vs `rustc 1.95.0` / `cargo 1.95.0` / `rustfmt 1.9.0` / `cargo-clippy 0.1.95`.
+
+| Benchmark | `quarz` (Wave 18) | Rust Toolchain (`1.95.0`) | Speedup / Delta |
+|---|---|---|---|
+| `fmt --check` `ripgrep` (105f, RO) | **`7.15 ms`** (`278.4 MB/s`, `5.00 MB` MaxRSS, **0 diffs**) | `rustfmt`: `480.09 ms` (`4.1 MB/s`, `67.4 MB`) | **67.2× faster**, **13.5× less RAM** |
+| `fmt --check` `serde` (208f, RO) | **`5.71 ms`** (`217.7 MB/s`, `4.63 MB` MaxRSS, **0 diffs**) | `rustfmt`: `441.75 ms` (`2.8 MB/s`, `103.2 MB`) | **77.4× faster**, **22.3× less RAM** |
+| `fmt --check` `Alagaësia: World` (175f, RO) | **`12.19 ms`** (`181.0 MB/s`, `4.75 MB` MaxRSS, **0 diffs**) | `rustfmt`: `1,180.39 ms` (`1.9 MB/s`, `80.5 MB`) | **96.8× faster**, **16.9× less RAM** |
+| `lint` (130 rules) `ripgrep` / `serde` / `Alagaësia` | **`10.95` / `7.65` / `6.00 ms`** (`5.82–7.54 MB` MaxRSS) | standalone `cargo clippy`: `269.86 ms` cold / `53.81 ms` warm vs `quarz` **`1.05 ms`** | **257× cold / 51× warm** |
+| Compile `fib(35)` (`--release` `-O3`) | **`5.85 ms`** (`5.91 MB` MaxRSS, **`1.1 KB`** bin, `49.44 ms` run) | `rustc -O`: `120.82 ms` (`144.7 MB`, `531.9 KB`, `18.97 ms`) | **20.7× faster compile**, **483× smaller bin** |
+| Compile `sieve(100_000)` (`--release` `-O3`) | **`5.75 ms`** (**`1.3 KB`** bin, **`1.48 ms` run**) | `rustc -O`: `142.69 ms` (`532.2 KB`, `1.37 ms` run) | **24.8× faster compile**, **within 8% of LLVM run** |
+| Compile `vec_sum(1_000_000)` (`--release` `-O3`) | **`9.81 ms`** (**`1.1 KB`** bin, `9.11 ms` run) | `rustc -O`: `143.14 ms` (`532.2 KB`, `4.75 ms` run) | **14.6× faster compile**, **483× smaller bin** |
+| 3-crate virtual workspace `build` (`exit=49`) | **`24.48 ms`** (`6.48 MB` MaxRSS, **`4.4 KB`** bin) | `cargo build --offline`: `256.03 ms` cold / `19.91 ms` warm (`544.3 KB`) | **10.5× faster cold**, **124× smaller bin** |
+| `lsp bench` `ripgrep` (105f, 12T, 30+ methods) | **cold `13 ms`**, **`VmRSS 10,972 kB` (`7.13 MB` Δ)**, def **`970 ns`** | — | Sub-11MB RSS, sub-1µs def |
+| `lsp bench` `Alagaësia: World` (175f RO, 12T) | **cold `20 ms`**, **`VmRSS 11,664 kB` (`7.89 MB` Δ)**, def **`520 ns`** | — | **-82.8% RAM vs W15** |
+| `doc` `ripgrep` / `Alagaësia: World` (RO) | **`21 ms` (`6.49 MB`)** / **`27 ms` (`5.68 MB`)** | — | Streaming HTML + search index |
+| `daemon bench 200` (inproc) | cold `0.542 ms`, **warm `1.0 µs` p50**, splice `33.8 µs` | — | — |
+
 ## Reproducing a Benchmark
 
 In `/nix/blood.nix`, `build-quarz-blood [OUT] [BLOOD_DIR]` builds `quarz_blood_driver` cleanly inside `nix develop` using an isolated temp `--db` and `--release --opt 3` (pure Nix build sandboxes without `nix-ld` cannot invoke `blood` through `ld-linux-x86-64.so.2`, because `/proc/self/exe` points to the loader and fails Blood's `std-store` K2 sysroot check).

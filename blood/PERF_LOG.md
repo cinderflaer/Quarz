@@ -5,6 +5,25 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ---
 
+## Wave 18 — Optimizing Codegen (`-O3`), 278 MB/s `fmt`, 130 Clippy Rules, Sub-11MB LSP & Head-to-Head vs Rust (`feat/w18-unified`, Blood `v0.0.23`)
+
+- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **1,219/1,219 passed (0 failed)** · `quarz e2e-test run` **124/124 passed (0 failed)**.
+- **Binary:** `/home/cinder/.local/bin/{quarz,quarz-blood}` (`6.7 MB`, `--release --opt 3`).
+- **New unified CLI commands:** `build`/`run --release|-O0..-O3`, `remove`, `tree`, `extern-crates`, `update --backtrack`, daemon-backed `watch --cmd`, `db symbols|blame`, streaming `doc <dir> --out DIR`, and `test --doc`.
+
+| Metric | Wave 17 (`ee2d0eb86b`) | Wave 18 (`feat/w18-unified`) | Delta / vs Rust `1.95.0` |
+|---|---:|---:|---|
+| LSP `VmRSS` / `VmHWM` (`Alagaësia: World`, 175f RO) | `12,696 kB` (`9.05 MB` Δ), cold `26 ms` | **`11,664 kB` (`7.89 MB` Δ)**, cold **`20 ms`** | **-82.8% RAM vs W15**, def **`520 ns`** |
+| LSP `VmRSS` / `VmHWM` (`ripgrep`, 105f) | — | **`10,972 kB` (`7.13 MB` Δ)**, cold **`13 ms`** | def **`970 ns`**, didChange `131 µs` |
+| `quarz fmt --check` (`ripgrep` / `serde` / `Alagaësia`) | 0/488 diffs | **`7.15 / 5.71 / 12.19 ms`** (`4.6–5.0 MB` MaxRSS, **0/488 diffs**) | **67× / 77× / 97× faster than `rustfmt`** |
+| `quarz lint` built-in Clippy rules | `105` | **`130`** (`6.0–11.0 ms` on RO repos, `1.05 ms` standalone) | **257× cold / 51× warm vs `cargo clippy`** |
+| Optimizing codegen `sieve(100_000)` (`--release`) | `-O0` only | **`5.75 ms` compile**, **`1.3 KB` bin**, **`1.48 ms` run** | **24.8× faster compile**, within 8% of `rustc -O` |
+| Live ELF64 == `quarz_wasm_vm` parity checks | `74` | **`116`** (`HashMap`, iterators, `dyn Trait`, FFI, `-O0==-O3==WASM`) | **+42 checks** |
+| Master E2E suite (`quarz e2e-test run`) | `50/50` | **`124/124`** | **+74 E2E cases** |
+| Native workspace test suite (`--all-reaching --engine native`) | `1,119/1,119` | **`1,219/1,219`** | **+100 tests** (0 failed, 0 lint) |
+
+---
+
 ## Wave 17 — Real Rust Compiler + 0-Diff `fmt` + 105 Clippy Rules + Sub-13MB LSP + Master E2E (`feat/w17-unified`, Blood `v0.0.23`)
 
 - **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **1,118/1,118 passed (0 failed)** · `quarz e2e-test run` **50/50 passed (0 failed)**.
