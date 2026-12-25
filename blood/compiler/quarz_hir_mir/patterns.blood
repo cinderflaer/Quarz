@@ -1,0 +1,1071 @@
+namespace quarz_hir_mir
+
+// Pattern-matching decision-tree parser and compiler lowering Rust match arms
+// into verified MIR basic blocks (`SwitchInt`, `Downcast`, range comparisons,
+// OR-patterns, destructuring, and `if guard` fallthrough).
+
+// ---------------------------------------------------------------------------
+// Pattern arena data model
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show)
+pub struct PatField {
+    pub name: str
+    pub pat: u32
+}
+
+@derive(std.Eq, std.Show)
+pub enum PatKind {
+    Wild
+    Bind { name: str, is_mut: bool }
+    IntLit { val: i64 }
+    CharLit { code: u32 }
+    BoolLit { val: bool }
+    Range { lo: i64, hi: i64, inclusive: bool }
+    Or { alts: Vec<u32> }
+    Tuple { elems: Vec<u32> }
+    Struct { name: str, fields: Vec<PatField> }
+    Variant { enum_name: str, variant: str, tag: i64, args: Vec<u32> }
+}
+
+@derive(std.Eq, std.Show)
+pub struct PatArena {
+    pub nodes: Vec<PatKind>
+}
+
+@derive(std.Eq, std.Show)
+pub struct MatchArmSpec {
+    pub pat: u32
+    pub has_guard: bool
+    pub guard_var: str
+    pub body_block: u32
+}
+
+@derive(std.Eq, std.Show)
+pub struct MatchCompileResult {
+    pub entry_block: u32
+    pub bindings: Vec<u32>
+    pub arms_compiled: u32
+    pub switch_count: u32
+}
+
+pub fn new_pat_arena() -> PatArena {
+    PatArena { nodes: [] }
+}
+
+pub fn pat_alloc(mut arena: PatArena, move kind: PatKind) -> u32 {
+    let id = arena.nodes.len().to_u32()
+    arena.nodes.push(move kind)
+    id
+}
+
+// ---------------------------------------------------------------------------
+// Pattern parser helpers (UTF-8 safe, clamped byte slicing)
+// ---------------------------------------------------------------------------
+
+priv struct PtParser {
+    src: str
+    pos: u64
+    len: u64
+}
+
+priv fn pt_eof(p: PtParser) -> bool {
+    p.pos >= p.len
+}
+
+priv fn pt_peek(p: PtParser) -> u8 {
+    if p.pos >= p.len {
+        0
+    } else {
+        p.src.byte(p.pos)
+    }
+}
+
+priv fn pt_peek_at(p: PtParser, offset: u64) -> u8 {
+    let idx = p.pos + offset
+    if idx >= p.len {
+        0
+    } else {
+        p.src.byte(idx)
+    }
+}
+
+priv fn pt_is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn pt_skip_ws(mut p: PtParser) {
+    while (!pt_eof(p) && pt_is_ws(pt_peek(p))) {
+        p.pos += 1
+    }
+}
+
+priv fn pt_is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn pt_is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+priv fn pt_is_ident_cont(b: u8) -> bool {
+    pt_is_ident_start(b) || pt_is_digit(b)
+}
+
+priv fn pt_hex_digit(b: u8) -> i64 {
+    if b >= 48 && b <= 57 {
+        (b - 48).to_i64()
+    } else if b >= 65 && b <= 70 {
+        (b - 55).to_i64()
+    } else if b >= 97 && b <= 102 {
+        (b - 87).to_i64()
+    } else {
+        -1
+    }
+}
+
+priv fn pt_slice_safe(s: str, start: u64, end: u64) -> str {
+    let slen = s.len()
+    let a = if start > slen { slen } else { s.floor_char_boundary(start) }
+    let b = if end > slen { slen } else { s.floor_char_boundary(end) }
+    if a >= b {
+        ""
+    } else {
+        s[a..b].clone()
+    }
+}
+
+priv fn pt_read_ident(mut p: PtParser) -> str {
+    let start = p.pos
+    while (!pt_eof(p) && pt_is_ident_cont(pt_peek(p))) {
+        p.pos += 1
+    }
+    pt_slice_safe(p.src, start, p.pos)
+}
+
+priv fn pt_read_escape(mut p: PtParser) -> u32 {
+    if pt_eof(p) {
+        return 0u32
+    }
+    let ch = pt_peek(p)
+    p.pos += 1
+    if ch == 110 {
+        10u32
+    } else if ch == 114 {
+        13u32
+    } else if ch == 116 {
+        9u32
+    } else if ch == 48 {
+        0u32
+    } else if ch == 92 {
+        92u32
+    } else if ch == 39 {
+        39u32
+    } else if ch == 34 {
+        34u32
+    } else if ch == 120 {
+        let hi = pt_hex_digit(pt_peek(p))
+        let lo = pt_hex_digit(pt_peek_at(p, 1))
+        if hi >= 0 && lo >= 0 {
+            p.pos += 2
+            (hi * 16 + lo).to_u32()
+        } else {
+            0u32
+        }
+    } else if ch == 117 && pt_peek(p) == 123 {
+        p.pos += 1
+        let acc: u32 = 0u32
+        while (!pt_eof(p) && pt_peek(p) != 125) {
+            let d = pt_hex_digit(pt_peek(p))
+            if d >= 0 {
+                acc = acc * 16u32 + d.to_u32()
+            }
+            p.pos += 1
+        }
+        if !pt_eof(p) && pt_peek(p) == 125 {
+            p.pos += 1
+        }
+        acc
+    } else {
+        ch.to_u32()
+    }
+}
+
+@derive(Copy)
+priv struct PtDecoded {
+    code: u32
+    width: u64
+}
+
+priv fn pt_decode_utf8_at(s: str, pos: u64) -> PtDecoded {
+    let slen = s.len()
+    if pos >= slen {
+        return PtDecoded { code: 0u32, width: 0 }
+    }
+    let b0 = s.byte(pos).to_u32()
+    if b0 < 128u32 {
+        PtDecoded { code: b0, width: 1 }
+    } else if b0 >= 192u32 && b0 < 224u32 && pos + 1 < slen {
+        let b1 = s.byte(pos + 1).to_u32()
+        PtDecoded { code: ((b0 - 192u32) * 64u32) + (b1 - 128u32), width: 2 }
+    } else if b0 >= 224u32 && b0 < 240u32 && pos + 2 < slen {
+        let b1 = s.byte(pos + 1).to_u32()
+        let b2 = s.byte(pos + 2).to_u32()
+        PtDecoded {
+            code: ((b0 - 224u32) * 4096u32) + ((b1 - 128u32) * 64u32) + (b2 - 128u32)
+            width: 3
+        }
+    } else if b0 >= 240u32 && b0 < 248u32 && pos + 3 < slen {
+        let b1 = s.byte(pos + 1).to_u32()
+        let b2 = s.byte(pos + 2).to_u32()
+        let b3 = s.byte(pos + 3).to_u32()
+        PtDecoded {
+            code: ((b0 - 240u32) * 262144u32) + ((b1 - 128u32) * 4096u32) + ((b2 - 128u32) * 64u32) + (b3 - 128u32)
+            width: 4
+        }
+    } else {
+        PtDecoded { code: b0, width: 1 }
+    }
+}
+
+priv fn pt_read_char_lit(mut p: PtParser) -> Option<u32> {
+    let saved = p.pos
+    if pt_peek(p) == 98 && pt_peek_at(p, 1) == 39 {
+        p.pos += 2
+    } else if pt_peek(p) == 39 {
+        p.pos += 1
+    } else {
+        return .None
+    }
+    if pt_eof(p) {
+        p.pos = saved
+        return .None
+    }
+    let code: u32 = 0u32
+    if pt_peek(p) == 92 {
+        p.pos += 1
+        code = pt_read_escape(mut p)
+    } else {
+        let dec = pt_decode_utf8_at(p.src, p.pos)
+        code = dec.code
+        let step = dec.width
+        if step == 0 {
+            p.pos = saved
+            return .None
+        }
+        p.pos += step
+    }
+    if !pt_eof(p) && pt_peek(p) == 39 {
+        p.pos += 1
+        .Some(code)
+    } else {
+        p.pos = saved
+        .None
+    }
+}
+
+priv fn pt_read_int_lit(mut p: PtParser) -> Option<i64> {
+    let saved = p.pos
+    let neg = false
+    if pt_peek(p) == 45 {
+        neg = true
+        p.pos += 1
+    }
+    if pt_eof(p) || !pt_is_digit(pt_peek(p)) {
+        p.pos = saved
+        return .None
+    }
+    let radix: i64 = 10
+    if pt_peek(p) == 48 {
+        let next = pt_peek_at(p, 1)
+        if next == 120 || next == 88 {
+            radix = 16
+            p.pos += 2
+        } else if next == 98 || next == 66 {
+            radix = 2
+            p.pos += 2
+        } else if next == 111 || next == 79 {
+            radix = 8
+            p.pos += 2
+        }
+    }
+    let acc: i64 = 0
+    let saw_digit = false
+    while (!pt_eof(p)) {
+        let b = pt_peek(p)
+        if b == 95 {
+            p.pos += 1
+        } else {
+            let d = pt_hex_digit(b)
+            if d >= 0 && d < radix {
+                acc = acc * radix + d
+                saw_digit = true
+                p.pos += 1
+            } else {
+                break
+            }
+        }
+    }
+    if !saw_digit {
+        p.pos = saved
+        return .None
+    }
+    if neg {
+        .Some(0 - acc)
+    } else {
+        .Some(acc)
+    }
+}
+
+priv fn pt_match_range_op(mut p: PtParser) -> Option<bool> {
+    pt_skip_ws(mut p)
+    if pt_peek(p) == 46 && pt_peek_at(p, 1) == 46 {
+        if pt_peek_at(p, 2) == 61 {
+            p.pos += 3
+            .Some(true)
+        } else {
+            p.pos += 2
+            .Some(false)
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn pt_variant_tag(enum_name: str, variant: str) -> i64 {
+    if variant == "None" {
+        return 0
+    }
+    if variant == "Some" {
+        return 1
+    }
+    if variant == "Ok" {
+        return 0
+    }
+    if variant == "Err" {
+        return 1
+    }
+    let full = if enum_name.is_empty() {
+        variant.clone()
+    } else {
+        "${enum_name}::${variant}"
+    }
+    let h: i64 = 2166136261
+    let flen = full.len()
+    for i in 0..flen {
+        let b = full.byte(i).to_i64()
+        h = (h * 16777619 + b) % 2147483647
+    }
+    if h < 0 { 0 - h } else { h }
+}
+
+priv fn pt_parse_atom(mut p: PtParser, mut arena: PatArena, depth: u32) -> u32 {
+    pt_skip_ws(mut p)
+    if depth >= 64u32 || pt_eof(p) {
+        return pat_alloc(mut arena, .Wild)
+    }
+    let b = pt_peek(p)
+
+    // Tuple pattern `(a, b)` or grouped pattern `(a)`
+    if b == 40 {
+        p.pos += 1
+        let elems: Vec<u32> = []
+        let saw_comma = false
+        pt_skip_ws(mut p)
+        while (!pt_eof(p) && pt_peek(p) != 41) {
+            elems.push(pt_parse_or(mut p, mut arena, depth + 1u32))
+            pt_skip_ws(mut p)
+            if pt_peek(p) == 44 {
+                saw_comma = true
+                p.pos += 1
+                pt_skip_ws(mut p)
+            } else {
+                break
+            }
+        }
+        if !pt_eof(p) && pt_peek(p) == 41 {
+            p.pos += 1
+        }
+        if elems.len() == 1 && !saw_comma {
+            return elems[0]
+        }
+        return pat_alloc(mut arena, .Tuple { elems: elems })
+    }
+
+    // Wildcard `_`
+    if b == 95 && !pt_is_ident_cont(pt_peek_at(p, 1)) {
+        p.pos += 1
+        return pat_alloc(mut arena, .Wild)
+    }
+
+    // Char or byte literal `'a'` or `b'0'`, possibly range `b'0'..=b'9'`
+    if b == 39 || (b == 98 && pt_peek_at(p, 1) == 39) {
+        let lo_opt = pt_read_char_lit(mut p)
+        match lo_opt {
+            .Some(lo_code) => {
+                let rop = pt_match_range_op(mut p)
+                match rop {
+                    .Some(inclusive) => {
+                        pt_skip_ws(mut p)
+                        let hi_opt = pt_read_char_lit(mut p)
+                        match hi_opt {
+                            .Some(hi_code) => {
+                                return pat_alloc(
+                                    mut arena,
+                                    .Range {
+                                        lo: lo_code.to_i64()
+                                        hi: hi_code.to_i64()
+                                        inclusive: inclusive
+                                    }
+                                )
+                            }
+                            .None => return pat_alloc(mut arena, .CharLit { code: lo_code })
+                        }
+                    }
+                    .None => return pat_alloc(mut arena, .CharLit { code: lo_code })
+                }
+            }
+            .None => return pat_alloc(mut arena, .Wild)
+        }
+    }
+
+    // Integer literal `42`, `-1`, possibly range `0..10` or `-5..=5`
+    if pt_is_digit(b) || (b == 45 && pt_is_digit(pt_peek_at(p, 1))) {
+        let lo_opt = pt_read_int_lit(mut p)
+        match lo_opt {
+            .Some(lo_val) => {
+                let rop = pt_match_range_op(mut p)
+                match rop {
+                    .Some(inclusive) => {
+                        pt_skip_ws(mut p)
+                        let hi_opt = pt_read_int_lit(mut p)
+                        match hi_opt {
+                            .Some(hi_val) => {
+                                return pat_alloc(
+                                    mut arena,
+                                    .Range { lo: lo_val, hi: hi_val, inclusive: inclusive }
+                                )
+                            }
+                            .None => return pat_alloc(mut arena, .IntLit { val: lo_val })
+                        }
+                    }
+                    .None => return pat_alloc(mut arena, .IntLit { val: lo_val })
+                }
+            }
+            .None => return pat_alloc(mut arena, .Wild)
+        }
+    }
+
+    // Identifier, `mut x`, bool literal, struct, or enum variant
+    if pt_is_ident_start(b) {
+        let first = pt_read_ident(mut p)
+        if first == "true" {
+            return pat_alloc(mut arena, .BoolLit { val: true })
+        }
+        if first == "false" {
+            return pat_alloc(mut arena, .BoolLit { val: false })
+        }
+        if first == "mut" {
+            pt_skip_ws(mut p)
+            if !pt_eof(p) && pt_is_ident_start(pt_peek(p)) {
+                let bind_name = pt_read_ident(mut p)
+                return pat_alloc(mut arena, .Bind { name: bind_name, is_mut: true })
+            }
+            return pat_alloc(mut arena, .Bind { name: first, is_mut: false })
+        }
+
+        let enum_name = ""
+        let last_name = first
+        let has_path = false
+        pt_skip_ws(mut p)
+        while (pt_peek(p) == 58 && pt_peek_at(p, 1) == 58) {
+            has_path = true
+            p.pos += 2
+            pt_skip_ws(mut p)
+            if enum_name.is_empty() {
+                enum_name = last_name.clone()
+            } else {
+                enum_name = "${enum_name}::${last_name}"
+            }
+            last_name = pt_read_ident(mut p)
+            pt_skip_ws(mut p)
+        }
+
+        // Tuple variant `Some(v)`, `Err(e)`, `Color::Red(r)`
+        if pt_peek(p) == 40 {
+            p.pos += 1
+            let args: Vec<u32> = []
+            pt_skip_ws(mut p)
+            while (!pt_eof(p) && pt_peek(p) != 41) {
+                args.push(pt_parse_or(mut p, mut arena, depth + 1u32))
+                pt_skip_ws(mut p)
+                if pt_peek(p) == 44 {
+                    p.pos += 1
+                    pt_skip_ws(mut p)
+                } else {
+                    break
+                }
+            }
+            if !pt_eof(p) && pt_peek(p) == 41 {
+                p.pos += 1
+            }
+            let tag = pt_variant_tag(enum_name, last_name)
+            return pat_alloc(
+                mut arena,
+                .Variant { enum_name: enum_name, variant: last_name, tag: tag, args: args }
+            )
+        }
+
+        // Struct pattern `Point { x, y }`, `Point { x: a, .. }`
+        if pt_peek(p) == 123 {
+            p.pos += 1
+            let fields: Vec<PatField> = []
+            pt_skip_ws(mut p)
+            while (!pt_eof(p) && pt_peek(p) != 125) {
+                if pt_peek(p) == 46 && pt_peek_at(p, 1) == 46 {
+                    p.pos += 2
+                    pt_skip_ws(mut p)
+                    break
+                }
+                let fname = pt_read_ident(mut p)
+                pt_skip_ws(mut p)
+                let fpat: u32 = 0u32
+                if pt_peek(p) == 58 {
+                    p.pos += 1
+                    fpat = pt_parse_or(mut p, mut arena, depth + 1u32)
+                } else {
+                    fpat = pat_alloc(mut arena, .Bind { name: fname.clone(), is_mut: false })
+                }
+                fields.push(PatField { name: fname, pat: fpat })
+                pt_skip_ws(mut p)
+                if pt_peek(p) == 44 {
+                    p.pos += 1
+                    pt_skip_ws(mut p)
+                } else {
+                    break
+                }
+            }
+            if !pt_eof(p) && pt_peek(p) == 125 {
+                p.pos += 1
+            }
+            let sname = if enum_name.is_empty() {
+                last_name
+            } else {
+                "${enum_name}::${last_name}"
+            }
+            return pat_alloc(mut arena, .Struct { name: sname, fields: fields })
+        }
+
+        // Unit variant `Color::Red` or `None`
+        if has_path || last_name == "None" {
+            let tag = pt_variant_tag(enum_name, last_name)
+            return pat_alloc(
+                mut arena,
+                .Variant { enum_name: enum_name, variant: last_name, tag: tag, args: [] }
+            )
+        }
+
+        return pat_alloc(mut arena, .Bind { name: last_name, is_mut: false })
+    }
+
+    p.pos += 1
+    pat_alloc(mut arena, .Wild)
+}
+
+priv fn pt_parse_or(mut p: PtParser, mut arena: PatArena, depth: u32) -> u32 {
+    pt_skip_ws(mut p)
+    if depth >= 64u32 {
+        return pat_alloc(mut arena, .Wild)
+    }
+    if pt_peek(p) == 124 {
+        p.pos += 1
+    }
+    let alts: Vec<u32> = [pt_parse_atom(mut p, mut arena, depth + 1u32)]
+    pt_skip_ws(mut p)
+    while (!pt_eof(p) && pt_peek(p) == 124) {
+        p.pos += 1
+        alts.push(pt_parse_atom(mut p, mut arena, depth + 1u32))
+        pt_skip_ws(mut p)
+    }
+    if alts.len() == 1 {
+        alts[0]
+    } else {
+        pat_alloc(mut arena, .Or { alts: alts })
+    }
+}
+
+// Parses a Rust pattern string into `arena` and returns its root node id.
+pub fn parse_match_pattern(mut arena: PatArena, raw_pat: str) -> u32 {
+    let p = PtParser { src: raw_pat.clone(), pos: 0, len: raw_pat.len() }
+    pt_parse_or(mut p, mut arena, 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// Decision-tree MIR compiler helpers
+// ---------------------------------------------------------------------------
+
+priv struct PtCompileCtx {
+    bindings: Vec<u32>
+    switch_count: u32
+}
+
+priv fn pt_clone_place(place: MirPlace) -> MirPlace {
+    let projs: Vec<PlaceElem> = []
+    for elem in place.projs {
+        projs.push(elem.clone())
+    }
+    MirPlace { local: place.local, projs: projs }
+}
+
+priv fn pt_push_proj(place: MirPlace, move elem: PlaceElem) -> MirPlace {
+    let next = pt_clone_place(place)
+    next.projs.push(move elem)
+    next
+}
+
+priv fn pt_find_or_add_guard_local(mut body: MirBody, guard_var: str) -> u32 {
+    let target_name = if guard_var.is_empty() { "_guard" } else { guard_var }
+    for loc in body.locals {
+        if loc.name == target_name {
+            return loc.id
+        }
+    }
+    mir_add_local(
+        mut body,
+        target_name,
+        LocalFlags { is_mut: false, is_copy: true, is_arg: false },
+        "bool"
+    )
+}
+
+priv fn pt_pat_lit_val(arena: PatArena, pat_id: u32) -> Option<i64> {
+    if pat_id.to_u64() >= arena.nodes.len() {
+        return .None
+    }
+    match arena.nodes[pat_id.to_u64()] {
+        .IntLit { val } => .Some(val)
+        .CharLit { code } => .Some(code.to_i64())
+        .BoolLit { val } => .Some(if val { 1 } else { 0 })
+        _ => .None
+    }
+}
+
+priv fn pt_emit_pattern_check(
+    mut body: MirBody,
+    mut ctx: PtCompileCtx,
+    arena: PatArena,
+    pat_id: u32,
+    scrut: MirPlace,
+    cur_bb: u32,
+    on_match: u32,
+    on_fail: u32,
+    depth: u32
+) {
+    if depth >= 64u32 || pat_id.to_u64() >= arena.nodes.len() {
+        mir_set_term(mut body, cur_bb, .Goto { target: on_match })
+        return
+    }
+    let node = arena.nodes[pat_id.to_u64()].clone()
+    match node {
+        .Wild => {
+            mir_set_term(mut body, cur_bb, .Goto { target: on_match })
+        }
+        .Bind { name, is_mut } => {
+            let bind_id = mir_add_local(
+                mut body,
+                name,
+                LocalFlags { is_mut: is_mut, is_copy: true, is_arg: false },
+                "auto"
+            )
+            ctx.bindings.push(bind_id)
+            mir_push_stmt(
+                mut body,
+                cur_bb,
+                .Assign {
+                    place: mir_place_local(bind_id)
+                    rvalue: .Use { op: .Copy { place: pt_clone_place(scrut) } }
+                }
+            )
+            mir_set_term(mut body, cur_bb, .Goto { target: on_match })
+        }
+        .IntLit { val } => {
+            ctx.switch_count += 1u32
+            let targets: Vec<SwitchTarget> = [SwitchTarget { val: val, target: on_match }]
+            mir_set_term(
+                mut body,
+                cur_bb,
+                .SwitchInt {
+                    discr: .Copy { place: pt_clone_place(scrut) }
+                    targets: targets
+                    otherwise: on_fail
+                }
+            )
+        }
+        .CharLit { code } => {
+            ctx.switch_count += 1u32
+            let targets: Vec<SwitchTarget> = [
+                SwitchTarget { val: code.to_i64(), target: on_match }
+            ]
+            mir_set_term(
+                mut body,
+                cur_bb,
+                .SwitchInt {
+                    discr: .Copy { place: pt_clone_place(scrut) }
+                    targets: targets
+                    otherwise: on_fail
+                }
+            )
+        }
+        .BoolLit { val } => {
+            ctx.switch_count += 1u32
+            let v: i64 = if val { 1 } else { 0 }
+            let targets: Vec<SwitchTarget> = [SwitchTarget { val: v, target: on_match }]
+            mir_set_term(
+                mut body,
+                cur_bb,
+                .SwitchInt {
+                    discr: .Copy { place: pt_clone_place(scrut) }
+                    targets: targets
+                    otherwise: on_fail
+                }
+            )
+        }
+        .Range { lo, hi, inclusive } => {
+            let t_lo = mir_add_local(
+                mut body,
+                "",
+                LocalFlags { is_mut: true, is_copy: true, is_arg: false },
+                "bool"
+            )
+            let t_hi = mir_add_local(
+                mut body,
+                "",
+                LocalFlags { is_mut: true, is_copy: true, is_arg: false },
+                "bool"
+            )
+            let t_in = mir_add_local(
+                mut body,
+                "",
+                LocalFlags { is_mut: true, is_copy: true, is_arg: false },
+                "bool"
+            )
+            let hi_op: MirBinOp = if inclusive { .Le } else { .Lt }
+            mir_push_stmt(
+                mut body,
+                cur_bb,
+                .Assign {
+                    place: mir_place_local(t_lo)
+                    rvalue: .BinaryOp {
+                        op: .Ge
+                        lhs: .Copy { place: pt_clone_place(scrut) }
+                        rhs: .Const { val: .Int { val: lo } }
+                    }
+                }
+            )
+            mir_push_stmt(
+                mut body,
+                cur_bb,
+                .Assign {
+                    place: mir_place_local(t_hi)
+                    rvalue: .BinaryOp {
+                        op: hi_op
+                        lhs: .Copy { place: pt_clone_place(scrut) }
+                        rhs: .Const { val: .Int { val: hi } }
+                    }
+                }
+            )
+            mir_push_stmt(
+                mut body,
+                cur_bb,
+                .Assign {
+                    place: mir_place_local(t_in)
+                    rvalue: .BinaryOp {
+                        op: .BitAnd
+                        lhs: .Copy { place: mir_place_local(t_lo) }
+                        rhs: .Copy { place: mir_place_local(t_hi) }
+                    }
+                }
+            )
+            ctx.switch_count += 1u32
+            let targets: Vec<SwitchTarget> = [SwitchTarget { val: 1, target: on_match }]
+            mir_set_term(
+                mut body,
+                cur_bb,
+                .SwitchInt {
+                    discr: .Copy { place: mir_place_local(t_in) }
+                    targets: targets
+                    otherwise: on_fail
+                }
+            )
+        }
+        .Or { alts } => {
+            if alts.is_empty() {
+                mir_set_term(mut body, cur_bb, .Goto { target: on_fail })
+                return
+            }
+            let alt_count = alts.len()
+            let next_fail = on_fail
+            let alt_bbs: Vec<u32> = Vec.with_capacity(alt_count)
+            alt_bbs.push(cur_bb)
+            for _ in 1..alt_count {
+                alt_bbs.push(mir_new_block(mut body))
+            }
+            for i in 0..alt_count {
+                let fail_bb = if i + 1 < alt_count { alt_bbs[i + 1] } else { next_fail }
+                pt_emit_pattern_check(
+                    mut body,
+                    mut ctx,
+                    arena,
+                    alts[i],
+                    pt_clone_place(scrut),
+                    alt_bbs[i],
+                    on_match,
+                    fail_bb,
+                    depth + 1u32
+                )
+            }
+        }
+        .Tuple { elems } => {
+            if elems.is_empty() {
+                mir_set_term(mut body, cur_bb, .Goto { target: on_match })
+                return
+            }
+            let elem_count = elems.len()
+            let step_bbs: Vec<u32> = Vec.with_capacity(elem_count)
+            step_bbs.push(cur_bb)
+            for _ in 1..elem_count {
+                step_bbs.push(mir_new_block(mut body))
+            }
+            for i in 0..elem_count {
+                let ok_bb = if i + 1 < elem_count { step_bbs[i + 1] } else { on_match }
+                let field_place = pt_push_proj(
+                    scrut,
+                    .Field { idx: i.to_u32(), name: "" }
+                )
+                pt_emit_pattern_check(
+                    mut body,
+                    mut ctx,
+                    arena,
+                    elems[i],
+                    field_place,
+                    step_bbs[i],
+                    ok_bb,
+                    on_fail,
+                    depth + 1u32
+                )
+            }
+        }
+        .Struct { name: _, fields } => {
+            if fields.is_empty() {
+                mir_set_term(mut body, cur_bb, .Goto { target: on_match })
+                return
+            }
+            let fcount = fields.len()
+            let step_bbs: Vec<u32> = Vec.with_capacity(fcount)
+            step_bbs.push(cur_bb)
+            for _ in 1..fcount {
+                step_bbs.push(mir_new_block(mut body))
+            }
+            for i in 0..fcount {
+                let ok_bb = if i + 1 < fcount { step_bbs[i + 1] } else { on_match }
+                let f = fields[i]
+                let field_place = pt_push_proj(
+                    scrut,
+                    .Field { idx: i.to_u32(), name: f.name.clone() }
+                )
+                pt_emit_pattern_check(
+                    mut body,
+                    mut ctx,
+                    arena,
+                    f.pat,
+                    field_place,
+                    step_bbs[i],
+                    ok_bb,
+                    on_fail,
+                    depth + 1u32
+                )
+            }
+        }
+        .Variant { enum_name: _, variant, tag, args } => {
+            let t_disc = mir_add_local(
+                mut body,
+                "",
+                LocalFlags { is_mut: true, is_copy: true, is_arg: false },
+                "i64"
+            )
+            mir_push_stmt(
+                mut body,
+                cur_bb,
+                .Assign {
+                    place: mir_place_local(t_disc)
+                    rvalue: .Discriminant { place: pt_clone_place(scrut) }
+                }
+            )
+            ctx.switch_count += 1u32
+            if args.is_empty() {
+                let targets: Vec<SwitchTarget> = [SwitchTarget { val: tag, target: on_match }]
+                mir_set_term(
+                    mut body,
+                    cur_bb,
+                    .SwitchInt {
+                        discr: .Copy { place: mir_place_local(t_disc) }
+                        targets: targets
+                        otherwise: on_fail
+                    }
+                )
+                return
+            }
+            let downcast_bb = mir_new_block(mut body)
+            let targets: Vec<SwitchTarget> = [SwitchTarget { val: tag, target: downcast_bb }]
+            mir_set_term(
+                mut body,
+                cur_bb,
+                .SwitchInt {
+                    discr: .Copy { place: mir_place_local(t_disc) }
+                    targets: targets
+                    otherwise: on_fail
+                }
+            )
+            let payload_base = pt_push_proj(scrut, .Downcast { variant: variant })
+            let acount = args.len()
+            let step_bbs: Vec<u32> = Vec.with_capacity(acount)
+            step_bbs.push(downcast_bb)
+            for _ in 1..acount {
+                step_bbs.push(mir_new_block(mut body))
+            }
+            for i in 0..acount {
+                let ok_bb = if i + 1 < acount { step_bbs[i + 1] } else { on_match }
+                let field_place = pt_push_proj(
+                    payload_base,
+                    .Field { idx: i.to_u32(), name: "" }
+                )
+                pt_emit_pattern_check(
+                    mut body,
+                    mut ctx,
+                    arena,
+                    args[i],
+                    field_place,
+                    step_bbs[i],
+                    ok_bb,
+                    on_fail,
+                    depth + 1u32
+                )
+            }
+        }
+    }
+}
+
+// Compiles a sequence of `MatchArmSpec` entries over `scrutinee_local` into
+// verified MIR basic blocks inside `body`. Consecutive unguarded literal arms
+// are merged into a single multi-target `SwitchInt` dispatch block.
+pub fn compile_match_decision_tree(
+    mut body: MirBody,
+    scrutinee_local: u32,
+    arena: PatArena,
+    arms: Vec<MatchArmSpec>,
+    fallback_block: u32
+) -> MatchCompileResult {
+    let entry_block = mir_new_block(mut body)
+    let ctx = PtCompileCtx { bindings: [], switch_count: 0u32 }
+    let arm_count = arms.len()
+
+    if arm_count == 0 {
+        mir_set_term(mut body, entry_block, .Goto { target: fallback_block })
+        return MatchCompileResult {
+            entry_block: entry_block
+            bindings: ctx.bindings
+            arms_compiled: 0u32
+            switch_count: 0u32
+        }
+    }
+
+    let cur_bb = entry_block
+    let idx: u64 = 0
+    while (idx < arm_count) {
+        // Coalesce consecutive unguarded literal arms into one SwitchInt.
+        let lit_opt: Option<i64> = if !arms[idx].has_guard {
+            pt_pat_lit_val(arena, arms[idx].pat)
+        } else {
+            .None
+        }
+        if lit_opt is .Some(first_val) {
+            let targets: Vec<SwitchTarget> = [
+                SwitchTarget { val: first_val, target: arms[idx].body_block }
+            ]
+            let j = idx + 1
+            while (j < arm_count && !arms[j].has_guard) {
+                let next_lit = pt_pat_lit_val(arena, arms[j].pat)
+                match next_lit {
+                    .Some(nv) => {
+                        targets.push(SwitchTarget { val: nv, target: arms[j].body_block })
+                        j += 1
+                    }
+                    .None => break
+                }
+            }
+            let otherwise_bb = if j < arm_count {
+                mir_new_block(mut body)
+            } else {
+                fallback_block
+            }
+            ctx.switch_count += 1u32
+            mir_set_term(
+                mut body,
+                cur_bb,
+                .SwitchInt {
+                    discr: .Copy { place: mir_place_local(scrutinee_local) }
+                    targets: targets
+                    otherwise: otherwise_bb
+                }
+            )
+            cur_bb = otherwise_bb
+            idx = j
+        } else {
+            let arm = arms[idx]
+            let next_bb = if idx + 1 < arm_count {
+                mir_new_block(mut body)
+            } else {
+                fallback_block
+            }
+            let on_match = arm.body_block
+            if arm.has_guard {
+                let guard_bb = mir_new_block(mut body)
+                let guard_local = pt_find_or_add_guard_local(mut body, arm.guard_var)
+                ctx.switch_count += 1u32
+                let g_targets: Vec<SwitchTarget> = [
+                    SwitchTarget { val: 1, target: arm.body_block }
+                ]
+                mir_set_term(
+                    mut body,
+                    guard_bb,
+                    .SwitchInt {
+                        discr: .Copy { place: mir_place_local(guard_local) }
+                        targets: g_targets
+                        otherwise: next_bb
+                    }
+                )
+                on_match = guard_bb
+            }
+            pt_emit_pattern_check(
+                mut body,
+                mut ctx,
+                arena,
+                arm.pat,
+                mir_place_local(scrutinee_local),
+                cur_bb,
+                on_match,
+                next_bb,
+                0u32
+            )
+            cur_bb = next_bb
+            idx += 1
+        }
+    }
+
+    MatchCompileResult {
+        entry_block: entry_block
+        bindings: ctx.bindings
+        arms_compiled: arm_count.to_u32()
+        switch_count: ctx.switch_count
+    }
+}
