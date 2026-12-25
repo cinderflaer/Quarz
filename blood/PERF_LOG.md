@@ -1,0 +1,46 @@
+# Quarz Pure-Blood Performance Log (Wave-by-Wave)
+
+Host: **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 logical CPUs).
+All measurements use `--release --opt 3` pure-Blood binaries with zero external C/Rust/Zig runtime code.
+
+---
+
+## Wave 15 — Every Nanosecond Counts + 100% Real Pure-Blood E2E Wiring (`feat/w15-unified`, Blood `v0.0.23`)
+
+- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching` **930/930 passed (0 failed)**.
+- **E2E compiler parity:** **46 live x86-64 ELF64 == `quarz_wasm_vm` parity checks** (macros, `#[derive(...)]`, generics, `const`, borrow diagnostics) + live parallel multi-`.o` compilation & pure-Blood `quarz_elf_link` static linking (`quarz build --link-mode=multi-obj`).
+
+### Wave 14 (`475b57d55a`) → Wave 15 (`feat/w15-unified`) Key Deltas
+
+| Subsystem / Metric | Wave 14 Baseline | Wave 15 Unified | Improvement |
+|---|---:|---:|---:|
+| LSP cold index (`ripgrep`, 105f, 5,201 sym) | `1,657 ms` (4T) | **`24 ms`** (12T) | **69× faster** |
+| LSP cold index (`Alagaësia: World`, 172f RO, 4,263 sym) | `1,655 ms` (4T) | **`36 ms`** (12T) | **46× faster** |
+| LSP `inlayHint` p99 / max (`ripgrep`) | `141.5 ms` / `803.9 ms` | **`0.404 ms`** / **`0.456 ms`** | **350× p99 / 1,761× max** |
+| LSP `definition` p50 (`ripgrep` / `Alagaësia`) | `6 µs` / `3 µs` | **`1.20 µs`** / **`0.59 µs`** (`590 ns`) | **5.0× / 5.1×** |
+| LSP `hover` p50 (`ripgrep` / `Alagaësia`) | `13 µs` / `7 µs` | **`1.62 µs`** / **`1.33 µs`** | **8.0× / 5.3×** |
+| LSP `completion` p50 (`ripgrep` / `Alagaësia`) | `84 µs` / `101 µs` | **`10.18 µs`** / **`10.98 µs`** | **8.3× / 9.2×** |
+| `rust_lex` (`quarz bench-toolchain`) | `~211–306 MB/s` | **`827.2 MB/s`** | **2.7–3.9×** |
+| `quarz_rust_parser` (`quarz bench-toolchain`) | `~206–305 MB/s` | **`426.2 MB/s`** | **1.4–2.1×** (485/485 RO corpus) |
+| `quarz fmt --check` (`ripgrep`, 105f) | `7.82 ms` | **`4.32 ms` min / `4.70 ms` med** | **1.7–1.8×** |
+| `quarz lint --json` (`ripgrep`, 105f, 82 rules) | — (18 rules CLI: `9.42 ms`) | **`9.87 ms` min / `10.29 ms` med** (82 rules) | `247.2 MB/s` core (`quarz bench-toolchain`) |
+| `quarz daemon bench 200` (inproc warm / splice p50) | `1.4 µs` / `126 µs` | **`1.1 µs`** / **`20.2 µs`** | **1.3× / 6.2×** |
+| `quarz daemon` (`unix-socket` warm / splice p50) | `14–16 µs` / `162–193 µs` | **`7.6 µs`** / **`65.1 µs`** | **2.0× / 2.5–3.0×** |
+| `quarz_hash` `xxh64` (256 MiB) / `sha256` | `14,110` / `322 MB/s` | **`18,777`** / **`447 MB/s`** | **1.33× / 1.39×** |
+| `quarz_blake3` (1T 100 KiB / 12T 16 MiB) | `631` / `1,328 MB/s` | **`912`** / **`1,576 MB/s`** | **1.45× / 1.19×** |
+| `quarz_crc` (IEEE / CRC32C / Adler32) | `2,488 / 2,485 / 5,494 MB/s` | **`4,421 / 4,832 / 6,095 MB/s`** | **1.78× / 1.94× / 1.11×** |
+| `quarz_zstd` (`-3` / `-19` / rep) | `375 / 600 / 2,020 MB/s` | **`716 / 1,160 / 13,100 MB/s`** | **1.91× / 1.93× / 6.49×** |
+| `quarz_lz4` decode (1 MiB / 64 KiB) | `23.1 / 22.8 GB/s` | **`46.8 / 79.7 GB/s`** | **2.03× / 3.49×** |
+| `quarz_semver` `parse_version_span` | `40.9–47.3M ops/s` | **`181.2–191.4M ops/s`** | **4.0–4.7×** |
+| `quarz_cas` v1 get / v2-raw get / v2-zstd get | `903 / 238 / 240 MB/s` | **`3,356 / 511 / 534 MB/s`** | **3.72× / 2.15× / 2.23×** |
+
+### Repro Commands
+```sh
+/home/cinder/.local/bin/quarz --version
+/home/cinder/.local/bin/quarz doctor
+/home/cinder/.local/bin/quarz fuzz
+/home/cinder/.local/bin/quarz bench-toolchain
+/home/cinder/.local/bin/quarz lsp bench /mnt/bigdrive/blaze-corpus-bench/ripgrep
+/home/cinder/.local/bin/quarz lsp bench "/mnt/bigdrive/Projects/Alagaësia: World"
+/home/cinder/.local/bin/quarz daemon bench 200
+```
