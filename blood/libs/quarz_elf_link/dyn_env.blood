@@ -1,0 +1,280 @@
+namespace quarz_elf_link
+
+// NixOS & Linux ELF64 dynamic loader (PT_INTERP) and RUNPATH/RPATH discovery.
+
+priv const PT_DYNAMIC: u32 = 2
+priv const PT_INTERP: u32 = 3
+
+priv const DYN64_SIZE: u64 = 16
+priv const DT_NULL: u64 = 0
+priv const DT_STRTAB: u64 = 5
+priv const DT_STRSZ: u64 = 10
+priv const DT_RPATH: u64 = 15
+priv const DT_RUNPATH: u64 = 29
+
+priv const FALLBACK_INTERP: str = "/lib64/ld-linux-x86-64.so.2"
+
+pub struct DynEnv {
+    pub interp: str
+    pub runpath: str
+}
+
+@derive(Copy)
+priv struct LoadSeg {
+    vaddr: u64
+    filesz: u64
+    offset: u64
+}
+
+priv fn checked_add_opt(a: u64, b: u64) -> Option<u64> {
+    if b > std.u64.MAX - a {
+        return .None
+    }
+    .Some(a + b)
+}
+
+priv fn checked_mul_opt(a: u64, b: u64) -> Option<u64> {
+    if a != 0 && b > std.u64.MAX / a {
+        return .None
+    }
+    .Some(a * b)
+}
+
+priv fn in_bounds(len: u64, off: u64, size: u64) -> bool {
+    let .Some(end) = checked_add_opt(off, size) else { return false }
+    end <= len
+}
+
+priv fn le_u16(buf: [u8], off: u64) -> Option<u16> {
+    if !in_bounds(buf.len(), off, 2) {
+        return .None
+    }
+    .Some(buf[off].to_u16() | (buf[off + 1].to_u16() << 8))
+}
+
+priv fn le_u32(buf: [u8], off: u64) -> Option<u32> {
+    if !in_bounds(buf.len(), off, 4) {
+        return .None
+    }
+    .Some(std.bytes.load_u32_le(buf, off))
+}
+
+priv fn le_u64(buf: [u8], off: u64) -> Option<u64> {
+    if !in_bounds(buf.len(), off, 8) {
+        return .None
+    }
+    .Some(std.bytes.load_u64_le(buf, off))
+}
+
+priv fn read_bounded_cstr(buf: [u8], start: u64, limit: u64) -> Option<str> {
+    let n = buf.len()
+    let end_cap = if limit < n { limit } else { n }
+    if start >= end_cap {
+        return .None
+    }
+    let pos = start
+    while pos < end_cap && buf[pos] != 0 {
+        pos += 1
+    }
+    if pos >= end_cap {
+        return .None
+    }
+    if pos == start {
+        return .Some("")
+    }
+    try {
+        .Some(std.text.from_utf8_slice(buf[start..pos])?)
+    } catch {
+        Malformed { .. } => .None,
+    }
+}
+
+priv fn vaddr_to_file_range(segs: [LoadSeg], buf_len: u64, vaddr: u64) -> Option<(u64, u64)> {
+    for i in 0..segs.len() {
+        let seg = segs[i]
+        if vaddr >= seg.vaddr {
+            let delta = vaddr - seg.vaddr
+            if delta < seg.filesz {
+                let .Some(file_off) = checked_add_opt(seg.offset, delta) else { continue }
+                let .Some(seg_end) = checked_add_opt(seg.offset, seg.filesz) else { continue }
+                let capped_end = if seg_end < buf_len { seg_end } else { buf_len }
+                if file_off < capped_end {
+                    return .Some((file_off, capped_end))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn fallback_dyn_env() -> DynEnv {
+    DynEnv {
+        interp: FALLBACK_INTERP.clone(),
+        runpath: "",
+    }
+}
+
+pub fn parse_elf64_dyn_env(elf: [u8]) -> DynEnv {
+    let n = elf.len()
+    if n < EHDR_SIZE {
+        return fallback_dyn_env()
+    }
+    if elf[0] != 0x7F || elf[1] != 0x45 || elf[2] != 0x4C || elf[3] != 0x46 {
+        return fallback_dyn_env()
+    }
+    if elf[4] != ELF_CLASS_64 || elf[5] != ELF_DATA_2LSB || elf[6] != ELF_VERSION_CURRENT {
+        return fallback_dyn_env()
+    }
+
+    let .Some(e_phoff) = le_u64(elf, 32) else { return fallback_dyn_env() }
+    let .Some(e_ehsize) = le_u16(elf, 52) else { return fallback_dyn_env() }
+    let .Some(e_phentsize) = le_u16(elf, 54) else { return fallback_dyn_env() }
+    let .Some(e_phnum) = le_u16(elf, 56) else { return fallback_dyn_env() }
+
+    if e_ehsize.to_u64() != EHDR_SIZE || e_phentsize.to_u64() != PHDR_SIZE || e_phnum == 0 {
+        return fallback_dyn_env()
+    }
+
+    let phnum_u64 = e_phnum.to_u64()
+    let .Some(ph_bytes) = checked_mul_opt(phnum_u64, PHDR_SIZE) else { return fallback_dyn_env() }
+    if !in_bounds(n, e_phoff, ph_bytes) {
+        return fallback_dyn_env()
+    }
+
+    let interp = FALLBACK_INTERP.clone()
+    let loads: Vec<LoadSeg> = []
+    let has_dyn = false
+    let dyn_off: u64 = 0
+    let dyn_filesz: u64 = 0
+
+    for i in 0..phnum_u64 {
+        let .Some(step) = checked_mul_opt(i, PHDR_SIZE) else { break }
+        let .Some(off) = checked_add_opt(e_phoff, step) else { break }
+        let .Some(p_type) = le_u32(elf, off) else { break }
+        let .Some(p_offset) = le_u64(elf, off + 8) else { break }
+        let .Some(p_vaddr) = le_u64(elf, off + 16) else { break }
+        let .Some(p_filesz) = le_u64(elf, off + 32) else { break }
+
+        if p_type == PT_LOAD {
+            if p_filesz > 0 && in_bounds(n, p_offset, p_filesz) {
+                loads.push(LoadSeg {
+                    vaddr: p_vaddr,
+                    filesz: p_filesz,
+                    offset: p_offset,
+                })
+            }
+        } else if p_type == PT_INTERP {
+            if checked_add_opt(p_offset, p_filesz) is .Some(p_end) {
+                if p_end <= n {
+                    if read_bounded_cstr(elf, p_offset, p_end) is .Some(found) {
+                        if !found.is_empty() {
+                            interp = found
+                        }
+                    }
+                }
+            }
+        } else if p_type == PT_DYNAMIC && !has_dyn {
+            if in_bounds(n, p_offset, p_filesz) {
+                has_dyn = true
+                dyn_off = p_offset
+                dyn_filesz = p_filesz
+            }
+        }
+    }
+
+    let runpath = ""
+    if has_dyn && dyn_filesz >= DYN64_SIZE {
+        let entry_count = dyn_filesz / DYN64_SIZE
+        let has_strtab = false
+        let strtab_vaddr: u64 = 0
+        let has_strsz = false
+        let strsz: u64 = 0
+        let has_runpath = false
+        let runpath_off: u64 = 0
+        let has_rpath = false
+        let rpath_off: u64 = 0
+
+        for i in 0..entry_count {
+            let .Some(step) = checked_mul_opt(i, DYN64_SIZE) else { break }
+            let .Some(p) = checked_add_opt(dyn_off, step) else { break }
+            let .Some(d_tag) = le_u64(elf, p) else { break }
+            let .Some(d_val) = le_u64(elf, p + 8) else { break }
+
+            if d_tag == DT_NULL {
+                break
+            } else if d_tag == DT_STRTAB {
+                has_strtab = true
+                strtab_vaddr = d_val
+            } else if d_tag == DT_STRSZ {
+                has_strsz = true
+                strsz = d_val
+            } else if d_tag == DT_RUNPATH {
+                has_runpath = true
+                runpath_off = d_val
+            } else if d_tag == DT_RPATH {
+                has_rpath = true
+                rpath_off = d_val
+            }
+        }
+
+        let target_off: Option<u64> = if has_runpath {
+            .Some(runpath_off)
+        } else if has_rpath {
+            .Some(rpath_off)
+        } else {
+            .None
+        }
+
+        if has_strtab {
+            if target_off is .Some(rel_off) {
+                if vaddr_to_file_range(loads.view_of(), n, strtab_vaddr) is .Some((strtab_file_off, seg_end)) {
+                    let strtab_end = if has_strsz {
+                        if checked_add_opt(strtab_file_off, strsz) is .Some(sz_end) {
+                            if sz_end < seg_end { sz_end } else { seg_end }
+                        } else {
+                            seg_end
+                        }
+                    } else {
+                        seg_end
+                    }
+                    if checked_add_opt(strtab_file_off, rel_off) is .Some(abs_off) {
+                        if read_bounded_cstr(elf, abs_off, strtab_end) is .Some(found_rp) {
+                            runpath = found_rp
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    DynEnv {
+        interp: interp,
+        runpath: runpath,
+    }
+}
+
+pub fn discover_host_dyn_env() -> DynEnv needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read("/proc/self/exe")?
+        parse_elf64_dyn_env(bytes.view_of())
+    } catch {
+        std.sys.IoError { .. } => fallback_dyn_env(),
+    }
+}
+
+pub fn default_lib_soname(name: str) -> str {
+    match name {
+        "c" => "libc.so.6",
+        "m" => "libm.so.6",
+        "dl" => "libdl.so.2",
+        "pthread" => "libpthread.so.0",
+        "rt" => "librt.so.1",
+        "vulkan" => "libvulkan.so.1",
+        "wayland-client" => "libwayland-client.so.0",
+        _ => if name.contains(".so") {
+            name.clone()
+        } else {
+            "lib${name}.so"
+        },
+    }
+}
