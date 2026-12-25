@@ -5,6 +5,25 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ---
 
+## Wave 22 — Standalone CLI Apps (`mini_wc`/`mini_grep`), 280 Clippy Rules, 58-Method LSP, ARM64 ELF64 & `deadcode`/`sbom`/`ws`/`db grep` (`feat/w22-unified`, Blood `v0.0.23`)
+
+- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **1,759/1,759 passed (0 failed)** · `quarz e2e-test run` **501/501 passed (0 failed)**.
+- **Binary:** `/home/cinder/.local/bin/{quarz,quarz-blood}` (`10 MB`, `--release --opt 3`).
+- **New Pure-Blood features & submodules wired:** Linux syscall CLI stdlib (`std::env::args`, `std::fs::read_to_string`/`write`, `std::process::exit`), `HashSet`, `BTreeMap`, slices, `.lines()`/`.split_whitespace()`, nested `Default` + chained `a.b.c.method()`, `quarz_deadcode`, `quarz_sbom` (CycloneDX 1.5 & SPDX 2.3), `quarz_ws` (`ws`/`workspaces`), `quarz db grep`, `quarz_fmt` `reorder_imports`, `quarz_aarch64` real EM_AARCH64 ELF64 + ARM64 simulator, and `quarz daemon --persist-dir`.
+
+| Metric | Wave 21 (`f5a4c1d9f1`) | Wave 22 (`feat/w22-unified`) | Delta / vs Rust `1.95.0` |
+|---|---:|---:|---|
+| **`mini_wc`** CLI app (`--release`, 10k-line file) | — | **`9.31 ms` compile** (`7.98 MB`, `6.0 KB`), `6.87 ms` run | **36.6× cold `cargo`**, **2.41× warm `cargo`**, **93.5× smaller bin** |
+| **`mini_grep`** CLI app (`--release`, 10k-line file) | — | **`8.88 ms` compile** (`8.16 MB`, `5.9 KB`), `3.30 ms` run | **41.6× cold `cargo`**, **2.60× warm `cargo`**, **95.0× smaller bin** |
+| `quarz fmt bench 1024` / 488 RO `--check` | `312.80 MB/s` | **`319.49 MB/s`** · **`0/488` RO diffs** + `reorder_imports` | **New peak `319.5 MB/s`** |
+| `quarz lint` built-in Clippy rules | `240` (`114.0 MB/s`) | **`280`** (**`121.6 MB/s`** bench 500) | **+40 rules & +6.7% faster!** |
+| LSP `completion` / `didChange` p50 (**58 methods**, 12T) | `42.8/41.8 µs` · `115/200 µs` | **`21.39 / 23.86 µs`** (`<25 µs`!) · **`110.7 / 198.8 µs`** (`ripgrep` **`9.91 MB` RSS**, `Alagaësia` `500 ns` def) | **~2× faster `completion`**, **+5 LSP methods (`53 -> 58`)** |
+| `quarz daemon bench-pipe 2000 16` | `1.4 µs` p50 | **`1.6 µs` p50 / `1.9 µs` p99** + `--persist-dir` | Persistent LZ4+BLAKE3 warm cache |
+| Master E2E suite (`quarz e2e-test run`) | `390/390` | **`501/501`** | **+111 E2E cases (500+ milestone!)** |
+| Native workspace test suite (`--all-reaching --engine native`) | `1,642/1,642` | **`1,759/1,759`** | **+117 tests** (0 failed, 0 lint) |
+
+---
+
 ## Wave 21 — Native `f64` SSE2/WASM + Bevy 3D Physics + 4-for-4 Clean Sweep vs `rustc -O` + 240 Clippy Rules + 53-Method LSP (`feat/w21-unified`, Blood `v0.0.23`)
 
 - **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **1,642/1,642 passed (0 failed)** · `quarz e2e-test run` **390/390 passed (0 failed)**.

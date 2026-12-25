@@ -264,6 +264,22 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 | `lsp bench` (**53 methods**, 12T) | `ripgrep` **cold `13.9 ms`**, `didChange` **`115.23 µs`**, **`9.73 MB` RSS** (`6.05 MB` Δ); `Alagaësia` **cold `21.1 ms`**, `didChange` **`199.56 µs`**, **`10.71 MB` RSS** (`560 ns` def) | — | **Sub-10MB RSS** on `ripgrep`, +8 LSP methods |
 | `daemon bench-pipe 2000 16` | **pipe p50 `1.4 µs`**, **p99 `2.2 µs`**, `warm p50 7.3 µs` | — | Sub-1.5µs pipelined RPC |
 
+## Wave 22: Standalone CLI Apps (`mini_wc`/`mini_grep`), 280 Clippy Rules, 58-Method LSP, ARM64 ELF64, `deadcode`/`sbom`/`ws`/`db grep` (`501/501` E2E)
+
+Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 logical CPUs), **Blood `0.0.23`**, quiet host, unified `--release --opt 3` binary (`10 MB`, **1,759/1,759 native tests passing, 0 lint findings, 501/501 master E2E suite passing**), vs `rustc 1.95.0` / `cargo 1.95.0`.
+
+| Benchmark | `quarz` (Wave 22) | Rust Toolchain (`1.95.0`) | Delta / Speedup |
+|---|---|---|---|
+| **`mini_wc`** (10,000-line file, `args`+`fs`+`HashSet`, bit-exact stdout) | **`9.31 ms` compile**, **`7.98 MB` RSS**, **`6,016 B` bin**, `6.87 ms` run | `cargo -r`: **`340.46 ms` cold** / **`22.39 ms` warm** (`181.9 MB`, `562.3 KB`); `rustc -O`: `247.04 ms` | **36.6× cold `cargo`**, **2.41× warm `cargo`**, **93.5× smaller bin** |
+| **`mini_grep`** (10,000-line file, `args`+`fs`+`BTreeMap`+`exit`, bit-exact) | **`8.88 ms` compile**, **`8.16 MB` RSS**, **`5,936 B` bin**, `3.30 ms` run | `cargo -r`: **`369.72 ms` cold** / **`23.12 ms` warm** (`181.1 MB`, `564.0 KB`); `rustc -O`: `264.79 ms` | **41.6× cold `cargo`**, **2.60× warm `cargo`**, **95.0× smaller bin** |
+| `quarz deadcode --json` (`Alagaësia` / `ripgrep` / `serde`) | **`14.97` / `10.71` / `10.47 ms`** (`4.96–5.20 MB` RSS) | — | Whole-workspace unused symbol scan |
+| `quarz sbom` CycloneDX 1.5 / SPDX 2.3 (`Alagaësia` 576 pkgs / `ripgrep`) | **`6.10 / 6.98 ms`** (`Alagaësia`) · **`3.73 / 3.93 ms`** (`ripgrep`) | — | Full SBOM generation in `<7 ms` |
+| `quarz ws` (`list --json` / `graph --mermaid`) & `db grep` | `ws`: **`6.86–10.92 ms`**; `db grep` `Alagaësia`: **`21.28 ms`** (`4.90 MB`, 331 hits) | — | Monorepo orchestration + snapshot grep |
+| `lint` (**280 Clippy rules**) & `fmt` (`reorder_imports`, 0/488 RO diffs) | `lint bench 500`: **`121.6 MB/s`** (`96 ms`); `fmt bench 1024`: **`319.49 MB/s`** (**0/488 RO diffs**) | — | +40 Clippy rules (`240 -> 280`), faster than W21! |
+| `build --target aarch64-unknown-linux-gnu` (`EM_AARCH64`) | **`8.53 ms` compile**, **`4,324 B`** valid ARM64 ELF64 + pure-Blood simulator | — | 4 native targets (`x86-64`, `AArch64`, `PE64`, `WASM`) |
+| `lsp bench` (**58 methods**, 12T) | `ripgrep` **cold `12.5 ms`**, `comp` **`21.39 µs`**, `didChange` **`110.70 µs`**, **`9.91 MB` RSS**; `Alagaësia` **cold `19.0 ms`**, `comp` **`23.86 µs`**, `def` **`500 ns`** | — | **Sub-10MB RSS** on `ripgrep`, `comp <25 µs` |
+| `daemon bench-pipe 2000 16` (`--persist-dir` LZ4+BLAKE3) | **pipe p50 `1.6 µs`**, **p99 `1.9 µs`**, `cold 1.279 ms` | — | Persistent warm workspace cache |
+
 ## Reproducing a Benchmark
 
 In `/nix/blood.nix`, `build-quarz-blood [OUT] [BLOOD_DIR]` builds `quarz_blood_driver` cleanly inside `nix develop` using an isolated temp `--db` and `--release --opt 3` (pure Nix build sandboxes without `nix-ld` cannot invoke `blood` through `ld-linux-x86-64.so.2`, because `/proc/self/exe` points to the loader and fails Blood's `std-store` K2 sysroot check).
