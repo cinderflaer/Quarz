@@ -1,0 +1,749 @@
+namespace quarz_proc_macro_host
+
+// Pure-Blood `quote::quote!` template interpolation and repetition engine.
+//
+// Supports:
+// - Scalar interpolation: `#ident`
+// - Repetition expansion: `#( ... )*`, `#( ... ),*`, `#( ... );*`, `#( ... )+*`
+//   and `+` quantifiers (`#( ... )+`, `#( ... ),+`)
+// - Multi-variable zipping across lists (`#(#field: #ty),*`, `#(#attrs)*`)
+// - Nested repetitions with outer-to-inner scalar shadowing
+// - `quote_format_ident(prefix, name, suffix)` with raw-ident `r#` handling
+// - Verbatim preservation of strings, raw strings, byte/C strings, char literals,
+//   Rust lifetimes, line/nested-block comments, and `#[...]` / `#![...]` attributes
+// - Bounded fuel and nesting depth to prevent OOM or infinite expansion.
+
+/// Default expansion fuel limit for `quote_expand`.
+pub const QUOTE_DEFAULT_FUEL: u64 = 65536
+
+/// Maximum nesting depth for `#( ... )*` repetitions.
+pub const QUOTE_MAX_DEPTH: u32 = 64
+
+/// Errors produced during quote template parsing or expansion.
+@derive(Copy, Eq, Show)
+pub enum QuoteError {
+    UnboundVar
+    LengthMismatch
+    FuelExhausted
+    DepthLimit
+    SyntaxError
+}
+
+/// Scalar and list bindings passed into a quote template expansion.
+pub struct QuoteBindings {
+    pub scalars: Map<str, str>
+    pub lists: Map<str, Vec<str>>
+}
+
+/// Mutable expansion context tracking remaining fuel and repetition depth.
+@derive(Copy, Eq, Show)
+pub struct QuoteContext {
+    pub fuel_remaining: u64
+    pub depth: u32
+    pub max_depth: u32
+}
+
+/// Creates an empty `QuoteBindings` container.
+pub fn quote_bindings_new() -> QuoteBindings {
+    QuoteBindings {
+        scalars: Map.new(),
+        lists: Map.new(),
+    }
+}
+
+/// Binds a scalar `#name` variable to `val`.
+pub fn quote_bind_scalar(mut b: QuoteBindings, name: str, val: str) {
+    b.scalars.insert(name.clone(), val.clone())
+}
+
+/// Binds a list `#name` variable to `vals` for use in `#( ... )*` repetitions.
+pub fn quote_bind_list(mut b: QuoteBindings, name: str, vals: Vec<str>) {
+    b.lists.insert(name.clone(), vals.clone())
+}
+
+/// Constructs an identifier by joining `prefix`, `name`, and `suffix`.
+/// When `prefix` or `suffix` is non-empty, strips a leading `r#` raw-ident marker.
+pub fn quote_format_ident(prefix: str, name: str, suffix: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let has_affix = !prefix.is_empty() || !suffix.is_empty()
+    let start: u64 = 0
+    if has_affix && name.len() >= 2 && name.byte(0) == 'r' && name.byte(1) == '#' {
+        start = 2
+    }
+    if !prefix.is_empty() {
+        out.push_str(prefix)
+    }
+    for i in start..name.len() {
+        out.push_byte(name.byte(i))
+    }
+    if !suffix.is_empty() {
+        out.push_str(suffix)
+    }
+    out.to_str() catch {
+        std.Malformed => name.clone()
+    }
+}
+
+/// Expands `tpl` using `b` and `QUOTE_DEFAULT_FUEL`.
+pub fn quote_expand(tpl: str, b: QuoteBindings) -> Result<str, QuoteError> {
+    quote_expand_with_fuel(tpl, b, QUOTE_DEFAULT_FUEL)
+}
+
+/// Expands `tpl` using `b` and an explicit expansion `fuel` budget.
+pub fn quote_expand_with_fuel(tpl: str, b: QuoteBindings, fuel: u64) -> Result<str, QuoteError> {
+    let ctx = QuoteContext {
+        fuel_remaining: fuel,
+        depth: 0,
+        max_depth: QUOTE_MAX_DEPTH,
+    }
+    let out = std.bytes.Bytes.new()
+    let shadow: Map<str, str> = Map.new()
+    match qe_expand_range(tpl, 0, tpl.len(), b, shadow, mut ctx, mut out) {
+        .Ok(()) => {}
+        .Err(e) => return .Err(e)
+    }
+    let text = out.to_str() catch {
+        std.Malformed => return .Err(.SyntaxError)
+    }
+    .Ok(text)
+}
+
+// ---------------------------------------------------------------------------
+// Byte & UTF-8 helpers
+// ---------------------------------------------------------------------------
+
+priv fn qe_is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn qe_is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn qe_is_ident_start(b: u8) -> bool {
+    qe_is_ascii_alpha(b) || b == '_'
+}
+
+priv fn qe_is_ident_continue(b: u8) -> bool {
+    qe_is_ascii_alpha(b) || qe_is_ascii_digit(b) || b == '_'
+}
+
+priv fn qe_is_ident_continue_or_utf8(b: u8) -> bool {
+    qe_is_ident_continue(b) || b >= 128
+}
+
+priv fn qe_is_rep_sep(b: u8) -> bool {
+    b == ',' || b == ';' || b == '+' || b == '|' || b == '&' || b == ':' || b == '.'
+}
+
+priv fn qe_copy_range(tpl: str, start: u64, end: u64, mut out: std.bytes.Bytes) {
+    let limit = if end <= tpl.len() { end } else { tpl.len() }
+    for i in start..limit {
+        out.push_byte(tpl.byte(i))
+    }
+}
+
+priv fn qe_read_ident(tpl: str, start: u64, end: u64) -> Result<(str, u64), QuoteError> {
+    let i = start
+    while i < end && qe_is_ident_continue(tpl.byte(i)) {
+        i += 1
+    }
+    let buf = std.bytes.Bytes.new()
+    for j in start..i {
+        buf.push_byte(tpl.byte(j))
+    }
+    let name = buf.to_str() catch {
+        std.Malformed => return .Err(.SyntaxError)
+    }
+    .Ok((name, i))
+}
+
+priv fn qe_charge_fuel(mut ctx: QuoteContext) -> Result<(), QuoteError> {
+    if ctx.fuel_remaining == 0 {
+        return .Err(.FuelExhausted)
+    }
+    ctx.fuel_remaining -= 1
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Literal & comment scanners (all bounded by [start, end))
+// ---------------------------------------------------------------------------
+
+priv fn qe_scan_line_comment(tpl: str, start: u64, end: u64) -> u64 {
+    let i = start + 2
+    while i < end && tpl.byte(i) != '\n' {
+        i += 1
+    }
+    i
+}
+
+priv fn qe_scan_block_comment(tpl: str, start: u64, end: u64) -> u64 {
+    let i = start + 2
+    let depth: u32 = 1
+    while i < end && depth > 0 {
+        if i + 1 < end && tpl.byte(i) == '/' && tpl.byte(i + 1) == '*' {
+            depth += 1
+            i += 2
+        } else if i + 1 < end && tpl.byte(i) == '*' && tpl.byte(i + 1) == '/' {
+            depth -= 1
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    i
+}
+
+priv fn qe_scan_string(tpl: str, quote_pos: u64, end: u64) -> u64 {
+    let i = quote_pos + 1
+    while i < end {
+        let ch = tpl.byte(i)
+        if ch == '\\' {
+            i += 1
+            if i < end {
+                // Skip UTF-8 continuation bytes if escaped char is multi-byte.
+                if tpl.byte(i) >= 128 {
+                    i += 1
+                    while i < end && (tpl.byte(i) & 192) == 128 {
+                        i += 1
+                    }
+                } else {
+                    i += 1
+                }
+            }
+        } else if ch == '"' {
+            return i + 1
+        } else {
+            i += 1
+        }
+    }
+    end
+}
+
+priv fn qe_scan_raw_string(tpl: str, r_pos: u64, end: u64) -> Option<u64> {
+    let i = r_pos + 1
+    let hashes: u64 = 0
+    while i < end && tpl.byte(i) == '#' {
+        hashes += 1
+        i += 1
+    }
+    if i >= end || tpl.byte(i) != '"' {
+        return .None
+    }
+    i += 1
+    while i < end {
+        if tpl.byte(i) == '"' {
+            let matched = true
+            if i + hashes >= end {
+                return .Some(end)
+            }
+            for h in 0..hashes {
+                if tpl.byte(i + 1 + h) != '#' {
+                    matched = false
+                    break
+                }
+            }
+            if matched {
+                return .Some(i + 1 + hashes)
+            }
+        }
+        i += 1
+    }
+    .Some(end)
+}
+
+priv fn qe_try_scan_prefixed_string(tpl: str, start: u64, range_start: u64, end: u64) -> Option<u64> {
+    // Only treat b/r/c/br/cr as string prefixes when not preceded by an ident char.
+    if start > range_start && qe_is_ident_continue_or_utf8(tpl.byte(start - 1)) {
+        return .None
+    }
+    let ch = tpl.byte(start)
+    if ch == 'r' {
+        return qe_scan_raw_string(tpl, start, end)
+    }
+    if ch == 'b' || ch == 'c' {
+        if start + 1 < end && tpl.byte(start + 1) == '"' {
+            return .Some(qe_scan_string(tpl, start + 1, end))
+        }
+        if start + 1 < end && tpl.byte(start + 1) == 'r' {
+            return qe_scan_raw_string(tpl, start + 1, end)
+        }
+        if ch == 'b' && start + 1 < end && tpl.byte(start + 1) == '\'' {
+            if qe_is_char_literal_at(tpl, start + 1, end) {
+                return .Some(qe_scan_char(tpl, start + 1, end))
+            }
+        }
+    }
+    .None
+}
+
+priv fn qe_is_char_literal_at(tpl: str, start: u64, end: u64) -> bool {
+    if start >= end || tpl.byte(start) != '\'' {
+        return false
+    }
+    if start + 1 >= end {
+        return false
+    }
+    let next = tpl.byte(start + 1)
+    if next == '\\' {
+        let j = start + 2
+        while j < end && tpl.byte(j) != '\'' && tpl.byte(j) != '\n' {
+            if tpl.byte(j) == '\\' && j + 1 < end {
+                j += 2
+            } else {
+                j += 1
+            }
+        }
+        return j < end && tpl.byte(j) == '\''
+    }
+    if next >= 128 {
+        let j = start + 1
+        j += 1
+        while j < end && (tpl.byte(j) & 192) == 128 {
+            j += 1
+        }
+        return j < end && tpl.byte(j) == '\''
+    }
+    start + 2 < end && tpl.byte(start + 2) == '\''
+}
+
+priv fn qe_scan_char(tpl: str, start: u64, end: u64) -> u64 {
+    let i = start + 1
+    if i >= end {
+        return end
+    }
+    if tpl.byte(i) == '\\' {
+        i += 1
+        while i < end && tpl.byte(i) != '\'' && tpl.byte(i) != '\n' {
+            if tpl.byte(i) == '\\' && i + 1 < end {
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        if i < end && tpl.byte(i) == '\'' {
+            return i + 1
+        }
+        return i
+    }
+    if tpl.byte(i) >= 128 {
+        i += 1
+        while i < end && (tpl.byte(i) & 192) == 128 {
+            i += 1
+        }
+    } else {
+        i += 1
+    }
+    if i < end && tpl.byte(i) == '\'' {
+        return i + 1
+    }
+    i
+}
+
+// Skips a comment or literal starting at `i`, returning `Some(new_pos)` if one matched.
+priv fn qe_try_skip_verbatim(tpl: str, i: u64, range_start: u64, end: u64) -> Option<u64> {
+    let ch = tpl.byte(i)
+    if ch == '/' && i + 1 < end {
+        let next = tpl.byte(i + 1)
+        if next == '/' {
+            return .Some(qe_scan_line_comment(tpl, i, end))
+        }
+        if next == '*' {
+            return .Some(qe_scan_block_comment(tpl, i, end))
+        }
+    }
+    if ch == '"' {
+        return .Some(qe_scan_string(tpl, i, end))
+    }
+    if ch == '\'' && qe_is_char_literal_at(tpl, i, end) {
+        return .Some(qe_scan_char(tpl, i, end))
+    }
+    if ch == 'r' || ch == 'b' || ch == 'c' {
+        return qe_try_scan_prefixed_string(tpl, i, range_start, end)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Repetition parsing and variable collection
+// ---------------------------------------------------------------------------
+
+// Finds the matching ')' for a `#(` opening at `open_paren`.
+// Returns `(close_paren_pos, body_start, body_end)` where `body_start = open_paren + 1`.
+priv fn qe_find_rep_end(tpl: str, open_paren: u64, end: u64) -> Result<u64, QuoteError> {
+    let i = open_paren + 1
+    let depth: u32 = 1
+    while i < end {
+        if qe_try_skip_verbatim(tpl, i, open_paren + 1, end) is .Some(next_pos) {
+            i = next_pos
+            continue
+        }
+        let ch = tpl.byte(i)
+        if ch == '(' {
+            depth += 1
+            if depth > QUOTE_MAX_DEPTH * 2 {
+                return .Err(.DepthLimit)
+            }
+            i += 1
+        } else if ch == ')' {
+            depth -= 1
+            if depth == 0 {
+                return .Ok(i)
+            }
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    .Err(.SyntaxError)
+}
+
+// Parses `<sep><kind>` immediately after the closing `)` of a repetition.
+// Returns `(sep_str, require_nonempty, after_pos)`.
+priv fn qe_parse_rep_suffix(tpl: str, close_paren: u64, end: u64) -> Result<(str, bool, u64), QuoteError> {
+    let pos = close_paren + 1
+    if pos >= end {
+        return .Err(.SyntaxError)
+    }
+    let b0 = tpl.byte(pos)
+    if b0 == '*' {
+        return .Ok(("", false, pos + 1))
+    }
+    if b0 == '+' {
+        if pos + 1 < end && tpl.byte(pos + 1) == '*' {
+            return .Ok(("+", false, pos + 2))
+        }
+        if pos + 1 < end && tpl.byte(pos + 1) == '+' {
+            return .Ok(("+", true, pos + 2))
+        }
+        return .Ok(("", true, pos + 1))
+    }
+    if qe_is_rep_sep(b0) && pos + 1 < end {
+        let b1 = tpl.byte(pos + 1)
+        if b1 == '*' || b1 == '+' {
+            let buf = std.bytes.Bytes.new()
+            buf.push_byte(b0)
+            let sep = buf.to_str() catch {
+                std.Malformed => return .Err(.SyntaxError)
+            }
+            return .Ok((sep, b1 == '+', pos + 2))
+        }
+    }
+    .Err(.SyntaxError)
+}
+
+// Collects all direct list variable names referenced inside `[body_start, body_end)`.
+// Variables shadowed in `shadow` or bound only as scalars are not added to `list_vars`.
+// Unbound direct `#ident` references fail with `QuoteError.UnboundVar`.
+priv fn qe_collect_rep_vars(
+    tpl: str,
+    body_start: u64,
+    body_end: u64,
+    b: QuoteBindings,
+    shadow: Map<str, str>,
+    mut list_vars: Vec<str>,
+) -> Result<(), QuoteError> {
+    let i = body_start
+    while i < body_end {
+        if qe_try_skip_verbatim(tpl, i, body_start, body_end) is .Some(next_pos) {
+            i = next_pos
+            continue
+        }
+        if tpl.byte(i) == '#' && i + 1 < body_end {
+            let next = tpl.byte(i + 1)
+            if next == '[' || next == '!' {
+                i += 1
+                continue
+            }
+            if next == '(' {
+                let close_pos = match qe_find_rep_end(tpl, i + 1, body_end) {
+                    .Ok(p) => p
+                    .Err(e) => return .Err(e)
+                }
+                let (_, _, after_pos) = match qe_parse_rep_suffix(tpl, close_pos, body_end) {
+                    .Ok(t) => t
+                    .Err(e) => return .Err(e)
+                }
+                i = after_pos
+                continue
+            }
+            if qe_is_ident_start(next) {
+                let (name, next_i) = match qe_read_ident(tpl, i + 1, body_end) {
+                    .Ok(t) => t
+                    .Err(e) => return .Err(e)
+                }
+                i = next_i
+                // Shadowed scalar from enclosing repetition wins over list bindings.
+                if shadow.contains(name) {
+                    continue
+                }
+                if b.lists.contains(name) {
+                    if !list_vars.contains(name) {
+                        list_vars.push(name)
+                    }
+                    continue
+                }
+                if b.scalars.contains(name) {
+                    continue
+                }
+                return .Err(.UnboundVar)
+            }
+        }
+        i += 1
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Core expander
+// ---------------------------------------------------------------------------
+
+priv fn qe_lookup_scalar(name: str, b: QuoteBindings, shadow: Map<str, str>) -> Option<str> {
+    if shadow.get_view(name) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    if b.scalars.get_view(name) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    .None
+}
+
+priv fn qe_expand_range(
+    tpl: str,
+    start: u64,
+    end: u64,
+    b: QuoteBindings,
+    shadow: Map<str, str>,
+    mut ctx: QuoteContext,
+    mut out: std.bytes.Bytes,
+) -> Result<(), QuoteError> {
+    let i = start
+    while i < end {
+        if qe_try_skip_verbatim(tpl, i, start, end) is .Some(next_pos) {
+            qe_copy_range(tpl, i, next_pos, mut out)
+            i = next_pos
+            continue
+        }
+        let ch = tpl.byte(i)
+        if ch == '#' && i + 1 < end {
+            let next = tpl.byte(i + 1)
+            // Preserve Rust outer/inner attributes (`#[...]` and `#![...]`).
+            if next == '[' || next == '!' {
+                out.push_byte('#')
+                i += 1
+                continue
+            }
+            // Repetition `#( ... )<sep>*` or `+`.
+            if next == '(' {
+                match qe_charge_fuel(mut ctx) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e)
+                }
+                if ctx.depth >= ctx.max_depth {
+                    return .Err(.DepthLimit)
+                }
+                let close_pos = match qe_find_rep_end(tpl, i + 1, end) {
+                    .Ok(p) => p
+                    .Err(e) => return .Err(e)
+                }
+                let (sep, require_nonempty, after_pos) = match qe_parse_rep_suffix(tpl, close_pos, end) {
+                    .Ok(t) => t
+                    .Err(e) => return .Err(e)
+                }
+                let body_start = i + 2
+                let body_end = close_pos
+                let list_vars: Vec<str> = []
+                match qe_collect_rep_vars(tpl, body_start, body_end, b, shadow, mut list_vars) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e)
+                }
+                if list_vars.is_empty() {
+                    return .Err(.SyntaxError)
+                }
+                // Determine zip length and reject mismatched list lengths.
+                let first_name = list_vars[0].clone()
+                let first_len: u64 = match b.lists.get_view(first_name) {
+                    .Some(vs) => vs.len()
+                    .None => return .Err(.UnboundVar)
+                }
+                for v_idx in 1..list_vars.len() {
+                    let vn = list_vars[v_idx].clone()
+                    let vlen: u64 = match b.lists.get_view(vn) {
+                        .Some(vs) => vs.len()
+                        .None => return .Err(.UnboundVar)
+                    }
+                    if vlen != first_len {
+                        return .Err(.LengthMismatch)
+                    }
+                }
+                if require_nonempty && first_len == 0 {
+                    return .Err(.LengthMismatch)
+                }
+                ctx.depth += 1
+                for item_idx in 0..first_len {
+                    match qe_charge_fuel(mut ctx) {
+                        .Ok(()) => {}
+                        .Err(e) => {
+                            ctx.depth -= 1
+                            return .Err(e)
+                        }
+                    }
+                    if item_idx > 0 && !sep.is_empty() {
+                        out.push_str(sep)
+                    }
+                    let inner_shadow = shadow.clone()
+                    for v_idx in 0..list_vars.len() {
+                        let vn = list_vars[v_idx].clone()
+                        if b.lists.get_view(vn) is .Some(vs) {
+                            inner_shadow.insert(vn, vs[item_idx].clone())
+                        }
+                    }
+                    match qe_expand_range(tpl, body_start, body_end, b, inner_shadow, mut ctx, mut out) {
+                        .Ok(()) => {}
+                        .Err(e) => {
+                            ctx.depth -= 1
+                            return .Err(e)
+                        }
+                    }
+                }
+                ctx.depth -= 1
+                i = after_pos
+                continue
+            }
+            // Scalar interpolation `#ident`.
+            if qe_is_ident_start(next) {
+                match qe_charge_fuel(mut ctx) {
+                    .Ok(()) => {}
+                    .Err(e) => return .Err(e)
+                }
+                let (name, next_i) = match qe_read_ident(tpl, i + 1, end) {
+                    .Ok(t) => t
+                    .Err(e) => return .Err(e)
+                }
+                match qe_lookup_scalar(name, b, shadow) {
+                    .Some(val) => out.push_str(val)
+                    .None => return .Err(.UnboundVar)
+                }
+                i = next_i
+                continue
+            }
+        }
+        out.push_byte(ch)
+        i += 1
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+test "quote_scalar_interpolation_and_empty" {
+    let b = quote_bindings_new()
+    quote_bind_scalar(mut b, "name", "Player")
+    quote_bind_scalar(mut b, "ty", "Vec3")
+    assert(quote_expand("", b) == .Ok(""))
+    assert(quote_expand("struct #name { pos: #ty }", b) == .Ok("struct Player { pos: Vec3 }"))
+    assert(quote_expand("impl #name { fn get(&self) -> #ty { self.pos } }", b) == .Ok("impl Player { fn get(&self) -> Vec3 { self.pos } }"))
+}
+
+test "quote_preserves_attributes_comments_and_literals" {
+    let b = quote_bindings_new()
+    quote_bind_scalar(mut b, "name", "Health")
+    let tpl = "#[derive(Debug)] #![allow(dead_code)] struct #name { s: \"#name\", r: r#\"#name\"#, br: br##\"#name\"##, c: '#', lt: 'a, // #name\n /* outer /* #name */ inner */ }"
+    let expected = "#[derive(Debug)] #![allow(dead_code)] struct Health { s: \"#name\", r: r#\"#name\"#, br: br##\"#name\"##, c: '#', lt: 'a, // #name\n /* outer /* #name */ inner */ }"
+    assert(quote_expand(tpl, b) == .Ok(expected))
+}
+
+test "quote_trailing_hash_and_ident_prefix_string" {
+    let b = quote_bindings_new()
+    quote_bind_scalar(mut b, "name", "Item")
+    assert(quote_expand("#name #", b) == .Ok("Item #"))
+    assert(quote_expand("bar\"#name\" foo_r\"#name\" #name", b) == .Ok("bar\"#name\" foo_r\"#name\" Item"))
+    assert(quote_expand("b\"#name\" '#'", b) == .Ok("b\"#name\" '#'"))
+}
+
+test "quote_repetition_separators_and_zipping" {
+    let b = quote_bindings_new()
+    quote_bind_scalar(mut b, "struct_name", "Transform")
+    quote_bind_list(mut b, "attrs", ["#[serde(rename = \"x\")] ", "#[serde(default)] "])
+    quote_bind_list(mut b, "field", ["pos", "rot", "scale"])
+    quote_bind_list(mut b, "ty", ["Vec3", "Quat", "Vec3"])
+
+    assert(quote_expand("#(#attrs)*struct #struct_name { #(#field: #ty),* }", b) == .Ok("#[serde(rename = \"x\")] #[serde(default)] struct Transform { pos: Vec3,rot: Quat,scale: Vec3 }"))
+    assert(quote_expand("#(#field);*", b) == .Ok("pos;rot;scale"))
+    assert(quote_expand("#(#field)+*", b) == .Ok("pos+rot+scale"))
+}
+
+test "quote_repetition_empty_and_plus_quantifier" {
+    let b = quote_bindings_new()
+    let empty: Vec<str> = []
+    quote_bind_list(mut b, "items", empty)
+    assert(quote_expand("[#(#items),*]", b) == .Ok("[]"))
+    assert(quote_expand("[#(#items),+]", b) == .Err(.LengthMismatch))
+
+    quote_bind_list(mut b, "nonempty", ["a", "b"])
+    assert(quote_expand("#(#nonempty),+", b) == .Ok("a,b"))
+}
+
+test "quote_nested_repetitions_and_shadowing" {
+    let b = quote_bindings_new()
+    quote_bind_list(mut b, "outer", ["A", "B"])
+    quote_bind_list(mut b, "inner", ["x", "y"])
+    let tpl = "#(#outer: [#(#inner),*]);*"
+    assert(quote_expand(tpl, b) == .Ok("A: [x,y];B: [x,y]"))
+}
+
+test "quote_format_ident_raw_and_affixes" {
+    assert(quote_format_ident("get_", "health", "") == "get_health")
+    assert(quote_format_ident("", "health", "_mut") == "health_mut")
+    assert(quote_format_ident("set_", "r#type", "_val") == "set_type_val")
+    assert(quote_format_ident("", "r#type", "") == "r#type")
+}
+
+test "quote_utf8_preservation" {
+    let b = quote_bindings_new()
+    quote_bind_scalar(mut b, "title", "Alagaësia: 世界")
+    quote_bind_list(mut b, "tag", ["α", "β"])
+    let tpl = "const TITLE: &str = \"#title\"; // #title\nlet name = #title; let tags = [#(#tag),*];"
+    let expected = "const TITLE: &str = \"#title\"; // #title\nlet name = Alagaësia: 世界; let tags = [α,β];"
+    assert(quote_expand(tpl, b) == .Ok(expected))
+}
+
+test "quote_errors_unbound_mismatch_fuel_syntax_depth" {
+    let b = quote_bindings_new()
+    assert(quote_expand("#missing", b) == .Err(.UnboundVar))
+
+    quote_bind_list(mut b, "a", ["1", "2"])
+    quote_bind_list(mut b, "c", ["x"])
+    assert(quote_expand("#(#a: #c),*", b) == .Err(.LengthMismatch))
+
+    assert(quote_expand("#(#a", b) == .Err(.SyntaxError))
+    assert(quote_expand("#(#a)", b) == .Err(.SyntaxError))
+    assert(quote_expand("#(plain)*", b) == .Err(.SyntaxError))
+
+    // Fuel exhaustion on repetition.
+    let big: Vec<str> = ["1", "2", "3", "4", "5", "6", "7", "8"]
+    quote_bind_list(mut b, "big", big)
+    assert(quote_expand_with_fuel("#(#big),*", b, 5) == .Err(.FuelExhausted))
+
+    // Depth limit on deeply nested repetitions (65+ distinct list vars).
+    let deep = std.bytes.Bytes.new()
+    for i in 0..70 {
+        let name_buf = std.bytes.Bytes.new()
+        name_buf.push_byte('d')
+        name_buf.push_u64(i)
+        let vn = name_buf.to_str()?
+        quote_bind_list(mut b, vn, ["x"])
+        deep.push_str("#(#")
+        deep.push_str(vn)
+        deep.push_byte(' ')
+    }
+    deep.push_str("ok")
+    for _ in 0..70 {
+        deep.push_str(")*")
+    }
+    let deep_tpl = deep.to_str()?
+    assert(quote_expand(deep_tpl, b) == .Err(.DepthLimit))
+}

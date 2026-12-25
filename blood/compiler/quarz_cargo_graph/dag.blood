@@ -1,0 +1,566 @@
+namespace quarz_cargo_graph
+
+/// Compilation unit classification in the Cargo dependency DAG.
+@derive(Copy)
+pub enum UnitKind {
+    ProcMacro,
+    BuildScript,
+    Lib,
+    Bin,
+}
+
+/// One compilation unit node inside the crate dependency DAG.
+pub struct DagNode {
+    pub id: str,
+    pub pkg_id: str,
+    pub pkg_name: str,
+    pub pkg_version: str,
+    pub crate_name: str,
+    pub kind: UnitKind,
+    pub is_host: bool,
+    pub source_root: str,
+    pub manifest_dir: str,
+    pub dep_node_ids: Vec<str>,
+}
+
+/// Full dependency graph of compilation units.
+pub struct DagGraph {
+    pub nodes: Vec<DagNode>,
+}
+
+/// One parallelizable compilation wave produced by Kahn's topological sort.
+pub struct DagWave {
+    pub index: u64,
+    pub node_indices: Vec<u64>,
+}
+
+/// Returns a short display label for a `UnitKind`.
+pub fn unit_kind_name(kind: UnitKind) -> str {
+    match kind {
+        .ProcMacro => "proc-macro",
+        .BuildScript => "build-script",
+        .Lib => "lib",
+        .Bin => "bin",
+    }
+}
+
+priv fn dg_utf8_char_len(b: u8) -> u64 {
+    if b < 0x80 {
+        return 1
+    }
+    if (b & 0xE0) == 0xC0 {
+        return 2
+    }
+    if (b & 0xF0) == 0xE0 {
+        return 3
+    }
+    if (b & 0xF8) == 0xF0 {
+        return 4
+    }
+    1
+}
+
+priv fn dg_clamp_slice(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    let a = if start > n { n } else { s.floor_char_boundary(start) }
+    let b = if end > n { n } else { s.floor_char_boundary(end) }
+    if a >= b {
+        return ""
+    }
+    s[a..b].clone()
+}
+
+priv fn dg_join_path(base: str, rel: str) -> str {
+    if base.is_empty() {
+        return rel.clone()
+    }
+    if rel.is_empty() {
+        return base.clone()
+    }
+    if base.ends_with("/") {
+        return "$base$rel"
+    }
+    "$base/$rel"
+}
+
+priv fn dg_crate_name(raw: str) -> str {
+    raw.replace("-", "_")
+}
+
+priv fn dg_pkg_id(m: PackageManifest) -> str {
+    if m.version.is_empty() {
+        return m.name.clone()
+    }
+    "${m.name}@${m.version}"
+}
+
+priv fn dg_cmp_str(a: str, b: str) -> Ordering {
+    let na = a.len()
+    let nb = b.len()
+    let limit = if na < nb { na } else { nb }
+    for i in 0..limit {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb {
+            return .Less
+        }
+        if ba > bb {
+            return .Greater
+        }
+    }
+    if na < nb {
+        return .Less
+    }
+    if na > nb {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn dg_dep_kind_eq(a: DepKind, b: DepKind) -> bool {
+    match a {
+        .Normal => match b { .Normal => true, .Build => false, .Dev => false },
+        .Build => match b { .Normal => false, .Build => true, .Dev => false },
+        .Dev => match b { .Normal => false, .Build => false, .Dev => true },
+    }
+}
+
+priv fn dg_push_unique(mut xs: Vec<str>, val: str) {
+    if val.is_empty() {
+        return
+    }
+    for i in 0..xs.len() {
+        if xs[i] == val {
+            return
+        }
+    }
+    xs.push(val.clone())
+}
+
+priv fn dg_strip_version_suffix(pkg_id: str) -> str {
+    let n = pkg_id.len()
+    let i: u64 = 0
+    while i < n {
+        let b = pkg_id.byte(i)
+        if b == '@' {
+            return dg_clamp_slice(pkg_id, 0, i)
+        }
+        i += dg_utf8_char_len(b)
+    }
+    pkg_id.clone()
+}
+
+priv fn dg_opt_dep_active(
+    has_features: bool,
+    feat_idx: i64,
+    resolved_features: [ResolvedPkgFeatures],
+    dep_key: str,
+) -> bool {
+    if !has_features || feat_idx < 0 {
+        return false
+    }
+    let rf = resolved_features[feat_idx.to_u64()]
+    for i in 0..rf.active_optional_deps.len() {
+        if rf.active_optional_deps[i] == dep_key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dg_resolve_dep_node(
+    dep_name: str,
+    lib_node_by_pkg_id: Map<str, str>,
+    lib_node_by_name: Map<str, str>,
+) -> str {
+    let .Some(by_id) = lib_node_by_pkg_id.lookup(dep_name) else {
+        let .Some(by_name) = lib_node_by_name.lookup(dep_name) else {
+            let base = dg_strip_version_suffix(dep_name)
+            let .Some(by_base) = lib_node_by_name.lookup(base) else {
+                return ""
+            }
+            return by_base
+        }
+        return by_name
+    }
+    by_id
+}
+
+/// Builds the full crate dependency DAG separating `proc-macro` host crates,
+/// `build.rs` host scripts, `lib` targets, and `bin` targets.
+/// A crate's `build.rs` and `proc-macro` dependencies always precede its `lib`/`bin`.
+pub fn build_crate_dag(
+    manifests: Vec<PackageManifest>,
+    resolved_features: Vec<ResolvedPkgFeatures>,
+    target: TargetCfgContext,
+) -> Result<DagGraph, str> {
+    let n = manifests.len()
+    let has_features = resolved_features.len() > 0
+
+    let feat_idx_by_pkg: Map<str, u64> = Map.new()
+    for i in 0..resolved_features.len() {
+        let pid = resolved_features[i].pkg_id
+        if !feat_idx_by_pkg.contains(pid) {
+            feat_idx_by_pkg.insert(pid.clone(), i)
+        }
+        let base = dg_strip_version_suffix(pid)
+        if !feat_idx_by_pkg.contains(base) {
+            feat_idx_by_pkg.insert(base, i)
+        }
+    }
+
+    // Pass 1: register primary artifact node IDs (lib or proc-macro) and build scripts.
+    let lib_node_by_pkg_id: Map<str, str> = Map.new()
+    let lib_node_by_name: Map<str, str> = Map.new()
+    let build_node_by_pkg_id: Map<str, str> = Map.new()
+
+    for i in 0..n {
+        let m = manifests[i]
+        if !m.has_package || m.name.is_empty() {
+            continue
+        }
+        let pid = dg_pkg_id(m)
+        if !m.build_disabled && !m.build_script.is_empty() {
+            let bid = "build:$pid"
+            build_node_by_pkg_id.insert(pid.clone(), bid)
+        }
+        if m.has_lib {
+            let lid = if m.lib.proc_macro {
+                "proc-macro:$pid"
+            } else {
+                "lib:$pid"
+            }
+            if !lib_node_by_pkg_id.contains(pid) {
+                lib_node_by_pkg_id.insert(pid.clone(), lid.clone())
+            }
+            if !lib_node_by_name.contains(m.name) {
+                lib_node_by_name.insert(m.name.clone(), lid)
+            }
+        }
+    }
+
+    // Pass 2: construct DagNodes with exact dependency edges.
+    let nodes: Vec<DagNode> = []
+    let seen_node_ids: Set<str> = Set.new()
+
+    for i in 0..n {
+        let m = manifests[i]
+        if !m.has_package || m.name.is_empty() {
+            continue
+        }
+        let pid = dg_pkg_id(m)
+        let feat_idx: i64 = match feat_idx_by_pkg.lookup(pid) {
+            .Some(idx) => idx.to_i64(),
+            .None => match feat_idx_by_pkg.lookup(m.name) {
+                .Some(idx2) => idx2.to_i64(),
+                .None => -1,
+            },
+        }
+
+        let build_id = match build_node_by_pkg_id.lookup(pid) {
+            .Some(b) => b,
+            .None => "",
+        }
+        if !build_id.is_empty() && seen_node_ids.insert(build_id.clone()) {
+            let b_deps: Vec<str> = []
+            for d in 0..m.deps.len() {
+                let dep = m.deps[d]
+                if !dg_dep_kind_eq(dep.kind, .Build) {
+                    continue
+                }
+                if !dep.target_cfg.is_empty() && !eval_target_cfg(dep.target_cfg, target) {
+                    continue
+                }
+                if dep.optional && !dg_opt_dep_active(has_features, feat_idx, resolved_features.view_of(), dep.key) {
+                    continue
+                }
+                let dep_target_name = if dep.package_name.is_empty() { dep.key } else { dep.package_name }
+                let dep_nid = dg_resolve_dep_node(dep_target_name, lib_node_by_pkg_id, lib_node_by_name)
+                if !dep_nid.is_empty() && dep_nid != build_id {
+                    dg_push_unique(mut b_deps, dep_nid)
+                }
+            }
+            let b_src = if m.build_script.starts_with("/") {
+                m.build_script.clone()
+            } else {
+                dg_join_path(m.manifest_dir, m.build_script)
+            }
+            nodes.push(DagNode {
+                id: build_id.clone(),
+                pkg_id: pid.clone(),
+                pkg_name: m.name.clone(),
+                pkg_version: m.version.clone(),
+                crate_name: "build_script_build",
+                kind: .BuildScript,
+                is_host: true,
+                source_root: b_src,
+                manifest_dir: m.manifest_dir.clone(),
+                dep_node_ids: b_deps,
+            })
+        }
+
+        let lib_id = match lib_node_by_pkg_id.lookup(pid) {
+            .Some(l) => l,
+            .None => "",
+        }
+        if m.has_lib && !lib_id.is_empty() && seen_node_ids.insert(lib_id.clone()) {
+            let l_deps: Vec<str> = []
+            if !build_id.is_empty() {
+                dg_push_unique(mut l_deps, build_id)
+            }
+            for d in 0..m.deps.len() {
+                let dep = m.deps[d]
+                if !dg_dep_kind_eq(dep.kind, .Normal) {
+                    continue
+                }
+                if !dep.target_cfg.is_empty() && !eval_target_cfg(dep.target_cfg, target) {
+                    continue
+                }
+                if dep.optional && !dg_opt_dep_active(has_features, feat_idx, resolved_features.view_of(), dep.key) {
+                    continue
+                }
+                let dep_target_name = if dep.package_name.is_empty() { dep.key } else { dep.package_name }
+                let dep_nid = dg_resolve_dep_node(dep_target_name, lib_node_by_pkg_id, lib_node_by_name)
+                if !dep_nid.is_empty() && dep_nid != lib_id {
+                    dg_push_unique(mut l_deps, dep_nid)
+                }
+            }
+            let raw_lib_name = if m.lib.name.is_empty() { m.name } else { m.lib.name }
+            let lib_src = if !m.lib.path.is_empty() {
+                if m.lib.path.starts_with("/") {
+                    m.lib.path.clone()
+                } else {
+                    dg_join_path(m.manifest_dir, m.lib.path)
+                }
+            } else {
+                dg_join_path(m.manifest_dir, "src/lib.rs")
+            }
+            let kind: UnitKind = if m.lib.proc_macro { .ProcMacro } else { .Lib }
+            let is_host = m.lib.proc_macro
+            nodes.push(DagNode {
+                id: lib_id.clone(),
+                pkg_id: pid.clone(),
+                pkg_name: m.name.clone(),
+                pkg_version: m.version.clone(),
+                crate_name: dg_crate_name(raw_lib_name),
+                kind: kind,
+                is_host: is_host,
+                source_root: lib_src,
+                manifest_dir: m.manifest_dir.clone(),
+                dep_node_ids: l_deps,
+            })
+        }
+
+        for bi in 0..m.bins.len() {
+            let bin = m.bins[bi]
+            let raw_bin_name = if bin.name.is_empty() { m.name } else { bin.name }
+            let bin_crate = dg_crate_name(raw_bin_name)
+            let bin_id = "bin:$pid:$bin_crate"
+            if !seen_node_ids.insert(bin_id.clone()) {
+                continue
+            }
+            let bin_deps: Vec<str> = []
+            if !build_id.is_empty() {
+                dg_push_unique(mut bin_deps, build_id)
+            }
+            if !lib_id.is_empty() {
+                dg_push_unique(mut bin_deps, lib_id)
+            }
+            for d in 0..m.deps.len() {
+                let dep = m.deps[d]
+                if !dg_dep_kind_eq(dep.kind, .Normal) {
+                    continue
+                }
+                if !dep.target_cfg.is_empty() && !eval_target_cfg(dep.target_cfg, target) {
+                    continue
+                }
+                if dep.optional && !dg_opt_dep_active(has_features, feat_idx, resolved_features.view_of(), dep.key) {
+                    continue
+                }
+                let dep_target_name = if dep.package_name.is_empty() { dep.key } else { dep.package_name }
+                let dep_nid = dg_resolve_dep_node(dep_target_name, lib_node_by_pkg_id, lib_node_by_name)
+                if !dep_nid.is_empty() && dep_nid != bin_id {
+                    dg_push_unique(mut bin_deps, dep_nid)
+                }
+            }
+            let bin_src = if !bin.path.is_empty() {
+                if bin.path.starts_with("/") {
+                    bin.path.clone()
+                } else {
+                    dg_join_path(m.manifest_dir, bin.path)
+                }
+            } else {
+                dg_join_path(m.manifest_dir, "src/main.rs")
+            }
+            nodes.push(DagNode {
+                id: bin_id,
+                pkg_id: pid.clone(),
+                pkg_name: m.name.clone(),
+                pkg_version: m.version.clone(),
+                crate_name: bin_crate,
+                kind: .Bin,
+                is_host: false,
+                source_root: bin_src,
+                manifest_dir: m.manifest_dir.clone(),
+                dep_node_ids: bin_deps,
+            })
+        }
+    }
+
+    .Ok(DagGraph { nodes: nodes })
+}
+
+priv fn dg_node_label(node: DagNode) -> str {
+    if node.pkg_name.is_empty() {
+        return node.id.clone()
+    }
+    match node.kind {
+        .Lib => node.pkg_name.clone(),
+        .ProcMacro => "${node.pkg_name} (proc-macro)",
+        .BuildScript => "${node.pkg_name} (build)",
+        .Bin => "${node.pkg_name}:${node.crate_name}",
+    }
+}
+
+priv fn dg_find_cycle_dfs(
+    u: u64,
+    nodes: [DagNode],
+    id_to_idx: Map<str, u64>,
+    mut color: Vec<u8>,
+    mut stack: Vec<u64>,
+) -> Option<Vec<u64>> {
+    color[u] = 1
+    stack.push(u)
+    let deps = nodes[u].dep_node_ids.view_of()
+    for i in 0..deps.len() {
+        let .Some(v) = id_to_idx.lookup(deps[i]) else {
+            continue
+        }
+        if color[v] == 1 {
+            let cycle: Vec<u64> = []
+            let found = false
+            for s in 0..stack.len() {
+                if stack[s] == v {
+                    found = true
+                }
+                if found {
+                    cycle.push(stack[s])
+                }
+            }
+            cycle.push(v)
+            return .Some(cycle)
+        }
+        if color[v] == 0 {
+            let .Some(cyc) = dg_find_cycle_dfs(v, nodes, id_to_idx, mut color, mut stack) else {
+                continue
+            }
+            return .Some(cyc)
+        }
+    }
+    let _popped = stack.pop() catch {
+        NotFound => 0,
+    }
+    color[u] = 2
+    .None
+}
+
+priv fn dg_format_cycle_error(graph: DagGraph, cycle_indices: Vec<u64>) -> str {
+    let parts: Vec<str> = []
+    for i in 0..cycle_indices.len() {
+        let idx = cycle_indices[i]
+        parts.push(dg_node_label(graph.nodes[idx]))
+    }
+    let path = std.text.join(parts, " -> ")
+    "cycle detected in build DAG: $path"
+}
+
+/// Topologically sorts `graph` into parallel compilation waves using Kahn's algorithm.
+/// Returns an error containing the exact cycle path (`A -> B -> A`) if a cycle exists.
+pub fn topo_sort_waves(graph: DagGraph) -> Result<Vec<DagWave>, str> {
+    let n = graph.nodes.len()
+    if n == 0 {
+        return .Ok([])
+    }
+
+    let id_to_idx: Map<str, u64> = Map.new()
+    for i in 0..n {
+        id_to_idx.insert(graph.nodes[i].id.clone(), i)
+    }
+
+    let in_degree: Vec<u64> = Vec.filled(n, 0)
+    let dependents: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for _i in 0..n {
+        dependents.push([])
+    }
+
+    for v in 0..n {
+        let deps = graph.nodes[v].dep_node_ids.view_of()
+        let seen_u: Set<u64> = Set.new()
+        for j in 0..deps.len() {
+            let .Some(u) = id_to_idx.lookup(deps[j]) else {
+                continue
+            }
+            if u == v {
+                return .Err(dg_format_cycle_error(graph, [v, v]))
+            }
+            if seen_u.insert(u) {
+                dependents[u].push(v)
+                in_degree[v] = in_degree[v] + 1
+            }
+        }
+    }
+
+    let current: Vec<u64> = []
+    for i in 0..n {
+        if in_degree[i] == 0 {
+            current.push(i)
+        }
+    }
+
+    let waves: Vec<DagWave> = []
+    let processed: u64 = 0
+    let wave_idx: u64 = 0
+
+    while current.len() > 0 {
+        current.sort_by { a, b => dg_cmp_str(graph.nodes[a].id, graph.nodes[b].id) }
+        let next_wave: Vec<u64> = []
+        let wave_nodes: Vec<u64> = []
+        for k in 0..current.len() {
+            let u = current[k]
+            wave_nodes.push(u)
+            processed += 1
+            let children = dependents[u].view_of()
+            for c in 0..children.len() {
+                let v = children[c]
+                if in_degree[v] > 0 {
+                    in_degree[v] = in_degree[v] - 1
+                    if in_degree[v] == 0 {
+                        next_wave.push(v)
+                    }
+                }
+            }
+        }
+        waves.push(DagWave {
+            index: wave_idx,
+            node_indices: wave_nodes,
+        })
+        wave_idx += 1
+        current = next_wave
+    }
+
+    if processed < n {
+        let color: Vec<u8> = Vec.filled(n, 0)
+        for i in 0..n {
+            if in_degree[i] > 0 && color[i] == 0 {
+                let stack: Vec<u64> = []
+                let .Some(cycle) = dg_find_cycle_dfs(i, graph.nodes.view_of(), id_to_idx, mut color, mut stack) else {
+                    continue
+                }
+                return .Err(dg_format_cycle_error(graph, cycle))
+            }
+        }
+        return .Err("cycle detected in build DAG")
+    }
+
+    .Ok(waves)
+}

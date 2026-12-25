@@ -1,0 +1,474 @@
+namespace quarz_cargo_graph
+
+/// Dependency edge used by the feature unification engine.
+pub struct FeatureDepEdge {
+    pub dep_key: str,
+    pub target_pkg_id: str,
+    pub optional: bool,
+    pub default_features: bool,
+    pub extra_features: Vec<str>,
+}
+
+/// One `[features]` table entry (`name = [enables...]`).
+pub struct FeatureDefEntry {
+    pub name: str,
+    pub enables: Vec<str>,
+}
+
+/// Per-package input to feature unification.
+pub struct FeaturePkgInput {
+    pub pkg_id: str,
+    pub defs: Vec<FeatureDefEntry>,
+    pub deps: Vec<FeatureDepEdge>,
+}
+
+/// Root selection and CLI flags controlling feature unification.
+pub struct FeatureRequest {
+    pub root_pkg_ids: Vec<str>,
+    pub cli_features: Vec<str>,
+    pub all_features: bool,
+    pub no_default_features: bool,
+}
+
+/// Unified, sorted feature set for one active package.
+pub struct ResolvedPkgFeatures {
+    pub pkg_id: str,
+    pub enabled_features: Vec<str>,
+    pub active_optional_deps: Vec<str>,
+}
+
+priv enum FtToken {
+    Plain(str),
+    Dep(str),
+    DepFeature { dep_key: str, feat: str, weak: bool },
+}
+
+priv fn ft_utf8_char_len(b: u8) -> u64 {
+    if b < 0x80 {
+        return 1
+    }
+    if (b & 0xE0) == 0xC0 {
+        return 2
+    }
+    if (b & 0xF0) == 0xE0 {
+        return 3
+    }
+    if (b & 0xF8) == 0xF0 {
+        return 4
+    }
+    1
+}
+
+priv fn ft_clamp_utf8_boundary(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let target = if pos > n { n } else { pos }
+    loop (i: u64 = 0) {
+        if i >= target {
+            if i > target {
+                return target
+            }
+            return i
+        }
+        let step = ft_utf8_char_len(s.byte(i))
+        let next = i + step
+        if next > target {
+            return i
+        }
+        if next > n {
+            return n
+        }
+        continue(next)
+    }
+}
+
+priv fn ft_slice_clamped(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    let lo = ft_clamp_utf8_boundary(s, start)
+    let hi_raw = if end > n { n } else { end }
+    let hi = ft_clamp_utf8_boundary(s, hi_raw)
+    if lo >= hi {
+        return ""
+    }
+    s[lo..hi].clone()
+}
+
+priv fn ft_cmp_str(a: str, b: str) -> Ordering {
+    let na = a.len()
+    let nb = b.len()
+    let limit = if na < nb { na } else { nb }
+    for i in 0..limit {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb {
+            return .Less
+        }
+        if ba > bb {
+            return .Greater
+        }
+    }
+    if na < nb {
+        return .Less
+    }
+    if na > nb {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn ft_parse_token(raw: str) -> Option<FtToken> {
+    let tok = raw.trim()
+    let n = tok.len()
+    if n == 0 {
+        return .None
+    }
+    if tok.starts_with("dep:") {
+        let dep_key = ft_slice_clamped(tok, 4, n).trim()
+        if dep_key.len() == 0 {
+            return .None
+        }
+        return .Some(.Dep(dep_key))
+    }
+    let slash_res = tok.find("/") catch {
+        NotFound => { return .Some(.Plain(tok)) }
+    }
+    let feat = ft_slice_clamped(tok, slash_res + 1, n).trim()
+    if feat.len() == 0 {
+        return .None
+    }
+    if slash_res > 0 && tok.byte(slash_res - 1) == '?' {
+        let dep_key = ft_slice_clamped(tok, 0, slash_res - 1).trim()
+        if dep_key.len() == 0 {
+            return .None
+        }
+        return .Some(.DepFeature { dep_key: dep_key, feat: feat, weak: true })
+    }
+    let dep_key = ft_slice_clamped(tok, 0, slash_res).trim()
+    if dep_key.len() == 0 {
+        return .None
+    }
+    .Some(.DepFeature { dep_key: dep_key, feat: feat, weak: false })
+}
+
+priv fn ft_collect_shadowed_opt_deps(pkg: FeaturePkgInput) -> Set<str> {
+    let shadowed: Set<str> = Set.new()
+    for i in 0..pkg.defs.len() {
+        let enables = pkg.defs[i].enables.view_of()
+        for j in 0..enables.len() {
+            let .Some(tok) = ft_parse_token(enables[j]) else {
+                continue
+            }
+            match tok {
+                .Dep(dep_key) => {
+                    shadowed.insert(dep_key)
+                }
+                .Plain(_) => {}
+                .DepFeature { .. } => {}
+            }
+        }
+    }
+    shadowed
+}
+
+priv fn ft_has_feature_def(pkg: FeaturePkgInput, name: str) -> bool {
+    for i in 0..pkg.defs.len() {
+        if pkg.defs[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ft_enable_pkg_feature(
+    pkg: FeaturePkgInput,
+    feat: str,
+    shadowed: Set<str>,
+    mut enabled: Set<str>,
+    mut active_opt_deps: Set<str>,
+) -> bool {
+    let changed = false
+    if enabled.insert(feat.clone()) {
+        changed = true
+    }
+    if !shadowed.contains(feat) {
+        for i in 0..pkg.deps.len() {
+            let edge = pkg.deps[i]
+            if edge.optional && edge.dep_key == feat {
+                if active_opt_deps.insert(edge.dep_key.clone()) {
+                    changed = true
+                }
+            }
+        }
+    }
+    changed
+}
+
+priv fn ft_activate_opt_dep(
+    pkg: FeaturePkgInput,
+    dep_key: str,
+    mut active_opt_deps: Set<str>,
+) -> bool {
+    let changed = false
+    for i in 0..pkg.deps.len() {
+        let edge = pkg.deps[i]
+        if edge.optional && edge.dep_key == dep_key {
+            if active_opt_deps.insert(edge.dep_key.clone()) {
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+priv fn ft_apply_token(
+    pkgs: [FeaturePkgInput],
+    pkg_idx_map: Map<str, u64>,
+    pkg_i: u64,
+    raw_tok: str,
+    shadowed_all: [Set<str>],
+    mut active: Vec<bool>,
+    mut enabled_all: Vec<Set<str>>,
+    mut active_opt_all: Vec<Set<str>>,
+) -> bool {
+    let .Some(tok) = ft_parse_token(raw_tok) else {
+        return false
+    }
+    let changed = false
+    match tok {
+        .Plain(feat) => {
+            if ft_enable_pkg_feature(
+                pkgs[pkg_i],
+                feat,
+                shadowed_all[pkg_i],
+                mut enabled_all[pkg_i],
+                mut active_opt_all[pkg_i],
+            ) {
+                changed = true
+            }
+        }
+        .Dep(dep_key) => {
+            if ft_activate_opt_dep(pkgs[pkg_i], dep_key, mut active_opt_all[pkg_i]) {
+                changed = true
+            }
+        }
+        .DepFeature { dep_key, feat, weak } => {
+            for e in 0..pkgs[pkg_i].deps.len() {
+                let edge = pkgs[pkg_i].deps[e]
+                if edge.dep_key != dep_key {
+                    continue
+                }
+                if weak {
+                    if edge.optional && !active_opt_all[pkg_i].contains(edge.dep_key) {
+                        continue
+                    }
+                } else {
+                    if edge.optional {
+                        if active_opt_all[pkg_i].insert(edge.dep_key.clone()) {
+                            changed = true
+                        }
+                        if !shadowed_all[pkg_i].contains(edge.dep_key) {
+                            if enabled_all[pkg_i].insert(edge.dep_key.clone()) {
+                                changed = true
+                            }
+                        }
+                    }
+                }
+                let .Some(target_i) = pkg_idx_map.lookup(edge.target_pkg_id) else {
+                    continue
+                }
+                if !active[target_i] {
+                    active[target_i] = true
+                    changed = true
+                }
+                if ft_enable_pkg_feature(
+                    pkgs[target_i],
+                    feat,
+                    shadowed_all[target_i],
+                    mut enabled_all[target_i],
+                    mut active_opt_all[target_i],
+                ) {
+                    changed = true
+                }
+            }
+        }
+    }
+    changed
+}
+
+priv fn ft_set_to_sorted_vec(s: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let items = s.items_view()
+    for i in 0..items.len() {
+        out.push(items[i].clone())
+    }
+    out.sort_by { a, b => ft_cmp_str(a, b) }
+    out
+}
+
+/// Unifies Cargo features across a package dependency graph using monotone
+/// fixed-point iteration with deterministic sorted output.
+pub fn unify_features(pkgs: Vec<FeaturePkgInput>, req: FeatureRequest) -> Vec<ResolvedPkgFeatures> {
+    let n = pkgs.len()
+    let pkg_idx_map: Map<str, u64> = Map.new()
+    for i in 0..n {
+        if !pkg_idx_map.contains(pkgs[i].pkg_id) {
+            pkg_idx_map.insert(pkgs[i].pkg_id.clone(), i)
+        }
+    }
+
+    let active: Vec<bool> = Vec.filled(n, false)
+    let has_default: Vec<bool> = Vec.with_capacity(n)
+    let shadowed_all: Vec<Set<str>> = Vec.with_capacity(n)
+    let enabled_all: Vec<Set<str>> = Vec.with_capacity(n)
+    let active_opt_all: Vec<Set<str>> = Vec.with_capacity(n)
+
+    for i in 0..n {
+        has_default.push(ft_has_feature_def(pkgs[i], "default"))
+        shadowed_all.push(ft_collect_shadowed_opt_deps(pkgs[i]))
+        enabled_all.push(Set.new())
+        active_opt_all.push(Set.new())
+    }
+
+    // Seed root packages from FeatureRequest.
+    for r in 0..req.root_pkg_ids.len() {
+        let .Some(idx) = pkg_idx_map.lookup(req.root_pkg_ids[r]) else {
+            continue
+        }
+        active[idx] = true
+        if req.all_features {
+            for d in 0..pkgs[idx].defs.len() {
+                ft_enable_pkg_feature(
+                    pkgs[idx],
+                    pkgs[idx].defs[d].name,
+                    shadowed_all[idx],
+                    mut enabled_all[idx],
+                    mut active_opt_all[idx],
+                )
+            }
+            for e in 0..pkgs[idx].deps.len() {
+                let edge = pkgs[idx].deps[e]
+                if edge.optional {
+                    active_opt_all[idx].insert(edge.dep_key.clone())
+                    if !shadowed_all[idx].contains(edge.dep_key) {
+                        enabled_all[idx].insert(edge.dep_key.clone())
+                    }
+                }
+            }
+        } else if !req.no_default_features && has_default[idx] {
+            ft_enable_pkg_feature(
+                pkgs[idx],
+                "default",
+                shadowed_all[idx],
+                mut enabled_all[idx],
+                mut active_opt_all[idx],
+            )
+        }
+        for c in 0..req.cli_features.len() {
+            ft_apply_token(
+                pkgs.view_of(),
+                pkg_idx_map,
+                idx,
+                req.cli_features[c],
+                shadowed_all.view_of(),
+                mut active,
+                mut enabled_all,
+                mut active_opt_all,
+            )
+        }
+    }
+
+    // Monotone fixed-point iteration until no package, feature, or optional dep changes.
+    loop {
+        let changed = false
+        for i in 0..n {
+            if !active[i] {
+                continue
+            }
+
+            // Expand all enabled feature definitions on package i.
+            for d in 0..pkgs[i].defs.len() {
+                let def = pkgs[i].defs[d]
+                if !enabled_all[i].contains(def.name) {
+                    continue
+                }
+                for k in 0..def.enables.len() {
+                    if ft_apply_token(
+                        pkgs.view_of(),
+                        pkg_idx_map,
+                        i,
+                        def.enables[k],
+                        shadowed_all.view_of(),
+                        mut active,
+                        mut enabled_all,
+                        mut active_opt_all,
+                    ) {
+                        changed = true
+                    }
+                }
+            }
+
+            // Propagate active dependency edges (required or activated optional).
+            for e in 0..pkgs[i].deps.len() {
+                let edge = pkgs[i].deps[e]
+                if edge.optional {
+                    if !shadowed_all[i].contains(edge.dep_key) && enabled_all[i].contains(edge.dep_key) {
+                        if active_opt_all[i].insert(edge.dep_key.clone()) {
+                            changed = true
+                        }
+                    }
+                    if !active_opt_all[i].contains(edge.dep_key) {
+                        continue
+                    }
+                }
+                let .Some(target_i) = pkg_idx_map.lookup(edge.target_pkg_id) else {
+                    continue
+                }
+                if !active[target_i] {
+                    active[target_i] = true
+                    changed = true
+                }
+                if edge.default_features && has_default[target_i] {
+                    if ft_enable_pkg_feature(
+                        pkgs[target_i],
+                        "default",
+                        shadowed_all[target_i],
+                        mut enabled_all[target_i],
+                        mut active_opt_all[target_i],
+                    ) {
+                        changed = true
+                    }
+                }
+                for ef in 0..edge.extra_features.len() {
+                    if ft_apply_token(
+                        pkgs.view_of(),
+                        pkg_idx_map,
+                        target_i,
+                        edge.extra_features[ef],
+                        shadowed_all.view_of(),
+                        mut active,
+                        mut enabled_all,
+                        mut active_opt_all,
+                    ) {
+                        changed = true
+                    }
+                }
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+
+    let results: Vec<ResolvedPkgFeatures> = []
+    for i in 0..n {
+        if !active[i] {
+            continue
+        }
+        results.push(ResolvedPkgFeatures {
+            pkg_id: pkgs[i].pkg_id.clone(),
+            enabled_features: ft_set_to_sorted_vec(enabled_all[i]),
+            active_optional_deps: ft_set_to_sorted_vec(active_opt_all[i]),
+        })
+    }
+    results.sort_by { a, b => ft_cmp_str(a.pkg_id, b.pkg_id) }
+    results
+}

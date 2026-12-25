@@ -1,0 +1,1475 @@
+namespace quarz_proc_macro_host
+
+// Pure-Blood `proc_macro` & `proc_macro2` TokenTree ABI bridge and
+// length-prefixed binary wire framing for stdin/stdout pipe communication.
+
+pub const ABI_MAX_DEPTH: u32 = 128
+pub const ABI_WIRE_MAGIC: u32 = 0x51504D31
+pub const ABI_WIRE_VERSION: u16 = 1
+pub const ABI_MAX_FRAME_BYTES: u64 = 16777216
+pub const ABI_MAX_TOKENS: u64 = 1048576
+
+priv const WIRE_TAG_REQUEST: u8 = 1
+priv const WIRE_TAG_RESPONSE_OK: u8 = 2
+priv const WIRE_TAG_RESPONSE_ERR: u8 = 3
+
+priv const TT_TAG_GROUP: u8 = 1
+priv const TT_TAG_IDENT: u8 = 2
+priv const TT_TAG_PUNCT: u8 = 3
+priv const TT_TAG_LITERAL: u8 = 4
+
+/// Source span attached to ABI token trees and diagnostics.
+@derive(Copy, Eq, Show)
+pub struct AbiSpan {
+    pub start: u32
+    pub end: u32
+    pub line: u32
+    pub col: u32
+}
+
+pub fn AbiSpan.call_site() -> AbiSpan {
+    AbiSpan { start: 0, end: 0, line: 1, col: 1 }
+}
+
+pub fn AbiSpan.new(start: u32, end: u32, line: u32, col: u32) -> AbiSpan {
+    AbiSpan { start: start, end: end, line: line, col: col }
+}
+
+pub fn AbiSpan.join(a: AbiSpan, b: AbiSpan) -> AbiSpan {
+    let start = if a.start <= b.start { a.start } else { b.start }
+    let end = if a.end >= b.end { a.end } else { b.end }
+    let line = if a.start <= b.start { a.line } else { b.line }
+    let col = if a.start <= b.start { a.col } else { b.col }
+    AbiSpan { start: start, end: end, line: line, col: col }
+}
+
+/// Literal kind carried by `AbiTokenTree.Literal`.
+@derive(Copy, Eq, Show)
+pub enum AbiLiteralKind {
+    Int
+    Float
+    Str
+    RawStr
+    ByteStr
+    Char
+    Byte
+}
+
+/// Diagnostic message with source span for lex, wire, or proc-macro errors.
+@derive(Eq, Show)
+pub struct AbiDiagnostic {
+    pub message: str
+    pub span: AbiSpan
+}
+
+pub fn AbiDiagnostic.new(message: str, span: AbiSpan) -> AbiDiagnostic {
+    AbiDiagnostic { message: message.clone(), span: span }
+}
+
+/// `proc_macro` / `proc_macro2` compatible token tree with spans.
+@derive(Eq, Show)
+pub enum AbiTokenTree {
+    Group(Delimiter, AbiTokenStream)
+    Ident(str, bool, AbiSpan)
+    Punct(u8, Spacing, AbiSpan)
+    Literal(str, AbiLiteralKind, AbiSpan)
+}
+
+/// Sequence of `AbiTokenTree` values representing a `TokenStream`.
+@derive(Eq, Show)
+pub struct AbiTokenStream {
+    pub trees: Vec<AbiTokenTree>
+}
+
+pub fn AbiTokenStream.empty() -> AbiTokenStream {
+    AbiTokenStream { trees: [] }
+}
+
+pub fn AbiTokenStream.len(ts: AbiTokenStream) -> u64 {
+    ts.trees.len()
+}
+
+pub fn AbiTokenStream.is_empty(ts: AbiTokenStream) -> bool {
+    ts.trees.is_empty()
+}
+
+pub fn AbiTokenStream.push(mut ts: AbiTokenStream, move tt: AbiTokenTree) {
+    ts.trees.push(move tt)
+}
+
+pub fn AbiTokenStream.total_nodes(ts: AbiTokenStream) -> u64 {
+    let count: u64 = 0
+    for i in 0..ts.trees.len() {
+        count += 1
+        match ts.trees[i] {
+            .Group(_, inner) => count += inner.total_nodes()
+            _ => {}
+        }
+    }
+    count
+}
+
+pub fn AbiTokenStream.extend(mut ts: AbiTokenStream, other: AbiTokenStream) {
+    for i in 0..other.trees.len() {
+        ts.trees.push(other.trees[i].clone())
+    }
+}
+
+/// Pipe-protocol request dispatched from compiler to a proc-macro host binary.
+@derive(Eq, Show)
+pub struct ProcMacroRequest {
+    pub request_id: u64
+    pub kind: ProcMacroKind
+    pub macro_name: str
+    pub attr_tokens: AbiTokenStream
+    pub item_tokens: AbiTokenStream
+}
+
+/// Pipe-protocol response returned from a proc-macro host binary.
+@derive(Eq, Show)
+pub enum ProcMacroResponse {
+    OkTokens(u64, AbiTokenStream)
+    CompileError(u64, AbiDiagnostic)
+}
+
+// ---------------------------------------------------------------------------
+// Clamped UTF-8 & character classification helpers
+// ---------------------------------------------------------------------------
+
+priv fn clamp_u32(v: u64) -> u32 {
+    let max_u32 = std.u32.MAX.to_u64()
+    if v > max_u32 { std.u32.MAX } else { v.to_u32() }
+}
+
+priv fn abi_slice_clamped(src: str, start: u64, end: u64) -> str {
+    let n = src.len()
+    let s0 = if start > n { n } else { start }
+    let e0 = if end > n { n } else { end }
+    let s = src.floor_char_boundary(s0)
+    let e = src.floor_char_boundary(e0)
+    if s >= e { return "" }
+    let out = ""
+    let view_s: view str = src[s..e]
+    out.push(view_s)
+    out
+}
+
+priv fn abi_is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn abi_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn abi_is_ident_start(b: u8) -> bool {
+    abi_is_alpha(b) || b == '_' || b >= 128
+}
+
+priv fn abi_is_ident_continue(b: u8) -> bool {
+    abi_is_alpha(b) || abi_is_digit(b) || b == '_' || b >= 128
+}
+
+priv fn abi_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn abi_is_open_delim(b: u8) -> bool {
+    b == '(' || b == '[' || b == '{'
+}
+
+priv fn abi_is_close_delim(b: u8) -> bool {
+    b == ')' || b == ']' || b == '}'
+}
+
+priv fn abi_open_delim(b: u8) -> Delimiter {
+    if b == '(' { .Parenthesis }
+    else if b == '[' { .Bracket }
+    else if b == '{' { .Brace }
+    else { .None }
+}
+
+priv fn abi_close_delim(b: u8) -> Delimiter {
+    if b == ')' { .Parenthesis }
+    else if b == ']' { .Bracket }
+    else if b == '}' { .Brace }
+    else { .None }
+}
+
+priv fn abi_is_punct(b: u8) -> bool {
+    b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' ||
+    b == '*' || b == '+' || b == ',' || b == '-' || b == '.' || b == '/' ||
+    b == ':' || b == ';' || b == '<' || b == '=' || b == '>' || b == '?' ||
+    b == '@' || b == '^' || b == '|' || b == '~'
+}
+
+priv fn abi_is_joint_pair(a: u8, b: u8) -> bool {
+    if a == ':' && b == ':' { return true }
+    if a == '-' && b == '>' { return true }
+    if a == '=' && b == '>' { return true }
+    if a == '.' && b == '.' { return true }
+    if a == '.' && b == '=' { return true }
+    if a == '=' && b == '=' { return true }
+    if a == '!' && b == '=' { return true }
+    if a == '<' && b == '=' { return true }
+    if a == '>' && b == '=' { return true }
+    if a == '&' && b == '&' { return true }
+    if a == '|' && b == '|' { return true }
+    if a == '<' && b == '<' { return true }
+    if a == '>' && b == '>' { return true }
+    if a == '+' && b == '=' { return true }
+    if a == '-' && b == '=' { return true }
+    if a == '*' && b == '=' { return true }
+    if a == '/' && b == '=' { return true }
+    if a == '%' && b == '=' { return true }
+    if a == '&' && b == '=' { return true }
+    if a == '|' && b == '=' { return true }
+    if a == '^' && b == '=' { return true }
+    if a == '#' && b == '!' { return true }
+    if a == '<' && b == '-' { return true }
+    if a == '-' && b == '-' { return true }
+    false
+}
+
+priv fn abi_push_ascii_byte(mut out: str, b: u8) {
+    let buf = std.bytes.Bytes.with_capacity(1)
+    buf.push_byte(b)
+    let s = buf.to_str() catch { std.Malformed => return }
+    out.push(s)
+}
+
+// ---------------------------------------------------------------------------
+// Span-tracking Rust lexer -> AbiTokenStream
+// ---------------------------------------------------------------------------
+
+priv struct AbiLexer {
+    src: str
+    pos: u64
+    line: u32
+    col: u32
+}
+
+priv fn AbiLexer.new(src: str) -> AbiLexer {
+    AbiLexer { src: src.clone(), pos: 0, line: 1, col: 1 }
+}
+
+priv fn AbiLexer.span_from(lx: AbiLexer, start: u64, start_line: u32, start_col: u32) -> AbiSpan {
+    AbiSpan.new(clamp_u32(start), clamp_u32(lx.pos), start_line, start_col)
+}
+
+priv fn AbiLexer.advance_byte(mut lx: AbiLexer) -> u8 {
+    let b = lx.src.byte(lx.pos)
+    lx.pos += 1
+    if b == '\n' {
+        lx.line += 1
+        lx.col = 1
+    } else if b < 128 || b >= 192 {
+        // Count Unicode scalar starts for accurate UTF-8 column tracking.
+        lx.col += 1
+    }
+    b
+}
+
+priv fn AbiLexer.advance_to(mut lx: AbiLexer, target: u64) {
+    let n = lx.src.len()
+    let end = if target > n { n } else { target }
+    while lx.pos < end {
+        let _ = lx.advance_byte()
+    }
+}
+
+priv fn abi_skip_ws_and_comments(mut lx: AbiLexer) -> Result<(), AbiDiagnostic> {
+    let n = lx.src.len()
+    while lx.pos < n {
+        let b = lx.src.byte(lx.pos)
+        if abi_is_ws(b) {
+            let _ = lx.advance_byte()
+        } else if b == '/' && lx.pos + 1 < n && lx.src.byte(lx.pos + 1) == '/' {
+            let _ = lx.advance_byte()
+            let _ = lx.advance_byte()
+            while lx.pos < n && lx.src.byte(lx.pos) != '\n' {
+                let _ = lx.advance_byte()
+            }
+        } else if b == '/' && lx.pos + 1 < n && lx.src.byte(lx.pos + 1) == '*' {
+            let c_start = lx.pos
+            let c_line = lx.line
+            let c_col = lx.col
+            let _ = lx.advance_byte()
+            let _ = lx.advance_byte()
+            let depth: u64 = 1
+            while lx.pos < n && depth > 0 {
+                let cb = lx.src.byte(lx.pos)
+                if cb == '/' && lx.pos + 1 < n && lx.src.byte(lx.pos + 1) == '*' {
+                    depth += 1
+                    let _ = lx.advance_byte()
+                    let _ = lx.advance_byte()
+                } else if cb == '*' && lx.pos + 1 < n && lx.src.byte(lx.pos + 1) == '/' {
+                    depth -= 1
+                    let _ = lx.advance_byte()
+                    let _ = lx.advance_byte()
+                } else {
+                    let _ = lx.advance_byte()
+                }
+            }
+            if depth > 0 {
+                let sp = lx.span_from(c_start, c_line, c_col)
+                return .Err(AbiDiagnostic.new("unterminated block comment", sp))
+            }
+        } else {
+            return .Ok(())
+        }
+    }
+    .Ok(())
+}
+
+priv fn abi_lex_string(mut lx: AbiLexer, quote_start: u64, start_line: u32, start_col: u32) -> Result<(), AbiDiagnostic> {
+    let n = lx.src.len()
+    // Consume opening '"'
+    let _ = lx.advance_byte()
+    while lx.pos < n {
+        let b = lx.advance_byte()
+        if b == '\\' {
+            if lx.pos >= n {
+                let sp = lx.span_from(quote_start, start_line, start_col)
+                return .Err(AbiDiagnostic.new("unterminated string escape", sp))
+            }
+            let _ = lx.advance_byte()
+        } else if b == '"' {
+            return .Ok(())
+        }
+    }
+    let sp = lx.span_from(quote_start, start_line, start_col)
+    .Err(AbiDiagnostic.new("unterminated string literal", sp))
+}
+
+priv fn abi_lex_raw_string(mut lx: AbiLexer, tok_start: u64, start_line: u32, start_col: u32) -> Result<(), AbiDiagnostic> {
+    let n = lx.src.len()
+    let hashes: u64 = 0
+    while lx.pos < n && lx.src.byte(lx.pos) == '#' {
+        hashes += 1
+        let _ = lx.advance_byte()
+    }
+    if lx.pos >= n || lx.src.byte(lx.pos) != '"' {
+        let sp = lx.span_from(tok_start, start_line, start_col)
+        return .Err(AbiDiagnostic.new("expected '\"' in raw string literal", sp))
+    }
+    let _ = lx.advance_byte()
+    while lx.pos < n {
+        if lx.src.byte(lx.pos) == '"' {
+            let matched = true
+            for k in 0..hashes {
+                if lx.pos + 1 + k >= n || lx.src.byte(lx.pos + 1 + k) != '#' {
+                    matched = false
+                }
+            }
+            if matched {
+                lx.advance_to(lx.pos + 1 + hashes)
+                return .Ok(())
+            }
+        }
+        let _ = lx.advance_byte()
+    }
+    let sp = lx.span_from(tok_start, start_line, start_col)
+    .Err(AbiDiagnostic.new("unterminated raw string literal", sp))
+}
+
+priv fn abi_is_char_literal_at(src: str, start: u64) -> bool {
+    let n = src.len()
+    if start >= n || src.byte(start) != '\'' { return false }
+    if start + 1 >= n { return false }
+    let next = src.byte(start + 1)
+    if next == '\\' {
+        if start + 3 < n && src.byte(start + 3) == '\'' { return true }
+        if start + 2 < n && (src.byte(start + 2) == 'x' || src.byte(start + 2) == 'u') {
+            return true
+        }
+        return false
+    }
+    if next >= 128 {
+        let end = start + 2
+        while end < n && (src.byte(end) & 192) == 128 {
+            end += 1
+        }
+        return end < n && src.byte(end) == '\''
+    }
+    start + 2 < n && src.byte(start + 2) == '\''
+}
+
+priv fn abi_lex_char(mut lx: AbiLexer, tok_start: u64, start_line: u32, start_col: u32) -> Result<(), AbiDiagnostic> {
+    let n = lx.src.len()
+    // Consume opening '\''
+    let _ = lx.advance_byte()
+    if lx.pos >= n {
+        let sp = lx.span_from(tok_start, start_line, start_col)
+        return .Err(AbiDiagnostic.new("unterminated char literal", sp))
+    }
+    let b = lx.advance_byte()
+    if b == '\\' {
+        if lx.pos >= n {
+            let sp = lx.span_from(tok_start, start_line, start_col)
+            return .Err(AbiDiagnostic.new("unterminated char escape", sp))
+        }
+        while lx.pos < n && lx.src.byte(lx.pos) != '\'' {
+            if lx.src.byte(lx.pos) == '\n' {
+                let sp = lx.span_from(tok_start, start_line, start_col)
+                return .Err(AbiDiagnostic.new("unterminated char literal", sp))
+            }
+            let _ = lx.advance_byte()
+        }
+        if lx.pos >= n {
+            let sp = lx.span_from(tok_start, start_line, start_col)
+            return .Err(AbiDiagnostic.new("unterminated char literal", sp))
+        }
+        let _ = lx.advance_byte()
+        return .Ok(())
+    }
+    if b >= 128 {
+        while lx.pos < n && (lx.src.byte(lx.pos) & 192) == 128 {
+            let _ = lx.advance_byte()
+        }
+    }
+    if lx.pos >= n || lx.src.byte(lx.pos) != '\'' {
+        let sp = lx.span_from(tok_start, start_line, start_col)
+        return .Err(AbiDiagnostic.new("unterminated char literal", sp))
+    }
+    let _ = lx.advance_byte()
+    .Ok(())
+}
+
+priv fn abi_lex_number(mut lx: AbiLexer) -> AbiLiteralKind {
+    let n = lx.src.len()
+    let is_float = false
+    if lx.src.byte(lx.pos) == '0' && lx.pos + 1 < n {
+        let p = lx.src.byte(lx.pos + 1)
+        if p == 'x' || p == 'X' || p == 'b' || p == 'B' || p == 'o' || p == 'O' {
+            let _ = lx.advance_byte()
+            let _ = lx.advance_byte()
+            while lx.pos < n && (abi_is_digit(lx.src.byte(lx.pos)) || abi_is_alpha(lx.src.byte(lx.pos)) || lx.src.byte(lx.pos) == '_') {
+                let _ = lx.advance_byte()
+            }
+            return .Int
+        }
+    }
+    while lx.pos < n && (abi_is_digit(lx.src.byte(lx.pos)) || lx.src.byte(lx.pos) == '_') {
+        let _ = lx.advance_byte()
+    }
+    if lx.pos < n && lx.src.byte(lx.pos) == '.' && lx.pos + 1 < n && abi_is_digit(lx.src.byte(lx.pos + 1)) {
+        is_float = true
+        let _ = lx.advance_byte()
+        while lx.pos < n && (abi_is_digit(lx.src.byte(lx.pos)) || lx.src.byte(lx.pos) == '_') {
+            let _ = lx.advance_byte()
+        }
+    }
+    if lx.pos < n && (lx.src.byte(lx.pos) == 'e' || lx.src.byte(lx.pos) == 'E') {
+        is_float = true
+        let _ = lx.advance_byte()
+        if lx.pos < n && (lx.src.byte(lx.pos) == '+' || lx.src.byte(lx.pos) == '-') {
+            let _ = lx.advance_byte()
+        }
+        while lx.pos < n && (abi_is_digit(lx.src.byte(lx.pos)) || lx.src.byte(lx.pos) == '_') {
+            let _ = lx.advance_byte()
+        }
+    }
+    if lx.pos < n && abi_is_ident_start(lx.src.byte(lx.pos)) {
+        if lx.src.byte(lx.pos) == 'f' {
+            is_float = true
+        }
+        while lx.pos < n && abi_is_ident_continue(lx.src.byte(lx.pos)) {
+            let _ = lx.advance_byte()
+        }
+    }
+    if is_float { .Float } else { .Int }
+}
+
+priv fn abi_lex_until(mut lx: AbiLexer, expected: Delimiter, depth: u32) -> Result<AbiTokenStream, AbiDiagnostic> {
+    if depth > ABI_MAX_DEPTH {
+        let sp = AbiSpan.new(clamp_u32(lx.pos), clamp_u32(lx.pos), lx.line, lx.col)
+        return .Err(AbiDiagnostic.new("delimiter nesting exceeds ABI_MAX_DEPTH", sp))
+    }
+    let n = lx.src.len()
+    let open_line = lx.line
+    let open_col = lx.col
+    let open_pos = lx.pos
+    let out = AbiTokenStream.empty()
+
+    while lx.pos < n {
+        match abi_skip_ws_and_comments(mut lx) {
+            .Ok(()) => {}
+            .Err(d) => return .Err(d)
+        }
+        if lx.pos >= n { break }
+
+        let start = lx.pos
+        let s_line = lx.line
+        let s_col = lx.col
+        let b = lx.src.byte(lx.pos)
+
+        if abi_is_close_delim(b) {
+            let got = abi_close_delim(b)
+            let _ = lx.advance_byte()
+            let sp = lx.span_from(start, s_line, s_col)
+            if expected == .None {
+                return .Err(AbiDiagnostic.new("unmatched closing delimiter", sp))
+            }
+            if got != expected {
+                return .Err(AbiDiagnostic.new("mismatched closing delimiter", sp))
+            }
+            return .Ok(out)
+        }
+
+        if abi_is_open_delim(b) {
+            if depth >= ABI_MAX_DEPTH {
+                let sp = AbiSpan.new(clamp_u32(start), clamp_u32(start + 1), s_line, s_col)
+                return .Err(AbiDiagnostic.new("delimiter nesting exceeds ABI_MAX_DEPTH", sp))
+            }
+            let delim = abi_open_delim(b)
+            let _ = lx.advance_byte()
+            let inner = match abi_lex_until(mut lx, delim, depth + 1) {
+                .Ok(ts) => ts
+                .Err(d) => return .Err(d)
+            }
+            out.push(.Group(delim, inner))
+            continue
+        }
+
+        if b == '"' {
+            match abi_lex_string(mut lx, start, s_line, s_col) {
+                .Ok(()) => {}
+                .Err(d) => return .Err(d)
+            }
+            let text = abi_slice_clamped(lx.src, start, lx.pos)
+            out.push(.Literal(text, .Str, lx.span_from(start, s_line, s_col)))
+            continue
+        }
+
+        if b == 'b' && lx.pos + 1 < n {
+            let b1 = lx.src.byte(lx.pos + 1)
+            if b1 == '"' {
+                let _ = lx.advance_byte()
+                match abi_lex_string(mut lx, start, s_line, s_col) {
+                    .Ok(()) => {}
+                    .Err(d) => return .Err(d)
+                }
+                let text = abi_slice_clamped(lx.src, start, lx.pos)
+                out.push(.Literal(text, .ByteStr, lx.span_from(start, s_line, s_col)))
+                continue
+            }
+            if b1 == '\'' {
+                let _ = lx.advance_byte()
+                match abi_lex_char(mut lx, start, s_line, s_col) {
+                    .Ok(()) => {}
+                    .Err(d) => return .Err(d)
+                }
+                let text = abi_slice_clamped(lx.src, start, lx.pos)
+                out.push(.Literal(text, .Byte, lx.span_from(start, s_line, s_col)))
+                continue
+            }
+            if b1 == 'r' && lx.pos + 2 < n && (lx.src.byte(lx.pos + 2) == '"' || lx.src.byte(lx.pos + 2) == '#') {
+                let _ = lx.advance_byte()
+                let _ = lx.advance_byte()
+                match abi_lex_raw_string(mut lx, start, s_line, s_col) {
+                    .Ok(()) => {}
+                    .Err(d) => return .Err(d)
+                }
+                let text = abi_slice_clamped(lx.src, start, lx.pos)
+                out.push(.Literal(text, .ByteStr, lx.span_from(start, s_line, s_col)))
+                continue
+            }
+        }
+
+        if b == 'r' && lx.pos + 1 < n {
+            let b1 = lx.src.byte(lx.pos + 1)
+            if b1 == '"' {
+                let _ = lx.advance_byte()
+                match abi_lex_raw_string(mut lx, start, s_line, s_col) {
+                    .Ok(()) => {}
+                    .Err(d) => return .Err(d)
+                }
+                let text = abi_slice_clamped(lx.src, start, lx.pos)
+                out.push(.Literal(text, .RawStr, lx.span_from(start, s_line, s_col)))
+                continue
+            }
+            if b1 == '#' && lx.pos + 2 < n {
+                let b2 = lx.src.byte(lx.pos + 2)
+                if b2 == '"' || b2 == '#' {
+                    let _ = lx.advance_byte()
+                    match abi_lex_raw_string(mut lx, start, s_line, s_col) {
+                        .Ok(()) => {}
+                        .Err(d) => return .Err(d)
+                    }
+                    let text = abi_slice_clamped(lx.src, start, lx.pos)
+                    out.push(.Literal(text, .RawStr, lx.span_from(start, s_line, s_col)))
+                    continue
+                }
+                if abi_is_ident_start(b2) {
+                    let _ = lx.advance_byte()
+                    let _ = lx.advance_byte()
+                    let name_start = lx.pos
+                    while lx.pos < n && abi_is_ident_continue(lx.src.byte(lx.pos)) {
+                        let _ = lx.advance_byte()
+                    }
+                    let name = abi_slice_clamped(lx.src, name_start, lx.pos)
+                    out.push(.Ident(name, true, lx.span_from(start, s_line, s_col)))
+                    continue
+                }
+            }
+        }
+
+        if b == '\'' && abi_is_char_literal_at(lx.src, lx.pos) {
+            match abi_lex_char(mut lx, start, s_line, s_col) {
+                .Ok(()) => {}
+                .Err(d) => return .Err(d)
+            }
+            let text = abi_slice_clamped(lx.src, start, lx.pos)
+            out.push(.Literal(text, .Char, lx.span_from(start, s_line, s_col)))
+            continue
+        }
+
+        if abi_is_digit(b) {
+            let kind = abi_lex_number(mut lx)
+            let text = abi_slice_clamped(lx.src, start, lx.pos)
+            out.push(.Literal(text, kind, lx.span_from(start, s_line, s_col)))
+            continue
+        }
+
+        if abi_is_ident_start(b) {
+            let _ = lx.advance_byte()
+            while lx.pos < n && abi_is_ident_continue(lx.src.byte(lx.pos)) {
+                let _ = lx.advance_byte()
+            }
+            let name = abi_slice_clamped(lx.src, start, lx.pos)
+            out.push(.Ident(name, false, lx.span_from(start, s_line, s_col)))
+            continue
+        }
+
+        if abi_is_punct(b) {
+            let sp_kind: Spacing = .Alone
+            if b == '\'' && lx.pos + 1 < n && abi_is_ident_start(lx.src.byte(lx.pos + 1)) {
+                sp_kind = .Joint
+            } else if lx.pos + 1 < n && abi_is_joint_pair(b, lx.src.byte(lx.pos + 1)) {
+                sp_kind = .Joint
+            }
+            let _ = lx.advance_byte()
+            out.push(.Punct(b, sp_kind, lx.span_from(start, s_line, s_col)))
+            continue
+        }
+
+        let _ = lx.advance_byte()
+        let sp = lx.span_from(start, s_line, s_col)
+        return .Err(AbiDiagnostic.new("invalid character in Rust source", sp))
+    }
+
+    if expected != .None {
+        let sp = AbiSpan.new(clamp_u32(open_pos), clamp_u32(lx.pos), open_line, open_col)
+        return .Err(AbiDiagnostic.new("unclosed delimiter", sp))
+    }
+    .Ok(out)
+}
+
+/// Losslessly tokenizes Rust source text into an `AbiTokenStream` with spans.
+pub fn abi_tokenize_rust(src: str) -> Result<AbiTokenStream, AbiDiagnostic> {
+    let lx = AbiLexer.new(src)
+    abi_lex_until(mut lx, .None, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Lossless rendering back to Rust source text
+// ---------------------------------------------------------------------------
+
+priv fn abi_needs_space(prev: AbiTokenTree, curr: AbiTokenTree) -> bool {
+    match prev {
+        .Punct(_, sp, _) => {
+            if sp == .Joint { return false }
+            match curr {
+                .Punct(ch_next, _, _) => {
+                    match prev {
+                        .Punct(ch_prev, _, _) => abi_is_joint_pair(ch_prev, ch_next)
+                        _ => false
+                    }
+                }
+                _ => {
+                    match prev {
+                        .Punct(ch_prev, _, _) => ch_prev == ',' || ch_prev == ';' || ch_prev == ':' || ch_prev == '='
+                        _ => false
+                    }
+                }
+            }
+        }
+        .Ident(_, _, _) => {
+            match curr {
+                .Ident(_, _, _) => true
+                .Literal(_, _, _) => true
+                _ => false
+            }
+        }
+        .Literal(_, _, _) => {
+            match curr {
+                .Ident(_, _, _) => true
+                .Literal(_, _, _) => true
+                _ => false
+            }
+        }
+        .Group(_, _) => {
+            match curr {
+                .Ident(_, _, _) => true
+                .Literal(_, _, _) => true
+                _ => false
+            }
+        }
+    }
+}
+
+priv fn abi_is_path_sep_second(ts: AbiTokenStream, idx: u64) -> bool {
+    if idx < 2 { return false }
+    match ts.trees[idx - 1] {
+        .Punct(c1, _, _) => {
+            if c1 != ':' { return false }
+            match ts.trees[idx - 2] {
+                .Punct(c0, s0, _) => c0 == ':' && s0 == .Joint
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn abi_render_into(mut out: str, ts: AbiTokenStream) {
+    for i in 0..ts.trees.len() {
+        if i > 0 && !abi_is_path_sep_second(ts, i) && abi_needs_space(ts.trees[i - 1], ts.trees[i]) {
+            out.push(" ")
+        }
+        match ts.trees[i] {
+            .Ident(name, is_raw, _) => {
+                if is_raw { out.push("r#") }
+                out.push(name)
+            }
+            .Literal(text, _, _) => {
+                out.push(text)
+            }
+            .Punct(ch, _, _) => {
+                abi_push_ascii_byte(mut out, ch)
+            }
+            .Group(delim, inner) => {
+                match delim {
+                    .Parenthesis => {
+                        out.push("(")
+                        abi_render_into(mut out, inner)
+                        out.push(")")
+                    }
+                    .Bracket => {
+                        out.push("[")
+                        abi_render_into(mut out, inner)
+                        out.push("]")
+                    }
+                    .Brace => {
+                        out.push("{")
+                        abi_render_into(mut out, inner)
+                        out.push("}")
+                    }
+                    .None => {
+                        abi_render_into(mut out, inner)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Losslessly renders an `AbiTokenStream` back into valid Rust source tokens.
+pub fn abi_render_tokens(ts: AbiTokenStream) -> str {
+    let out = ""
+    abi_render_into(mut out, ts)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Conversion bridge between AbiTokenStream and tokens.blood TokenStream
+// ---------------------------------------------------------------------------
+
+/// Converts an `AbiTokenStream` to a `tokens.blood` `TokenStream`.
+pub fn abi_to_token_stream(ts: AbiTokenStream) -> TokenStream {
+    let out = TokenStream.empty()
+    for i in 0..ts.trees.len() {
+        match ts.trees[i] {
+            .Group(delim, inner) => {
+                let conv = abi_to_token_stream(inner)
+                out.push(.Group(Group { delimiter: delim, stream: conv }))
+            }
+            .Ident(name, is_raw, _) => {
+                if !is_raw && (name == "true" || name == "false") {
+                    out.push(.Literal(Literal { text: name.clone(), kind: .Bool }))
+                } else {
+                    out.push(.Ident(Ident { text: name.clone(), is_raw: is_raw }))
+                }
+            }
+            .Punct(ch, spacing, _) => {
+                out.push(.Punct(Punct { ch: ch, spacing: spacing }))
+            }
+            .Literal(text, kind, _) => {
+                let mapped: LiteralKind = match kind {
+                    .Int => .Int
+                    .Float => .Float
+                    .Str => .Str
+                    .RawStr => .Str
+                    .ByteStr => .ByteStr
+                    .Char => .Char
+                    .Byte => .ByteChar
+                }
+                out.push(.Literal(Literal { text: text.clone(), kind: mapped }))
+            }
+        }
+    }
+    out
+}
+
+priv fn is_raw_str_prefix(text: str) -> bool {
+    let n = text.len()
+    n >= 2 && text.byte(0) == 'r' && (text.byte(1) == '"' || text.byte(1) == '#')
+}
+
+/// Converts a `tokens.blood` `TokenStream` to an `AbiTokenStream` with call-site spans.
+pub fn abi_from_token_stream(ts: TokenStream) -> AbiTokenStream {
+    let out = AbiTokenStream.empty()
+    let cs = AbiSpan.call_site()
+    for i in 0..ts.trees.len() {
+        match ts.trees[i] {
+            .Group(g) => {
+                let conv = abi_from_token_stream(g.stream)
+                out.push(.Group(g.delimiter, conv))
+            }
+            .Ident(id) => {
+                out.push(.Ident(id.text.clone(), id.is_raw, cs))
+            }
+            .Punct(p) => {
+                out.push(.Punct(p.ch, p.spacing, cs))
+            }
+            .Literal(lit) => {
+                match lit.kind {
+                    .Bool => {
+                        out.push(.Ident(lit.text.clone(), false, cs))
+                    }
+                    .Int => out.push(.Literal(lit.text.clone(), .Int, cs))
+                    .Float => out.push(.Literal(lit.text.clone(), .Float, cs))
+                    .Str => {
+                        let ak: AbiLiteralKind = if is_raw_str_prefix(lit.text) { .RawStr } else { .Str }
+                        out.push(.Literal(lit.text.clone(), ak, cs))
+                    }
+                    .ByteStr => out.push(.Literal(lit.text.clone(), .ByteStr, cs))
+                    .Char => out.push(.Literal(lit.text.clone(), .Char, cs))
+                    .ByteChar => out.push(.Literal(lit.text.clone(), .Byte, cs))
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Length-prefixed binary wire framing (little-endian, bounds-checked)
+// ---------------------------------------------------------------------------
+
+priv fn wire_delim_tag(d: Delimiter) -> u8 {
+    match d {
+        .Parenthesis => 0
+        .Bracket => 1
+        .Brace => 2
+        .None => 3
+    }
+}
+
+priv fn wire_decode_delim(tag: u8) -> Result<Delimiter, AbiDiagnostic> {
+    if tag == 0 { .Ok(.Parenthesis) }
+    else if tag == 1 { .Ok(.Bracket) }
+    else if tag == 2 { .Ok(.Brace) }
+    else if tag == 3 { .Ok(.None) }
+    else { .Err(AbiDiagnostic.new("invalid delimiter tag in wire frame", AbiSpan.call_site())) }
+}
+
+priv fn wire_kind_tag(k: ProcMacroKind) -> u8 {
+    match k {
+        .FunctionLike => 0
+        .Derive => 1
+        .Attribute => 2
+    }
+}
+
+priv fn wire_decode_kind(tag: u8) -> Result<ProcMacroKind, AbiDiagnostic> {
+    if tag == 0 { .Ok(.FunctionLike) }
+    else if tag == 1 { .Ok(.Derive) }
+    else if tag == 2 { .Ok(.Attribute) }
+    else { .Err(AbiDiagnostic.new("invalid ProcMacroKind tag in wire frame", AbiSpan.call_site())) }
+}
+
+priv fn wire_lit_tag(k: AbiLiteralKind) -> u8 {
+    match k {
+        .Int => 0
+        .Float => 1
+        .Str => 2
+        .RawStr => 3
+        .ByteStr => 4
+        .Char => 5
+        .Byte => 6
+    }
+}
+
+priv fn wire_decode_lit(tag: u8) -> Result<AbiLiteralKind, AbiDiagnostic> {
+    if tag == 0 { .Ok(.Int) }
+    else if tag == 1 { .Ok(.Float) }
+    else if tag == 2 { .Ok(.Str) }
+    else if tag == 3 { .Ok(.RawStr) }
+    else if tag == 4 { .Ok(.ByteStr) }
+    else if tag == 5 { .Ok(.Char) }
+    else if tag == 6 { .Ok(.Byte) }
+    else { .Err(AbiDiagnostic.new("invalid AbiLiteralKind tag in wire frame", AbiSpan.call_site())) }
+}
+
+priv fn wire_push_str(mut buf: std.bytes.Bytes, s: str) -> Result<(), AbiDiagnostic> {
+    let slen = s.len()
+    if slen > ABI_MAX_FRAME_BYTES {
+        return .Err(AbiDiagnostic.new("string exceeds ABI_MAX_FRAME_BYTES", AbiSpan.call_site()))
+    }
+    buf.push_u32_le(slen.to_u32())
+    buf.push_str(s)
+    .Ok(())
+}
+
+priv fn wire_push_span(mut buf: std.bytes.Bytes, sp: AbiSpan) {
+    buf.push_u32_le(sp.start)
+    buf.push_u32_le(sp.end)
+    buf.push_u32_le(sp.line)
+    buf.push_u32_le(sp.col)
+}
+
+priv fn wire_push_stream(mut buf: std.bytes.Bytes, ts: AbiTokenStream, depth: u32) -> Result<(), AbiDiagnostic> {
+    if depth > ABI_MAX_DEPTH {
+        return .Err(AbiDiagnostic.new("token stream nesting exceeds ABI_MAX_DEPTH", AbiSpan.call_site()))
+    }
+    let count = ts.trees.len()
+    if count > ABI_MAX_TOKENS {
+        return .Err(AbiDiagnostic.new("token stream exceeds ABI_MAX_TOKENS", AbiSpan.call_site()))
+    }
+    buf.push_u32_le(count.to_u32())
+    for i in 0..count {
+        if buf.len() > ABI_MAX_FRAME_BYTES {
+            return .Err(AbiDiagnostic.new("encoded frame exceeds ABI_MAX_FRAME_BYTES", AbiSpan.call_site()))
+        }
+        match ts.trees[i] {
+            .Group(delim, inner) => {
+                buf.push_byte(TT_TAG_GROUP)
+                buf.push_byte(wire_delim_tag(delim))
+                match wire_push_stream(mut buf, inner, depth + 1) {
+                    .Ok(()) => {}
+                    .Err(d) => return .Err(d)
+                }
+            }
+            .Ident(name, is_raw, sp) => {
+                buf.push_byte(TT_TAG_IDENT)
+                buf.push_byte(if is_raw { 1 } else { 0 })
+                match wire_push_str(mut buf, name) {
+                    .Ok(()) => {}
+                    .Err(d) => return .Err(d)
+                }
+                wire_push_span(mut buf, sp)
+            }
+            .Punct(ch, spacing, sp) => {
+                buf.push_byte(TT_TAG_PUNCT)
+                buf.push_byte(ch)
+                buf.push_byte(if spacing == .Joint { 1 } else { 0 })
+                wire_push_span(mut buf, sp)
+            }
+            .Literal(text, kind, sp) => {
+                buf.push_byte(TT_TAG_LITERAL)
+                buf.push_byte(wire_lit_tag(kind))
+                match wire_push_str(mut buf, text) {
+                    .Ok(()) => {}
+                    .Err(d) => return .Err(d)
+                }
+                wire_push_span(mut buf, sp)
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn wire_finalize_frame(payload: std.bytes.Bytes) -> Result<Vec<u8>, AbiDiagnostic> {
+    let plen = payload.len()
+    if plen > ABI_MAX_FRAME_BYTES {
+        return .Err(AbiDiagnostic.new("wire frame exceeds ABI_MAX_FRAME_BYTES", AbiSpan.call_site()))
+    }
+    let frame = std.bytes.Bytes.with_capacity(plen + 4)
+    frame.push_u32_le(plen.to_u32())
+    frame.push_bytes(payload.view_of())
+    .Ok(std.bytes.Bytes.into_vec(move frame))
+}
+
+/// Encodes a `ProcMacroRequest` into a length-prefixed binary wire frame.
+pub fn abi_encode_request(req: ProcMacroRequest) -> Result<Vec<u8>, AbiDiagnostic> {
+    let payload = std.bytes.Bytes.with_capacity(128)
+    payload.push_u32_le(ABI_WIRE_MAGIC)
+    payload.push_u16_le(ABI_WIRE_VERSION)
+    payload.push_byte(WIRE_TAG_REQUEST)
+    payload.push_u64_le(req.request_id)
+    payload.push_byte(wire_kind_tag(req.kind))
+    match wire_push_str(mut payload, req.macro_name) {
+        .Ok(()) => {}
+        .Err(d) => return .Err(d)
+    }
+    match wire_push_stream(mut payload, req.attr_tokens, 0) {
+        .Ok(()) => {}
+        .Err(d) => return .Err(d)
+    }
+    match wire_push_stream(mut payload, req.item_tokens, 0) {
+        .Ok(()) => {}
+        .Err(d) => return .Err(d)
+    }
+    wire_finalize_frame(payload)
+}
+
+/// Encodes a `ProcMacroResponse` into a length-prefixed binary wire frame.
+pub fn abi_encode_response(resp: ProcMacroResponse) -> Result<Vec<u8>, AbiDiagnostic> {
+    let payload = std.bytes.Bytes.with_capacity(128)
+    payload.push_u32_le(ABI_WIRE_MAGIC)
+    payload.push_u16_le(ABI_WIRE_VERSION)
+    match resp {
+        .OkTokens(req_id, tokens) => {
+            payload.push_byte(WIRE_TAG_RESPONSE_OK)
+            payload.push_u64_le(req_id)
+            match wire_push_stream(mut payload, tokens, 0) {
+                .Ok(()) => {}
+                .Err(d) => return .Err(d)
+            }
+        }
+        .CompileError(req_id, diag) => {
+            payload.push_byte(WIRE_TAG_RESPONSE_ERR)
+            payload.push_u64_le(req_id)
+            match wire_push_str(mut payload, diag.message) {
+                .Ok(()) => {}
+                .Err(d) => return .Err(d)
+            }
+            wire_push_span(mut payload, diag.span)
+        }
+    }
+    wire_finalize_frame(payload)
+}
+
+@derive(Copy)
+priv struct WireReader {
+    data: [u8]
+    pos: u64
+    tokens_left: u64
+}
+
+priv fn WireReader.remaining(r: WireReader) -> u64 {
+    if r.pos >= r.data.len() { 0 } else { r.data.len() - r.pos }
+}
+
+priv fn wire_read_u8(mut r: WireReader) -> Result<u8, AbiDiagnostic> {
+    if r.remaining() < 1 {
+        return .Err(AbiDiagnostic.new("truncated wire frame (u8)", AbiSpan.call_site()))
+    }
+    let v = r.data[r.pos]
+    r.pos += 1
+    .Ok(v)
+}
+
+priv fn wire_read_u16_le(mut r: WireReader) -> Result<u16, AbiDiagnostic> {
+    if r.remaining() < 2 {
+        return .Err(AbiDiagnostic.new("truncated wire frame (u16)", AbiSpan.call_site()))
+    }
+    let b0 = r.data[r.pos].to_u16()
+    let b1 = r.data[r.pos + 1].to_u16()
+    r.pos += 2
+    .Ok(b0 | (b1 << 8))
+}
+
+priv fn wire_read_u32_le(mut r: WireReader) -> Result<u32, AbiDiagnostic> {
+    if r.remaining() < 4 {
+        return .Err(AbiDiagnostic.new("truncated wire frame (u32)", AbiSpan.call_site()))
+    }
+    let b0 = r.data[r.pos].to_u32()
+    let b1 = r.data[r.pos + 1].to_u32()
+    let b2 = r.data[r.pos + 2].to_u32()
+    let b3 = r.data[r.pos + 3].to_u32()
+    r.pos += 4
+    .Ok(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+}
+
+priv fn wire_read_u64_le(mut r: WireReader) -> Result<u64, AbiDiagnostic> {
+    if r.remaining() < 8 {
+        return .Err(AbiDiagnostic.new("truncated wire frame (u64)", AbiSpan.call_site()))
+    }
+    let lo = match wire_read_u32_le(mut r) {
+        .Ok(v) => v.to_u64()
+        .Err(d) => return .Err(d)
+    }
+    let hi = match wire_read_u32_le(mut r) {
+        .Ok(v) => v.to_u64()
+        .Err(d) => return .Err(d)
+    }
+    .Ok(lo | (hi << 32))
+}
+
+priv fn wire_read_str(mut r: WireReader) -> Result<str, AbiDiagnostic> {
+    let slen = match wire_read_u32_le(mut r) {
+        .Ok(v) => v.to_u64()
+        .Err(d) => return .Err(d)
+    }
+    if slen > r.remaining() {
+        return .Err(AbiDiagnostic.new("truncated wire frame (str)", AbiSpan.call_site()))
+    }
+    let slice: [u8] = r.data[r.pos..r.pos + slen]
+    let s = std.text.from_utf8_slice(slice) catch {
+        std.Malformed => return .Err(AbiDiagnostic.new("invalid UTF-8 in wire frame string", AbiSpan.call_site()))
+    }
+    r.pos += slen
+    .Ok(s)
+}
+
+priv fn wire_read_span(mut r: WireReader) -> Result<AbiSpan, AbiDiagnostic> {
+    let start = match wire_read_u32_le(mut r) {
+        .Ok(v) => v
+        .Err(d) => return .Err(d)
+    }
+    let end = match wire_read_u32_le(mut r) {
+        .Ok(v) => v
+        .Err(d) => return .Err(d)
+    }
+    let line = match wire_read_u32_le(mut r) {
+        .Ok(v) => v
+        .Err(d) => return .Err(d)
+    }
+    let col = match wire_read_u32_le(mut r) {
+        .Ok(v) => v
+        .Err(d) => return .Err(d)
+    }
+    .Ok(AbiSpan.new(start, end, line, col))
+}
+
+priv fn wire_read_stream(mut r: WireReader, depth: u32) -> Result<AbiTokenStream, AbiDiagnostic> {
+    if depth > ABI_MAX_DEPTH {
+        return .Err(AbiDiagnostic.new("wire token stream exceeds ABI_MAX_DEPTH", AbiSpan.call_site()))
+    }
+    let count = match wire_read_u32_le(mut r) {
+        .Ok(v) => v.to_u64()
+        .Err(d) => return .Err(d)
+    }
+    if count > r.tokens_left {
+        return .Err(AbiDiagnostic.new("wire token stream exceeds ABI_MAX_TOKENS", AbiSpan.call_site()))
+    }
+    r.tokens_left -= count
+    let out = AbiTokenStream.empty()
+    for _ in 0..count {
+        let tag = match wire_read_u8(mut r) {
+            .Ok(v) => v
+            .Err(d) => return .Err(d)
+        }
+        if tag == TT_TAG_GROUP {
+            let dtag = match wire_read_u8(mut r) {
+                .Ok(v) => v
+                .Err(d) => return .Err(d)
+            }
+            let delim = match wire_decode_delim(dtag) {
+                .Ok(v) => v
+                .Err(d) => return .Err(d)
+            }
+            let inner = match wire_read_stream(mut r, depth + 1) {
+                .Ok(v) => v
+                .Err(d) => return .Err(d)
+            }
+            out.push(.Group(delim, inner))
+        } else if tag == TT_TAG_IDENT {
+            let raw_b = match wire_read_u8(mut r) {
+                .Ok(v) => v
+                .Err(d) => return .Err(d)
+            }
+            if raw_b > 1 {
+                return .Err(AbiDiagnostic.new("invalid is_raw flag in wire frame", AbiSpan.call_site()))
+            }
+            let name = match wire_read_str(mut r) {
+                .Ok(v) => v
+                .Err(d) => return .Err(d)
+            }
+            let sp = match wire_read_span(mut r) {
+                .Ok(v) => v
+                .Err(d) => return .Err(d)
+            }
+            out.push(.Ident(name, raw_b == 1, sp))
+        } else if tag == TT_TAG_PUNCT {
+            let ch = match wire_read_u8(mut r) {
+                .Ok(v) => v
+                .Err(d) => return .Err(d)
+            }
+            let sp_b = match wire_read_u8(mut r) {
+                .Ok(v) => v
+                .Err(d) => return .Err(d)
+            }
+            if sp_b > 1 {
+                return .Err(AbiDiagnostic.new("invalid spacing flag in wire frame", AbiSpan.call_site()))
+            }
+            let spacing: Spacing = if sp_b == 1 { .Joint } else { .Alone }
+            let sp = match wire_read_span(mut r) {
+                .Ok(v) => v
+                .Err(d) => return .Err(d)
+            }
+            out.push(.Punct(ch, spacing, sp))
+        } else if tag == TT_TAG_LITERAL {
+            let ltag = match wire_read_u8(mut r) {
+                .Ok(v) => v
+                .Err(d) => return .Err(d)
+            }
+            let lkind = match wire_decode_lit(ltag) {
+                .Ok(v) => v
+                .Err(d) => return .Err(d)
+            }
+            let text = match wire_read_str(mut r) {
+                .Ok(v) => v
+                .Err(d) => return .Err(d)
+            }
+            let sp = match wire_read_span(mut r) {
+                .Ok(v) => v
+                .Err(d) => return .Err(d)
+            }
+            out.push(.Literal(text, lkind, sp))
+        } else {
+            return .Err(AbiDiagnostic.new("unknown token tree tag in wire frame", AbiSpan.call_site()))
+        }
+    }
+    .Ok(out)
+}
+
+priv fn wire_open_reader(bytes: [u8]) -> Result<(WireReader, u8), AbiDiagnostic> {
+    if bytes.len() < 4 {
+        return .Err(AbiDiagnostic.new("wire frame shorter than length prefix", AbiSpan.call_site()))
+    }
+    let b0 = bytes[0].to_u32()
+    let b1 = bytes[1].to_u32()
+    let b2 = bytes[2].to_u32()
+    let b3 = bytes[3].to_u32()
+    let payload_len = (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)).to_u64()
+    if payload_len > ABI_MAX_FRAME_BYTES {
+        return .Err(AbiDiagnostic.new("wire frame payload exceeds ABI_MAX_FRAME_BYTES", AbiSpan.call_site()))
+    }
+    if payload_len != bytes.len() - 4 {
+        return .Err(AbiDiagnostic.new("wire frame length prefix mismatch", AbiSpan.call_site()))
+    }
+    let r = WireReader { data: bytes, pos: 4, tokens_left: ABI_MAX_TOKENS }
+    let magic = match wire_read_u32_le(mut r) {
+        .Ok(v) => v
+        .Err(d) => return .Err(d)
+    }
+    if magic != ABI_WIRE_MAGIC {
+        return .Err(AbiDiagnostic.new("invalid wire frame magic", AbiSpan.call_site()))
+    }
+    let version = match wire_read_u16_le(mut r) {
+        .Ok(v) => v
+        .Err(d) => return .Err(d)
+    }
+    if version != ABI_WIRE_VERSION {
+        return .Err(AbiDiagnostic.new("unsupported wire frame version", AbiSpan.call_site()))
+    }
+    let msg_tag = match wire_read_u8(mut r) {
+        .Ok(v) => v
+        .Err(d) => return .Err(d)
+    }
+    .Ok((r, msg_tag))
+}
+
+/// Decodes a length-prefixed binary wire frame into a `ProcMacroRequest`.
+pub fn abi_decode_request(bytes: [u8]) -> Result<ProcMacroRequest, AbiDiagnostic> {
+    let (r, msg_tag) = match wire_open_reader(bytes) {
+        .Ok(pair) => pair
+        .Err(d) => return .Err(d)
+    }
+    if msg_tag != WIRE_TAG_REQUEST {
+        return .Err(AbiDiagnostic.new("expected request message tag in wire frame", AbiSpan.call_site()))
+    }
+    let req_id = match wire_read_u64_le(mut r) {
+        .Ok(v) => v
+        .Err(d) => return .Err(d)
+    }
+    let ktag = match wire_read_u8(mut r) {
+        .Ok(v) => v
+        .Err(d) => return .Err(d)
+    }
+    let kind = match wire_decode_kind(ktag) {
+        .Ok(v) => v
+        .Err(d) => return .Err(d)
+    }
+    let macro_name = match wire_read_str(mut r) {
+        .Ok(v) => v
+        .Err(d) => return .Err(d)
+    }
+    let attr_tokens = match wire_read_stream(mut r, 0) {
+        .Ok(v) => v
+        .Err(d) => return .Err(d)
+    }
+    let item_tokens = match wire_read_stream(mut r, 0) {
+        .Ok(v) => v
+        .Err(d) => return .Err(d)
+    }
+    if r.remaining() != 0 {
+        return .Err(AbiDiagnostic.new("trailing bytes in request wire frame", AbiSpan.call_site()))
+    }
+    .Ok(ProcMacroRequest {
+        request_id: req_id,
+        kind: kind,
+        macro_name: macro_name,
+        attr_tokens: attr_tokens,
+        item_tokens: item_tokens,
+    })
+}
+
+/// Decodes a length-prefixed binary wire frame into a `ProcMacroResponse`.
+pub fn abi_decode_response(bytes: [u8]) -> Result<ProcMacroResponse, AbiDiagnostic> {
+    let (r, msg_tag) = match wire_open_reader(bytes) {
+        .Ok(pair) => pair
+        .Err(d) => return .Err(d)
+    }
+    let req_id = match wire_read_u64_le(mut r) {
+        .Ok(v) => v
+        .Err(d) => return .Err(d)
+    }
+    if msg_tag == WIRE_TAG_RESPONSE_OK {
+        let tokens = match wire_read_stream(mut r, 0) {
+            .Ok(v) => v
+            .Err(d) => return .Err(d)
+        }
+        if r.remaining() != 0 {
+            return .Err(AbiDiagnostic.new("trailing bytes in ok response wire frame", AbiSpan.call_site()))
+        }
+        .Ok(.OkTokens(req_id, tokens))
+    } else if msg_tag == WIRE_TAG_RESPONSE_ERR {
+        let message = match wire_read_str(mut r) {
+            .Ok(v) => v
+            .Err(d) => return .Err(d)
+        }
+        let sp = match wire_read_span(mut r) {
+            .Ok(v) => v
+            .Err(d) => return .Err(d)
+        }
+        if r.remaining() != 0 {
+            return .Err(AbiDiagnostic.new("trailing bytes in error response wire frame", AbiSpan.call_site()))
+        }
+        .Ok(.CompileError(req_id, AbiDiagnostic.new(message, sp)))
+    } else {
+        .Err(AbiDiagnostic.new("expected response message tag in wire frame", AbiSpan.call_site()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+test "abi_tokenize_render_roundtrip_rich_rust" {
+    let src = "pub fn r#type<'a>(s: &'a str) -> Option<&'a str> { let x = r#\"héllo \"world\"\"#; let b = b\"ok\"; let c = 'λ'; let bc = b'Z'; let n = 42u32; let f = 3.5f64; /* outer /* inner */ end */ if true { Some(s) } else { None } }"
+    let ts = match abi_tokenize_rust(src) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    let rendered = abi_render_tokens(ts)
+    let ts2 = match abi_tokenize_rust(rendered) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    let rendered2 = abi_render_tokens(ts2)
+    assert(rendered == rendered2)
+
+    // Verify bridge round-trip to tokens.blood TokenStream
+    let legacy = abi_to_token_stream(ts)
+    let back = abi_from_token_stream(legacy)
+    assert(abi_render_tokens(back) == rendered)
+}
+
+test "abi_tokenize_rejects_depth_overflow_and_unclosed" {
+    let deep = ""
+    for _ in 0..130 {
+        deep.push("(")
+    }
+    for _ in 0..130 {
+        deep.push(")")
+    }
+    let depth_res = abi_tokenize_rust(deep)
+    assert(depth_res.is_err())
+
+    let unclosed = abi_tokenize_rust("fn foo(x: i32 { x }")
+    assert(unclosed.is_err())
+}
+
+test "abi_wire_request_and_response_roundtrip" {
+    let src = "#[derive(Component)] pub struct Hero { pub name: str, pub hp: i32 }"
+    let item = match abi_tokenize_rust(src) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    let req = ProcMacroRequest {
+        request_id: 77,
+        kind: .Derive,
+        macro_name: "Component",
+        attr_tokens: AbiTokenStream.empty(),
+        item_tokens: item,
+    }
+    let enc = match abi_encode_request(req) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    let dec = match abi_decode_request(enc.view_of()) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert(dec == req)
+
+    // OkTokens response round-trip
+    let ok_resp: ProcMacroResponse = .OkTokens(77, dec.item_tokens.clone())
+    let ok_bytes = match abi_encode_response(ok_resp) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    let ok_dec = match abi_decode_response(ok_bytes.view_of()) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert(ok_dec == ok_resp)
+
+    // CompileError response round-trip
+    let err_resp: ProcMacroResponse = .CompileError(78, AbiDiagnostic.new("bad attr", AbiSpan.new(10, 20, 2, 5)))
+    let err_bytes = match abi_encode_response(err_resp) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    let err_dec = match abi_decode_response(err_bytes.view_of()) {
+        .Ok(v) => v
+        .Err(_) => {
+            assert(false)
+            return
+        }
+    }
+    assert(err_dec == err_resp)
+
+    // Truncated frame must fail cleanly
+    let trunc: [u8] = enc.view_of()[0..5]
+    assert(abi_decode_request(trunc).is_err())
+}

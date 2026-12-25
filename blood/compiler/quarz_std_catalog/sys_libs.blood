@@ -1,0 +1,449 @@
+namespace quarz_std_catalog
+
+// Distro-agnostic system and native C/GPU library resolver.
+// Maps Cargo #[link(name = "...")] names to Linux SONAMEs and discovers
+// shared libraries across explicit dirs, LD_LIBRARY_PATH, /proc/self/exe
+// ELF64 DT_RUNPATH/DT_RPATH, PKG_CONFIG_PATH siblings, and standard FHS dirs.
+
+pub struct SysLibSpec {
+    pub link_name: str
+    pub soname: str
+    pub category: str
+}
+
+pub struct ResolvedSysLib {
+    pub link_name: str
+    pub soname: str
+    pub full_path: str
+    pub search_source: str
+}
+
+@derive(Copy)
+priv struct LoadSegment {
+    p_offset: u64
+    p_vaddr: u64
+    p_filesz: u64
+}
+
+priv struct TaggedDir {
+    dir: str
+    source: str
+}
+
+// ELF64 constants
+priv const ELF_CLASS_64: u8 = 2
+priv const ELF_DATA_LSB: u8 = 1
+priv const ELF_HEADER_MIN_SIZE: u64 = 64
+priv const ELF_PHDR_MIN_SIZE: u64 = 56
+
+priv const PT_LOAD: u32 = 1
+priv const PT_DYNAMIC: u32 = 2
+
+priv const DT_NULL: u64 = 0
+priv const DT_STRTAB: u64 = 5
+priv const DT_STRSZ: u64 = 10
+priv const DT_RPATH: u64 = 15
+priv const DT_RUNPATH: u64 = 29
+
+priv fn checked_add(a: u64, b: u64) -> Option<u64> {
+    if b > std.u64.MAX - a {
+        return .None
+    }
+    .Some(a + b)
+}
+
+priv fn checked_mul(a: u64, b: u64) -> Option<u64> {
+    if a == 0 || b == 0 {
+        return .Some(0)
+    }
+    if b > std.u64.MAX / a {
+        return .None
+    }
+    .Some(a * b)
+}
+
+priv fn read_u16_le(bytes: [u8], off: u64) -> Option<u16> {
+    let end = checked_add(off, 2)?
+    if end > bytes.len() {
+        return .None
+    }
+    let b0 = bytes[off].to_u16()
+    let b1 = bytes[off + 1].to_u16()
+    .Some(b0 | (b1 << 8))
+}
+
+priv fn read_u32_le(bytes: [u8], off: u64) -> Option<u32> {
+    let end = checked_add(off, 4)?
+    if end > bytes.len() {
+        return .None
+    }
+    let b0 = bytes[off].to_u32()
+    let b1 = bytes[off + 1].to_u32()
+    let b2 = bytes[off + 2].to_u32()
+    let b3 = bytes[off + 3].to_u32()
+    .Some(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+}
+
+priv fn read_u64_le(bytes: [u8], off: u64) -> Option<u64> {
+    let end = checked_add(off, 8)?
+    if end > bytes.len() {
+        return .None
+    }
+    let lo = read_u32_le(bytes, off)?.to_u64()
+    let hi = read_u32_le(bytes, off + 4)?.to_u64()
+    .Some(lo | (hi << 32))
+}
+
+priv fn is_valid_link_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 {
+        return false
+    }
+    if name == "." || name.contains("..") {
+        return false
+    }
+    for i in 0..n {
+        let b = name.byte(i)
+        if b < 32 || b == 127 || b == 47 || b == 92 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn known_sys_libs() -> Vec<SysLibSpec> {
+    [
+        SysLibSpec { link_name: "c", soname: "libc.so.6", category: "libc" },
+        SysLibSpec { link_name: "m", soname: "libm.so.6", category: "libc" },
+        SysLibSpec { link_name: "dl", soname: "libdl.so.2", category: "libc" },
+        SysLibSpec { link_name: "pthread", soname: "libpthread.so.0", category: "libc" },
+        SysLibSpec { link_name: "rt", soname: "librt.so.1", category: "libc" },
+        SysLibSpec { link_name: "vulkan", soname: "libvulkan.so.1", category: "gpu" },
+        SysLibSpec { link_name: "wayland-client", soname: "libwayland-client.so.0", category: "windowing" },
+        SysLibSpec { link_name: "X11", soname: "libX11.so.6", category: "windowing" },
+        SysLibSpec { link_name: "asound", soname: "libasound.so.2", category: "audio" },
+        SysLibSpec { link_name: "udev", soname: "libudev.so.1", category: "system" },
+        SysLibSpec { link_name: "GL", soname: "libGL.so.1", category: "gpu" },
+        SysLibSpec { link_name: "z", soname: "libz.so.1", category: "compression" }
+    ]
+}
+
+pub fn map_link_name_to_soname(link_name: str) -> Option<str> {
+    if !is_valid_link_name(link_name) {
+        return .None
+    }
+    match link_name {
+        "c" => .Some("libc.so.6")
+        "m" => .Some("libm.so.6")
+        "dl" => .Some("libdl.so.2")
+        "pthread" => .Some("libpthread.so.0")
+        "rt" => .Some("librt.so.1")
+        "vulkan" => .Some("libvulkan.so.1")
+        "wayland-client" => .Some("libwayland-client.so.0")
+        "X11" => .Some("libX11.so.6")
+        "asound" => .Some("libasound.so.2")
+        "udev" => .Some("libudev.so.1")
+        "GL" => .Some("libGL.so.1")
+        "z" => .Some("libz.so.1")
+        _ => .Some("lib$link_name.so")
+    }
+}
+
+priv fn vaddr_to_offset(loads: [LoadSegment], vaddr: u64, file_len: u64) -> Option<u64> {
+    for i in 0..loads.len() {
+        let seg = loads[i]
+        if vaddr >= seg.p_vaddr {
+            let delta = vaddr - seg.p_vaddr
+            if delta < seg.p_filesz {
+                let off = checked_add(seg.p_offset, delta)?
+                if off < file_len {
+                    return .Some(off)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn split_colon_paths(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.is_empty() {
+        return out
+    }
+    let parts = raw.split(":")
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if !p.is_empty() {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+priv fn read_cstr(bytes: [u8], start: u64, limit: u64) -> Option<str> {
+    if start >= limit || limit > bytes.len() {
+        return .None
+    }
+    let buf: Vec<u8> = []
+    loop (pos: u64 = start) {
+        if pos >= limit {
+            break
+        }
+        let b = bytes[pos]
+        if b == 0 {
+            break
+        }
+        buf.push(b)
+        continue(pos + 1)
+    }
+    let s = std.text.from_utf8(buf) catch { std.Malformed { .. } => return .None }
+    .Some(s)
+}
+
+pub fn extract_elf64_runpath(elf_bytes: [u8]) -> Vec<str> {
+    let empty: Vec<str> = []
+    let file_len = elf_bytes.len()
+    if file_len < ELF_HEADER_MIN_SIZE {
+        return empty
+    }
+    if elf_bytes[0] != 127 || elf_bytes[1] != 69 || elf_bytes[2] != 76 || elf_bytes[3] != 70 {
+        return empty
+    }
+    if elf_bytes[4] != ELF_CLASS_64 || elf_bytes[5] != ELF_DATA_LSB {
+        return empty
+    }
+
+    let .Some(e_phoff) = read_u64_le(elf_bytes, 32) else { return empty }
+    let .Some(e_phentsize_u16) = read_u16_le(elf_bytes, 54) else { return empty }
+    let .Some(e_phnum_u16) = read_u16_le(elf_bytes, 56) else { return empty }
+    let e_phentsize = e_phentsize_u16.to_u64()
+    let e_phnum = e_phnum_u16.to_u64()
+
+    if e_phnum == 0 || e_phentsize < ELF_PHDR_MIN_SIZE {
+        return empty
+    }
+    let .Some(ph_table_size) = checked_mul(e_phnum, e_phentsize) else { return empty }
+    let .Some(ph_table_end) = checked_add(e_phoff, ph_table_size) else { return empty }
+    if ph_table_end > file_len {
+        return empty
+    }
+
+    let loads: Vec<LoadSegment> = []
+    let dyn_off: u64 = 0
+    let dyn_size: u64 = 0
+    let has_dyn = false
+
+    for i in 0..e_phnum {
+        let .Some(off_delta) = checked_mul(i, e_phentsize) else { return empty }
+        let .Some(ph_off) = checked_add(e_phoff, off_delta) else { return empty }
+        let .Some(p_type) = read_u32_le(elf_bytes, ph_off) else { return empty }
+        let .Some(p_offset) = read_u64_le(elf_bytes, ph_off + 8) else { return empty }
+        let .Some(p_vaddr) = read_u64_le(elf_bytes, ph_off + 16) else { return empty }
+        let .Some(p_filesz) = read_u64_le(elf_bytes, ph_off + 32) else { return empty }
+
+        let .Some(seg_end) = checked_add(p_offset, p_filesz) else { continue }
+        if seg_end > file_len {
+            continue
+        }
+
+        if p_type == PT_LOAD {
+            loads.push(LoadSegment {
+                p_offset
+                p_vaddr
+                p_filesz
+            })
+        } else if p_type == PT_DYNAMIC && !has_dyn {
+            dyn_off = p_offset
+            dyn_size = p_filesz
+            has_dyn = true
+        }
+    }
+
+    if !has_dyn || dyn_size < 16 {
+        return empty
+    }
+    let .Some(dyn_end) = checked_add(dyn_off, dyn_size) else { return empty }
+    if dyn_end > file_len {
+        return empty
+    }
+
+    let strtab_vaddr: Option<u64> = .None
+    let strsz: Option<u64> = .None
+    let runpath_off: Option<u64> = .None
+    let rpath_off: Option<u64> = .None
+
+    loop (cur: u64 = dyn_off) {
+        let .Some(entry_end) = checked_add(cur, 16) else { break }
+        if entry_end > dyn_end {
+            break
+        }
+        let .Some(d_tag) = read_u64_le(elf_bytes, cur) else { break }
+        let .Some(d_val) = read_u64_le(elf_bytes, cur + 8) else { break }
+        if d_tag == DT_NULL {
+            break
+        } else if d_tag == DT_STRTAB {
+            strtab_vaddr = .Some(d_val)
+        } else if d_tag == DT_STRSZ {
+            strsz = .Some(d_val)
+        } else if d_tag == DT_RUNPATH {
+            runpath_off = .Some(d_val)
+        } else if d_tag == DT_RPATH {
+            rpath_off = .Some(d_val)
+        }
+        continue(entry_end)
+    }
+
+    let .Some(raw_strtab) = strtab_vaddr else { return empty }
+    let chosen_rel = match runpath_off {
+        .Some(v) => v
+        .None => match rpath_off {
+            .Some(v) => v
+            .None => return empty
+        }
+    }
+
+    let strtab_file_off = match vaddr_to_offset(loads.view_of(), raw_strtab, file_len) {
+        .Some(off) => off
+        .None => {
+            if loads.is_empty() && raw_strtab < file_len {
+                raw_strtab
+            } else {
+                return empty
+            }
+        }
+    }
+
+    let strtab_limit = match strsz {
+        .Some(sz) => {
+            let .Some(end) = checked_add(strtab_file_off, sz) else { return empty }
+            if end > file_len {
+                file_len
+            } else {
+                end
+            }
+        }
+        .None => file_len
+    }
+
+    let .Some(str_start) = checked_add(strtab_file_off, chosen_rel) else { return empty }
+    let .Some(raw_paths) = read_cstr(elf_bytes, str_start, strtab_limit) else { return empty }
+    split_colon_paths(raw_paths)
+}
+
+priv fn push_unique_dir(mut out: Vec<TaggedDir>, mut seen: Set<str>, move entry: TaggedDir) {
+    if entry.dir.is_empty() {
+        return
+    }
+    if seen.insert(entry.dir.clone()) {
+        out.push(move entry)
+    }
+}
+
+priv fn pkg_config_sibling_lib(pc_dir: str) -> Option<str> {
+    let parent = std.path.parent(pc_dir) catch { NotFound { .. } => return .None }
+    if parent.is_empty() {
+        return .None
+    }
+    if pc_dir.ends_with("/pkgconfig") || parent.ends_with("/lib") || parent.ends_with("/lib64") {
+        .Some(parent)
+    } else {
+        .Some(std.path.join(parent, "lib"))
+    }
+}
+
+priv fn collect_tagged_search_dirs(extra_dirs: Vec<str>) -> Vec<TaggedDir> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<TaggedDir> = []
+    let seen: Set<str> = Set.new()
+
+    // 1. Explicit caller-provided directories
+    for i in 0..extra_dirs.len() {
+        push_unique_dir(mut out, mut seen, TaggedDir {
+            dir: extra_dirs[i].clone()
+            source: "extra_dirs"
+        })
+    }
+
+    // 2. LD_LIBRARY_PATH
+    if std.sys.Env.var("LD_LIBRARY_PATH") is .Some(ld_path) {
+        let parts = split_colon_paths(ld_path)
+        for i in 0..parts.len() {
+            push_unique_dir(mut out, mut seen, TaggedDir {
+                dir: parts[i].clone()
+                source: "LD_LIBRARY_PATH"
+            })
+        }
+    }
+
+    // 3. /proc/self/exe ELF64 DT_RUNPATH / DT_RPATH (works on NixOS with zero hardcoded store paths)
+    let self_exe = std.sys.Fs.read("/proc/self/exe") catch { std.sys.IoError { .. } => [] }
+    if !self_exe.is_empty() {
+        let runpaths = extract_elf64_runpath(self_exe.view_of())
+        for i in 0..runpaths.len() {
+            push_unique_dir(mut out, mut seen, TaggedDir {
+                dir: runpaths[i].clone()
+                source: "elf_runpath"
+            })
+        }
+    }
+
+    // 4. PKG_CONFIG_PATH sibling ../lib
+    if std.sys.Env.var("PKG_CONFIG_PATH") is .Some(pc_path) {
+        let parts = split_colon_paths(pc_path)
+        for i in 0..parts.len() {
+            if pkg_config_sibling_lib(parts[i]) is .Some(candidate) {
+                push_unique_dir(mut out, mut seen, TaggedDir {
+                    dir: candidate
+                    source: "PKG_CONFIG_PATH"
+                })
+            }
+        }
+    }
+
+    // 5. Standard distro FHS library directories
+    let std_dirs: Vec<str> = [
+        "/lib/x86_64-linux-gnu",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib64",
+        "/lib64",
+        "/usr/lib",
+        "/lib",
+        "/lib/aarch64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu"
+    ]
+    for i in 0..std_dirs.len() {
+        push_unique_dir(mut out, mut seen, TaggedDir {
+            dir: std_dirs[i].clone()
+            source: "system_default"
+        })
+    }
+
+    out
+}
+
+pub fn discover_library_search_dirs(extra_dirs: Vec<str>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let tagged = collect_tagged_search_dirs(extra_dirs)
+    let out: Vec<str> = Vec.with_capacity(tagged.len())
+    for i in 0..tagged.len() {
+        out.push(tagged[i].dir.clone())
+    }
+    out
+}
+
+pub fn resolve_sys_lib(link_name: str, extra_dirs: Vec<str>) -> Option<ResolvedSysLib> needs { std.sys.Env, std.sys.Fs } {
+    let soname = map_link_name_to_soname(link_name)?
+    let dirs = collect_tagged_search_dirs(extra_dirs)
+    for i in 0..dirs.len() {
+        let entry = dirs[i]
+        let candidate = std.path.join(entry.dir, soname)
+        let ok = std.sys.Fs.exists(candidate) catch { std.sys.IoError { .. } => false }
+        if ok {
+            return .Some(ResolvedSysLib {
+                link_name: link_name.clone()
+                soname
+                full_path: candidate
+                search_source: entry.source
+            })
+        }
+    }
+    .None
+}

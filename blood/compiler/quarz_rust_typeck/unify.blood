@@ -1,0 +1,2069 @@
+namespace quarz_rust_typeck
+
+// Hindley-Milner union-find unification, occurs check, autoref/deref method
+// resolution, and expression type checker for quarz_rust_typeck.
+
+pub const MAX_UNIFY_DEPTH: u32 = 64
+pub const MAX_DEREF_STEPS: u32 = 16
+pub const MAX_EXPR_DEPTH: u32 = 64
+
+/// Inference variable constraint kind.
+@derive(Copy, Eq)
+pub enum VarKind {
+    General
+    Int
+    Float
+}
+
+/// Union-find entry for a single inference type variable.
+@derive(Copy)
+pub struct VarEntry {
+    pub kind: VarKind
+    pub parent: Option<u32>
+    pub binding: Option<u32>
+}
+
+/// Local variable binding inside a function body scope.
+pub struct LocalBinding {
+    pub name: str
+    pub ty: u32
+    pub is_mut: bool
+}
+
+/// Diagnostic emitted during type checking or unification.
+pub struct TypeError {
+    pub start: u64
+    pub end: u64
+    pub msg: str
+}
+
+/// Hindley-Milner inference context with union-find table and recorded types.
+pub struct InferCtx {
+    pub vars: Vec<VarEntry>
+    pub errors: Vec<TypeError>
+    pub expr_types: Map<u64, u32>
+    pub self_ty: u32
+    pub generics: Vec<GenericParamDef>
+}
+
+/// Result returned from checking a single function body.
+pub struct BodyCheckResult {
+    pub ret_ty: u32
+    pub body_ty: u32
+    pub errors: Vec<TypeError>
+    pub expr_types: Map<u64, u32>
+}
+
+/// Autoref adjustment applied to a method receiver.
+@derive(Copy, Eq)
+pub enum AutoRefKind {
+    None
+    Ref
+    RefMut
+}
+
+/// Resolved method call target after deref/autoref search.
+pub struct MethodCallResolution {
+    pub sig: FnSig
+    pub receiver_ty: u32
+    pub autoref: AutoRefKind
+    pub deref_steps: u32
+    pub is_trait_method: bool
+    pub trait_id: Option<u32>
+}
+
+pub fn new_infer_ctx() -> InferCtx {
+    InferCtx {
+        vars: [],
+        errors: [],
+        expr_types: Map.new(),
+        self_ty: TY_ID_ERROR,
+        generics: [],
+    }
+}
+
+fn push_error(mut ctx: InferCtx, start: u64, end: u64, msg: str) {
+    ctx.errors.push(TypeError {
+        start: start,
+        end: end,
+        msg: msg.clone(),
+    })
+}
+
+fn record_expr_ty(mut ctx: InferCtx, node_id: u64, ty: u32) -> u32 {
+    ctx.expr_types.insert(node_id, ty)
+    ty
+}
+
+fn ensure_var_slot(mut ctx: InferCtx, var_id: u32, kind: VarKind) {
+    let target = var_id.to_u64()
+    let need = target + 1
+    if (ctx.vars.len() < need) {
+        ctx.vars.reserve(need - ctx.vars.len())
+        while (ctx.vars.len() < need) {
+            ctx.vars.push(VarEntry {
+                kind: .General,
+                parent: .None,
+                binding: .None,
+            })
+        }
+    }
+    if (ctx.vars[target].kind == .General && kind != .General) {
+        ctx.vars[target].kind = kind
+    }
+}
+
+/// Allocate a fresh general inference variable and intern its TyId.
+pub fn fresh_var(mut ctx: InferCtx, mut arena: TyArena) -> u32 {
+    let id = fresh_ty_var(mut arena)
+    ensure_var_slot(mut ctx, id, .General)
+    ty_infer(mut arena, id)
+}
+
+/// Allocate a fresh integer literal inference variable (`{int}`).
+pub fn fresh_int_var(mut ctx: InferCtx, mut arena: TyArena) -> u32 {
+    let id = fresh_ty_var(mut arena)
+    ensure_var_slot(mut ctx, id, .Int)
+    ty_infer_int(mut arena, id)
+}
+
+/// Allocate a fresh floating-point literal inference variable (`{float}`).
+pub fn fresh_float_var(mut ctx: InferCtx, mut arena: TyArena) -> u32 {
+    let id = fresh_ty_var(mut arena)
+    ensure_var_slot(mut ctx, id, .Float)
+    ty_infer_float(mut arena, id)
+}
+
+/// Find the union-find root for `var_id` with path compression.
+pub fn find_var_root(mut ctx: InferCtx, var_id: u32) -> u32 {
+    ensure_var_slot(mut ctx, var_id, .General)
+    let cur = var_id
+    let steps: u32 = 0
+    while (steps < MAX_UNIFY_DEPTH) {
+        let p = ctx.vars[cur.to_u64()].parent
+        if (p is .Some(next) && next != cur) {
+            cur = next
+            steps += 1
+        } else {
+            break
+        }
+    }
+    let root = cur
+    // Path compression.
+    let c2 = var_id
+    let s2: u32 = 0
+    while (c2 != root && s2 < MAX_UNIFY_DEPTH) {
+        let p = ctx.vars[c2.to_u64()].parent
+        if (p is .Some(next) && next != root) {
+            ctx.vars[c2.to_u64()].parent = .Some(root)
+            c2 = next
+            s2 += 1
+        } else {
+            break
+        }
+    }
+    root
+}
+
+fn infer_var_of_kind(k: TyKind) -> Option<(u32, VarKind)> {
+    match k {
+        .Infer(v) => .Some((v, .General))
+        .InferInt(v) => .Some((v, .Int))
+        .InferFloat(v) => .Some((v, .Float))
+        _ => .None
+    }
+}
+
+fn more_specific_var_kind(a: VarKind, b: VarKind) -> Option<VarKind> {
+    if (a == b) {
+        return .Some(a)
+    }
+    if (a == .General) {
+        return .Some(b)
+    }
+    if (b == .General) {
+        return .Some(a)
+    }
+    .None
+}
+
+fn resolve_ty_shallow_depth(mut ctx: InferCtx, arena: TyArena, id: u32, depth: u32) -> u32 {
+    if (depth >= MAX_UNIFY_DEPTH) {
+        return TY_ID_ERROR
+    }
+    let k = ty_kind(arena, id)
+    if (infer_var_of_kind(k) is .Some((v, vk))) {
+        ensure_var_slot(mut ctx, v, vk)
+        let root = find_var_root(mut ctx, v)
+        if (ctx.vars[root.to_u64()].binding is .Some(bound)) {
+            if (bound == id) {
+                return id
+            }
+            return resolve_ty_shallow_depth(mut ctx, arena, bound, depth + 1)
+        }
+    }
+    id
+}
+
+/// Follow top-level union-find bindings for `id` without recursing into children.
+pub fn resolve_ty(mut ctx: InferCtx, arena: TyArena, id: u32) -> u32 {
+    resolve_ty_shallow_depth(mut ctx, arena, id, 0)
+}
+
+fn finalize_ty_depth(mut ctx: InferCtx, mut arena: TyArena, id: u32, depth: u32) -> u32 {
+    if (depth >= MAX_UNIFY_DEPTH) {
+        return TY_ID_ERROR
+    }
+    let cur = resolve_ty_shallow_depth(mut ctx, arena, id, depth)
+    let next = depth + 1
+    match ty_kind(arena, cur) {
+        .Prim(_) => cur
+        .InferInt(v) => {
+            ensure_var_slot(mut ctx, v, .Int)
+            let root = find_var_root(mut ctx, v)
+            ctx.vars[root.to_u64()].binding = .Some(TY_ID_I32)
+            TY_ID_I32
+        }
+        .InferFloat(v) => {
+            ensure_var_slot(mut ctx, v, .Float)
+            let root = find_var_root(mut ctx, v)
+            ctx.vars[root.to_u64()].binding = .Some(TY_ID_F64)
+            TY_ID_F64
+        }
+        .Infer(v) => {
+            ensure_var_slot(mut ctx, v, .General)
+            let root = find_var_root(mut ctx, v)
+            match ctx.vars[root.to_u64()].kind {
+                .Int => {
+                    ctx.vars[root.to_u64()].binding = .Some(TY_ID_I32)
+                    TY_ID_I32
+                }
+                .Float => {
+                    ctx.vars[root.to_u64()].binding = .Some(TY_ID_F64)
+                    TY_ID_F64
+                }
+                .General => cur
+            }
+        }
+        .Ref(is_mut, inner) => {
+            let ni = finalize_ty_depth(mut ctx, mut arena, inner, next)
+            if (ni == inner) { return cur }
+            ty_ref(mut arena, is_mut, ni)
+        }
+        .Slice(elem) => {
+            let ne = finalize_ty_depth(mut ctx, mut arena, elem, next)
+            if (ne == elem) { return cur }
+            ty_slice(mut arena, ne)
+        }
+        .Array(elem, len) => {
+            let ne = finalize_ty_depth(mut ctx, mut arena, elem, next)
+            if (ne == elem) { return cur }
+            ty_array(mut arena, ne, len)
+        }
+        .Ptr(is_mut, inner) => {
+            let ni = finalize_ty_depth(mut ctx, mut arena, inner, next)
+            if (ni == inner) { return cur }
+            ty_ptr(mut arena, is_mut, ni)
+        }
+        .Tuple(elems) => {
+            let changed = false
+            let out: Vec<u32> = Vec.with_capacity(elems.len())
+            for i in 0..elems.len() {
+                let ne = finalize_ty_depth(mut ctx, mut arena, elems[i], next)
+                if (ne != elems[i]) { changed = true }
+                out.push(ne)
+            }
+            if (!changed) { return cur }
+            ty_tuple(mut arena, out)
+        }
+        .Adt(adt_id, args) => {
+            let changed = false
+            let out: Vec<u32> = Vec.with_capacity(args.len())
+            for i in 0..args.len() {
+                let na = finalize_ty_depth(mut ctx, mut arena, args[i], next)
+                if (na != args[i]) { changed = true }
+                out.push(na)
+            }
+            if (!changed) { return cur }
+            ty_adt(mut arena, adt_id, out)
+        }
+        .FnPtr(params, ret) => {
+            let changed = false
+            let out: Vec<u32> = Vec.with_capacity(params.len())
+            for i in 0..params.len() {
+                let np = finalize_ty_depth(mut ctx, mut arena, params[i], next)
+                if (np != params[i]) { changed = true }
+                out.push(np)
+            }
+            let nr = finalize_ty_depth(mut ctx, mut arena, ret, next)
+            if (nr != ret) { changed = true }
+            if (!changed) { return cur }
+            ty_fn_ptr(mut arena, out, nr)
+        }
+        .Assoc(tid, self_ty, name) => {
+            let ns = finalize_ty_depth(mut ctx, mut arena, self_ty, next)
+            if (ns == self_ty) { return cur }
+            ty_assoc(mut arena, tid, ns, name)
+        }
+        .Param(_, _) => cur
+        .DynTrait(_) => cur
+        .ImplTrait(_) => cur
+        .Error => cur
+    }
+}
+
+/// Deeply resolve `id`, applying default fallbacks (`i32` for int vars, `f64` for float vars).
+pub fn finalize_ty(mut ctx: InferCtx, mut arena: TyArena, id: u32) -> u32 {
+    finalize_ty_depth(mut ctx, mut arena, id, 0)
+}
+
+fn occurs_in_depth(mut ctx: InferCtx, arena: TyArena, root_var: u32, ty_id: u32, depth: u32) -> bool {
+    if (depth >= MAX_UNIFY_DEPTH) {
+        return true
+    }
+    let resolved = resolve_ty_shallow_depth(mut ctx, arena, ty_id, depth)
+    let next = depth + 1
+    match ty_kind(arena, resolved) {
+        .Infer(v) => find_var_root(mut ctx, v) == root_var
+        .InferInt(v) => find_var_root(mut ctx, v) == root_var
+        .InferFloat(v) => find_var_root(mut ctx, v) == root_var
+        .Ref(_, inner) => occurs_in_depth(mut ctx, arena, root_var, inner, next)
+        .Slice(elem) => occurs_in_depth(mut ctx, arena, root_var, elem, next)
+        .Array(elem, _) => occurs_in_depth(mut ctx, arena, root_var, elem, next)
+        .Ptr(_, inner) => occurs_in_depth(mut ctx, arena, root_var, inner, next)
+        .Tuple(elems) => {
+            for i in 0..elems.len() {
+                if (occurs_in_depth(mut ctx, arena, root_var, elems[i], next)) {
+                    return true
+                }
+            }
+            false
+        }
+        .Adt(_, args) => {
+            for i in 0..args.len() {
+                if (occurs_in_depth(mut ctx, arena, root_var, args[i], next)) {
+                    return true
+                }
+            }
+            false
+        }
+        .FnPtr(params, ret) => {
+            for i in 0..params.len() {
+                if (occurs_in_depth(mut ctx, arena, root_var, params[i], next)) {
+                    return true
+                }
+            }
+            occurs_in_depth(mut ctx, arena, root_var, ret, next)
+        }
+        .Assoc(_, self_ty, _) => occurs_in_depth(mut ctx, arena, root_var, self_ty, next)
+        _ => false
+    }
+}
+
+/// Occurs check with recursion capped at MAX_UNIFY_DEPTH (64).
+pub fn occurs_in(mut ctx: InferCtx, arena: TyArena, var_id: u32, ty_id: u32) -> bool {
+    let root = find_var_root(mut ctx, var_id)
+    occurs_in_depth(mut ctx, arena, root, ty_id, 0)
+}
+
+fn bind_var(mut ctx: InferCtx, arena: TyArena, var_id: u32, vk: VarKind, target_ty: u32) -> Result<u32, str> {
+    ensure_var_slot(mut ctx, var_id, vk)
+    let root = find_var_root(mut ctx, var_id)
+    let effective_kind = ctx.vars[root.to_u64()].kind
+    if (effective_kind == .Int) {
+        match ty_kind(arena, target_ty) {
+            .Prim(p) => {
+                if (!is_int_prim(p) && p != .Never) {
+                    let msg = format_ty(arena, target_ty)
+                    return .Err("cannot unify integer literal with $msg")
+                }
+            }
+            .Error => {}
+            _ => {
+                let msg = format_ty(arena, target_ty)
+                return .Err("cannot unify integer literal with $msg")
+            }
+        }
+    } else if (effective_kind == .Float) {
+        match ty_kind(arena, target_ty) {
+            .Prim(p) => {
+                if (!is_float_prim(p) && p != .Never) {
+                    let msg = format_ty(arena, target_ty)
+                    return .Err("cannot unify float literal with $msg")
+                }
+            }
+            .Error => {}
+            _ => {
+                let msg = format_ty(arena, target_ty)
+                return .Err("cannot unify float literal with $msg")
+            }
+        }
+    }
+    if (occurs_in_depth(mut ctx, arena, root, target_ty, 0)) {
+        return .Err("occurs check failed: cyclic type")
+    }
+    ctx.vars[root.to_u64()].binding = .Some(target_ty)
+    .Ok(target_ty)
+}
+
+fn unify_depth(mut ctx: InferCtx, mut arena: TyArena, a: u32, b: u32, depth: u32) -> Result<u32, str> {
+    if (depth >= MAX_UNIFY_DEPTH) {
+        return .Err("unification depth limit exceeded")
+    }
+    let ra = resolve_ty_shallow_depth(mut ctx, arena, a, depth)
+    let rb = resolve_ty_shallow_depth(mut ctx, arena, b, depth)
+    if (ra == rb) {
+        return .Ok(ra)
+    }
+    if (ra == TY_ID_ERROR) {
+        return .Ok(rb)
+    }
+    if (rb == TY_ID_ERROR) {
+        return .Ok(ra)
+    }
+    if (ra == TY_ID_NEVER) {
+        return .Ok(rb)
+    }
+    if (rb == TY_ID_NEVER) {
+        return .Ok(ra)
+    }
+
+    let ka = ty_kind(arena, ra)
+    let kb = ty_kind(arena, rb)
+    let va_opt = infer_var_of_kind(ka)
+    let vb_opt = infer_var_of_kind(kb)
+
+    if (va_opt is .Some((va, vka)) && vb_opt is .Some((vb, vkb))) {
+        ensure_var_slot(mut ctx, va, vka)
+        ensure_var_slot(mut ctx, vb, vkb)
+        let root_a = find_var_root(mut ctx, va)
+        let root_b = find_var_root(mut ctx, vb)
+        if (root_a == root_b) {
+            return .Ok(ra)
+        }
+        let kind_a = ctx.vars[root_a.to_u64()].kind
+        let kind_b = ctx.vars[root_b.to_u64()].kind
+        let .Some(merged) = more_specific_var_kind(kind_a, kind_b) else {
+            return .Err("cannot unify integer literal with float literal")
+        }
+        ctx.vars[root_b.to_u64()].parent = .Some(root_a)
+        ctx.vars[root_a.to_u64()].kind = merged
+        if (merged == .Int) {
+            return .Ok(ty_infer_int(mut arena, root_a))
+        }
+        if (merged == .Float) {
+            return .Ok(ty_infer_float(mut arena, root_a))
+        }
+        return .Ok(ty_infer(mut arena, root_a))
+    }
+    if (va_opt is .Some((va, vka))) {
+        return bind_var(mut ctx, arena, va, vka, rb)
+    }
+    if (vb_opt is .Some((vb, vkb))) {
+        return bind_var(mut ctx, arena, vb, vkb, ra)
+    }
+
+    let next = depth + 1
+    match ka {
+        .Prim(pa) => match kb {
+            .Prim(pb) => {
+                if (prim_ty_id(pa) == prim_ty_id(pb)) {
+                    return .Ok(ra)
+                }
+                let fa = format_ty(arena, ra)
+                let fb = format_ty(arena, rb)
+                .Err("type mismatch: expected $fa, found $fb")
+            }
+            _ => {
+                let fa = format_ty(arena, ra)
+                let fb = format_ty(arena, rb)
+                .Err("type mismatch: expected $fa, found $fb")
+            }
+        }
+        .Ref(ma, ia) => match kb {
+            .Ref(mb, ib) => {
+                if (ma != mb) {
+                    let fa = format_ty(arena, ra)
+                    let fb = format_ty(arena, rb)
+                    return .Err("mutability mismatch: expected $fa, found $fb")
+                }
+                let inner = unify_depth(mut ctx, mut arena, ia, ib, next)?
+                .Ok(ty_ref(mut arena, ma, inner))
+            }
+            _ => {
+                let fa = format_ty(arena, ra)
+                let fb = format_ty(arena, rb)
+                .Err("type mismatch: expected $fa, found $fb")
+            }
+        }
+        .Slice(ea) => match kb {
+            .Slice(eb) => {
+                let elem = unify_depth(mut ctx, mut arena, ea, eb, next)?
+                .Ok(ty_slice(mut arena, elem))
+            }
+            _ => {
+                let fa = format_ty(arena, ra)
+                let fb = format_ty(arena, rb)
+                .Err("type mismatch: expected $fa, found $fb")
+            }
+        }
+        .Array(ea, la) => match kb {
+            .Array(eb, lb) => {
+                if (la != lb) {
+                    return .Err("array length mismatch: expected $la, found $lb")
+                }
+                let elem = unify_depth(mut ctx, mut arena, ea, eb, next)?
+                .Ok(ty_array(mut arena, elem, la))
+            }
+            _ => {
+                let fa = format_ty(arena, ra)
+                let fb = format_ty(arena, rb)
+                .Err("type mismatch: expected $fa, found $fb")
+            }
+        }
+        .Ptr(ma, ia) => match kb {
+            .Ptr(mb, ib) => {
+                if (ma != mb) {
+                    let fa = format_ty(arena, ra)
+                    let fb = format_ty(arena, rb)
+                    return .Err("pointer mutability mismatch: expected $fa, found $fb")
+                }
+                let inner = unify_depth(mut ctx, mut arena, ia, ib, next)?
+                .Ok(ty_ptr(mut arena, ma, inner))
+            }
+            _ => {
+                let fa = format_ty(arena, ra)
+                let fb = format_ty(arena, rb)
+                .Err("type mismatch: expected $fa, found $fb")
+            }
+        }
+        .Tuple(ea) => match kb {
+            .Tuple(eb) => {
+                if (ea.len() != eb.len()) {
+                    return .Err("tuple arity mismatch")
+                }
+                let out: Vec<u32> = Vec.with_capacity(ea.len())
+                for i in 0..ea.len() {
+                    let u = unify_depth(mut ctx, mut arena, ea[i], eb[i], next)?
+                    out.push(u)
+                }
+                .Ok(ty_tuple(mut arena, out))
+            }
+            _ => {
+                let fa = format_ty(arena, ra)
+                let fb = format_ty(arena, rb)
+                .Err("type mismatch: expected $fa, found $fb")
+            }
+        }
+        .Adt(ida, argsa) => match kb {
+            .Adt(idb, argsb) => {
+                if (ida != idb) {
+                    let fa = format_ty(arena, ra)
+                    let fb = format_ty(arena, rb)
+                    return .Err("ADT mismatch: expected $fa, found $fb")
+                }
+                if (argsa.len() != argsb.len()) {
+                    return .Err("generic argument count mismatch")
+                }
+                let out: Vec<u32> = Vec.with_capacity(argsa.len())
+                for i in 0..argsa.len() {
+                    let u = unify_depth(mut ctx, mut arena, argsa[i], argsb[i], next)?
+                    out.push(u)
+                }
+                .Ok(ty_adt(mut arena, ida, out))
+            }
+            _ => {
+                let fa = format_ty(arena, ra)
+                let fb = format_ty(arena, rb)
+                .Err("type mismatch: expected $fa, found $fb")
+            }
+        }
+        .FnPtr(pa, reta) => match kb {
+            .FnPtr(pb, retb) => {
+                if (pa.len() != pb.len()) {
+                    return .Err("function arity mismatch")
+                }
+                let out_p: Vec<u32> = Vec.with_capacity(pa.len())
+                for i in 0..pa.len() {
+                    let u = unify_depth(mut ctx, mut arena, pa[i], pb[i], next)?
+                    out_p.push(u)
+                }
+                let out_r = unify_depth(mut ctx, mut arena, reta, retb, next)?
+                .Ok(ty_fn_ptr(mut arena, out_p, out_r))
+            }
+            _ => {
+                let fa = format_ty(arena, ra)
+                let fb = format_ty(arena, rb)
+                .Err("type mismatch: expected $fa, found $fb")
+            }
+        }
+        .Param(ia, na) => match kb {
+            .Param(ib, nb) => {
+                if (ia == ib && na == nb) {
+                    return .Ok(ra)
+                }
+                let fa = format_ty(arena, ra)
+                let fb = format_ty(arena, rb)
+                .Err("type parameter mismatch: expected $fa, found $fb")
+            }
+            _ => {
+                let fa = format_ty(arena, ra)
+                let fb = format_ty(arena, rb)
+                .Err("type mismatch: expected $fa, found $fb")
+            }
+        }
+        .Assoc(ta, sa, na) => match kb {
+            .Assoc(tb, sb, nb) => {
+                if (ta == tb && na == nb) {
+                    let ns = unify_depth(mut ctx, mut arena, sa, sb, next)?
+                    return .Ok(ty_assoc(mut arena, ta, ns, na))
+                }
+                let fa = format_ty(arena, ra)
+                let fb = format_ty(arena, rb)
+                .Err("associated type mismatch: expected $fa, found $fb")
+            }
+            _ => {
+                let fa = format_ty(arena, ra)
+                let fb = format_ty(arena, rb)
+                .Err("type mismatch: expected $fa, found $fb")
+            }
+        }
+        .DynTrait(ta) => match kb {
+            .DynTrait(tb) => {
+                if (ta == tb) { return .Ok(ra) }
+                let fa = format_ty(arena, ra)
+                let fb = format_ty(arena, rb)
+                .Err("trait object mismatch: expected $fa, found $fb")
+            }
+            _ => {
+                let fa = format_ty(arena, ra)
+                let fb = format_ty(arena, rb)
+                .Err("type mismatch: expected $fa, found $fb")
+            }
+        }
+        .ImplTrait(ta) => match kb {
+            .ImplTrait(tb) => {
+                if (ta == tb) { return .Ok(ra) }
+                let fa = format_ty(arena, ra)
+                let fb = format_ty(arena, rb)
+                .Err("impl trait mismatch: expected $fa, found $fb")
+            }
+            _ => {
+                let fa = format_ty(arena, ra)
+                let fb = format_ty(arena, rb)
+                .Err("type mismatch: expected $fa, found $fb")
+            }
+        }
+        .Infer(_) => .Ok(rb)
+        .InferInt(_) => .Ok(rb)
+        .InferFloat(_) => .Ok(rb)
+        .Error => .Ok(rb)
+    }
+}
+
+/// Unify two types inside `ctx` and `arena`, returning the unified TyId or an error message.
+pub fn unify(mut ctx: InferCtx, mut arena: TyArena, a: u32, b: u32) -> Result<u32, str> {
+    unify_depth(mut ctx, mut arena, a, b, 0)
+}
+
+fn unify_or_report(mut ctx: InferCtx, mut arena: TyArena, a: u32, b: u32, start: u64, end: u64) -> u32 {
+    match unify(mut ctx, mut arena, a, b) {
+        .Ok(u) => u
+        .Err(msg) => {
+            push_error(mut ctx, start, end, msg)
+            TY_ID_ERROR
+        }
+    }
+}
+
+// ---------- UTF-8 safe source & AST scanning helpers ----------
+
+fn unify_clamp(src: str, pos: u64) -> u64 {
+    let n = src.len()
+    if (pos >= n) {
+        return n
+    }
+    src.floor_char_boundary(pos)
+}
+
+fn unify_slice(src: str, start: u64, end: u64) -> str {
+    let n = src.len()
+    let lo = unify_clamp(src, if (start > n) { n } else { start })
+    let hi = unify_clamp(src, if (end > n) { n } else { end })
+    if (hi <= lo) {
+        return ""
+    }
+    src[lo..hi].clone()
+}
+
+fn unify_node_text(src: str, ast: quarz_rust_parser.Ast, node_id: u64) -> str {
+    if (node_id >= ast.nodes.len()) {
+        return ""
+    }
+    let node = ast.nodes[node_id]
+    unify_slice(src, node.start, node.end)
+}
+
+fn unify_child_count(ast: quarz_rust_parser.Ast, node_id: u64) -> u64 {
+    if (node_id >= ast.nodes.len()) {
+        return 0
+    }
+    ast.nodes[node_id].child_len
+}
+
+fn unify_child_id(ast: quarz_rust_parser.Ast, node_id: u64, idx: u64) -> u64 {
+    let node = ast.nodes[node_id]
+    let slot = node.child_start + idx
+    if (slot >= ast.children.len()) {
+        return 0
+    }
+    ast.children[slot]
+}
+
+fn is_ws_byte(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn is_digit_byte(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn is_id_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+fn is_id_cont(b: u8) -> bool {
+    is_id_start(b) || is_digit_byte(b)
+}
+
+fn skip_ws(src: str, start: u64, end: u64) -> u64 {
+    let i = start
+    while (i < end && is_ws_byte(src.byte(i))) {
+        i += 1
+    }
+    i
+}
+
+fn parse_tuple_index(s: str) -> Option<u64> {
+    let t = s.trim()
+    if (t.len() == 0) {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if (!is_digit_byte(b)) {
+            return .None
+        }
+        acc = acc * 10 + (b - 48).to_u64()
+    }
+    .Some(acc)
+}
+
+fn extract_pattern_ident(raw: str) -> str {
+    let t = raw.trim()
+    if (t.starts_with("ref ")) {
+        t = unify_slice(t, 4, t.len()).trim()
+    }
+    if (t.starts_with("mut ")) {
+        t = unify_slice(t, 4, t.len()).trim()
+    }
+    if (t.starts_with("&mut ")) {
+        t = unify_slice(t, 5, t.len()).trim()
+    } else if (t.starts_with("&")) {
+        t = unify_slice(t, 1, t.len()).trim()
+    }
+    let i: u64 = 0
+    if (i < t.len() && is_id_start(t.byte(i))) {
+        let j = i + 1
+        while (j < t.len() && is_id_cont(t.byte(j))) {
+            j += 1
+        }
+        return unify_slice(t, i, j)
+    }
+    ""
+}
+
+fn extract_method_name(src: str, recv_end: u64, call_end: u64) -> str {
+    let hi = if (call_end > src.len()) { src.len() } else { call_end }
+    let i = skip_ws(src, recv_end, hi)
+    if (i < hi && src.byte(i) == 46) {
+        i = skip_ws(src, i + 1, hi)
+    }
+    if (i + 2 < hi && src.byte(i) == 114 && src.byte(i + 1) == 35 && is_id_start(src.byte(i + 2))) {
+        let j = i + 3
+        while (j < hi && is_id_cont(src.byte(j))) {
+            j += 1
+        }
+        return unify_slice(src, i + 2, j)
+    }
+    if (i < hi && is_id_start(src.byte(i))) {
+        let j = i + 1
+        while (j < hi && is_id_cont(src.byte(j))) {
+            j += 1
+        }
+        return unify_slice(src, i, j)
+    }
+    ""
+}
+
+fn split_path_pair(path: str) -> Option<(str, str)> {
+    let t = path.trim()
+    let n = t.len()
+    let last: Option<u64> = .None
+    let angle: i32 = 0
+    let i: u64 = 0
+    while (i + 1 < n) {
+        let b = t.byte(i)
+        if (b == 60) {
+            angle += 1
+        } else if (b == 62 && angle > 0) {
+            angle -= 1
+        } else if (b == 58 && t.byte(i + 1) == 58 && angle == 0) {
+            last = .Some(i)
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    let .Some(cut) = last else {
+        return .None
+    }
+    let prefix = unify_slice(t, 0, cut).trim()
+    let name = unify_slice(t, cut + 2, n).trim()
+    .Some((prefix, name))
+}
+
+fn strip_turbofish(seg: str) -> str {
+    let t = seg.trim()
+    if (t.ends_with(">")) {
+        for i in 0..t.len() {
+            if (t.byte(i) == 60) {
+                let head = unify_slice(t, 0, i).trim()
+                if (head.ends_with("::")) {
+                    return unify_slice(head, 0, head.len() - 2).trim()
+                }
+                return head
+            }
+        }
+    }
+    t
+}
+
+// ---------- Local scope helpers ----------
+
+fn clone_locals(locals: Vec<LocalBinding>) -> Vec<LocalBinding> {
+    let out: Vec<LocalBinding> = Vec.with_capacity(locals.len())
+    for i in 0..locals.len() {
+        out.push(LocalBinding {
+            name: locals[i].name.clone(),
+            ty: locals[i].ty,
+            is_mut: locals[i].is_mut,
+        })
+    }
+    out
+}
+
+fn lookup_local(locals: Vec<LocalBinding>, name: str) -> Option<u32> {
+    let i = locals.len()
+    while (i > 0) {
+        i -= 1
+        if (locals[i].name == name) {
+            return .Some(locals[i].ty)
+        }
+    }
+    .None
+}
+
+// ---------- Generic instantiation & method lookup ----------
+
+fn fresh_subst_for_count(mut ctx: InferCtx, mut arena: TyArena, count: u64) -> Vec<u32> {
+    let subst: Vec<u32> = Vec.with_capacity(count)
+    for _ in 0..count {
+        subst.push(fresh_var(mut ctx, mut arena))
+    }
+    subst
+}
+
+fn count_ty_generics(generics: Vec<GenericParamDef>) -> u64 {
+    let n: u64 = 0
+    for i in 0..generics.len() {
+        if (!generics[i].is_lifetime && !generics[i].is_const) {
+            n += 1
+        }
+    }
+    n
+}
+
+fn clone_fn_sig_u(sig: FnSig) -> FnSig {
+    let params: Vec<FnParamDef> = Vec.with_capacity(sig.params.len())
+    for i in 0..sig.params.len() {
+        params.push(FnParamDef {
+            name: sig.params[i].name.clone(),
+            ty: sig.params[i].ty,
+            raw_ty: sig.params[i].raw_ty.clone(),
+            is_mut: sig.params[i].is_mut,
+        })
+    }
+    let generics: Vec<GenericParamDef> = Vec.with_capacity(sig.generics.len())
+    for i in 0..sig.generics.len() {
+        let bs: Vec<str> = Vec.with_capacity(sig.generics[i].bounds.len())
+        for j in 0..sig.generics[i].bounds.len() {
+            bs.push(sig.generics[i].bounds[j].clone())
+        }
+        generics.push(GenericParamDef {
+            name: sig.generics[i].name.clone(),
+            index: sig.generics[i].index,
+            is_lifetime: sig.generics[i].is_lifetime,
+            is_const: sig.generics[i].is_const,
+            bounds: bs,
+        })
+    }
+    FnSig {
+        id: sig.id,
+        name: sig.name.clone(),
+        is_pub: sig.is_pub,
+        is_const: sig.is_const,
+        is_async: sig.is_async,
+        is_unsafe: sig.is_unsafe,
+        generics: generics,
+        params: params,
+        ret_ty: sig.ret_ty,
+        raw_ret: sig.raw_ret.clone(),
+        receiver: sig.receiver,
+        has_body: sig.has_body,
+        body_node: sig.body_node,
+        node_id: sig.node_id,
+    }
+}
+
+fn instantiate_fn_sig(mut ctx: InferCtx, mut arena: TyArena, sig: FnSig, subst: Vec<u32>) -> FnSig {
+    let out = clone_fn_sig_u(sig)
+    for p in mut out.params {
+        p.ty = subst_ty(mut arena, p.ty, subst)
+    }
+    out.ret_ty = subst_ty(mut arena, out.ret_ty, subst)
+    let _ = ctx
+    out
+}
+
+fn impl_matches_self(arena: TyArena, imp: ImplDef, target_ty: u32) -> bool {
+    if (imp.is_blanket) {
+        return true
+    }
+    let ka = ty_kind(arena, imp.self_ty)
+    let kb = ty_kind(arena, target_ty)
+    match ka {
+        .Adt(ida, _) => match kb {
+            .Adt(idb, _) => ida == idb
+            _ => false
+        }
+        .Prim(pa) => match kb {
+            .Prim(pb) => prim_ty_id(pa) == prim_ty_id(pb)
+            _ => false
+        }
+        .Slice(_) => match kb {
+            .Slice(_) => true
+            _ => false
+        }
+        .Array(_, la) => match kb {
+            .Array(_, lb) => la == lb
+            _ => false
+        }
+        .Ref(ma, _) => match kb {
+            .Ref(mb, _) => ma == mb
+            _ => false
+        }
+        .Tuple(ea) => match kb {
+            .Tuple(eb) => ea.len() == eb.len()
+            _ => false
+        }
+        _ => ty_eq(arena, imp.self_ty, target_ty)
+    }
+}
+
+fn receiver_matches_autoref(sig_recv: ReceiverKind, wanted: AutoRefKind) -> bool {
+    match wanted {
+        .None => sig_recv == .Value
+        .Ref => sig_recv == .Ref
+        .RefMut => sig_recv == .RefMut
+    }
+}
+
+fn find_method_on_ty_exact(
+    mut ctx: InferCtx,
+    mut arena: TyArena,
+    table: ItemTable,
+    base_ty: u32,
+    name: str,
+    wanted: AutoRefKind,
+    deref_steps: u32,
+    trait_only: bool,
+) -> Option<MethodCallResolution> {
+    for i in 0..table.impls.len() {
+        let imp = table.impls[i]
+        if (trait_only && !imp.is_trait_impl) {
+            continue
+        }
+        if (!trait_only && imp.is_trait_impl) {
+            continue
+        }
+        if (!impl_matches_self(arena, imp, base_ty)) {
+            continue
+        }
+        for j in 0..imp.methods.len() {
+            let m = imp.methods[j]
+            if (m.name != name) {
+                continue
+            }
+            if (!receiver_matches_autoref(m.receiver, wanted)) {
+                continue
+            }
+            let subst: Vec<u32> = []
+            match ty_kind(arena, base_ty) {
+                .Adt(_, args) => {
+                    for k in 0..args.len() {
+                        subst.push(args[k])
+                    }
+                }
+                _ => {}
+            }
+            let extra = count_ty_generics(imp.generics) + count_ty_generics(m.generics)
+            while (subst.len() < extra) {
+                subst.push(fresh_var(mut ctx, mut arena))
+            }
+            let inst = instantiate_fn_sig(mut ctx, mut arena, m, subst)
+            let recv_out = match wanted {
+                .None => base_ty
+                .Ref => ty_ref(mut arena, false, base_ty)
+                .RefMut => ty_ref(mut arena, true, base_ty)
+            }
+            return .Some(MethodCallResolution {
+                sig: inst,
+                receiver_ty: recv_out,
+                autoref: wanted,
+                deref_steps: deref_steps,
+                is_trait_method: imp.is_trait_impl,
+                trait_id: imp.trait_id,
+            })
+        }
+    }
+    .None
+}
+
+/// Resolve a method on `recv_ty` using Rust-style automatic deref and autoref (`T`, `&T`, `&mut T`).
+pub fn resolve_method_autoref(
+    mut ctx: InferCtx,
+    mut arena: TyArena,
+    table: ItemTable,
+    recv_ty: u32,
+    name: str,
+) -> Option<MethodCallResolution> {
+    let cur = resolve_ty(mut ctx, arena, recv_ty)
+    let steps: u32 = 0
+    while (steps <= MAX_DEREF_STEPS) {
+        // Inherent impls first: T, &T, &mut T.
+        if (find_method_on_ty_exact(mut ctx, mut arena, table, cur, name, .None, steps, false) is .Some(rm)) {
+            return .Some(rm)
+        }
+        if (find_method_on_ty_exact(mut ctx, mut arena, table, cur, name, .Ref, steps, false) is .Some(rm)) {
+            return .Some(rm)
+        }
+        if (find_method_on_ty_exact(mut ctx, mut arena, table, cur, name, .RefMut, steps, false) is .Some(rm)) {
+            return .Some(rm)
+        }
+        // Then trait impls: T, &T, &mut T.
+        if (find_method_on_ty_exact(mut ctx, mut arena, table, cur, name, .None, steps, true) is .Some(rm)) {
+            return .Some(rm)
+        }
+        if (find_method_on_ty_exact(mut ctx, mut arena, table, cur, name, .Ref, steps, true) is .Some(rm)) {
+            return .Some(rm)
+        }
+        if (find_method_on_ty_exact(mut ctx, mut arena, table, cur, name, .RefMut, steps, true) is .Some(rm)) {
+            return .Some(rm)
+        }
+        // Auto-deref through references.
+        match ty_kind(arena, cur) {
+            .Ref(_, inner) => {
+                cur = resolve_ty(mut ctx, arena, inner)
+                steps += 1
+            }
+            _ => break
+        }
+    }
+    .None
+}
+
+fn find_assoc_fn(
+    mut ctx: InferCtx,
+    mut arena: TyArena,
+    table: ItemTable,
+    prefix: str,
+    name: str,
+) -> Option<FnSig> {
+    let target_ty = resolve_type_text_in_scope(table, mut arena, prefix, ctx.generics, ctx.self_ty)
+    // Try inherent impls first.
+    for i in 0..table.impls.len() {
+        let imp = table.impls[i]
+        if (imp.is_trait_impl) {
+            continue
+        }
+        if (target_ty != TY_ID_ERROR && impl_matches_self(arena, imp, target_ty)) {
+            for j in 0..imp.methods.len() {
+                if (imp.methods[j].name == name) {
+                    let subst = fresh_subst_for_count(mut ctx, mut arena, count_ty_generics(imp.generics) + count_ty_generics(imp.methods[j].generics))
+                    return .Some(instantiate_fn_sig(mut ctx, mut arena, imp.methods[j], subst))
+                }
+            }
+        }
+    }
+    // Try trait impls.
+    for i in 0..table.impls.len() {
+        let imp = table.impls[i]
+        if (!imp.is_trait_impl) {
+            continue
+        }
+        if (target_ty != TY_ID_ERROR && impl_matches_self(arena, imp, target_ty)) {
+            for j in 0..imp.methods.len() {
+                if (imp.methods[j].name == name) {
+                    let subst = fresh_subst_for_count(mut ctx, mut arena, count_ty_generics(imp.generics) + count_ty_generics(imp.methods[j].generics))
+                    return .Some(instantiate_fn_sig(mut ctx, mut arena, imp.methods[j], subst))
+                }
+            }
+        }
+    }
+    // Try Trait::method directly.
+    if (find_trait(table, strip_turbofish(prefix)) is .Some(tid)) {
+        let td = table.traits[tid.to_u64()]
+        for j in 0..td.methods.len() {
+            if (td.methods[j].name == name) {
+                let subst = fresh_subst_for_count(mut ctx, mut arena, count_ty_generics(td.generics) + count_ty_generics(td.methods[j].generics))
+                return .Some(instantiate_fn_sig(mut ctx, mut arena, td.methods[j], subst))
+            }
+        }
+    }
+    .None
+}
+
+// ---------- Literal type inference ----------
+
+fn infer_lit_ty(mut ctx: InferCtx, mut arena: TyArena, raw: str) -> u32 {
+    let t = raw.trim()
+    if (t.len() == 0) {
+        return TY_ID_ERROR
+    }
+    if (t == "true" || t == "false") {
+        return TY_ID_BOOL
+    }
+    if (t.byte(0) == 39) {
+        return TY_ID_CHAR
+    }
+    if (t.byte(0) == 34 || t.starts_with("r\"") || t.starts_with("r#")) {
+        return ty_ref(mut arena, false, TY_ID_STR)
+    }
+    if (t.starts_with("b\"")) {
+        return ty_ref(mut arena, false, ty_slice(mut arena, TY_ID_U8))
+    }
+    if (t.starts_with("b'")) {
+        return TY_ID_U8
+    }
+    // Check explicit numeric suffixes.
+    if (t.ends_with("u128")) { return TY_ID_U128 }
+    if (t.ends_with("i128")) { return TY_ID_I128 }
+    if (t.ends_with("usize")) { return TY_ID_USIZE }
+    if (t.ends_with("isize")) { return TY_ID_ISIZE }
+    if (t.ends_with("u64")) { return TY_ID_U64 }
+    if (t.ends_with("i64")) { return TY_ID_I64 }
+    if (t.ends_with("u32")) { return TY_ID_U32 }
+    if (t.ends_with("i32")) { return TY_ID_I32 }
+    if (t.ends_with("u16")) { return TY_ID_U16 }
+    if (t.ends_with("i16")) { return TY_ID_I16 }
+    if (t.ends_with("u8")) { return TY_ID_U8 }
+    if (t.ends_with("i8")) { return TY_ID_I8 }
+    if (t.ends_with("f32")) { return TY_ID_F32 }
+    if (t.ends_with("f64")) { return TY_ID_F64 }
+    // Untyped float literal if it contains `.` or exponent (`e`/`E` without hex `0x`).
+    if (t.contains(".") || (!t.starts_with("0x") && !t.starts_with("0X") && (t.contains("e") || t.contains("E")))) {
+        return fresh_float_var(mut ctx, mut arena)
+    }
+    fresh_int_var(mut ctx, mut arena)
+}
+
+fn infer_prim_assoc_const(prefix: str, name: str) -> Option<u32> {
+    if (parse_prim_name(prefix) is .Some(p)) {
+        if (name == "BITS") {
+            return .Some(TY_ID_U32)
+        }
+        if (name == "MIN" || name == "MAX") {
+            return .Some(prim_ty_id(p))
+        }
+        if (name == "MAX_STR_LEN" && is_int_prim(p)) {
+            return .Some(TY_ID_USIZE)
+        }
+    }
+    .None
+}
+
+// ---------- Field projection ----------
+
+fn field_ty_of_adt(mut ctx: InferCtx, mut arena: TyArena, table: ItemTable, adt_id: u32, args: Vec<u32>, field_name: str) -> u32 {
+    let idx = adt_id.to_u64()
+    if (idx >= table.adts.len()) {
+        return TY_ID_ERROR
+    }
+    let adt = table.adts[idx]
+    for i in 0..adt.fields.len() {
+        if (adt.fields[i].name == field_name) {
+            let fty = adt.fields[i].ty
+            if (args.len() > 0) {
+                return subst_ty(mut arena, fty, args)
+            }
+            return fty
+        }
+    }
+    let _ = ctx
+    TY_ID_ERROR
+}
+
+fn resolve_field_access(mut ctx: InferCtx, mut arena: TyArena, table: ItemTable, base_ty: u32, field_name: str) -> u32 {
+    let cur = resolve_ty(mut ctx, arena, base_ty)
+    let steps: u32 = 0
+    while (steps <= MAX_DEREF_STEPS) {
+        match ty_kind(arena, cur) {
+            .Ref(_, inner) => {
+                cur = resolve_ty(mut ctx, arena, inner)
+                steps += 1
+            }
+            .Adt(adt_id, args) => {
+                return field_ty_of_adt(mut ctx, mut arena, table, adt_id, args, field_name)
+            }
+            .Tuple(elems) => {
+                if (parse_tuple_index(field_name) is .Some(ti) && ti < elems.len()) {
+                    return elems[ti]
+                }
+                return TY_ID_ERROR
+            }
+            _ => return TY_ID_ERROR
+        }
+    }
+    TY_ID_ERROR
+}
+
+// ---------- Expression type checker ----------
+
+fn check_stmt_list_block(
+    table: ItemTable,
+    mut arena: TyArena,
+    mut ctx: InferCtx,
+    src: str,
+    ast: quarz_rust_parser.Ast,
+    block_id: u64,
+    locals: Vec<LocalBinding>,
+    expected: Option<u32>,
+    ret_ty: u32,
+    depth: u32,
+) -> u32 {
+    let scope = clone_locals(locals)
+    let count = unify_child_count(ast, block_id)
+    let result_ty = TY_ID_UNIT
+    for i in 0..count {
+        let cid = unify_child_id(ast, block_id, i)
+        if (cid >= ast.nodes.len()) {
+            continue
+        }
+        let child = ast.nodes[cid]
+        let is_last = i + 1 == count
+        if (child.kind == .StmtLet) {
+            let pat_raw = ""
+            let ann_ty: Option<u32> = .None
+            let init_node: Option<u64> = .None
+            let lc = unify_child_count(ast, cid)
+            for j in 0..lc {
+                let lcid = unify_child_id(ast, cid, j)
+                let lk = ast.nodes[lcid].kind
+                if (lk == .Pattern && pat_raw.len() == 0) {
+                    pat_raw = unify_node_text(src, ast, lcid)
+                } else if (lk == .TypeRef || lk == .TypeQualified || lk == .TypePreciseCapture) {
+                    let raw = unify_node_text(src, ast, lcid)
+                    ann_ty = .Some(resolve_type_text_in_scope(table, mut arena, raw, ctx.generics, ctx.self_ty))
+                } else if (lk != .Attr && init_node is .None) {
+                    init_node = .Some(lcid)
+                }
+            }
+            let bind_ty = if (ann_ty is .Some(aty)) {
+                if (init_node is .Some(inid)) {
+                    let ity = check_expr_depth(table, mut arena, mut ctx, src, ast, inid, scope, .Some(aty), ret_ty, depth + 1)
+                    unify_or_report(mut ctx, mut arena, aty, ity, child.start, child.end)
+                } else {
+                    aty
+                }
+            } else if (init_node is .Some(inid)) {
+                check_expr_depth(table, mut arena, mut ctx, src, ast, inid, scope, .None, ret_ty, depth + 1)
+            } else {
+                fresh_var(mut ctx, mut arena)
+            }
+            let bname = extract_pattern_ident(pat_raw)
+            if (bname.len() > 0 && bname != "_") {
+                scope.push(LocalBinding {
+                    name: bname,
+                    ty: bind_ty,
+                    is_mut: pat_raw.contains("mut "),
+                })
+            }
+            result_ty = TY_ID_UNIT
+        } else if (child.kind == .StmtExpr) {
+            let has_semi = (child.aux & quarz_rust_parser.FLAG_SEMI) != 0
+            let ec = unify_child_count(ast, cid)
+            if (ec > 0) {
+                let expr_id = unify_child_id(ast, cid, 0)
+                let exp_for_stmt: Option<u32> = if (is_last && !has_semi) { expected } else { .None }
+                let ety = check_expr_depth(table, mut arena, mut ctx, src, ast, expr_id, scope, exp_for_stmt, ret_ty, depth + 1)
+                if (is_last && !has_semi) {
+                    result_ty = ety
+                } else {
+                    result_ty = TY_ID_UNIT
+                }
+            }
+        } else if (child.kind == .StmtEmpty || child.kind == .StmtItem) {
+            result_ty = TY_ID_UNIT
+        } else {
+            let exp_for_tail: Option<u32> = if (is_last) { expected } else { .None }
+            result_ty = check_expr_depth(table, mut arena, mut ctx, src, ast, cid, scope, exp_for_tail, ret_ty, depth + 1)
+        }
+    }
+    if (expected is .Some(exp)) {
+        result_ty = unify_or_report(mut ctx, mut arena, exp, result_ty, ast.nodes[block_id].start, ast.nodes[block_id].end)
+    }
+    record_expr_ty(mut ctx, block_id, result_ty)
+}
+
+fn check_call_args(
+    table: ItemTable,
+    mut arena: TyArena,
+    mut ctx: InferCtx,
+    src: str,
+    ast: quarz_rust_parser.Ast,
+    node_id: u64,
+    start_child: u64,
+    param_tys: Vec<u32>,
+    locals: Vec<LocalBinding>,
+    ret_ty: u32,
+    depth: u32,
+) {
+    let count = unify_child_count(ast, node_id)
+    let arg_idx: u64 = 0
+    for i in start_child..count {
+        let aid = unify_child_id(ast, node_id, i)
+        let exp: Option<u32> = if (arg_idx < param_tys.len()) {
+            .Some(param_tys[arg_idx])
+        } else {
+            .None
+        }
+        let aty = check_expr_depth(table, mut arena, mut ctx, src, ast, aid, locals, exp, ret_ty, depth + 1)
+        if (exp is .Some(pty)) {
+            let node = ast.nodes[aid]
+            let _ = unify_or_report(mut ctx, mut arena, pty, aty, node.start, node.end)
+        }
+        arg_idx += 1
+    }
+}
+
+fn check_expr_depth(
+    table: ItemTable,
+    mut arena: TyArena,
+    mut ctx: InferCtx,
+    src: str,
+    ast: quarz_rust_parser.Ast,
+    node_id: u64,
+    locals: Vec<LocalBinding>,
+    expected: Option<u32>,
+    ret_ty: u32,
+    depth: u32,
+) -> u32 {
+    if (depth >= MAX_EXPR_DEPTH || node_id >= ast.nodes.len()) {
+        return TY_ID_ERROR
+    }
+    let node = ast.nodes[node_id]
+    let next = depth + 1
+    let res_ty = match node.kind {
+        .Block => {
+            return check_stmt_list_block(table, mut arena, mut ctx, src, ast, node_id, locals, expected, ret_ty, next)
+        }
+        .ExprLit => {
+            let raw = unify_node_text(src, ast, node_id)
+            infer_lit_ty(mut ctx, mut arena, raw)
+        }
+        .ExprIdent => {
+            let name = unify_node_text(src, ast, node_id).trim()
+            if (lookup_local(locals, name) is .Some(lty)) {
+                lty
+            } else if (find_const(table, name) is .Some(cid)) {
+                table.consts[cid.to_u64()].ty
+            } else if (find_fn(table, name) is .Some(fid)) {
+                let fsig = table.fns[fid.to_u64()]
+                let subst = fresh_subst_for_count(mut ctx, mut arena, count_ty_generics(fsig.generics))
+                let inst = instantiate_fn_sig(mut ctx, mut arena, fsig, subst)
+                let pts: Vec<u32> = Vec.with_capacity(inst.params.len())
+                for i in 0..inst.params.len() {
+                    pts.push(inst.params[i].ty)
+                }
+                ty_fn_ptr(mut arena, pts, inst.ret_ty)
+            } else if (find_adt(table, name) is .Some(aid)) {
+                let subst = fresh_subst_for_count(mut ctx, mut arena, count_ty_generics(table.adts[aid.to_u64()].generics))
+                ty_adt(mut arena, aid, subst)
+            } else {
+                TY_ID_ERROR
+            }
+        }
+        .ExprPath => {
+            let path = unify_node_text(src, ast, node_id).trim()
+            if (split_path_pair(path) is .Some((prefix, name))) {
+                let clean_prefix = strip_turbofish(prefix)
+                let clean_name = strip_turbofish(name)
+                if (infer_prim_assoc_const(clean_prefix, clean_name) is .Some(pcty)) {
+                    pcty
+                } else if (find_adt(table, clean_prefix) is .Some(aid)) {
+                    let adt = table.adts[aid.to_u64()]
+                    let found_var = for i in 0..adt.variants.len() {
+                        if (adt.variants[i].name == clean_name) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if (found_var) {
+                        let subst = fresh_subst_for_count(mut ctx, mut arena, count_ty_generics(adt.generics))
+                        ty_adt(mut arena, aid, subst)
+                    } else if (find_assoc_fn(mut ctx, mut arena, table, clean_prefix, clean_name) is .Some(fsig)) {
+                        let pts: Vec<u32> = Vec.with_capacity(fsig.params.len())
+                        for i in 0..fsig.params.len() {
+                            pts.push(fsig.params[i].ty)
+                        }
+                        ty_fn_ptr(mut arena, pts, fsig.ret_ty)
+                    } else {
+                        TY_ID_ERROR
+                    }
+                } else if (find_assoc_fn(mut ctx, mut arena, table, clean_prefix, clean_name) is .Some(fsig)) {
+                    let pts: Vec<u32> = Vec.with_capacity(fsig.params.len())
+                    for i in 0..fsig.params.len() {
+                        pts.push(fsig.params[i].ty)
+                    }
+                    ty_fn_ptr(mut arena, pts, fsig.ret_ty)
+                } else {
+                    TY_ID_ERROR
+                }
+            } else {
+                let clean = strip_turbofish(path)
+                if (lookup_local(locals, clean) is .Some(lty)) {
+                    lty
+                } else if (find_const(table, clean) is .Some(cid)) {
+                    table.consts[cid.to_u64()].ty
+                } else if (find_fn(table, clean) is .Some(fid)) {
+                    let fsig = table.fns[fid.to_u64()]
+                    let subst = fresh_subst_for_count(mut ctx, mut arena, count_ty_generics(fsig.generics))
+                    let inst = instantiate_fn_sig(mut ctx, mut arena, fsig, subst)
+                    let pts: Vec<u32> = Vec.with_capacity(inst.params.len())
+                    for i in 0..inst.params.len() {
+                        pts.push(inst.params[i].ty)
+                    }
+                    ty_fn_ptr(mut arena, pts, inst.ret_ty)
+                } else {
+                    TY_ID_ERROR
+                }
+            }
+        }
+        .ExprParen => {
+            if (unify_child_count(ast, node_id) > 0) {
+                let inner = unify_child_id(ast, node_id, 0)
+                return check_expr_depth(table, mut arena, mut ctx, src, ast, inner, locals, expected, ret_ty, next)
+            }
+            TY_ID_UNIT
+        }
+        .ExprField => {
+            if (unify_child_count(ast, node_id) >= 2) {
+                let base_id = unify_child_id(ast, node_id, 0)
+                let field_id = unify_child_id(ast, node_id, 1)
+                let base_ty = check_expr_depth(table, mut arena, mut ctx, src, ast, base_id, locals, .None, ret_ty, next)
+                let fname = unify_node_text(src, ast, field_id).trim()
+                resolve_field_access(mut ctx, mut arena, table, base_ty, fname)
+            } else {
+                TY_ID_ERROR
+            }
+        }
+        .ExprIndex => {
+            if (unify_child_count(ast, node_id) >= 2) {
+                let base_id = unify_child_id(ast, node_id, 0)
+                let idx_id = unify_child_id(ast, node_id, 1)
+                let base_ty = check_expr_depth(table, mut arena, mut ctx, src, ast, base_id, locals, .None, ret_ty, next)
+                let idx_ty = check_expr_depth(table, mut arena, mut ctx, src, ast, idx_id, locals, .None, ret_ty, next)
+                let cur = resolve_ty(mut ctx, arena, base_ty)
+                let steps: u32 = 0
+                while (steps < MAX_DEREF_STEPS) {
+                    match ty_kind(arena, cur) {
+                        .Ref(_, inner) => {
+                            cur = resolve_ty(mut ctx, arena, inner)
+                            steps += 1
+                        }
+                        _ => break
+                    }
+                }
+                let is_range = ast.nodes[idx_id].kind == .ExprRange
+                let _ = idx_ty
+                match ty_kind(arena, cur) {
+                    .Slice(elem) => if (is_range) { ty_slice(mut arena, elem) } else { elem }
+                    .Array(elem, _) => if (is_range) { ty_slice(mut arena, elem) } else { elem }
+                    .Prim(.Str) => if (is_range) { TY_ID_STR } else { TY_ID_ERROR }
+                    _ => TY_ID_ERROR
+                }
+            } else {
+                TY_ID_ERROR
+            }
+        }
+        .ExprUnary => {
+            if (unify_child_count(ast, node_id) > 0) {
+                let rhs_id = unify_child_id(ast, node_id, 0)
+                let op = node.aux
+                let rhs_ty = check_expr_depth(table, mut arena, mut ctx, src, ast, rhs_id, locals, .None, ret_ty, next)
+                if (op == quarz_rust_parser.unary_op_code(.Ref)) {
+                    ty_ref(mut arena, false, rhs_ty)
+                } else if (op == quarz_rust_parser.unary_op_code(.RefMut)) {
+                    ty_ref(mut arena, true, rhs_ty)
+                } else if (op == quarz_rust_parser.unary_op_code(.Deref)) {
+                    let cur = resolve_ty(mut ctx, arena, rhs_ty)
+                    match ty_kind(arena, cur) {
+                        .Ref(_, inner) => inner
+                        .Ptr(_, inner) => inner
+                        _ => fresh_var(mut ctx, mut arena)
+                    }
+                } else if (op == quarz_rust_parser.unary_op_code(.Neg)) {
+                    rhs_ty
+                } else if (op == quarz_rust_parser.unary_op_code(.Not)) {
+                    rhs_ty
+                } else {
+                    rhs_ty
+                }
+            } else {
+                TY_ID_ERROR
+            }
+        }
+        .ExprRawRef => {
+            if (unify_child_count(ast, node_id) > 0) {
+                let rhs_id = unify_child_id(ast, node_id, 0)
+                let rhs_ty = check_expr_depth(table, mut arena, mut ctx, src, ast, rhs_id, locals, .None, ret_ty, next)
+                ty_ptr(mut arena, node.aux != 0, rhs_ty)
+            } else {
+                TY_ID_ERROR
+            }
+        }
+        .ExprBinary => {
+            if (unify_child_count(ast, node_id) >= 2) {
+                let lid = unify_child_id(ast, node_id, 0)
+                let rid = unify_child_id(ast, node_id, 1)
+                let op = node.aux
+                let is_cmp = op == quarz_rust_parser.binary_op_code(.Eq)
+                    || op == quarz_rust_parser.binary_op_code(.Ne)
+                    || op == quarz_rust_parser.binary_op_code(.Lt)
+                    || op == quarz_rust_parser.binary_op_code(.Le)
+                    || op == quarz_rust_parser.binary_op_code(.Gt)
+                    || op == quarz_rust_parser.binary_op_code(.Ge)
+                let is_logic = op == quarz_rust_parser.binary_op_code(.And)
+                    || op == quarz_rust_parser.binary_op_code(.Or)
+                let is_shift = op == quarz_rust_parser.binary_op_code(.Shl)
+                    || op == quarz_rust_parser.binary_op_code(.Shr)
+                let lty = check_expr_depth(table, mut arena, mut ctx, src, ast, lid, locals, .None, ret_ty, next)
+                let rty = check_expr_depth(table, mut arena, mut ctx, src, ast, rid, locals, .None, ret_ty, next)
+                if (is_logic) {
+                    let _ = unify_or_report(mut ctx, mut arena, TY_ID_BOOL, lty, ast.nodes[lid].start, ast.nodes[lid].end)
+                    let _ = unify_or_report(mut ctx, mut arena, TY_ID_BOOL, rty, ast.nodes[rid].start, ast.nodes[rid].end)
+                    TY_ID_BOOL
+                } else if (is_cmp) {
+                    let _ = unify_or_report(mut ctx, mut arena, lty, rty, node.start, node.end)
+                    TY_ID_BOOL
+                } else if (is_shift) {
+                    lty
+                } else {
+                    unify_or_report(mut ctx, mut arena, lty, rty, node.start, node.end)
+                }
+            } else {
+                TY_ID_ERROR
+            }
+        }
+        .ExprAssign => {
+            if (unify_child_count(ast, node_id) >= 2) {
+                let lid = unify_child_id(ast, node_id, 0)
+                let rid = unify_child_id(ast, node_id, 1)
+                let lty = check_expr_depth(table, mut arena, mut ctx, src, ast, lid, locals, .None, ret_ty, next)
+                let rty = check_expr_depth(table, mut arena, mut ctx, src, ast, rid, locals, .Some(lty), ret_ty, next)
+                let _ = unify_or_report(mut ctx, mut arena, lty, rty, node.start, node.end)
+            }
+            TY_ID_UNIT
+        }
+        .ExprAssignOp => {
+            if (unify_child_count(ast, node_id) >= 2) {
+                let lid = unify_child_id(ast, node_id, 0)
+                let rid = unify_child_id(ast, node_id, 1)
+                let lty = check_expr_depth(table, mut arena, mut ctx, src, ast, lid, locals, .None, ret_ty, next)
+                let rty = check_expr_depth(table, mut arena, mut ctx, src, ast, rid, locals, .None, ret_ty, next)
+                let is_shift = node.aux == quarz_rust_parser.binary_op_code(.ShlAssign)
+                    || node.aux == quarz_rust_parser.binary_op_code(.ShrAssign)
+                if (!is_shift) {
+                    let _ = unify_or_report(mut ctx, mut arena, lty, rty, node.start, node.end)
+                }
+            }
+            TY_ID_UNIT
+        }
+        .ExprCast => {
+            if (unify_child_count(ast, node_id) >= 2) {
+                let expr_id = unify_child_id(ast, node_id, 0)
+                let ty_id = unify_child_id(ast, node_id, 1)
+                let _ = check_expr_depth(table, mut arena, mut ctx, src, ast, expr_id, locals, .None, ret_ty, next)
+                let raw = unify_node_text(src, ast, ty_id)
+                resolve_type_text_in_scope(table, mut arena, raw, ctx.generics, ctx.self_ty)
+            } else {
+                TY_ID_ERROR
+            }
+        }
+        .ExprTuple => {
+            let count = unify_child_count(ast, node_id)
+            if (count == 0) {
+                TY_ID_UNIT
+            } else {
+                let elems: Vec<u32> = Vec.with_capacity(count)
+                for i in 0..count {
+                    let eid = unify_child_id(ast, node_id, i)
+                    elems.push(check_expr_depth(table, mut arena, mut ctx, src, ast, eid, locals, .None, ret_ty, next))
+                }
+                ty_tuple(mut arena, elems)
+            }
+        }
+        .ExprArray => {
+            let count = unify_child_count(ast, node_id)
+            if (count == 0) {
+                let elem = fresh_var(mut ctx, mut arena)
+                ty_array(mut arena, elem, 0)
+            } else if (node.aux == 1) {
+                let elem = check_expr_depth(table, mut arena, mut ctx, src, ast, unify_child_id(ast, node_id, 0), locals, .None, ret_ty, next)
+                if (count >= 2) {
+                    let len_id = unify_child_id(ast, node_id, 1)
+                    let _ = check_expr_depth(table, mut arena, mut ctx, src, ast, len_id, locals, .Some(TY_ID_USIZE), ret_ty, next)
+                }
+                ty_array(mut arena, elem, 0)
+            } else {
+                let elem = check_expr_depth(table, mut arena, mut ctx, src, ast, unify_child_id(ast, node_id, 0), locals, .None, ret_ty, next)
+                for i in 1..count {
+                    let eid = unify_child_id(ast, node_id, i)
+                    let ety = check_expr_depth(table, mut arena, mut ctx, src, ast, eid, locals, .Some(elem), ret_ty, next)
+                    elem = unify_or_report(mut ctx, mut arena, elem, ety, ast.nodes[eid].start, ast.nodes[eid].end)
+                }
+                ty_array(mut arena, elem, count)
+            }
+        }
+        .ExprRange => {
+            let count = unify_child_count(ast, node_id)
+            let elem = if (count > 0) {
+                let first = check_expr_depth(table, mut arena, mut ctx, src, ast, unify_child_id(ast, node_id, 0), locals, .None, ret_ty, next)
+                if (count >= 2) {
+                    let second = check_expr_depth(table, mut arena, mut ctx, src, ast, unify_child_id(ast, node_id, 1), locals, .Some(first), ret_ty, next)
+                    unify_or_report(mut ctx, mut arena, first, second, node.start, node.end)
+                } else {
+                    first
+                }
+            } else {
+                fresh_var(mut ctx, mut arena)
+            }
+            let rname = if (node.aux == quarz_rust_parser.binary_op_code(.RangeEq)) { "RangeInclusive" } else { "Range" }
+            if (find_adt(table, rname) is .Some(rid)) {
+                ty_adt(mut arena, rid, [elem])
+            } else {
+                elem
+            }
+        }
+        .ExprStruct => {
+            let count = unify_child_count(ast, node_id)
+            if (count == 0) {
+                TY_ID_ERROR
+            } else {
+                let path_id = unify_child_id(ast, node_id, 0)
+                let path_raw = unify_node_text(src, ast, path_id).trim()
+                let name = strip_turbofish(path_raw)
+                if (split_path_pair(name) is .Some((_, tail))) {
+                    name = strip_turbofish(tail)
+                }
+                let adt_opt = find_adt(table, name)
+                let subst: Vec<u32> = []
+                let out_ty = if (adt_opt is .Some(aid)) {
+                    subst = fresh_subst_for_count(mut ctx, mut arena, count_ty_generics(table.adts[aid.to_u64()].generics))
+                    ty_adt(mut arena, aid, subst)
+                } else {
+                    TY_ID_ERROR
+                }
+                for i in 1..count {
+                    let fid = unify_child_id(ast, node_id, i)
+                    let fnode = ast.nodes[fid]
+                    if (fnode.kind == .FieldDef) {
+                        let fraw = unify_node_text(src, ast, fid)
+                        let fname = extract_pattern_ident(fraw)
+                        let expected_f: Option<u32> = if (adt_opt is .Some(aid)) {
+                            let ft = field_ty_of_adt(mut ctx, mut arena, table, aid, subst, fname)
+                            if (ft != TY_ID_ERROR) { .Some(ft) } else { .None }
+                        } else {
+                            .None
+                        }
+                        if (fnode.aux == 1 && unify_child_count(ast, fid) > 0) {
+                            let vid = unify_child_id(ast, fid, 0)
+                            let vty = check_expr_depth(table, mut arena, mut ctx, src, ast, vid, locals, expected_f, ret_ty, next)
+                            if (expected_f is .Some(ef)) {
+                                let _ = unify_or_report(mut ctx, mut arena, ef, vty, fnode.start, fnode.end)
+                            }
+                        } else if (lookup_local(locals, fname) is .Some(lty)) {
+                            if (expected_f is .Some(ef)) {
+                                let _ = unify_or_report(mut ctx, mut arena, ef, lty, fnode.start, fnode.end)
+                            }
+                        }
+                    } else {
+                        let _ = check_expr_depth(table, mut arena, mut ctx, src, ast, fid, locals, .Some(out_ty), ret_ty, next)
+                    }
+                }
+                out_ty
+            }
+        }
+        .ExprCall => {
+            let count = unify_child_count(ast, node_id)
+            if (count == 0) {
+                TY_ID_ERROR
+            } else {
+                let callee_id = unify_child_id(ast, node_id, 0)
+                let callee_ty = check_expr_depth(table, mut arena, mut ctx, src, ast, callee_id, locals, .None, ret_ty, next)
+                let cur_callee = resolve_ty(mut ctx, arena, callee_ty)
+                match ty_kind(arena, cur_callee) {
+                    .FnPtr(param_tys, fn_ret) => {
+                        check_call_args(table, mut arena, mut ctx, src, ast, node_id, 1, param_tys, locals, ret_ty, next)
+                        fn_ret
+                    }
+                    _ => {
+                        // Tuple struct or enum variant constructor.
+                        check_call_args(table, mut arena, mut ctx, src, ast, node_id, 1, [], locals, ret_ty, next)
+                        if (cur_callee != TY_ID_ERROR) {
+                            cur_callee
+                        } else {
+                            fresh_var(mut ctx, mut arena)
+                        }
+                    }
+                }
+            }
+        }
+        .ExprMethodCall => {
+            let count = unify_child_count(ast, node_id)
+            if (count == 0) {
+                TY_ID_ERROR
+            } else {
+                let recv_id = unify_child_id(ast, node_id, 0)
+                let recv_ty = check_expr_depth(table, mut arena, mut ctx, src, ast, recv_id, locals, .None, ret_ty, next)
+                let mname = extract_method_name(src, ast.nodes[recv_id].end, node.end)
+                if (resolve_method_autoref(mut ctx, mut arena, table, recv_ty, mname) is .Some(rm)) {
+                    let arg_params: Vec<u32> = []
+                    for i in 1..rm.sig.params.len() {
+                        arg_params.push(rm.sig.params[i].ty)
+                    }
+                    check_call_args(table, mut arena, mut ctx, src, ast, node_id, 1, arg_params, locals, ret_ty, next)
+                    rm.sig.ret_ty
+                } else {
+                    check_call_args(table, mut arena, mut ctx, src, ast, node_id, 1, [], locals, ret_ty, next)
+                    fresh_var(mut ctx, mut arena)
+                }
+            }
+        }
+        .ExprIf => {
+            let count = unify_child_count(ast, node_id)
+            if (count >= 2) {
+                let cond_id = unify_child_id(ast, node_id, 0)
+                let cond_ty = check_expr_depth(table, mut arena, mut ctx, src, ast, cond_id, locals, .Some(TY_ID_BOOL), ret_ty, next)
+                if (ast.nodes[cond_id].kind != .ExprLet) {
+                    let _ = unify_or_report(mut ctx, mut arena, TY_ID_BOOL, cond_ty, ast.nodes[cond_id].start, ast.nodes[cond_id].end)
+                }
+                let then_ty = check_expr_depth(table, mut arena, mut ctx, src, ast, unify_child_id(ast, node_id, 1), locals, expected, ret_ty, next)
+                if (count >= 3) {
+                    let else_ty = check_expr_depth(table, mut arena, mut ctx, src, ast, unify_child_id(ast, node_id, 2), locals, .Some(then_ty), ret_ty, next)
+                    unify_or_report(mut ctx, mut arena, then_ty, else_ty, node.start, node.end)
+                } else {
+                    let _ = unify_or_report(mut ctx, mut arena, TY_ID_UNIT, then_ty, node.start, node.end)
+                    TY_ID_UNIT
+                }
+            } else {
+                TY_ID_UNIT
+            }
+        }
+        .ExprMatch => {
+            let count = unify_child_count(ast, node_id)
+            if (count == 0) {
+                TY_ID_UNIT
+            } else {
+                let scrut_ty = check_expr_depth(table, mut arena, mut ctx, src, ast, unify_child_id(ast, node_id, 0), locals, .None, ret_ty, next)
+                let arm_ty: Option<u32> = expected
+                for i in 1..count {
+                    let aid = unify_child_id(ast, node_id, i)
+                    let ac = unify_child_count(ast, aid)
+                    if (ac == 0) {
+                        continue
+                    }
+                    let arm_scope = clone_locals(locals)
+                    let pat_id = unify_child_id(ast, aid, 0)
+                    let pname = extract_pattern_ident(unify_node_text(src, ast, pat_id))
+                    if (pname.len() > 0 && pname != "_") {
+                        arm_scope.push(LocalBinding { name: pname, ty: scrut_ty, is_mut: false })
+                    }
+                    if (ac >= 3) {
+                        let gid = unify_child_id(ast, aid, 1)
+                        let gty = check_expr_depth(table, mut arena, mut ctx, src, ast, gid, arm_scope, .Some(TY_ID_BOOL), ret_ty, next)
+                        let _ = unify_or_report(mut ctx, mut arena, TY_ID_BOOL, gty, ast.nodes[gid].start, ast.nodes[gid].end)
+                    }
+                    let body_id = unify_child_id(ast, aid, ac - 1)
+                    let bty = check_expr_depth(table, mut arena, mut ctx, src, ast, body_id, arm_scope, arm_ty, ret_ty, next)
+                    if (arm_ty is .Some(prev)) {
+                        arm_ty = .Some(unify_or_report(mut ctx, mut arena, prev, bty, ast.nodes[body_id].start, ast.nodes[body_id].end))
+                    } else {
+                        arm_ty = .Some(bty)
+                    }
+                }
+                arm_ty ?? TY_ID_UNIT
+            }
+        }
+        .ExprLoop => {
+            if (unify_child_count(ast, node_id) > 0) {
+                let _ = check_expr_depth(table, mut arena, mut ctx, src, ast, unify_child_id(ast, node_id, 0), locals, .Some(TY_ID_UNIT), ret_ty, next)
+            }
+            fresh_var(mut ctx, mut arena)
+        }
+        .ExprWhile => {
+            let count = unify_child_count(ast, node_id)
+            if (count >= 1) {
+                let cid = unify_child_id(ast, node_id, 0)
+                let cty = check_expr_depth(table, mut arena, mut ctx, src, ast, cid, locals, .Some(TY_ID_BOOL), ret_ty, next)
+                if (ast.nodes[cid].kind != .ExprLet) {
+                    let _ = unify_or_report(mut ctx, mut arena, TY_ID_BOOL, cty, ast.nodes[cid].start, ast.nodes[cid].end)
+                }
+            }
+            if (count >= 2) {
+                let _ = check_expr_depth(table, mut arena, mut ctx, src, ast, unify_child_id(ast, node_id, 1), locals, .Some(TY_ID_UNIT), ret_ty, next)
+            }
+            TY_ID_UNIT
+        }
+        .ExprFor => {
+            let count = unify_child_count(ast, node_id)
+            if (count >= 3) {
+                let pat_id = unify_child_id(ast, node_id, 0)
+                let iter_id = unify_child_id(ast, node_id, 1)
+                let body_id = unify_child_id(ast, node_id, 2)
+                let iter_ty = check_expr_depth(table, mut arena, mut ctx, src, ast, iter_id, locals, .None, ret_ty, next)
+                let elem_ty = match ty_kind(arena, resolve_ty(mut ctx, arena, iter_ty)) {
+                    .Slice(e) => e
+                    .Array(e, _) => e
+                    .Ref(_, inner) => match ty_kind(arena, resolve_ty(mut ctx, arena, inner)) {
+                        .Slice(e) => e
+                        .Array(e, _) => e
+                        _ => fresh_var(mut ctx, mut arena)
+                    }
+                    .Adt(_, args) => {
+                        if (args.len() > 0) { args[0] } else { fresh_var(mut ctx, mut arena) }
+                    }
+                    _ => fresh_var(mut ctx, mut arena)
+                }
+                let fscope = clone_locals(locals)
+                let pname = extract_pattern_ident(unify_node_text(src, ast, pat_id))
+                if (pname.len() > 0 && pname != "_") {
+                    fscope.push(LocalBinding { name: pname, ty: elem_ty, is_mut: false })
+                }
+                let _ = check_expr_depth(table, mut arena, mut ctx, src, ast, body_id, fscope, .Some(TY_ID_UNIT), ret_ty, next)
+            }
+            TY_ID_UNIT
+        }
+        .ExprClosure => {
+            let count = unify_child_count(ast, node_id)
+            let cscope = clone_locals(locals)
+            let param_tys: Vec<u32> = []
+            let ann_ret: Option<u32> = .None
+            let body_id: Option<u64> = .None
+            for i in 0..count {
+                let cid = unify_child_id(ast, node_id, i)
+                let ck = ast.nodes[cid].kind
+                if (ck == .Param) {
+                    let pname = ""
+                    let pty: Option<u32> = .None
+                    let pc = unify_child_count(ast, cid)
+                    for j in 0..pc {
+                        let pcid = unify_child_id(ast, cid, j)
+                        let pk = ast.nodes[pcid].kind
+                        if (pk == .Pattern) {
+                            pname = extract_pattern_ident(unify_node_text(src, ast, pcid))
+                        } else if (pk == .TypeRef || pk == .TypeQualified || pk == .TypePreciseCapture) {
+                            let raw = unify_node_text(src, ast, pcid)
+                            pty = .Some(resolve_type_text_in_scope(table, mut arena, raw, ctx.generics, ctx.self_ty))
+                        }
+                    }
+                    let final_pty = pty ?? fresh_var(mut ctx, mut arena)
+                    param_tys.push(final_pty)
+                    if (pname.len() > 0 && pname != "_") {
+                        cscope.push(LocalBinding { name: pname, ty: final_pty, is_mut: false })
+                    }
+                } else if ((ck == .TypeRef || ck == .TypeQualified || ck == .TypePreciseCapture) && ann_ret is .None) {
+                    let raw = unify_node_text(src, ast, cid)
+                    ann_ret = .Some(resolve_type_text_in_scope(table, mut arena, raw, ctx.generics, ctx.self_ty))
+                } else {
+                    body_id = .Some(cid)
+                }
+            }
+            let c_ret = if (body_id is .Some(bid)) {
+                let inner_ret = ann_ret ?? fresh_var(mut ctx, mut arena)
+                let bty = check_expr_depth(table, mut arena, mut ctx, src, ast, bid, cscope, ann_ret, inner_ret, next)
+                if (ann_ret is .Some(ar)) {
+                    unify_or_report(mut ctx, mut arena, ar, bty, node.start, node.end)
+                } else {
+                    bty
+                }
+            } else {
+                ann_ret ?? TY_ID_UNIT
+            }
+            ty_fn_ptr(mut arena, param_tys, c_ret)
+        }
+        .ExprReturn => {
+            if (unify_child_count(ast, node_id) > 0) {
+                let vid = unify_child_id(ast, node_id, 0)
+                let vty = check_expr_depth(table, mut arena, mut ctx, src, ast, vid, locals, .Some(ret_ty), ret_ty, next)
+                let _ = unify_or_report(mut ctx, mut arena, ret_ty, vty, node.start, node.end)
+            } else {
+                let _ = unify_or_report(mut ctx, mut arena, ret_ty, TY_ID_UNIT, node.start, node.end)
+            }
+            TY_ID_NEVER
+        }
+        .ExprBreak => {
+            if (unify_child_count(ast, node_id) > 0) {
+                let vid = unify_child_id(ast, node_id, 0)
+                let _ = check_expr_depth(table, mut arena, mut ctx, src, ast, vid, locals, .None, ret_ty, next)
+            }
+            TY_ID_NEVER
+        }
+        .ExprContinue => TY_ID_NEVER
+        .ExprTry => {
+            if (unify_child_count(ast, node_id) > 0) {
+                let inner = check_expr_depth(table, mut arena, mut ctx, src, ast, unify_child_id(ast, node_id, 0), locals, .None, ret_ty, next)
+                match ty_kind(arena, resolve_ty(mut ctx, arena, inner)) {
+                    .Adt(_, args) => {
+                        if (args.len() > 0) { args[0] } else { fresh_var(mut ctx, mut arena) }
+                    }
+                    _ => fresh_var(mut ctx, mut arena)
+                }
+            } else {
+                TY_ID_ERROR
+            }
+        }
+        .ExprAwait => {
+            if (unify_child_count(ast, node_id) > 0) {
+                let _ = check_expr_depth(table, mut arena, mut ctx, src, ast, unify_child_id(ast, node_id, 0), locals, .None, ret_ty, next)
+            }
+            fresh_var(mut ctx, mut arena)
+        }
+        .ExprLet => {
+            if (unify_child_count(ast, node_id) >= 2) {
+                let _ = check_expr_depth(table, mut arena, mut ctx, src, ast, unify_child_id(ast, node_id, 1), locals, .None, ret_ty, next)
+            }
+            TY_ID_BOOL
+        }
+        .ExprUnsafe => {
+            if (unify_child_count(ast, node_id) > 0) {
+                return check_expr_depth(table, mut arena, mut ctx, src, ast, unify_child_id(ast, node_id, 0), locals, expected, ret_ty, next)
+            }
+            TY_ID_UNIT
+        }
+        .ExprAsync => {
+            if (unify_child_count(ast, node_id) > 0) {
+                let _ = check_expr_depth(table, mut arena, mut ctx, src, ast, unify_child_id(ast, node_id, 0), locals, .None, ret_ty, next)
+            }
+            fresh_var(mut ctx, mut arena)
+        }
+        .ExprGen => {
+            if (unify_child_count(ast, node_id) > 0) {
+                let _ = check_expr_depth(table, mut arena, mut ctx, src, ast, unify_child_id(ast, node_id, 0), locals, .None, ret_ty, next)
+            }
+            fresh_var(mut ctx, mut arena)
+        }
+        .ExprTryBlock => {
+            if (unify_child_count(ast, node_id) > 0) {
+                return check_expr_depth(table, mut arena, mut ctx, src, ast, unify_child_id(ast, node_id, 0), locals, expected, ret_ty, next)
+            }
+            TY_ID_UNIT
+        }
+        .ExprMacroCall => fresh_var(mut ctx, mut arena)
+        .ExprError => TY_ID_ERROR
+        _ => TY_ID_ERROR
+    }
+
+    let final_ty = if (expected is .Some(exp)) {
+        unify_or_report(mut ctx, mut arena, exp, res_ty, node.start, node.end)
+    } else {
+        res_ty
+    }
+    record_expr_ty(mut ctx, node_id, final_ty)
+}
+
+/// Type check a single expression node against an optional expected type.
+pub fn check_expr(
+    table: ItemTable,
+    mut arena: TyArena,
+    mut ctx: InferCtx,
+    src: str,
+    ast: quarz_rust_parser.Ast,
+    node_id: u64,
+    locals: Vec<LocalBinding>,
+    expected: Option<u32>,
+    ret_ty: u32,
+) -> u32 {
+    check_expr_depth(table, mut arena, mut ctx, src, ast, node_id, locals, expected, ret_ty, 0)
+}
+
+/// Type check a collected function body, returning its finalized body type and diagnostics.
+pub fn check_fn_body(
+    table: ItemTable,
+    mut arena: TyArena,
+    mut ctx: InferCtx,
+    src: str,
+    ast: quarz_rust_parser.Ast,
+    sig: FnSig,
+) -> BodyCheckResult {
+    let locals: Vec<LocalBinding> = Vec.with_capacity(sig.params.len())
+    for i in 0..sig.params.len() {
+        let p = sig.params[i]
+        let pname = extract_pattern_ident(p.name)
+        if (pname.len() > 0 && pname != "_") {
+            locals.push(LocalBinding {
+                name: pname,
+                ty: p.ty,
+                is_mut: p.is_mut,
+            })
+        }
+    }
+    let body_ty = if (sig.has_body && sig.body_node < ast.nodes.len()) {
+        check_stmt_list_block(table, mut arena, mut ctx, src, ast, sig.body_node, locals, .Some(sig.ret_ty), sig.ret_ty, 0)
+    } else {
+        sig.ret_ty
+    }
+    let finalized_body = finalize_ty(mut ctx, mut arena, body_ty)
+    let finalized_ret = finalize_ty(mut ctx, mut arena, sig.ret_ty)
+    let errs_out: Vec<TypeError> = Vec.with_capacity(ctx.errors.len())
+    for i in 0..ctx.errors.len() {
+        errs_out.push(TypeError {
+            start: ctx.errors[i].start,
+            end: ctx.errors[i].end,
+            msg: ctx.errors[i].msg.clone(),
+        })
+    }
+    let expr_out: Map<u64, u32> = Map.new()
+    ctx.expr_types.for_each { k, v =>
+        expr_out.insert(k, v)
+    }
+    BodyCheckResult {
+        ret_ty: finalized_ret,
+        body_ty: finalized_body,
+        errors: errs_out,
+        expr_types: expr_out,
+    }
+}

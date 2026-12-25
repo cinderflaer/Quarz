@@ -1,0 +1,537 @@
+namespace quarz_cargo_graph
+
+/// A dependency reference inside a `Cargo.lock` `[[package]]` entry.
+pub struct LockDepRef {
+    pub name: str,
+    pub version: str,
+    pub source: str,
+}
+
+/// A single `[[package]]` record parsed from `Cargo.lock`.
+pub struct LockPackage {
+    pub name: str,
+    pub version: str,
+    pub source: str,
+    pub checksum: str,
+    pub dependencies: Vec<LockDepRef>,
+}
+
+/// Parsed representation of a `Cargo.lock` (v3 or v4) file.
+pub struct CargoLock {
+    pub version: i64,
+    pub packages: Vec<LockPackage>,
+}
+
+/// Resolved filesystem layout for a lockfile package.
+pub struct ResolvedCrateSource {
+    pub name: str,
+    pub version: str,
+    pub source_dir: str,
+    pub lib_root: str,
+    pub bin_root: str,
+    pub build_script: str,
+    pub is_local: bool,
+}
+
+priv fn lf_utf8_char_len(b: u8) -> u64 {
+    if b < 0x80 {
+        return 1
+    }
+    if (b & 0xE0) == 0xC0 {
+        return 2
+    }
+    if (b & 0xF0) == 0xE0 {
+        return 3
+    }
+    if (b & 0xF8) == 0xF0 {
+        return 4
+    }
+    1
+}
+
+priv fn lf_clamp_slice(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    let a = if start > n { n } else { start }
+    let b = if end > n { n } else { end }
+    if a >= b {
+        return ""
+    }
+    let ca = s.floor_char_boundary(a)
+    let cb = s.floor_char_boundary(b)
+    if ca >= cb {
+        return ""
+    }
+    s[ca..cb].clone()
+}
+
+priv fn lf_strip_cr(line: str) -> str {
+    let n = line.len()
+    if n > 0 && line.byte(n - 1) == '\r' {
+        return lf_clamp_slice(line, 0, n - 1)
+    }
+    line.clone()
+}
+
+priv fn lf_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r'
+}
+
+priv fn lf_trim_comment(line: str) -> str {
+    let n = line.len()
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if escaped {
+            escaped = false
+            i += lf_utf8_char_len(b)
+            continue
+        }
+        if in_double {
+            if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_double = false
+            }
+            i += lf_utf8_char_len(b)
+            continue
+        }
+        if in_single {
+            if b == '\'' {
+                in_single = false
+            }
+            i += lf_utf8_char_len(b)
+            continue
+        }
+        if b == '"' {
+            in_double = true
+        } else if b == '\'' {
+            in_single = true
+        } else if b == '#' {
+            return lf_clamp_slice(line, 0, i).trim()
+        }
+        i += lf_utf8_char_len(b)
+    }
+    line.trim()
+}
+
+priv fn lf_empty_pkg() -> LockPackage {
+    LockPackage {
+        name: "",
+        version: "",
+        source: "",
+        checksum: "",
+        dependencies: [],
+    }
+}
+
+priv fn lf_split_eq(line: str) -> Option<(str, str)> {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if b == '=' {
+            let k = lf_clamp_slice(line, 0, i).trim()
+            let v = lf_clamp_slice(line, i + 1, n).trim()
+            return .Some((k, v))
+        }
+        if b == '"' || b == '\'' {
+            return .None
+        }
+        i += lf_utf8_char_len(b)
+    }
+    .None
+}
+
+priv fn lf_unescape_basic(raw: str) -> str {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b == '\\' && i + 1 < n {
+            let next = raw.byte(i + 1)
+            match next {
+                'n' => out.push_byte('\n'),
+                'r' => out.push_byte('\r'),
+                't' => out.push_byte('\t'),
+                '\\' => out.push_byte('\\'),
+                '"' => out.push_byte('"'),
+                _ => {
+                    out.push_byte('\\')
+                    out.push_byte(next)
+                }
+            }
+            i += 2
+        } else {
+            let step = lf_utf8_char_len(b)
+            let end = if i + step > n { n } else { i + step }
+            let j: u64 = i
+            while j < end {
+                out.push_byte(raw.byte(j))
+                j += 1
+            }
+            i = end
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => raw.clone(),
+    }
+}
+
+priv fn lf_parse_quoted_at(s: str, start: u64) -> Result<(str, u64), str> {
+    let n = s.len()
+    if start >= n {
+        return .Err("expected quoted string")
+    }
+    let quote = s.byte(start)
+    if quote != '"' && quote != '\'' {
+        return .Err("expected opening quote")
+    }
+    let i: u64 = start + 1
+    let escaped = false
+    while i < n {
+        let b = s.byte(i)
+        if quote == '"' {
+            if escaped {
+                escaped = false
+                i += lf_utf8_char_len(b)
+                continue
+            }
+            if b == '\\' {
+                escaped = true
+                i += 1
+                continue
+            }
+            if b == '"' {
+                let inner = lf_clamp_slice(s, start + 1, i)
+                return .Ok((lf_unescape_basic(inner), i + 1))
+            }
+        } else if b == '\'' {
+            let inner = lf_clamp_slice(s, start + 1, i)
+            return .Ok((inner, i + 1))
+        }
+        i += lf_utf8_char_len(b)
+    }
+    .Err("unterminated quoted string in Cargo.lock")
+}
+
+priv fn lf_parse_string_val(val: str) -> Result<str, str> {
+    let t = val.trim()
+    if t.is_empty() {
+        return .Err("empty string value in Cargo.lock")
+    }
+    let (s, _end) = lf_parse_quoted_at(t, 0)?
+    .Ok(s)
+}
+
+priv fn lf_parse_dep_ref(entry: str) -> LockDepRef {
+    let t = entry.trim()
+    let n = t.len()
+    if n == 0 {
+        return LockDepRef { name: "", version: "", source: "" }
+    }
+    let p1: u64 = 0
+    while p1 < n && !lf_is_ws(t.byte(p1)) {
+        p1 += lf_utf8_char_len(t.byte(p1))
+    }
+    let name = lf_clamp_slice(t, 0, p1)
+    let p2 = p1
+    while p2 < n && lf_is_ws(t.byte(p2)) {
+        p2 += 1
+    }
+    if p2 >= n {
+        return LockDepRef { name: name, version: "", source: "" }
+    }
+    if t.byte(p2) == '(' {
+        let end_idx = n
+        if t.byte(n - 1) == ')' {
+            end_idx = n - 1
+        }
+        let src = lf_clamp_slice(t, p2 + 1, end_idx).trim()
+        return LockDepRef { name: name, version: "", source: src }
+    }
+    let p3 = p2
+    while p3 < n && !lf_is_ws(t.byte(p3)) {
+        p3 += lf_utf8_char_len(t.byte(p3))
+    }
+    let version = lf_clamp_slice(t, p2, p3)
+    let p4 = p3
+    while p4 < n && lf_is_ws(t.byte(p4)) {
+        p4 += 1
+    }
+    if p4 < n && t.byte(p4) == '(' {
+        let end_idx = n
+        if t.byte(n - 1) == ')' {
+            end_idx = n - 1
+        }
+        let src = lf_clamp_slice(t, p4 + 1, end_idx).trim()
+        return LockDepRef { name: name, version: version, source: src }
+    }
+    LockDepRef { name: name, version: version, source: "" }
+}
+
+priv fn lf_parse_dep_items(s: str, mut deps: Vec<LockDepRef>) -> Result<bool, str> {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if lf_is_ws(b) || b == ',' {
+            i += 1
+            continue
+        }
+        if b == ']' {
+            return .Ok(true)
+        }
+        if b == '#' {
+            return .Ok(false)
+        }
+        if b == '"' || b == '\'' {
+            let (entry, next_i) = lf_parse_quoted_at(s, i)?
+            if !entry.is_empty() {
+                deps.push(lf_parse_dep_ref(entry))
+            }
+            i = next_i
+            continue
+        }
+        return .Err("unexpected token in Cargo.lock dependencies array")
+    }
+    .Ok(false)
+}
+
+priv fn lf_is_table_header(line: str) -> bool {
+    let n = line.len()
+    n >= 2 && line.byte(0) == '[' && line.byte(n - 1) == ']'
+}
+
+/// Parses a `Cargo.lock` v3 or v4 document into a `CargoLock`.
+pub fn parse_cargo_lock(src: str) -> Result<CargoLock, str> {
+    let lock = CargoLock {
+        version: 0,
+        packages: [],
+    }
+    let has_pkg = false
+    let cur = lf_empty_pkg()
+    let in_package = false
+    let in_deps = false
+
+    let lines = src.lines()
+    for li in 0..lines.len() {
+        let raw = lf_strip_cr(lines[li])
+        let line = lf_trim_comment(raw)
+        if line.is_empty() {
+            continue
+        }
+        if in_deps {
+            let closed = lf_parse_dep_items(line, mut cur.dependencies)?
+            if closed {
+                in_deps = false
+            }
+            continue
+        }
+        if line == "[[package]]" {
+            if has_pkg {
+                lock.packages.push(cur)
+                cur = lf_empty_pkg()
+            }
+            has_pkg = true
+            in_package = true
+            continue
+        }
+        if lf_is_table_header(line) {
+            if has_pkg {
+                lock.packages.push(cur)
+                cur = lf_empty_pkg()
+                has_pkg = false
+            }
+            in_package = false
+            continue
+        }
+        let .Some((key, val)) = lf_split_eq(line) else {
+            continue
+        }
+        if !in_package {
+            if key == "version" {
+                let v = std.num.parse_i64(val) catch {
+                    std.Malformed { .. } => { return .Err("invalid Cargo.lock version: $val") }
+                    std.Overflow { .. } => { return .Err("Cargo.lock version overflow: $val") }
+                }
+                if v != 3 && v != 4 {
+                    return .Err("unsupported Cargo.lock version: $val (expected 3 or 4)")
+                }
+                lock.version = v
+            }
+            continue
+        }
+        match key {
+            "name" => {
+                cur.name = lf_parse_string_val(val)?
+            }
+            "version" => {
+                cur.version = lf_parse_string_val(val)?
+            }
+            "source" => {
+                cur.source = lf_parse_string_val(val)?
+            }
+            "checksum" => {
+                cur.checksum = lf_parse_string_val(val)?
+            }
+            "dependencies" => {
+                if val.is_empty() || val.byte(0) != '[' {
+                    return .Err("expected '[' for dependencies in Cargo.lock")
+                }
+                let rest = lf_clamp_slice(val, 1, val.len())
+                let closed = lf_parse_dep_items(rest, mut cur.dependencies)?
+                in_deps = !closed
+            }
+            _ => {}
+        }
+    }
+    if has_pkg {
+        lock.packages.push(cur)
+    }
+    .Ok(lock)
+}
+
+/// Resolves a `LockDepRef` to its index in `lock.packages`, or `-1` if absent.
+/// Disambiguates multi-version diamonds using version and source when present.
+pub fn resolve_lock_dep_idx(lock: CargoLock, dep: LockDepRef) -> i64 {
+    let n = lock.packages.len()
+    let has_ver = !dep.version.is_empty()
+    let has_src = !dep.source.is_empty()
+
+    if has_ver && has_src {
+        for i in 0..n {
+            let p = lock.packages[i]
+            if p.name == dep.name && p.version == dep.version && p.source == dep.source {
+                return i.to_i64()
+            }
+        }
+    }
+    if has_ver {
+        let fallback: i64 = -1
+        for i in 0..n {
+            let p = lock.packages[i]
+            if p.name == dep.name && p.version == dep.version {
+                if p.source.is_empty() {
+                    return i.to_i64()
+                }
+                if fallback < 0 {
+                    fallback = i.to_i64()
+                }
+            }
+        }
+        return fallback
+    }
+    if has_src {
+        for i in 0..n {
+            let p = lock.packages[i]
+            if p.name == dep.name && p.source == dep.source {
+                return i.to_i64()
+            }
+        }
+        return -1
+    }
+    let first_match: i64 = -1
+    for i in 0..n {
+        let p = lock.packages[i]
+        if p.name == dep.name {
+            if p.source.is_empty() {
+                return i.to_i64()
+            }
+            if first_match < 0 {
+                first_match = i.to_i64()
+            }
+        }
+    }
+    first_match
+}
+
+priv fn lf_join_path(base: str, rel: str) -> str {
+    if base.is_empty() {
+        return rel.clone()
+    }
+    if rel.is_empty() {
+        return base.clone()
+    }
+    if base.ends_with("/") {
+        return "$base$rel"
+    }
+    "$base/$rel"
+}
+
+priv fn lf_strip_path_source(source: str) -> str {
+    let rest = if source.starts_with("path+") {
+        lf_clamp_slice(source, 5, source.len())
+    } else {
+        source.clone()
+    }
+    if rest.starts_with("file://") {
+        return lf_clamp_slice(rest, 7, rest.len())
+    }
+    rest
+}
+
+/// Resolves a lockfile package to its source directory and standard crate roots.
+pub fn resolve_crate_source_dir(
+    pkg: LockPackage,
+    workspace_root: str,
+    member_names: Vec<str>,
+    member_dirs: Vec<str>,
+    vendor_dir: str,
+    registry_src_dir: str,
+) -> ResolvedCrateSource {
+    let source_dir = ""
+    let is_local = false
+    let member_count = if member_names.len() < member_dirs.len() {
+        member_names.len()
+    } else {
+        member_dirs.len()
+    }
+
+    let matched_member = for i in 0..member_count {
+        if member_names[i] == pkg.name {
+            source_dir = member_dirs[i].clone()
+            is_local = true
+            break true
+        }
+    } else {
+        false
+    }
+    if !matched_member {
+        if pkg.source.starts_with("path+") {
+            source_dir = lf_strip_path_source(pkg.source)
+            is_local = true
+        } else if pkg.source.is_empty() {
+            is_local = true
+            if !workspace_root.is_empty() {
+                source_dir = lf_join_path(workspace_root, pkg.name)
+            }
+        } else if !vendor_dir.is_empty() {
+            source_dir = lf_join_path(vendor_dir, pkg.name)
+        } else if !registry_src_dir.is_empty() {
+            source_dir = lf_join_path(registry_src_dir, "${pkg.name}-${pkg.version}")
+        }
+    }
+
+    let lib_root = ""
+    let bin_root = ""
+    let build_script = ""
+    if !source_dir.is_empty() {
+        lib_root = lf_join_path(source_dir, "src/lib.rs")
+        bin_root = lf_join_path(source_dir, "src/main.rs")
+        build_script = lf_join_path(source_dir, "build.rs")
+    }
+
+    ResolvedCrateSource {
+        name: pkg.name.clone(),
+        version: pkg.version.clone(),
+        source_dir: source_dir,
+        lib_root: lib_root,
+        bin_root: bin_root,
+        build_script: build_script,
+        is_local: is_local,
+    }
+}
