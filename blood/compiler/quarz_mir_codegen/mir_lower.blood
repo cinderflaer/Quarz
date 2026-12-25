@@ -1215,6 +1215,17 @@ priv fn lookup_method_symbol(
             }
         }
     }
+    // 4. Generic receiver fallback when receiver type is unresolved (e.g. `self.inner.method()` inside `impl<T: Bound>`).
+    if tbase.is_empty() {
+        for i in 0..ctx.methods.len() {
+            let m = ctx.methods[i]
+            if m.method_name == method_name && !m.is_default {
+                if trait_name.is_empty() || m.trait_name == trait_name {
+                    return .Some(m.symbol.clone())
+                }
+            }
+        }
+    }
     // 4. Default trait method match.
     for i in 0..ctx.methods.len() {
         let m = ctx.methods[i]
@@ -1378,6 +1389,7 @@ priv fn fb_is_fresh_agg_local(fb: FnBuilder, lid: u32) -> bool {
         || nm.starts_with("__tuple_")
         || nm.starts_with("__str_")
         || nm.starts_with("__ret_")
+        || nm.starts_with("__mret_")
 }
 
 priv fn fb_add_local(
@@ -3178,7 +3190,26 @@ priv fn lower_call_expr(
         if ctx.fn_ret_is_f32.contains(callee_base) {
             fb.local_is_f32.insert(call_dst)
         }
+        if ctx.fn_ret_types.lookup(callee_base) is .Some(rty) {
+            if ml_is_tuple_type_name(rty) {
+                let (_, _, tf) = ml_compute_tuple_layout(ml_split_tuple_type_elems(rty))
+                fb.local_tuple_fields.insert(call_dst, tf)
+            }
+        }
         return call_dst
+    }
+
+    // Tuple struct constructor call (e.g. `Meters(4)`).
+    if lookup_struct_layout(ctx, callee_base) is .Some(sl) {
+        let target = fb_temp_sized(mut fb, "__tstruct_", sl.size, sl.align)
+        for ai in 0..arg_locals.len() {
+            if ai < sl.fields.len() {
+                let fo = sl.fields[ai]
+                let fsz: u64 = if fo.size == 0 { 8 } else { fo.size }
+                fb_emit(mut fb, .StoreField { base: target, offset: fo.offset, size: fsz, src: arg_locals[ai] })
+            }
+        }
+        return target
     }
 
     // Last-segment fallback for module-qualified calls.
@@ -3446,15 +3477,22 @@ priv fn lower_method_call(
         fb_emit(mut fb, .IntIntrinsic { dst: dst, kind: ikind, src: recv_local, arg: z_t, bits: bits })
         return dst
     }
-    let sym = match lookup_method_symbol(ctx, recv_ty_name, "", mname) {
+    let sym_opt = lookup_method_symbol(ctx, recv_ty_name, "", mname)
+    let sym = match sym_opt {
         .Some(s) => s
-        .None => mangle_method_symbol(MethodMangleSpec {
-            crate_name: ctx.crate_name.clone(),
-            type_name: recv_ty_name.clone(),
-            trait_name: "",
-            method_name: mname,
-            generic_args: [],
-        })
+        .None => {
+            let fb_opt: Option<str> = if recv_raw.contains(".") { lookup_method_symbol(ctx, "", "", mname) } else { .None }
+            match fb_opt {
+                .Some(s) => s
+                .None => mangle_method_symbol(MethodMangleSpec {
+                    crate_name: ctx.crate_name.clone(),
+                    type_name: recv_ty_name.clone(),
+                    trait_name: "",
+                    method_name: mname,
+                    generic_args: [],
+                })
+            }
+        }
     }
     let self_arg = recv_local
     if recv_local.to_u64() < fb.locals.len() && !fb.locals[recv_local.to_u64()].is_ptr {
@@ -3479,8 +3517,35 @@ priv fn lower_method_call(
             args.push(arg_l)
         }
     }
-    fb_emit(mut fb, .CallDirect { dst: dst, symbol: sym, args: args })
-    dst
+    let ret_sz = lookup_fn_ret_size(ctx, sym)
+    let call_dst = if ret_sz > 8 && dst.to_u64() < fb.locals.len() && fb.locals[dst.to_u64()].size < ret_sz {
+        fb_temp_sized(mut fb, "__mret_", ret_sz, 8)
+    } else {
+        dst
+    }
+    fb_emit(mut fb, .CallDirect { dst: call_dst, symbol: sym.clone(), args: args })
+    for mi in 0..ctx.methods.len() {
+        let me = ctx.methods[mi]
+        if me.symbol == sym {
+            let msig = if me.is_trait_owner {
+                ctx.table.traits[me.owner_idx].methods[me.method_idx]
+            } else {
+                ctx.table.impls[me.owner_idx].methods[me.method_idx]
+            }
+            let r = ml_trim(msig.raw_ret)
+            if ml_is_float_type_name(r) {
+                fb.local_is_float.insert(call_dst)
+                if ml_is_f32_type_name(r) {
+                    fb.local_is_f32.insert(call_dst)
+                }
+            } else if ml_is_tuple_type_name(r) {
+                let (_, _, tf) = ml_compute_tuple_layout(ml_split_tuple_type_elems(r))
+                fb.local_tuple_fields.insert(call_dst, tf)
+            }
+            break
+        }
+    }
+    call_dst
 }
 
 priv fn lower_block(
@@ -3688,17 +3753,66 @@ priv fn lower_stmt_let(
             let arr_l = lower_array_expr(mut ctx, mut fb, init_node, decl_elem_size, depth + 1)
             fb.var_locals.insert(var_name.clone(), arr_l)
         } else {
-            let res = lower_expr(mut ctx, mut fb, init_node, local_id, depth + 1)
+            let want_f32 = ml_is_f32_type_name(declared_ty_raw)
+            let want_f64 = ml_is_float_type_name(declared_ty_raw) && !want_f32
+            let init_dst = if want_f32 || want_f64 { fb_temp(mut fb) } else { local_id }
+            let res = lower_expr(mut ctx, mut fb, init_node, init_dst, depth + 1)
             let is_fresh_agg = res != local_id && fb_is_fresh_agg_local(fb, res)
-            if is_fresh_agg {
+            let res_is_float = fb.local_is_float.contains(res)
+            let res_is_f32 = fb.local_is_f32.contains(res)
+            if is_fresh_agg && !want_f32 && !want_f64 {
                 // Rebind directly to the properly-sized aggregate/slice/vec/option slot.
                 fb.var_locals.insert(var_name.clone(), res)
+            } else if want_f32 && res_is_float && !res_is_f32 && fb_cur_is_open(fb) {
+                fb_emit(mut fb, .FloatCast { dst: local_id, src: res, to_f32: true })
+                fb.local_is_float.insert(local_id)
+                fb.local_is_f32.insert(local_id)
+            } else if want_f64 && res_is_float && res_is_f32 && fb_cur_is_open(fb) {
+                fb_emit(mut fb, .FloatCast { dst: local_id, src: res, to_f32: false })
+                fb.local_is_float.insert(local_id)
             } else if res != local_id && fb_cur_is_open(fb) {
                 fb_emit(mut fb, .CopyLocal { dst: local_id, src: res })
                 fb_copy_meta(mut fb, local_id, res)
             }
             // Track inferred struct/enum type from initializer expression text.
             if declared_ty.is_empty() {
+                if ctx.ast.nodes[init_node].kind == .ExprMethodCall && ml_child_count(ctx.ast, init_node) >= 1 {
+                    let r_node = ml_child(ctx.ast, init_node, 0)
+                    let r_name = ml_trim(ml_node_text(ctx.src, ctx.ast, r_node))
+                    let mtail = ml_slice(ctx.src, ctx.ast.nodes[r_node].end, ctx.ast.nodes[init_node].end)
+                    let md: u64 = 0
+                    let mk: u64 = 0
+                    while mk < mtail.len() {
+                        if mtail.byte(mk) == '.' {
+                            md = mk + 1
+                            break
+                        }
+                        mk += 1
+                    }
+                    let mn = ml_extract_first_ident(ml_slice(mtail, md, mtail.len()))
+                    let rty = match fb.var_types.lookup(r_name) {
+                        .Some(t) => ml_strip_ref_prefix(t)
+                        .None => ""
+                    }
+                    if lookup_method_symbol(ctx, rty, "", mn) is .Some(msym) {
+                        for mi in 0..ctx.methods.len() {
+                            let me = ctx.methods[mi]
+                            if me.symbol == msym {
+                                let msig = if me.is_trait_owner {
+                                    ctx.table.traits[me.owner_idx].methods[me.method_idx]
+                                } else {
+                                    ctx.table.impls[me.owner_idx].methods[me.method_idx]
+                                }
+                                let mr = ml_trim(msig.raw_ret)
+                                let eff_mr = if mr == "Self" { me.type_name.clone() } else { ml_strip_generics(mr) }
+                                if !eff_mr.is_empty() && (lookup_struct_layout(ctx, eff_mr).is_some() || lookup_enum_layout(ctx, eff_mr).is_some()) {
+                                    fb.var_types.insert(var_name.clone(), eff_mr)
+                                }
+                                break
+                            }
+                        }
+                    }
+                }
                 let init_txt = ml_trim(ml_node_text(ctx.src, ctx.ast, init_node))
                 if ml_split_two_segments(init_txt) is .Some((ename, _)) {
                     let ebase = ml_strip_generics(ename)
@@ -3958,9 +4072,19 @@ priv fn lower_expr(
             let lhs_f = fb.local_is_float.contains(lhs_l)
             let rhs_f = fb.local_is_float.contains(rhs_l)
             if (lhs_f || rhs_f) && ml_is_float_bin_op(bop) {
-                let is_f32 = fb.local_is_f32.contains(lhs_l) || fb.local_is_f32.contains(rhs_l)
+                let lhs_is_f32 = fb.local_is_f32.contains(lhs_l)
+                let rhs_is_f32 = fb.local_is_f32.contains(rhs_l)
+                let is_f32 = lhs_is_f32 || rhs_is_f32
                 let eff_lhs = if lhs_f {
-                    lhs_l
+                    if is_f32 && !lhs_is_f32 {
+                        let ft32 = fb_temp(mut fb)
+                        fb_emit(mut fb, .FloatCast { dst: ft32, src: lhs_l, to_f32: true })
+                        fb.local_is_float.insert(ft32)
+                        fb.local_is_f32.insert(ft32)
+                        ft32
+                    } else {
+                        lhs_l
+                    }
                 } else {
                     let ft = fb_temp(mut fb)
                     fb_emit(mut fb, .IntToFloat { dst: ft, src: lhs_l })
@@ -3976,7 +4100,15 @@ priv fn lower_expr(
                     }
                 }
                 let eff_rhs = if rhs_f {
-                    rhs_l
+                    if is_f32 && !rhs_is_f32 {
+                        let ft32 = fb_temp(mut fb)
+                        fb_emit(mut fb, .FloatCast { dst: ft32, src: rhs_l, to_f32: true })
+                        fb.local_is_float.insert(ft32)
+                        fb.local_is_f32.insert(ft32)
+                        ft32
+                    } else {
+                        rhs_l
+                    }
                 } else {
                     let ft = fb_temp(mut fb)
                     fb_emit(mut fb, .IntToFloat { dst: ft, src: rhs_l })
@@ -4440,7 +4572,7 @@ priv fn lower_single_fn(
 
     // Bind receiver (`self` / `&self` / `&mut self`) if present.
     if sig.receiver != .None {
-        let is_ptr = sig.receiver != .Value
+        let is_ptr = sig.receiver != .Value || lookup_struct_layout(ctx, self_type_name).is_some() || lookup_enum_layout(ctx, self_type_name).is_some()
         let sl = fb_add_local(
             mut fb,
             "self",
@@ -4795,7 +4927,19 @@ priv fn collect_uses_and_externs(mut ctx: LowerCtx, node_id: u64, depth: u32) {
             pending_repr = .None
             pending_no_mangle = false
         } else if kind == .ItemStruct || kind == .ItemUnion {
-            if pending_repr is .Some(rk) {
+            let eff_repr = pending_repr
+            if eff_repr.is_none() {
+                let scc = ml_child_count(ctx.ast, cid)
+                for j in 0..scc {
+                    let sc = ml_child(ctx.ast, cid, j)
+                    if sc < ctx.ast.nodes.len() && ctx.ast.nodes[sc].kind == .Attr {
+                        if parse_repr_attr(ml_node_text(ctx.src, ctx.ast, sc)) is .Some(rk) {
+                            eff_repr = .Some(rk)
+                        }
+                    }
+                }
+            }
+            if eff_repr is .Some(rk) {
                 let kw = if kind == .ItemUnion { "union " } else { "struct " }
                 let sname = ml_extract_name_after_kw(ml_node_text(ctx.src, ctx.ast, cid), kw)
                 if !sname.is_empty() {
@@ -4806,7 +4950,19 @@ priv fn collect_uses_and_externs(mut ctx: LowerCtx, node_id: u64, depth: u32) {
             pending_repr = .None
             pending_no_mangle = false
         } else if kind == .ItemFn {
-            if pending_no_mangle {
+            let has_nm = pending_no_mangle
+            if !has_nm {
+                let fcc = ml_child_count(ctx.ast, cid)
+                for j in 0..fcc {
+                    let fc = ml_child(ctx.ast, cid, j)
+                    if fc < ctx.ast.nodes.len() && ctx.ast.nodes[fc].kind == .Attr {
+                        if ml_is_no_mangle_attr(ml_node_text(ctx.src, ctx.ast, fc)) {
+                            has_nm = true
+                        }
+                    }
+                }
+            }
+            if has_nm {
                 let fname = ml_extract_name_after_kw(ml_node_text(ctx.src, ctx.ast, cid), "fn ")
                 if !fname.is_empty() {
                     ctx.no_mangle_fns.insert(fname)
