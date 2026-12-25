@@ -1,0 +1,1008 @@
+namespace quarz_blood_driver
+
+// Source-to-source lowering for Tier-1 pure-Rust crate idioms used by
+// unmodified `fastrand 2.3.0` and `adler2 2.0.0`:
+//   - `#[cfg(feature = "std")]` / `#[cfg(feature = "alloc")]` / `#[cfg(test)]`
+//     via `eval_cfg_attrs` with the default `no_std` Linux x86-64 `CfgContext`.
+//   - 128-bit unsigned multiply / high-64 / wyrand multiply-xor-fold lowered to
+//     pure-Rust 64-bit schoolbook 32x32->64 helpers (`__q_mul_hi_u64` and
+//     `__q_wyrand_mix`) so both x86-64 and WASM match bit-for-bit.
+//   - Local and associated `const` items (e.g. `const NMAX: usize = 5552;`).
+//   - `fastrand` range expressions (`rng.u64(..)`, `rng.u64(a..b)`,
+//     `rng.usize(a..b)`, `rng.bool()`).
+//
+// Only injects helper functions when actually referenced, leaving untouched
+// inputs (including comments and string literals) byte-for-byte identical.
+
+priv struct Tier1ConstEntry {
+    qual: str
+    name: str
+    expr: str
+    is_assoc: bool
+}
+
+priv struct Tier1State {
+    counter: u64
+    need_mul_hi: bool
+    need_wyrand_mix: bool
+    has_rng_ctx: bool
+    wyrand_vars: Vec<str>
+}
+
+priv fn t1_new_state(has_rng_ctx: bool) -> Tier1State {
+    Tier1State {
+        counter: 0,
+        need_mul_hi: false,
+        need_wyrand_mix: false,
+        has_rng_ctx: has_rng_ctx,
+        wyrand_vars: [],
+    }
+}
+
+priv fn t1_next_id(mut st: Tier1State) -> u64 {
+    let id = st.counter
+    st.counter += 1
+    id
+}
+
+priv fn t1_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn t1_is_ident_cont(b: u8) -> bool {
+    t1_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn t1_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn t1_slice(s: str, a: u64, b: u64) -> str {
+    if b <= a || a >= s.len() {
+        return ""
+    }
+    let end = if b > s.len() { s.len() } else { b }
+    s[a..end].clone()
+}
+
+priv fn t1_skip_ws(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos
+    while i < n && t1_is_ws(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn t1_scan_ident(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos
+    while i < n && t1_is_ident_cont(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn t1_trim(s: str) -> str {
+    let n = s.len()
+    let a = 0
+    while a < n && t1_is_ws(s.byte(a)) {
+        a += 1
+    }
+    let b = n
+    while b > a && t1_is_ws(s.byte(b - 1)) {
+        b -= 1
+    }
+    t1_slice(s, a, b)
+}
+
+priv fn t1_skip_line_comment(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos + 2
+    while i < n && s.byte(i) != '\n' {
+        i += 1
+    }
+    i
+}
+
+priv fn t1_skip_block_comment(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos + 2
+    let depth: u64 = 1
+    while i < n && depth > 0 {
+        if i + 1 < n && s.byte(i) == '/' && s.byte(i + 1) == '*' {
+            depth += 1
+            i += 2
+            continue
+        }
+        if i + 1 < n && s.byte(i) == '*' && s.byte(i + 1) == '/' {
+            depth -= 1
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn t1_skip_str_lit(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let q = s.byte(pos)
+    let i = pos + 1
+    while i < n {
+        let ch = s.byte(i)
+        if ch == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if ch == q {
+            return i + 1
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn t1_skip_char_lit_or_lt(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    if pos + 2 < n && s.byte(pos + 1) == '\\' {
+        let close = pos + 3
+        if close < n && s.byte(close) == '\'' {
+            return close + 1
+        }
+        if close + 1 < n && s.byte(close + 1) == '\'' {
+            return close + 2
+        }
+    }
+    if pos + 2 < n && s.byte(pos + 2) == '\'' {
+        return pos + 3
+    }
+    pos + 1
+}
+
+// Returns position immediately after the matching closing delimiter, or 0 on failure.
+priv fn t1_scan_balanced(s: str, open_pos: u64, open_ch: u8, close_ch: u8) -> u64 {
+    let n = s.len()
+    if open_pos >= n || s.byte(open_pos) != open_ch {
+        return 0
+    }
+    let i = open_pos + 1
+    let depth: u64 = 1
+    while i < n && depth > 0 {
+        let ch = s.byte(i)
+        if ch == '/' && i + 1 < n && s.byte(i + 1) == '/' {
+            i = t1_skip_line_comment(s, i)
+            continue
+        }
+        if ch == '/' && i + 1 < n && s.byte(i + 1) == '*' {
+            i = t1_skip_block_comment(s, i)
+            continue
+        }
+        if ch == '"' {
+            i = t1_skip_str_lit(s, i)
+            continue
+        }
+        if ch == '\'' {
+            i = t1_skip_char_lit_or_lt(s, i)
+            continue
+        }
+        if ch == open_ch {
+            depth += 1
+        } else if ch == close_ch {
+            depth -= 1
+            if depth == 0 {
+                return i + 1
+            }
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn t1_strip_outer_parens(expr: str) -> str {
+    let cur = t1_trim(expr)
+    while cur.len() >= 2 && cur.byte(0) == '(' {
+        let close = t1_scan_balanced(cur, 0, '(', ')')
+        if close != cur.len() {
+            break
+        }
+        cur = t1_trim(t1_slice(cur, 1, cur.len() - 1))
+    }
+    cur
+}
+
+priv fn t1_has_var(st: Tier1State, name: str) -> bool {
+    for v in st.wyrand_vars {
+        if v == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn t1_starts_with_at(s: str, pos: u64, kw: str) -> bool {
+    let kn = kw.len()
+    if pos + kn > s.len() {
+        return false
+    }
+    for j in 0..kn {
+        if s.byte(pos + j) != kw.byte(j) {
+            return false
+        }
+    }
+    true
+}
+
+// Find top-level occurrence of `needle` inside `s` (depth 0 for (), [], {}).
+priv fn t1_find_top_level(s: str, needle: str) -> Option<u64> {
+    let n = s.len()
+    let i = 0
+    let p_depth: u64 = 0
+    let b_depth: u64 = 0
+    let c_depth: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch == '/' && i + 1 < n && s.byte(i + 1) == '/' {
+            i = t1_skip_line_comment(s, i)
+            continue
+        }
+        if ch == '/' && i + 1 < n && s.byte(i + 1) == '*' {
+            i = t1_skip_block_comment(s, i)
+            continue
+        }
+        if ch == '"' {
+            i = t1_skip_str_lit(s, i)
+            continue
+        }
+        if ch == '\'' {
+            i = t1_skip_char_lit_or_lt(s, i)
+            continue
+        }
+        if p_depth == 0 && b_depth == 0 && c_depth == 0 {
+            if t1_starts_with_at(s, i, needle) {
+                return .Some(i)
+            }
+        }
+        if ch == '(' {
+            p_depth += 1
+        } else if ch == ')' && p_depth > 0 {
+            p_depth -= 1
+        } else if ch == '[' {
+            b_depth += 1
+        } else if ch == ']' && b_depth > 0 {
+            b_depth -= 1
+        } else if ch == '{' {
+            c_depth += 1
+        } else if ch == '}' && c_depth > 0 {
+            c_depth -= 1
+        }
+        i += 1
+    }
+    .None
+}
+
+// Find top-level single `*` (not part of another operator).
+priv fn t1_find_top_level_mul(s: str) -> Option<u64> {
+    t1_find_top_level(s, "*")
+}
+
+// Parse an operand widened to u128: `u128::from(<inner>)` or `<inner> as u128`.
+// Returns the unwrapped inner expression if it matches.
+priv fn t1_unwrap_u128_cast(raw: str) -> Option<str> {
+    let e = t1_strip_outer_parens(raw)
+    if t1_starts_with_at(e, 0, "u128::from(") && e.ends_with(")") {
+        let lp = 10
+        let close = t1_scan_balanced(e, lp, '(', ')')
+        if close == e.len() {
+            return .Some(t1_trim(t1_slice(e, lp + 1, close - 1)))
+        }
+    }
+    if t1_find_top_level(e, " as u128") is .Some(pos) {
+        let after = t1_trim(t1_slice(e, pos + 8, e.len()))
+        if after.is_empty() {
+            return .Some(t1_strip_outer_parens(t1_slice(e, 0, pos)))
+        }
+    }
+    .None
+}
+
+// Parse a 128-bit multiplication of two u64-valued expressions:
+//   - `<a> as u128 * <b> as u128`
+//   - `u128::from(<a>) * u128::from(<b>)`
+//   - `(<a> as u128).wrapping_mul(<b> as u128)`
+//   - `u128::from(<a>).wrapping_mul(u128::from(<b>))`
+priv fn t1_match_u128_mul(raw: str) -> Option<(str, str)> {
+    let e = t1_strip_outer_parens(raw)
+    // Case 1: `.wrapping_mul(` at top level
+    if t1_find_top_level(e, ".wrapping_mul(") is .Some(dot_pos) {
+        let lhs_raw = t1_slice(e, 0, dot_pos)
+        let lp = dot_pos + 13
+        let close = t1_scan_balanced(e, lp, '(', ')')
+        if close == e.len() {
+            let rhs_raw = t1_slice(e, lp + 1, close - 1)
+            if t1_unwrap_u128_cast(lhs_raw) is .Some(a) {
+                if t1_unwrap_u128_cast(rhs_raw) is .Some(b) {
+                    return .Some((a, b))
+                }
+            }
+        }
+    }
+    // Case 2: `<lhs> * <rhs>` at top level
+    if t1_find_top_level_mul(e) is .Some(mul_pos) {
+        let lhs_raw = t1_slice(e, 0, mul_pos)
+        let rhs_raw = t1_slice(e, mul_pos + 1, e.len())
+        if t1_unwrap_u128_cast(lhs_raw) is .Some(a) {
+            if t1_unwrap_u128_cast(rhs_raw) is .Some(b) {
+                return .Some((a, b))
+            }
+        }
+    }
+    .None
+}
+
+// Parse `(<expr> >> 64) as u64` (outer parens optional).
+priv fn t1_match_shr64_as_u64(raw: str) -> Option<str> {
+    let e = t1_strip_outer_parens(raw)
+    if e.ends_with("as u64") {
+        let before = t1_trim(t1_slice(e, 0, e.len() - 6))
+        let inner = t1_strip_outer_parens(before)
+        if t1_find_top_level(inner, ">>") is .Some(sp) {
+            let shamt = t1_trim(t1_slice(inner, sp + 2, inner.len()))
+            if shamt == "64" {
+                let lhs = t1_trim(t1_slice(inner, 0, sp))
+                return .Some(lhs)
+            }
+        }
+    }
+    .None
+}
+
+// Parse `<expr> as u64` where `<expr>` is a simple identifier or stripped expression.
+priv fn t1_match_as_u64(raw: str) -> Option<str> {
+    let e = t1_strip_outer_parens(raw)
+    if e.ends_with(" as u64") {
+        return .Some(t1_strip_outer_parens(t1_slice(e, 0, e.len() - 7)))
+    }
+    .None
+}
+
+// Check if `expr` is a wyrand fold of a tracked variable `v`:
+//   - `(v as u64) ^ (v >> 64) as u64`
+//   - `(v >> 64) as u64 ^ (v as u64)`
+//   - `(v ^ (v >> 64)) as u64`
+//   - `((v >> 64) ^ v) as u64`
+priv fn t1_match_wyrand_fold(raw: str, st: Tier1State) -> Option<str> {
+    let e = t1_strip_outer_parens(raw)
+    // Form A: `(x ^ (x >> 64)) as u64` or `((x >> 64) ^ x) as u64`
+    if e.ends_with(" as u64") {
+        let inner = t1_strip_outer_parens(t1_slice(e, 0, e.len() - 7))
+        if t1_find_top_level(inner, "^") is .Some(xp) {
+            let l = t1_strip_outer_parens(t1_slice(inner, 0, xp))
+            let r = t1_strip_outer_parens(t1_slice(inner, xp + 1, inner.len()))
+            if t1_has_var(st, l) && t1_find_top_level(r, ">>") is .Some(sp) {
+                let sl = t1_strip_outer_parens(t1_slice(r, 0, sp))
+                let sr = t1_trim(t1_slice(r, sp + 2, r.len()))
+                if sl == l && sr == "64" {
+                    return .Some(l)
+                }
+            }
+            if t1_has_var(st, r) && t1_find_top_level(l, ">>") is .Some(sp) {
+                let sl = t1_strip_outer_parens(t1_slice(l, 0, sp))
+                let sr = t1_trim(t1_slice(l, sp + 2, l.len()))
+                if sl == r && sr == "64" {
+                    return .Some(r)
+                }
+            }
+        }
+    }
+    // Form B: `(x as u64) ^ (x >> 64) as u64` or reversed
+    if t1_find_top_level(e, "^") is .Some(xp) {
+        let l = t1_slice(e, 0, xp)
+        let r = t1_slice(e, xp + 1, e.len())
+        if t1_match_as_u64(l) is .Some(lv) && t1_match_shr64_as_u64(r) is .Some(rv) {
+            let rv_s = t1_strip_outer_parens(rv)
+            if t1_has_var(st, lv) && rv_s == lv {
+                return .Some(lv)
+            }
+        }
+        if t1_match_shr64_as_u64(l) is .Some(lv) && t1_match_as_u64(r) is .Some(rv) {
+            let lv_s = t1_strip_outer_parens(lv)
+            if t1_has_var(st, rv) && lv_s == rv {
+                return .Some(rv)
+            }
+        }
+    }
+    .None
+}
+
+// Pass 1: Evaluate `#[cfg(...)]` attributes using default `no_std` Linux x86-64 context.
+priv fn t1_lower_cfg_attrs(src: str) -> str {
+    if !src.contains("#[cfg") {
+        return src.clone()
+    }
+    eval_cfg_attrs(src, default_cfg_context())
+}
+
+priv fn t1_subst_consts_in_expr(expr: str, consts: Vec<Tier1ConstEntry>, cur_impl: str) -> str {
+    if consts.is_empty() {
+        return expr.clone()
+    }
+    let n = expr.len()
+    let out = ""
+    let i = 0
+    while i < n {
+        let ch = expr.byte(i)
+        if ch == '/' && i + 1 < n && expr.byte(i + 1) == '/' {
+            let end = t1_skip_line_comment(expr, i)
+            out.push(t1_slice(expr, i, end))
+            i = end
+            continue
+        }
+        if ch == '/' && i + 1 < n && expr.byte(i + 1) == '*' {
+            let end = t1_skip_block_comment(expr, i)
+            out.push(t1_slice(expr, i, end))
+            i = end
+            continue
+        }
+        if ch == '"' {
+            let end = t1_skip_str_lit(expr, i)
+            out.push(t1_slice(expr, i, end))
+            i = end
+            continue
+        }
+        if ch == '\'' {
+            let end = t1_skip_char_lit_or_lt(expr, i)
+            out.push(t1_slice(expr, i, end))
+            i = end
+            continue
+        }
+        if t1_is_ident_start(ch) {
+            let end = t1_scan_ident(expr, i)
+            let ident = t1_slice(expr, i, end)
+            let cp = t1_skip_ws(expr, end)
+            if cp + 1 < n && expr.byte(cp) == ':' && expr.byte(cp + 1) == ':' {
+                let np = t1_skip_ws(expr, cp + 2)
+                let ne = t1_scan_ident(expr, np)
+                let mem = t1_slice(expr, np, ne)
+                let matched = for c in consts {
+                    if c.name == mem {
+                        if (ident == "Self" && c.qual == cur_impl) || (ident == c.qual && !c.qual.is_empty()) {
+                            out.push("(${c.expr})")
+                            i = ne
+                            break true
+                        }
+                    }
+                } else {
+                    false
+                }
+                if matched { continue }
+            }
+            let prev_is_dot = i > 0 && expr.byte(i - 1) == '.'
+            let prev_is_colon = i > 1 && expr.byte(i - 1) == ':' && expr.byte(i - 2) == ':'
+            if !prev_is_dot && !prev_is_colon {
+                let matched = for c in consts {
+                    if !c.is_assoc && c.name == ident {
+                        out.push("(${c.expr})")
+                        i = end
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if matched { continue }
+            }
+            out.push(ident)
+            i = end
+            continue
+        }
+        out.push(t1_slice(expr, i, i + 1))
+        i += 1
+    }
+    out
+}
+
+// Pass 2: Lower `const` items:
+//   - Inside function bodies: `const NAME: TYPE = EXPR;` -> `let NAME: TYPE = EXPR;`
+//   - At module or `impl` scope: collect `const NAME: TYPE = EXPR;`, drop declaration,
+//     and substitute `Type::NAME`, `Self::NAME`, and bare `NAME` with `(EXPR)`.
+priv fn t1_lower_const_items(src: str) -> str {
+    if !src.contains("const ") {
+        return src.clone()
+    }
+    let n = src.len()
+    let out = ""
+    let consts: Vec<Tier1ConstEntry> = []
+    let i = 0
+    let brace_depth: u64 = 0
+    let impl_depths: Vec<u64> = []
+    let impl_names: Vec<str> = []
+    let fn_depths: Vec<u64> = []
+    let pending_impl = ""
+    let pending_fn = false
+
+    while i < n {
+        let ch = src.byte(i)
+        if ch == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            let end = t1_skip_line_comment(src, i)
+            out.push(t1_slice(src, i, end))
+            i = end
+            continue
+        }
+        if ch == '/' && i + 1 < n && src.byte(i + 1) == '*' {
+            let end = t1_skip_block_comment(src, i)
+            out.push(t1_slice(src, i, end))
+            i = end
+            continue
+        }
+        if ch == '"' {
+            let end = t1_skip_str_lit(src, i)
+            out.push(t1_slice(src, i, end))
+            i = end
+            continue
+        }
+        if ch == '\'' {
+            let end = t1_skip_char_lit_or_lt(src, i)
+            out.push(t1_slice(src, i, end))
+            i = end
+            continue
+        }
+        if ch == '{' {
+            brace_depth += 1
+            if !pending_impl.is_empty() {
+                impl_depths.push(brace_depth)
+                impl_names.push(pending_impl)
+                pending_impl = ""
+            }
+            if pending_fn {
+                fn_depths.push(brace_depth)
+                pending_fn = false
+            }
+            out.push("{")
+            i += 1
+            continue
+        }
+        if ch == '}' {
+            if impl_depths.len() > 0 && impl_depths[impl_depths.len() - 1] == brace_depth {
+                impl_depths = impl_depths.slice(0, impl_depths.len() - 1)
+                impl_names = impl_names.slice(0, impl_names.len() - 1)
+            }
+            if fn_depths.len() > 0 && fn_depths[fn_depths.len() - 1] == brace_depth {
+                fn_depths = fn_depths.slice(0, fn_depths.len() - 1)
+            }
+            if brace_depth > 0 {
+                brace_depth -= 1
+            }
+            out.push("}")
+            i += 1
+            continue
+        }
+
+        if t1_is_ident_start(ch) {
+            let end = t1_scan_ident(src, i)
+            let ident = t1_slice(src, i, end)
+            if ident == "impl" {
+                // Capture target type name after optional generics / `for`
+                let p = t1_skip_ws(src, end)
+                let tname = ""
+                while p < n && src.byte(p) != '{' && src.byte(p) != ';' {
+                    if t1_is_ident_start(src.byte(p)) {
+                        let pe = t1_scan_ident(src, p)
+                        let pi = t1_slice(src, p, pe)
+                        if pi == "for" {
+                            tname = ""
+                        } else if tname.is_empty() {
+                            tname = pi
+                        }
+                        p = pe
+                        continue
+                    }
+                    if src.byte(p) == '<' {
+                        let close = t1_scan_balanced(src, p, '<', '>')
+                        if close > p {
+                            p = close
+                            continue
+                        }
+                    }
+                    p += 1
+                }
+                pending_impl = tname
+                out.push(ident)
+                i = end
+                continue
+            }
+            if ident == "fn" {
+                pending_fn = true
+                out.push(ident)
+                i = end
+                continue
+            }
+            if ident == "const" {
+                let p1 = t1_skip_ws(src, end)
+                let n_end = t1_scan_ident(src, p1)
+                let cname = t1_slice(src, p1, n_end)
+                if cname != "fn" && !cname.is_empty() {
+                    let p2 = t1_skip_ws(src, n_end)
+                    if p2 < n && src.byte(p2) == ':' {
+                        let in_fn = fn_depths.len() > 0
+                        if in_fn {
+                            out.push("const")
+                            i = end
+                            continue
+                        }
+                        // Associated or module-level `const NAME: TYPE = EXPR;`
+                        let eq_pos = p2 + 1
+                        while eq_pos < n && src.byte(eq_pos) != '=' && src.byte(eq_pos) != ';' {
+                            eq_pos += 1
+                        }
+                        if eq_pos < n && src.byte(eq_pos) == '=' {
+                            let semi = eq_pos + 1
+                            while semi < n && src.byte(semi) != ';' {
+                                if src.byte(semi) == '"' {
+                                    semi = t1_skip_str_lit(src, semi)
+                                    continue
+                                }
+                                semi += 1
+                            }
+                            if semi < n && src.byte(semi) == ';' {
+                                let cexpr_raw = t1_trim(t1_slice(src, eq_pos + 1, semi))
+                                let cur_impl = if impl_names.len() > 0 {
+                                    impl_names[impl_names.len() - 1].clone()
+                                } else {
+                                    ""
+                                }
+                                let cexpr = t1_subst_consts_in_expr(cexpr_raw, consts, cur_impl)
+                                let is_assoc = !cur_impl.is_empty()
+                                consts.push(Tier1ConstEntry {
+                                    qual: cur_impl,
+                                    name: cname,
+                                    expr: cexpr,
+                                    is_assoc: is_assoc,
+                                })
+                                i = semi + 1
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+            // Substitute `Self::NAME` or `Type::NAME` if recorded.
+            if i + 0 < n {
+                let cp = t1_skip_ws(src, end)
+                if cp + 1 < n && src.byte(cp) == ':' && src.byte(cp + 1) == ':' {
+                    let np = t1_skip_ws(src, cp + 2)
+                    let ne = t1_scan_ident(src, np)
+                    let mem = t1_slice(src, np, ne)
+                    let cur_impl = if impl_names.len() > 0 {
+                        impl_names[impl_names.len() - 1].clone()
+                    } else {
+                        ""
+                    }
+                    let matched = for c in consts {
+                        if c.name == mem {
+                            if (ident == "Self" && c.qual == cur_impl) || (ident == c.qual && !c.qual.is_empty()) {
+                                out.push("(${c.expr})")
+                                i = ne
+                                break true
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                    if matched {
+                        continue
+                    }
+                }
+                // Bare top-level const substitution
+                let prev_is_dot = i > 0 && src.byte(i - 1) == '.'
+                let prev_is_colon = i > 1 && src.byte(i - 1) == ':' && src.byte(i - 2) == ':'
+                if !prev_is_dot && !prev_is_colon {
+                    let matched = for c in consts {
+                        if !c.is_assoc && c.name == ident {
+                            out.push("(${c.expr})")
+                            i = end
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if matched {
+                        continue
+                    }
+                }
+            }
+            out.push(ident)
+            i = end
+            continue
+        }
+        out.push(t1_slice(src, i, i + 1))
+        i += 1
+    }
+    out
+}
+
+// Pass 3: Lower 128-bit multiply / high-64 / wyrand folds and `fastrand` range calls.
+priv fn t1_lower_u128_and_ranges(src: str, mut st: Tier1State) -> str {
+    let n = src.len()
+    let out = ""
+    let i = 0
+    let prev_ident = ""
+
+    while i < n {
+        let ch = src.byte(i)
+        if ch == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            let end = t1_skip_line_comment(src, i)
+            out.push(t1_slice(src, i, end))
+            i = end
+            continue
+        }
+        if ch == '/' && i + 1 < n && src.byte(i + 1) == '*' {
+            let end = t1_skip_block_comment(src, i)
+            out.push(t1_slice(src, i, end))
+            i = end
+            continue
+        }
+        if ch == '"' {
+            let end = t1_skip_str_lit(src, i)
+            out.push(t1_slice(src, i, end))
+            i = end
+            continue
+        }
+        if ch == '\'' {
+            let end = t1_skip_char_lit_or_lt(src, i)
+            out.push(t1_slice(src, i, end))
+            i = end
+            continue
+        }
+
+        // Recognize `let <var> = <u128_mul>;` (and optional type annotation).
+        if t1_is_ident_start(ch) {
+            let end = t1_scan_ident(src, i)
+            let ident = t1_slice(src, i, end)
+
+            if ident == "let" {
+                let p = t1_skip_ws(src, end)
+                let ve = t1_scan_ident(src, p)
+                let vname = t1_slice(src, p, ve)
+                if !vname.is_empty() {
+                    let p2 = t1_skip_ws(src, ve)
+                    let ann = ""
+                    if p2 < n && src.byte(p2) == ':' {
+                        let tp = p2 + 1
+                        while tp < n && src.byte(tp) != '=' && src.byte(tp) != ';' {
+                            tp += 1
+                        }
+                        ann = t1_trim(t1_slice(src, p2 + 1, tp))
+                        p2 = tp
+                    }
+                    if p2 < n && src.byte(p2) == '=' && (p2 + 1 >= n || src.byte(p2 + 1) != '=') {
+                        let semi = p2 + 1
+                        while semi < n && src.byte(semi) != ';' {
+                            if src.byte(semi) == '"' {
+                                semi = t1_skip_str_lit(src, semi)
+                                continue
+                            }
+                            if src.byte(semi) == '(' {
+                                let close = t1_scan_balanced(src, semi, '(', ')')
+                                if close > semi {
+                                    semi = close
+                                    continue
+                                }
+                            }
+                            semi += 1
+                        }
+                        if semi < n && src.byte(semi) == ';' {
+                            let rhs = t1_trim(t1_slice(src, p2 + 1, semi))
+                            if t1_match_u128_mul(rhs) is .Some((a, b)) {
+                                st.need_mul_hi = true
+                                st.need_wyrand_mix = true
+                                st.wyrand_vars.push(vname.clone())
+                                let new_ann = if ann == "u128" || ann.is_empty() {
+                                    ": u64"
+                                } else {
+                                    ": $ann"
+                                }
+                                out.push("let $vname$new_ann = __q_wyrand_mix($a, $b);")
+                                prev_ident = ""
+                                i = semi + 1
+                                continue
+                            }
+                        }
+                    }
+                }
+                prev_ident = ident.clone()
+                out.push(ident)
+                i = end
+                continue
+            }
+
+            // Recognize `fastrand` range expressions & `.bool()` when inside an Rng context.
+            if st.has_rng_ctx && prev_ident != "fn" && ident != "fn" && ident != "let" && ident != "return" && ident != "if" && ident != "while" {
+                let dp = t1_skip_ws(src, end)
+                if dp < n && src.byte(dp) == '.' {
+                    let mp = t1_skip_ws(src, dp + 1)
+                    let me = t1_scan_ident(src, mp)
+                    let mname = t1_slice(src, mp, me)
+                    if mname == "u64" || mname == "usize" || mname == "bool" {
+                        let lp = t1_skip_ws(src, me)
+                        if lp < n && src.byte(lp) == '(' {
+                            let rp = t1_scan_balanced(src, lp, '(', ')')
+                            if rp > lp {
+                                let args = t1_trim(t1_slice(src, lp + 1, rp - 1))
+                                if mname == "bool" && args.is_empty() {
+                                    out.push("(($ident.gen_u64() & 1) == 0)")
+                                    prev_ident = ""
+                                    i = rp
+                                    continue
+                                }
+                                if (mname == "u64" || mname == "usize") && args == ".." {
+                                    out.push("$ident.gen_u64()")
+                                    prev_ident = ""
+                                    i = rp
+                                    continue
+                                }
+                                if (mname == "u64" || mname == "usize") {
+                                    if t1_find_top_level(args, "..") is .Some(rpos) {
+                                        let lo = t1_trim(t1_slice(args, 0, rpos))
+                                        let hi = t1_trim(t1_slice(args, rpos + 2, args.len()))
+                                        if !lo.is_empty() && !hi.is_empty() && !hi.starts_with("=") {
+                                            st.need_mul_hi = true
+                                            let id = t1_next_id(mut st)
+                                            out.push("{ let __t1_lo_$id = $lo; let __t1_hi_$id = $hi; let __t1_n_$id = __t1_hi_$id - __t1_lo_$id; __t1_lo_$id + __q_mul_hi_u64($ident.gen_u64(), __t1_n_$id) }")
+                                            prev_ident = ""
+                                            i = rp
+                                            continue
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Recognize un-parenthesized fold starting with tracked variable:
+            //   `t as u64 ^ (t >> 64) as u64`
+            if t1_has_var(st, ident) {
+                let end_expr = end
+                while end_expr < n {
+                    let ec = src.byte(end_expr)
+                    if ec == ';' || ec == '\n' || ec == '}' || ec == ',' {
+                        break
+                    }
+                    if ec == '(' {
+                        let cl = t1_scan_balanced(src, end_expr, '(', ')')
+                        if cl > end_expr {
+                            end_expr = cl
+                            continue
+                        }
+                    }
+                    end_expr += 1
+                }
+                let cand = t1_trim(t1_slice(src, i, end_expr))
+                if t1_match_wyrand_fold(cand, st) is .Some(v) {
+                    out.push(v)
+                    prev_ident = v
+                    i = end_expr
+                    continue
+                }
+            }
+
+            prev_ident = ident.clone()
+            out.push(ident)
+            i = end
+            continue
+        }
+
+        // Recognize parenthesized 128-bit mul-high, wyrand fold, or zero-extended `>> 64`.
+        if ch == '(' {
+            let rp = t1_scan_balanced(src, i, '(', ')')
+            if rp > i {
+                // Check if followed by `as u64` (e.g. `(((a as u128) * (b as u128)) >> 64) as u64`)
+                let after = t1_skip_ws(src, rp)
+                let full_end = rp
+                if t1_starts_with_at(src, after, "as u64") {
+                    let ae = after + 6
+                    if ae >= n || !t1_is_ident_cont(src.byte(ae)) {
+                        full_end = ae
+                    }
+                }
+                let span = t1_slice(src, i, full_end)
+                // Also handle `(t as u64) ^ (t >> 64) as u64` starting at `(`.
+                if span.len() > 0 && full_end == rp {
+                    let ap = t1_skip_ws(src, rp)
+                    if ap < n && src.byte(ap) == '^' {
+                        let e2 = ap + 1
+                        while e2 < n {
+                            let c2 = src.byte(e2)
+                            if c2 == ';' || c2 == '\n' || c2 == '}' || c2 == ',' {
+                                break
+                            }
+                            if c2 == '(' {
+                                let cl2 = t1_scan_balanced(src, e2, '(', ')')
+                                if cl2 > e2 {
+                                    e2 = cl2
+                                    continue
+                                }
+                            }
+                            e2 += 1
+                        }
+                        let fold_span = t1_trim(t1_slice(src, i, e2))
+                        if t1_match_wyrand_fold(fold_span, st) is .Some(v) {
+                            out.push(v)
+                            prev_ident = v
+                            i = e2
+                            continue
+                        }
+                    }
+                }
+                if t1_match_wyrand_fold(span, st) is .Some(v) {
+                    out.push(v)
+                    prev_ident = v
+                    i = full_end
+                    continue
+                }
+                if t1_match_shr64_as_u64(span) is .Some(shifted) {
+                    if t1_match_u128_mul(shifted) is .Some((a, b)) {
+                        st.need_mul_hi = true
+                        out.push("__q_mul_hi_u64($a, $b)")
+                        prev_ident = ""
+                        i = full_end
+                        continue
+                    }
+                    if t1_unwrap_u128_cast(shifted) is .Some(_inner) {
+                        out.push("0")
+                        prev_ident = ""
+                        i = full_end
+                        continue
+                    }
+                }
+            }
+        }
+
+        if !t1_is_ws(ch) {
+            prev_ident = ""
+        }
+        out.push(t1_slice(src, i, i + 1))
+        i += 1
+    }
+    out
+}
+
+priv fn t1_emit_helpers(st: Tier1State) -> str {
+    let h = ""
+    if st.need_mul_hi || st.need_wyrand_mix {
+        h.push("fn __q_mul_hi_u64(a: u64, b: u64) -> u64 {\n")
+        h.push("    let a_lo: u64 = a & 4294967295;\n")
+        h.push("    let a_hi: u64 = (a >> 32) & 4294967295;\n")
+        h.push("    let b_lo: u64 = b & 4294967295;\n")
+        h.push("    let b_hi: u64 = (b >> 32) & 4294967295;\n")
+        h.push("    let p0: u64 = a_lo * b_lo;\n")
+        h.push("    let p1: u64 = a_lo * b_hi;\n")
+        h.push("    let p2: u64 = a_hi * b_lo;\n")
+        h.push("    let p3: u64 = a_hi * b_hi;\n")
+        h.push("    let mid: u64 = ((p0 >> 32) & 4294967295) + (p1 & 4294967295) + (p2 & 4294967295);\n")
+        h.push("    p3 + ((p1 >> 32) & 4294967295) + ((p2 >> 32) & 4294967295) + ((mid >> 32) & 4294967295)\n")
+        h.push("}\n")
+    }
+    if st.need_wyrand_mix {
+        h.push("fn __q_wyrand_mix(a: u64, b: u64) -> u64 {\n")
+        h.push("    let lo: u64 = a * b;\n")
+        h.push("    let hi: u64 = __q_mul_hi_u64(a, b);\n")
+        h.push("    lo ^ hi\n")
+        h.push("}\n")
+    }
+    h
+}
+
+priv fn lower_tier1_crate_idioms(src: str) -> str {
+    let after_cfg = t1_lower_cfg_attrs(src)
+    let after_const = t1_lower_const_items(after_cfg)
+    let has_rng_ctx = after_const.contains("gen_u64") || after_const.contains("struct Rng")
+    let st = t1_new_state(has_rng_ctx)
+    let body = t1_lower_u128_and_ranges(after_const, mut st)
+    let helpers = t1_emit_helpers(st)
+    if helpers.is_empty() {
+        return body
+    }
+    "$helpers$body"
+}
