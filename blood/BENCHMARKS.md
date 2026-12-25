@@ -293,6 +293,15 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 | `lsp bench` (**62 methods** + SSR, 12T) | `ripgrep` **cold `13.6 ms`**, `comp` **`21.18 µs`**, `didChange` **`116.62 µs`**, **`10.09 MB` RSS**; `Alagaësia` **cold `22.4 ms`**, `def` **`820 ns`**, **`10.80 MB` RSS** | — | +4 LSP methods (`58 -> 62`) + `rust-analyzer/ssr` |
 | `daemon bench-pipe 2000 16` + `stats --json` | **pipe p50 `1.6 µs`**, **p99 `3.4 µs`**, `persisted_reloads` metric live | — | Persistent warm reload telemetry |
 
+## Wave 24: Pure-Blood Dynamic ELF64 (`libc`/`libm`), Live `build.rs` + `$OUT_DIR`, `quarz_resolve`, `core`/`std` Completeness & Crates.io Scoreboard (`626/626` E2E)
+
+Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 logical CPUs), **Blood `0.0.23`**, quiet host, unified `--release --opt 3` binary (`12 MB`, **1,987/1,987 native tests passing, 0 lint findings, 626/626 master E2E suite passing**), vs `rustc 1.95.0`.
+
+| Benchmark | `quarz` (Wave 24) | Rust Toolchain (`1.95.0`) | Delta / Speedup |
+|---|---|---|---|
+| **Dynamic ELF64 `libm.so.6`** (`sin`/`cos`/`pow` × 10k, bit-exact `149.925989`, ZERO `gcc`/`clang`/`ld`) | **`14.86 ms` compile**, **`19.9 MB` RSS**, **`8,464 B` bin**, **`0.836 ms` med run** | `rustc -O`: `131.86 ms` compile, `145.4 MB` RSS, `571.9 KB` bin, `0.936 ms` med run | **1.12× faster run**, **8.9× faster compile**, **7.3× less RAM**, **67.6× smaller bin** |
+| **Unmodified Crates.io Scoreboard** (12 live crates, `quarz scoreboard`) | **FETCH `12/12`**, **LINT `12/12`**, **FMT `6/12`**, **CHECK `1/12`** (`cfg-if`), **NATIVE_BUILD `0/12`** | — | Honest baseline recorded in `docs/CRATES_IO_SCOREBOARD.md` |
+
 ## Reproducing a Benchmark
 
 In `/nix/blood.nix`, `build-quarz-blood [OUT] [BLOOD_DIR]` builds `quarz_blood_driver` cleanly inside `nix develop` using an isolated temp `--db` and `--release --opt 3` (pure Nix build sandboxes without `nix-ld` cannot invoke `blood` through `ld-linux-x86-64.so.2`, because `/proc/self/exe` points to the loader and fails Blood's `std-store` K2 sysroot check).

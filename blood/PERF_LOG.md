@@ -5,6 +5,21 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ---
 
+## Wave 24 — Pure-Blood Dynamic ELF64 (`libc`/`libm`), Live `build.rs` + `$OUT_DIR`, `quarz_resolve`, `core`/`std` Completeness & Crates.io Scoreboard (`feat/w24-unified`, Blood `v0.0.23`)
+
+- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **1,987/1,987 passed (0 failed)** · `quarz e2e-test run` **626/626 passed (0 failed)**.
+- **Binary:** `/home/cinder/.local/bin/{quarz,quarz-blood}` (`12 MB`, `--release --opt 3`).
+- **New Pure-Blood compiler & toolchain subsystems:** Pure-Blood dynamic ELF64 linker (`PT_INTERP`/`PT_DYNAMIC`/`.plt`/`.got.plt`/`DT_NEEDED`/`DT_RUNPATH`, live NixOS `libc.so.6` + `libm.so.6` with ZERO `gcc`/`clang`/`ld`), `quarz_build_script` (live `build.rs` -> `$OUT_DIR` + 11 compile-time macros), `quarz_resolve` compiler module resolver, full `core` int methods + `Rc`/`Arc`/`Cell`/`RefCell`/`Mutex`/`Atomic*`/`PathBuf`/`Instant`, 27 built-in derives + proc-macro crate runner, and `quarz scoreboard`.
+
+| Metric | Wave 23 (`bf6a51f7f0`) | Wave 24 (`feat/w24-unified`) | Delta / vs Rust `1.95.0` |
+|---|---:|---:|---|
+| **Dynamic ELF64 `libm.so.6`** (`sin`/`cos`/`pow` × 10k) | — | **`14.86 ms` compile** (`8.3 KB` bin, **`0.836 ms` med run**) | **1.12× faster run**, **8.9× faster compile**, **67.6× smaller** than `rustc -O` |
+| **Crates.io Scoreboard** (12 unmodified crates) | — | **FETCH `12/12` · LINT `12/12` · FMT `6/12` · CHECK `1/12` · BUILD `0/12`** | Exact `first_error` roadmap for Wave 25 |
+| Master E2E suite (`quarz e2e-test run`) | `606/606` | **`626/626`** | **+20 live E2E cases** (dynamic `libc`/`libm`, `build.rs`, `core`/`std`) |
+| Native workspace test suite (`--all-reaching --engine native`) | `1,870/1,870` | **`1,987/1,987`** | **+117 tests** (0 failed, 0 lint) |
+
+---
+
 ## Wave 23 — 3-File Multi-Module Crate, 300 Clippy Rules, 359 MB/s `fmt`, 62-Method LSP + SSR, `complexity`/`hack`/`info`/`fuzz_pro`/`db log` (`feat/w23-unified`, Blood `v0.0.23`)
 
 - **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **1,870/1,870 passed (0 failed)** · `quarz e2e-test run` **606/606 passed (0 failed)**.

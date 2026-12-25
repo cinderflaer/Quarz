@@ -1,10 +1,10 @@
-# Quarz Crates.io Compilation Scoreboard (Wave 23/24 Baseline)
+# Quarz Crates.io Compilation Scoreboard (Wave 24 Unified Baseline)
 
-Live baseline of `/home/cinder/.local/bin/quarz` (`quarz 0.1.0 (pure blood v0.0.23)`) against 12 real, unmodified crates.io crates using the pure-Blood runner at [blood/tools/quarz_crates_scoreboard/](/blood/tools/quarz_crates_scoreboard/).
+Live baseline of `/home/cinder/.local/bin/quarz` (`quarz 0.1.0 (pure blood v0.0.23)`, Wave 24 unified build) against 12 real, unmodified crates.io crates using the pure-Blood runner at [blood/tools/quarz_crates_scoreboard/](/blood/tools/quarz_crates_scoreboard/).
 
-- **Base commit:** `f8e8232a0d` (plus root `lib.rs` fallback fix in `blood/tools/quarz_crates_scoreboard/` for Rust 2015 crates such as `fnv-1.0.7`)
+- **Wave 24 Unified Build:** `feat/w24-unified` (**1,987/1,987** native tests, **626/626** live E2E, **0** lint findings, `12 MB` binary)
 - **Binary:** `/home/cinder/.local/bin/quarz` (`quarz 0.1.0 (pure blood v0.0.23)`)
-- **Cache dir:** `/tmp/quarz-crates-scoreboard` (never `/home`; cleaned after capture)
+- **Cache dir:** `/tmp/quarz-w24-scoreboard` (never `/home`; cleaned after capture)
 - **Offline mode:** `false` (live sparse-index fetch + SHA-256 verification via `quarz_registry`)
 - **Crates tested:** `12` (`6` Tier 1, `4` Tier 2, `2` Tier 3)
 - **JSON validation:** `--json` verified as valid RFC 8259 JSON (`12` crates, `3` tier summaries, `exit 0`)
@@ -13,27 +13,27 @@ Live baseline of `/home/cinder/.local/bin/quarz` (`quarz 0.1.0 (pure blood v0.0.
 
 | Tier | Total | FETCH | CHECK | LINT | FMT | NATIVE_BUILD | RUN_PARITY |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Tier 1 (no_std leaf) | 6 | 6/6 | 2/6 | 6/6 | 3/6 | 0/6 | 0/6 |
+| Tier 1 (no_std leaf) | 6 | 6/6 | 1/6 | 6/6 | 3/6 | 0/6 | 0/6 |
 | Tier 2 (pure-Rust std/data) | 4 | 4/4 | 0/4 | 4/4 | 1/4 | 0/4 | 0/4 |
 | Tier 3 (macro/build.rs) | 2 | 2/2 | 0/2 | 2/2 | 2/2 | 0/2 | 0/2 |
-| **Total** | **12** | **12/12** | **2/12** | **12/12** | **6/12** | **0/12** | **0/12** |
+| **Total** | **12** | **12/12** | **1/12** | **12/12** | **6/12** | **0/12** | **0/12** |
 
 ## Live 12-Crate Scoreboard
 
 | Crate | Version | Tier | FETCH | CHECK | LINT | FMT | NATIVE_BUILD | RUN_PARITY | First Error |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | --- |
-| `cfg-if` | `1.0.0` | 1 | PASS | PASS | PASS | FAIL | FAIL | SKIP | --- /tmp/quarz-crates-scoreboard/src/cfg-if-1.0.0/src/lib.rs |
-| `fnv` | `1.0.7` | 1 | PASS | PASS | PASS | FAIL | FAIL | SKIP | --- /tmp/quarz-crates-scoreboard/src/fnv-1.0.7/lib.rs |
-| `itoa` | `1.0.15` | 1 | PASS | FAIL | PASS | FAIL | FAIL | SKIP | /tmp/quarz-crates-scoreboard/src/itoa-1.0.15/src/lib.rs: parse_errors=16 borrow_diags=0 |
-| `fastrand` | `2.3.0` | 1 | PASS | FAIL | PASS | PASS | FAIL | SKIP | /tmp/quarz-crates-scoreboard/src/fastrand-2.3.0/benches/bench.rs: parse_errors=0 borrow_diags=11 |
-| `adler2` | `2.0.0` | 1 | PASS | FAIL | PASS | PASS | FAIL | SKIP | /tmp/quarz-crates-scoreboard/src/adler2-2.0.0/benches/bench.rs: parse_errors=0 borrow_diags=5 |
-| `hex` | `0.4.3` | 1 | PASS | FAIL | PASS | PASS | FAIL | SKIP | /tmp/quarz-crates-scoreboard/src/hex-0.4.3/src/error.rs: parse_errors=18 borrow_diags=0 |
-| `bitflags` | `2.9.0` | 2 | PASS | FAIL | PASS | FAIL | FAIL | SKIP | /tmp/quarz-crates-scoreboard/src/bitflags-2.9.0/examples/custom_bits_type.rs: derive expansion failed: unclosed opening delimiter |
-| `ryu` | `1.0.20` | 2 | PASS | FAIL | PASS | FAIL | FAIL | SKIP | /tmp/quarz-crates-scoreboard/src/ryu-1.0.20/examples/upstream_benchmark.rs: macro expansion error: concat! expected literal argument, got 'stringify' |
-| `unicode-ident` | `1.0.18` | 2 | PASS | FAIL | PASS | FAIL | FAIL | SKIP | /tmp/quarz-crates-scoreboard/src/unicode-ident-1.0.18/benches/xid.rs: parse_errors=0 borrow_diags=7 |
-| `once_cell` | `1.21.3` | 2 | PASS | FAIL | PASS | PASS | FAIL | SKIP | /tmp/quarz-crates-scoreboard/src/once_cell-1.21.3/examples/bench.rs: parse_errors=0 borrow_diags=2 |
-| `memchr` | `2.7.4` | 3 | PASS | FAIL | PASS | PASS | FAIL | SKIP | /tmp/quarz-crates-scoreboard/src/memchr-2.7.4/src/arch/aarch64/neon/packedpair.rs: lint_errors=3 lint_warnings=0 |
-| `serde` | `1.0.219` | 3 | PASS | FAIL | PASS | PASS | FAIL | SKIP | /tmp/quarz-crates-scoreboard/src/serde-1.0.219/build.rs: parse_errors=0 borrow_diags=16 |
+| `cfg-if` | `1.0.0` | 1 | PASS | PASS | PASS | FAIL | FAIL | SKIP | --- /tmp/quarz-w24-scoreboard/src/cfg-if-1.0.0/src/lib.rs |
+| `fnv` | `1.0.7` | 1 | PASS | FAIL | PASS | FAIL | FAIL | SKIP | /tmp/quarz-w24-scoreboard/src/fnv-1.0.7/lib.rs: parse_errors=2 borrow_diags=0 |
+| `itoa` | `1.0.15` | 1 | PASS | FAIL | PASS | FAIL | FAIL | SKIP | /tmp/quarz-w24-scoreboard/src/itoa-1.0.15/src/lib.rs: parse_errors=19 borrow_diags=0 |
+| `fastrand` | `2.3.0` | 1 | PASS | FAIL | PASS | PASS | FAIL | SKIP | /tmp/quarz-w24-scoreboard/src/fastrand-2.3.0/benches/bench.rs: parse_errors=1 borrow_diags=11 |
+| `adler2` | `2.0.0` | 1 | PASS | FAIL | PASS | PASS | FAIL | SKIP | /tmp/quarz-w24-scoreboard/src/adler2-2.0.0/benches/bench.rs: parse_errors=0 borrow_diags=5 |
+| `hex` | `0.4.3` | 1 | PASS | FAIL | PASS | PASS | FAIL | SKIP | /tmp/quarz-w24-scoreboard/src/hex-0.4.3/src/error.rs: parse_errors=18 borrow_diags=0 |
+| `bitflags` | `2.9.0` | 2 | PASS | FAIL | PASS | FAIL | FAIL | SKIP | /tmp/quarz-w24-scoreboard/src/bitflags-2.9.0/examples/custom_bits_type.rs: derive expansion failed: unclosed opening delimiter |
+| `ryu` | `1.0.20` | 2 | PASS | FAIL | PASS | FAIL | FAIL | SKIP | /tmp/quarz-w24-scoreboard/src/ryu-1.0.20/examples/upstream_benchmark.rs: macro expansion error: concat! expected literal argument, got 'stringify' |
+| `unicode-ident` | `1.0.18` | 2 | PASS | FAIL | PASS | FAIL | FAIL | SKIP | /tmp/quarz-w24-scoreboard/src/unicode-ident-1.0.18/benches/xid.rs: parse_errors=0 borrow_diags=7 |
+| `once_cell` | `1.21.3` | 2 | PASS | FAIL | PASS | PASS | FAIL | SKIP | /tmp/quarz-w24-scoreboard/src/once_cell-1.21.3/examples/bench.rs: parse_errors=0 borrow_diags=4 |
+| `memchr` | `2.7.4` | 3 | PASS | FAIL | PASS | PASS | FAIL | SKIP | /tmp/quarz-w24-scoreboard/src/memchr-2.7.4/src/arch/aarch64/neon/packedpair.rs: lint_errors=3 lint_warnings=0 |
+| `serde` | `1.0.219` | 3 | PASS | FAIL | PASS | PASS | FAIL | SKIP | /tmp/quarz-w24-scoreboard/src/serde-1.0.219/build.rs: parse_errors=0 borrow_diags=16 |
 
 ## Exact Per-Stage `first_error` Diagnostics
 
