@@ -27,8 +27,70 @@ priv const PRINT_STR_SYM: str = "__quarz_print_str"
 priv const PRINT_I64_SYM: str = "__quarz_print_i64"
 
 priv const SYS_WRITE: i64 = 1
+priv const SYS_MMAP: i64 = 9
 priv const SYS_EXIT: i64 = 60
 priv const STDOUT_FD: i64 = 1
+priv const MMAP_PROT_RW: i64 = 3
+priv const MMAP_FLAGS_PRIV_ANON: i64 = 0x22
+priv const MMAP_MIN_SIZE: i64 = 4096
+
+/// Raw machine-code patch written over pre-allocated NOPs after label finalization.
+priv struct RawPatch {
+    offset: u64
+    bytes: Vec<u8>
+}
+
+priv fn xe_emit_raw(
+    mut a: quarz_x86_64.Asm,
+    mut patches: Vec<RawPatch>,
+    bytes: Vec<u8>,
+) {
+    let off = a.offset()
+    for _i in 0..bytes.len() {
+        a.nop()
+    }
+    patches.push(RawPatch { offset: off, bytes: bytes.clone() })
+}
+
+priv fn xe_xmm_reg(idx: u64) -> quarz_x86_64.XmmReg {
+    match idx {
+        0 => .Xmm0
+        1 => .Xmm1
+        2 => .Xmm2
+        3 => .Xmm3
+        4 => .Xmm4
+        5 => .Xmm5
+        6 => .Xmm6
+        _ => .Xmm7
+    }
+}
+
+priv fn xe_normalize_lib_soname(lib: str) -> str {
+    let t = lib.trim().clone()
+    if t == "m" { return "libm.so.6" }
+    if t == "c" { return "libc.so.6" }
+    if t == "dl" { return "libdl.so.2" }
+    if t == "pthread" { return "libpthread.so.0" }
+    if t == "rt" { return "librt.so.1" }
+    if t.ends_with(".so") || t.contains(".so.") { return t }
+    "lib$t.so"
+}
+
+priv fn xe_mask_bits_rax(
+    mut a: quarz_x86_64.Asm,
+    mut patches: Vec<RawPatch>,
+    bits: u32,
+) {
+    if bits == 8 {
+        a.alu_ri32(.And, .Rax, 0xFF)
+    } else if bits == 16 {
+        // movzx rax, ax
+        xe_emit_raw(mut a, mut patches, [0x48, 0x0F, 0xB7, 0xC0])
+    } else if bits == 32 {
+        // mov eax, eax (zero-extends to rax)
+        xe_emit_raw(mut a, mut patches, [0x89, 0xC0])
+    }
+}
 
 priv fn xe_align_up(val: u64, align: u64) -> u64 {
     if align <= 1 {
@@ -383,8 +445,242 @@ priv fn xe_emit_call_args(
     stack_bytes
 }
 
+priv fn xe_emit_checked_binop(
+    mut a: quarz_x86_64.Asm,
+    locals: [MirLocalSlot],
+    dst: u32,
+    op: MirBinKind,
+    lhs: u32,
+    rhs: u32,
+) fails { quarz_x86_64.AsmError } {
+    let has_payload = match xe_local_slot(locals, dst) {
+        .Some(s) => s.size >= 16
+        .None => false
+    }
+    xe_load_local(mut a, locals, lhs, .Rax)?
+    xe_load_local(mut a, locals, rhs, .Rcx)?
+    let lbl_overflow = a.create_label()
+    let lbl_done = a.create_label()
+    match op {
+        .Add => {
+            a.alu_rr(.Add, .Rax, .Rcx)
+            a.jcc_label(.O, lbl_overflow)?
+        }
+        .Sub => {
+            a.alu_rr(.Sub, .Rax, .Rcx)
+            a.jcc_label(.O, lbl_overflow)?
+        }
+        .Mul => {
+            a.imul_rr(.Rax, .Rcx)
+            a.jcc_label(.O, lbl_overflow)?
+        }
+        _ => {
+            xe_emit_binop(mut a, locals, dst, op, lhs, rhs)?
+            return
+        }
+    }
+    // Some(res): tag = 1 at offset 0, value = rax at offset 8
+    a.mov_ri64(.Rdx, 1)
+    a.mov_mr(xe_slot_mem(locals, dst, 0), .Rdx)?
+    if has_payload {
+        a.mov_mr(xe_slot_mem(locals, dst, 8), .Rax)?
+    }
+    a.jmp_label(lbl_done)?
+    // None: tag = 0 at offset 0, value = 0 at offset 8
+    a.bind_label(lbl_overflow)?
+    a.mov_ri64(.Rdx, 0)
+    a.mov_mr(xe_slot_mem(locals, dst, 0), .Rdx)?
+    if has_payload {
+        a.mov_mr(xe_slot_mem(locals, dst, 8), .Rdx)?
+    }
+    a.bind_label(lbl_done)?
+}
+
+priv fn xe_emit_int_intrinsic(
+    mut a: quarz_x86_64.Asm,
+    mut patches: Vec<RawPatch>,
+    locals: [MirLocalSlot],
+    dst: u32,
+    kind: MirIntrinsicKind,
+    src: u32,
+    arg: u32,
+    bits: u32,
+) fails { quarz_x86_64.AsmError } {
+    xe_load_local(mut a, locals, src, .Rax)?
+    match kind {
+        .RotateLeft => {
+            xe_load_local(mut a, locals, arg, .Rcx)?
+            if bits == 8 {
+                xe_emit_raw(mut a, mut patches, [0xD2, 0xC0])
+                a.movzx_rb(.Rax, .Rax)
+            } else if bits == 16 {
+                xe_emit_raw(mut a, mut patches, [0x66, 0xD3, 0xC0, 0x48, 0x0F, 0xB7, 0xC0])
+            } else if bits == 32 {
+                xe_emit_raw(mut a, mut patches, [0xD3, 0xC0])
+            } else {
+                xe_emit_raw(mut a, mut patches, [0x48, 0xD3, 0xC0])
+            }
+        }
+        .RotateRight => {
+            xe_load_local(mut a, locals, arg, .Rcx)?
+            if bits == 8 {
+                xe_emit_raw(mut a, mut patches, [0xD2, 0xC8])
+                a.movzx_rb(.Rax, .Rax)
+            } else if bits == 16 {
+                xe_emit_raw(mut a, mut patches, [0x66, 0xD3, 0xC8, 0x48, 0x0F, 0xB7, 0xC0])
+            } else if bits == 32 {
+                xe_emit_raw(mut a, mut patches, [0xD3, 0xC8])
+            } else {
+                xe_emit_raw(mut a, mut patches, [0x48, 0xD3, 0xC8])
+            }
+        }
+        .SwapBytes => {
+            if bits == 8 {
+                a.movzx_rb(.Rax, .Rax)
+            } else if bits == 16 {
+                // rol ax, 8; movzx rax, ax
+                xe_emit_raw(mut a, mut patches, [0x66, 0xC1, 0xC0, 0x08, 0x48, 0x0F, 0xB7, 0xC0])
+            } else if bits == 32 {
+                // bswap eax
+                xe_emit_raw(mut a, mut patches, [0x0F, 0xC8])
+            } else {
+                // bswap rax
+                xe_emit_raw(mut a, mut patches, [0x48, 0x0F, 0xC8])
+            }
+        }
+        .LeadingZeros => {
+            xe_mask_bits_rax(mut a, mut patches, bits)
+            let w: i64 = if bits == 8 || bits == 16 || bits == 32 { bits.to_i64() } else { 64 }
+            let lbl_zero = a.create_label()
+            let lbl_done = a.create_label()
+            a.test_rr(.Rax, .Rax)
+            a.jcc_label(.E, lbl_zero)?
+            // bsr rax, rax
+            xe_emit_raw(mut a, mut patches, [0x48, 0x0F, 0xBD, 0xC0])
+            a.mov_ri64(.Rcx, w - 1)
+            a.alu_rr(.Sub, .Rcx, .Rax)
+            a.mov_rr(.Rax, .Rcx)
+            a.jmp_label(lbl_done)?
+            a.bind_label(lbl_zero)?
+            a.mov_ri64(.Rax, w)
+            a.bind_label(lbl_done)?
+        }
+        .TrailingZeros => {
+            xe_mask_bits_rax(mut a, mut patches, bits)
+            let w: i64 = if bits == 8 || bits == 16 || bits == 32 { bits.to_i64() } else { 64 }
+            let lbl_zero = a.create_label()
+            let lbl_done = a.create_label()
+            a.test_rr(.Rax, .Rax)
+            a.jcc_label(.E, lbl_zero)?
+            // bsf rax, rax
+            xe_emit_raw(mut a, mut patches, [0x48, 0x0F, 0xBC, 0xC0])
+            a.jmp_label(lbl_done)?
+            a.bind_label(lbl_zero)?
+            a.mov_ri64(.Rax, w)
+            a.bind_label(lbl_done)?
+        }
+        .CountOnes => {
+            xe_mask_bits_rax(mut a, mut patches, bits)
+            let lbl_loop = a.create_label()
+            let lbl_done = a.create_label()
+            a.mov_ri64(.Rcx, 0)
+            a.bind_label(lbl_loop)?
+            a.test_rr(.Rax, .Rax)
+            a.jcc_label(.E, lbl_done)?
+            a.mov_rr(.Rdx, .Rax)
+            a.alu_ri32(.Sub, .Rdx, 1)
+            a.alu_rr(.And, .Rax, .Rdx)
+            a.alu_ri32(.Add, .Rcx, 1)
+            a.jmp_label(lbl_loop)?
+            a.bind_label(lbl_done)?
+            a.mov_rr(.Rax, .Rcx)
+        }
+    }
+    xe_store_local(mut a, locals, dst, .Rax)?
+}
+
+priv fn xe_emit_call_extern(
+    mut a: quarz_x86_64.Asm,
+    locals: [MirLocalSlot],
+    dst: u32,
+    symbol: str,
+    args: [u32],
+    arg_is_float: [bool],
+    ret_is_float: bool,
+) fails { quarz_x86_64.AsmError } {
+    // Pass 1: count integer/float register vs stack overflow args.
+    let int_count: u64 = 0
+    let flt_count: u64 = 0
+    let stack_indices: Vec<u64> = []
+    for i in 0..args.len() {
+        let is_f = if i < arg_is_float.len() { arg_is_float[i] } else { false }
+        if is_f {
+            if flt_count < 8 {
+                flt_count += 1
+            } else {
+                stack_indices.push(i)
+            }
+        } else {
+            if int_count < 6 {
+                int_count += 1
+            } else {
+                stack_indices.push(i)
+            }
+        }
+    }
+
+    // Push stack overflow arguments right-to-left with 16-byte stack alignment.
+    let stack_bytes: u64 = 0
+    if stack_indices.len() > 0 {
+        let pad_bytes: u64 = if stack_indices.len() % 2 == 1 { 8 } else { 0 }
+        if pad_bytes > 0 {
+            a.alu_ri32(.Sub, .Rsp, pad_bytes.to_i32())
+            stack_bytes += pad_bytes
+        }
+        let s_idx = stack_indices.len()
+        while s_idx > 0 {
+            s_idx -= 1
+            let ai = stack_indices[s_idx]
+            xe_load_local(mut a, locals, args[ai], .Rax)?
+            a.push_r(.Rax)
+            stack_bytes += 8
+        }
+    }
+
+    // Load register arguments (int -> rdi..r9, float -> xmm0..xmm7).
+    let int_slot: u64 = 0
+    let flt_slot: u64 = 0
+    for i in 0..args.len() {
+        let is_f = if i < arg_is_float.len() { arg_is_float[i] } else { false }
+        if is_f {
+            if flt_slot < 8 {
+                xe_load_local(mut a, locals, args[i], .Rax)?
+                a.movq_xr(xe_xmm_reg(flt_slot), .Rax)
+                flt_slot += 1
+            }
+        } else {
+            if int_slot < 6 {
+                xe_load_local(mut a, locals, args[i], xe_arg_reg(int_slot))?
+                int_slot += 1
+            }
+        }
+    }
+
+    // SysV ABI: al holds the count of vector registers used for varargs callees.
+    a.mov_ri64(.Rax, flt_slot.to_i64())
+    let _ = a.call_sym(symbol)
+    if stack_bytes > 0 {
+        a.alu_ri32(.Add, .Rsp, stack_bytes.to_i32())
+    }
+    if ret_is_float {
+        a.movq_rx(.Rax, .Xmm0)
+    }
+    xe_store_local(mut a, locals, dst, .Rax)?
+}
+
 priv fn xe_emit_inst(
     mut a: quarz_x86_64.Asm,
+    mut patches: Vec<RawPatch>,
     locals: [MirLocalSlot],
     inst: MirInst,
     rodata_offsets: Map<u32, u64>,
@@ -472,6 +768,14 @@ priv fn xe_emit_inst(
                 a.alu_ri32(.Add, .Rsp, stack_bytes.to_i32())
             }
             xe_store_local(mut a, locals, dst, .Rax)?
+            match xe_local_slot(locals, dst) {
+                .Some(s) => {
+                    if s.size >= 16 {
+                        a.mov_mr(xe_slot_mem(locals, dst, 8), .Rdx)?
+                    }
+                }
+                .None => ()
+            }
         }
         .CallIndirect { dst, fn_ptr, env_ptr, args } => {
             let stack_bytes = xe_emit_call_args(mut a, locals, args.view_of(), 1)?
@@ -506,6 +810,111 @@ priv fn xe_emit_inst(
                 }
                 .None => {},
             }
+        }
+        .ConstFloatBits { dst, bits } => {
+            a.mov_ri64(.Rax, bits.to_i64())
+            xe_store_local(mut a, locals, dst, .Rax)?
+        }
+        .IntToFloat { dst, src } => {
+            xe_load_local(mut a, locals, src, .Rax)?
+            // cvtsi2sd xmm0, rax
+            xe_emit_raw(mut a, mut patches, [0xF2, 0x48, 0x0F, 0x2A, 0xC0])
+            a.movq_rx(.Rax, .Xmm0)
+            xe_store_local(mut a, locals, dst, .Rax)?
+        }
+        .FloatToInt { dst, src } => {
+            xe_load_local(mut a, locals, src, .Rax)?
+            a.movq_xr(.Xmm0, .Rax)
+            // cvttsd2si rax, xmm0
+            xe_emit_raw(mut a, mut patches, [0xF2, 0x48, 0x0F, 0x2C, 0xC0])
+            xe_store_local(mut a, locals, dst, .Rax)?
+        }
+        .LoadIndex { dst, ptr_local, idx_local, elem_size } => {
+            xe_load_local(mut a, locals, ptr_local, .Rcx)?
+            xe_load_local(mut a, locals, idx_local, .Rdx)?
+            if elem_size == 1 {
+                a.movzx_rm_b(.Rax, .IndexDisp { base: .Rcx, index: .Rdx, scale: 1, disp: 0 })?
+            } else if elem_size == 2 {
+                // movzx rax, word [rcx + rdx*2]
+                xe_emit_raw(mut a, mut patches, [0x48, 0x0F, 0xB7, 0x04, 0x51])
+            } else if elem_size == 4 {
+                // mov eax, dword [rcx + rdx*4]
+                xe_emit_raw(mut a, mut patches, [0x8B, 0x04, 0x91])
+            } else if elem_size == 8 {
+                a.mov_rm(.Rax, .IndexDisp { base: .Rcx, index: .Rdx, scale: 8, disp: 0 })?
+            } else {
+                a.mov_ri64(.R8, elem_size.to_i64())
+                a.imul_rr(.Rdx, .R8)
+                a.alu_rr(.Add, .Rdx, .Rcx)
+                a.mov_rm(.Rax, .BaseDisp { base: .Rdx, disp: 0 })?
+            }
+            xe_store_local(mut a, locals, dst, .Rax)?
+        }
+        .StoreIndex { ptr_local, idx_local, elem_size, src } => {
+            xe_load_local(mut a, locals, ptr_local, .Rcx)?
+            xe_load_local(mut a, locals, idx_local, .Rdx)?
+            xe_load_local(mut a, locals, src, .Rax)?
+            if elem_size == 1 {
+                a.mov_mr_b(.IndexDisp { base: .Rcx, index: .Rdx, scale: 1, disp: 0 }, .Rax)?
+            } else if elem_size == 2 {
+                // mov word [rcx + rdx*2], ax
+                xe_emit_raw(mut a, mut patches, [0x66, 0x89, 0x04, 0x51])
+            } else if elem_size == 4 {
+                // mov dword [rcx + rdx*4], eax
+                xe_emit_raw(mut a, mut patches, [0x89, 0x04, 0x91])
+            } else if elem_size == 8 {
+                a.mov_mr(.IndexDisp { base: .Rcx, index: .Rdx, scale: 8, disp: 0 }, .Rax)?
+            } else {
+                a.mov_ri64(.R8, elem_size.to_i64())
+                a.imul_rr(.Rdx, .R8)
+                a.alu_rr(.Add, .Rdx, .Rcx)
+                a.mov_mr(.BaseDisp { base: .Rdx, disp: 0 }, .Rax)?
+            }
+        }
+        .HeapAlloc { dst, size_local } => {
+            // sys_mmap(0, max(4096, size), PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+            let lbl_size_ok = a.create_label()
+            xe_load_local(mut a, locals, size_local, .Rsi)?
+            a.alu_ri32(.Cmp, .Rsi, MMAP_MIN_SIZE.to_i32())
+            a.jcc_label(.GE, lbl_size_ok)?
+            a.mov_ri64(.Rsi, MMAP_MIN_SIZE)
+            a.bind_label(lbl_size_ok)?
+            a.mov_ri64(.Rdi, 0)
+            a.mov_ri64(.Rdx, MMAP_PROT_RW)
+            a.mov_ri64(.R10, MMAP_FLAGS_PRIV_ANON)
+            a.mov_ri64(.R8, -1)
+            a.mov_ri64(.R9, 0)
+            a.mov_ri64(.Rax, SYS_MMAP)
+            a.syscall()
+            xe_store_local(mut a, locals, dst, .Rax)?
+        }
+        .MemCopy { dst_ptr, src_ptr, len_local } => {
+            let lbl_done = a.create_label()
+            xe_load_local(mut a, locals, dst_ptr, .Rdi)?
+            xe_load_local(mut a, locals, src_ptr, .Rsi)?
+            xe_load_local(mut a, locals, len_local, .Rcx)?
+            a.test_rr(.Rcx, .Rcx)
+            a.jcc_label(.LE, lbl_done)?
+            // cld; rep movsb
+            xe_emit_raw(mut a, mut patches, [0xFC, 0xF3, 0xA4])
+            a.bind_label(lbl_done)?
+        }
+        .CheckedBinOp { dst, op, lhs, rhs } => {
+            xe_emit_checked_binop(mut a, locals, dst, op, lhs, rhs)?
+        }
+        .IntIntrinsic { dst, kind, src, arg, bits } => {
+            xe_emit_int_intrinsic(mut a, mut patches, locals, dst, kind, src, arg, bits)?
+        }
+        .CallExtern { dst, symbol, args, arg_is_float, ret_is_float } => {
+            xe_emit_call_extern(
+                mut a,
+                locals,
+                dst,
+                symbol,
+                args.view_of(),
+                arg_is_float.view_of(),
+                ret_is_float,
+            )?
         }
         .Nop => a.nop()
     }
@@ -554,7 +963,17 @@ priv fn xe_emit_term(
         }
         .Ret { val } => {
             match val {
-                .Some(v) => xe_load_local(mut a, locals, v, .Rax)?
+                .Some(v) => {
+                    xe_load_local(mut a, locals, v, .Rax)?
+                    match xe_local_slot(locals, v) {
+                        .Some(s) => {
+                            if s.size >= 16 {
+                                a.mov_rm(.Rdx, xe_slot_mem(locals, v, 8))?
+                            }
+                        }
+                        .None => ()
+                    }
+                }
                 .None => a.mov_ri64(.Rax, 0)
             }
             a.mov_rr(.Rsp, .Rbp)
@@ -567,6 +986,7 @@ priv fn xe_emit_term(
 
 priv fn xe_emit_func(
     mut a: quarz_x86_64.Asm,
+    mut patches: Vec<RawPatch>,
     func: MirFunc,
     fn_lbl: quarz_x86_64.LabelId,
     rodata_offsets: Map<u32, u64>,
@@ -614,6 +1034,7 @@ priv fn xe_emit_func(
         for ii in 0..blk.insts.len() {
             xe_emit_inst(
                 mut a,
+                mut patches,
                 locals_view,
                 blk.insts[ii],
                 rodata_offsets,
@@ -638,7 +1059,45 @@ priv fn xe_emit_func(
     (start_off, size)
 }
 
-priv fn xe_emit_program_inner(prog: MirProgram) -> Result<EmittedElf64, str> fails { quarz_x86_64.AsmError } {
+@derive(Copy)
+priv struct RodataReloc {
+    offset: u64
+    addend: i64
+}
+
+priv struct BuiltProgram {
+    code_bytes: Vec<u8>
+    rodata_bytes: Vec<u8>
+    obj_bytes: Vec<u8>
+    rodata_relocs: Vec<RodataReloc>
+    emitted_symbols: Vec<EmittedSymbol>
+    entry_symbol: str
+    start_off: u64
+    code_size: u64
+    rodata_size: u64
+    norm_libs: Vec<str>
+    imports: Vec<quarz_elf_link.DynImport>
+    import_names: Vec<str>
+    is_dynamic: bool
+}
+
+priv fn xe_patch_rodata_relocs(
+    mut dyn_code: Vec<u8>,
+    rodata_relocs: [RodataReloc],
+    dlayout: quarz_elf_link.DynLayout,
+) {
+    for i in 0..rodata_relocs.len() {
+        let r = rodata_relocs[i]
+        let disp: i64 = (dlayout.rodata_vaddr.to_i64() + r.addend) - (dlayout.text_vaddr + r.offset).to_i64()
+        let u = disp.to_i32().to_u32()
+        dyn_code[r.offset] = (u & 0xFF).to_u8()
+        dyn_code[r.offset + 1] = ((u >> 8) & 0xFF).to_u8()
+        dyn_code[r.offset + 2] = ((u >> 16) & 0xFF).to_u8()
+        dyn_code[r.offset + 3] = ((u >> 24) & 0xFF).to_u8()
+    }
+}
+
+priv fn xe_build_program(prog: MirProgram) -> Result<BuiltProgram, str> fails { quarz_x86_64.AsmError } {
     if prog.funcs.len() == 0 {
         return .Err("x86_emit: MIR program contains no functions")
     }
@@ -713,6 +1172,7 @@ priv fn xe_emit_program_inner(prog: MirProgram) -> Result<EmittedElf64, str> fai
     let pi64_size = a.offset() - pi64_off
 
     // 6. Emit every lowered concrete MIR function.
+    let raw_patches: Vec<RawPatch> = []
     let emitted_symbols: Vec<EmittedSymbol> = [
         EmittedSymbol { name: START_SYM, offset: start_off, size: start_size },
         EmittedSymbol { name: PRINT_STR_SYM, offset: pstr_off, size: pstr_size },
@@ -728,6 +1188,7 @@ priv fn xe_emit_program_inner(prog: MirProgram) -> Result<EmittedElf64, str> fai
             .Some(flbl) => {
                 let (foff, fsize) = xe_emit_func(
                     mut a,
+                    mut raw_patches,
                     func,
                     flbl,
                     rodata_offsets,
@@ -746,13 +1207,20 @@ priv fn xe_emit_program_inner(prog: MirProgram) -> Result<EmittedElf64, str> fai
         }
     }
 
-    // 7. Finalize machine code + label fixups + external relocations.
+    // 7. Finalize machine code + label fixups + apply raw instruction patches.
     let obj_code = quarz_x86_64.Asm.finalize_object(move a)?
-    let code_size = obj_code.code.len()
+    let code_bytes = obj_code.code
+    for i in 0..raw_patches.len() {
+        let p = raw_patches[i]
+        for j in 0..p.bytes.len() {
+            code_bytes[p.offset + j] = p.bytes[j]
+        }
+    }
+    let code_size = code_bytes.len()
 
     // 8. Build relocatable ELF64 object (`ET_REL`) via `quarz_elf64`.
     let ob = quarz_elf64.ObjectBuilder.new(quarz_elf64.EM_X86_64)
-    let _ = ob.append_text(obj_code.code.view_of())
+    let _ = ob.append_text(code_bytes.view_of())
     let _ = ob.append_rodata(rodata_bytes.view_of())
     ob.add_symbol(
         RODATA_SYM,
@@ -790,29 +1258,198 @@ priv fn xe_emit_program_inner(prog: MirProgram) -> Result<EmittedElf64, str> fai
     }
     let obj_bytes = quarz_elf64.ObjectBuilder.finish(move ob)
 
-    // 9. Link standalone executable ELF64 (`ET_EXEC`) via `quarz_elf_link`.
-    let obj_inputs: Vec<Vec<u8>> = [obj_bytes.clone()]
-    let elf_bytes = quarz_elf_link.link_bytes(
-        obj_inputs.view_of(),
-        quarz_elf_link.default_options(),
-    ) catch {
-        err => return .Err(xe_link_err_msg(err))
+    // 9. Collect dynamic imports and normalized SONAMEs if extern symbols are present.
+    let norm_libs: Vec<str> = []
+    let imports: Vec<quarz_elf_link.DynImport> = []
+    let import_names: Vec<str> = []
+    let rodata_relocs: Vec<RodataReloc> = []
+    for i in 0..obj_code.relocs.len() {
+        let r = obj_code.relocs[i]
+        if r.symbol == RODATA_SYM {
+            rodata_relocs.push(RodataReloc { offset: r.offset, addend: r.addend })
+        }
+    }
+    let is_dynamic = false
+    if prog.extern_fns.len() > 0 {
+        for i in 0..prog.needed_libs.len() {
+            let soname = xe_normalize_lib_soname(prog.needed_libs[i])
+            let seen = for j in 0..norm_libs.len() {
+                if norm_libs[j] == soname {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !seen {
+                norm_libs.push(soname)
+            }
+        }
+        for i in 0..prog.extern_fns.len() {
+            let lib = prog.extern_fns[i].link_lib
+            if !lib.is_empty() {
+                let soname = xe_normalize_lib_soname(lib)
+                let seen = for j in 0..norm_libs.len() {
+                    if norm_libs[j] == soname {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !seen {
+                    norm_libs.push(soname)
+                }
+            }
+        }
+
+        // Group external call relocation patch sites by symbol name.
+        let import_map: Map<str, u64> = Map.new()
+        for i in 0..obj_code.relocs.len() {
+            let r = obj_code.relocs[i]
+            if r.symbol == RODATA_SYM {
+                continue
+            }
+            match import_map.lookup(r.symbol) {
+                .Some(idx) => {
+                    imports[idx].call_patches.push(r.offset)
+                }
+                .None => {
+                    let idx = imports.len()
+                    import_map.insert(r.symbol.clone(), idx)
+                    import_names.push(r.symbol.clone())
+                    imports.push(quarz_elf_link.DynImport {
+                        name: r.symbol.clone(),
+                        call_patches: [r.offset],
+                    })
+                }
+            }
+        }
+        is_dynamic = imports.len() > 0
+    }
+
+    .Ok(BuiltProgram {
+        code_bytes: code_bytes,
+        rodata_bytes: rodata_bytes,
+        obj_bytes: obj_bytes,
+        rodata_relocs: rodata_relocs,
+        emitted_symbols: emitted_symbols,
+        entry_symbol: entry_symbol,
+        start_off: start_off,
+        code_size: code_size,
+        rodata_size: rodata_size,
+        norm_libs: norm_libs,
+        imports: imports,
+        import_names: import_names,
+        is_dynamic: is_dynamic,
+    })
+}
+
+priv const DEFAULT_DYN_INTERP: str = "/lib64/ld-linux-x86-64.so.2"
+
+/// Emit a typed `MirProgram` into standalone executable ELF64 bytes (`elf_bytes`)
+/// and relocatable `.o` bytes (`obj_bytes`) with all symbols and relocations resolved.
+/// Uses static `ET_EXEC` linking when no external symbols are called and dynamic
+/// PLT/GOT linking when `extern "C"` calls are present.
+pub fn emit_mir_program_to_elf64(prog: MirProgram) -> Result<EmittedElf64, str> {
+    let built = match (xe_build_program(prog) catch {
+        err => .Err(xe_asm_err_msg(err))
+    }) {
+        .Ok(b) => b
+        .Err(msg) => return .Err(msg)
+    }
+
+    let elf_bytes: Vec<u8> = if built.is_dynamic {
+        let dyn_code = built.code_bytes
+        let dlayout = quarz_elf_link.compute_dynamic_layout(
+            dyn_code.len(),
+            built.rodata_bytes.len(),
+            0,
+            built.norm_libs.view_of(),
+            built.import_names.view_of(),
+            DEFAULT_DYN_INTERP,
+            "",
+        )
+        xe_patch_rodata_relocs(mut dyn_code, built.rodata_relocs.view_of(), dlayout)
+        quarz_elf_link.emit_dynamic_elf64(
+            dyn_code.view_of(),
+            built.rodata_bytes.view_of(),
+            0,
+            built.start_off,
+            built.norm_libs.view_of(),
+            built.imports.view_of(),
+            DEFAULT_DYN_INTERP,
+            "",
+        )
+    } else {
+        let obj_inputs: Vec<Vec<u8>> = [built.obj_bytes.clone()]
+        quarz_elf_link.link_bytes(
+            obj_inputs.view_of(),
+            quarz_elf_link.default_options(),
+        ) catch {
+            err => return .Err(xe_link_err_msg(err))
+        }
     }
 
     .Ok(EmittedElf64 {
         elf_bytes: elf_bytes,
-        obj_bytes: obj_bytes,
-        symbols: emitted_symbols,
-        entry_symbol: entry_symbol,
-        code_size: code_size,
-        rodata_size: rodata_size,
+        obj_bytes: built.obj_bytes,
+        symbols: built.emitted_symbols,
+        entry_symbol: built.entry_symbol,
+        code_size: built.code_size,
+        rodata_size: built.rodata_size,
     })
 }
 
-/// Emit a typed `MirProgram` into standalone executable ELF64 bytes (`elf_bytes`)
-/// and relocatable `.o` bytes (`obj_bytes`) with all symbols and relocations resolved.
-pub fn emit_mir_program_to_elf64(prog: MirProgram) -> Result<EmittedElf64, str> {
-    xe_emit_program_inner(prog) catch {
+/// Emit a typed `MirProgram` with full host `PT_INTERP` / `DT_RUNPATH` dynamic
+/// library discovery via `quarz_elf_link.emit_dynamic_elf64_for_libs`.
+pub fn emit_mir_program_to_elf64_dyn(prog: MirProgram) -> Result<EmittedElf64, str> needs { std.sys.Env, std.sys.Fs } {
+    let built = match (xe_build_program(prog) catch {
         err => .Err(xe_asm_err_msg(err))
+    }) {
+        .Ok(b) => b
+        .Err(msg) => return .Err(msg)
     }
+
+    let elf_bytes: Vec<u8> = if built.is_dynamic {
+        let empty_dirs: Vec<str> = []
+        let resolved = quarz_elf_link.resolve_dyn_link_env(built.norm_libs.view_of(), empty_dirs)
+        let dyn_code = built.code_bytes
+        let dlayout = quarz_elf_link.compute_dynamic_layout(
+            dyn_code.len(),
+            built.rodata_bytes.len(),
+            0,
+            resolved.needed_sonames.view_of(),
+            built.import_names.view_of(),
+            resolved.env.interp,
+            resolved.env.runpath,
+        )
+        xe_patch_rodata_relocs(mut dyn_code, built.rodata_relocs.view_of(), dlayout)
+        quarz_elf_link.emit_dynamic_elf64_for_libs(
+            dyn_code.view_of(),
+            built.rodata_bytes.view_of(),
+            0,
+            built.start_off,
+            built.norm_libs.view_of(),
+            built.imports.view_of(),
+            empty_dirs,
+        ) catch {
+            err => return .Err(xe_link_err_msg(err))
+        }
+    } else {
+        let obj_inputs: Vec<Vec<u8>> = [built.obj_bytes.clone()]
+        quarz_elf_link.link_bytes(
+            obj_inputs.view_of(),
+            quarz_elf_link.default_options(),
+        ) catch {
+            err => return .Err(xe_link_err_msg(err))
+        }
+    }
+
+    .Ok(EmittedElf64 {
+        elf_bytes: elf_bytes,
+        obj_bytes: built.obj_bytes,
+        symbols: built.emitted_symbols,
+        entry_symbol: built.entry_symbol,
+        code_size: built.code_size,
+        rodata_size: built.rodata_size,
+    })
 }
