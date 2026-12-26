@@ -13,11 +13,11 @@ Quarz is an experimental Rust 1.101.0 compiler, formatter, linter, LSP server, a
 
 > **Status:** Quarz runs as an active engineering build. Standalone tools (`fmt`, `lint`, `check`, `lsp`, `loc`, `doc`, `audit`, `sbom`, `daemon`) work on real corpora today, while multi-crate dependency graphs, proc-macros, and complex generics remain in progress.
 
-## Verified Benchmarks (Wave 45)
+## Verified Benchmarks (Wave 46)
 
 Interactive charts and scoreboard: **[quarz.xenoo.dev](https://quarz.xenoo.dev)**. Full breakdown: [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md). Raw tables: [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) and [`/blood/BENCHMARKS.md`](/blood/BENCHMARKS.md).
 
-Host: Linux 7.3.10 x86-64 (AMD Ryzen 5 7600, 12 logical CPUs). Binary: `quarz 0.1.0 (pure blood v0.0.23)` (`18 MB`, `--release --opt 3`, **2,749/2,749** native tests, **918/918** live E2E including `rustc`-free `PATH`, **0** lint findings, **155** Pure Blood packages), measured against `rustc 1.95.0` and `rustfmt 1.9.0`.
+Host: Linux 7.3.10 x86-64 (AMD Ryzen 5 7600, 12 logical CPUs). Binary: `quarz 0.1.0 (pure blood v0.0.23)` (`18 MB`, `--release --opt 3`, **2,764/2,764** native tests, **918/918** live E2E including `rustc`-free `PATH`, **0** lint findings, **155** Pure Blood packages), measured against `rustc 1.95.0` and `rustfmt 1.9.0`.
 
 | Task | Quarz | Upstream Tool | Result |
 | :--- | :--- | :--- | :--- |
@@ -44,12 +44,12 @@ Unmodified crates.io scoreboard results:
 - **Canonical (12 crates):** `FETCH/CHECK/LINT/ORACLE 12/12`, `FMT 10/12` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 6/12`**, **`RUN_PARITY 6/12`** (**`15.45x`** mean speedup, **`80.00x`** smaller, `106 vs 1,414 ms`).
 - **Extended (18 crates):** `CHECK/LINT/ORACLE 18/18`, `FMT 16/18` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 7/18`**, **`RUN_PARITY 7/18`** (**`14.09x`** mean speedup, **`70.22x`** smaller, `126 vs 1,306 ms`).
 
-Wave 45 LLVM + `lld` milestones:
+Wave 46 LLVM + `lld` milestones:
 
-- **Double-digit `10/18` (`55.6%`) byte-exact pure-LLVM crates.io `RUN_PARITY` (`quarz_real_crates_llvm` `23/23`):** `serde 1.0.219` flipped to byte-exact `RUN_PARITY` (`373 ms`/`381 ms`/`6,712 B` vs `rustc 1,882 ms`/`544,912 B`, `4.9x` faster and `81.2x` smaller), joining `cfg-if`, `fnv`, `bitflags`, `unicode-ident`, `byteorder`, `subtle`, `fastrand`, `hex`, and `log` (`parse 18/18`, `typeck 18/18`, `mir 18/18`, `O0 10/18`, `O3 13/18`, `oracle 18/18`, `parity 10/18`).
-- **`quarz_bevy_llvm` (`18/18` tests, real-body LLVM `-O3`) & `quarz_workspace_builder` (`25/25`, 32-wave DAG probe):** `quarz_bevy_llvm` lowers **`13,977`** real-body LLVM `-O3` functions across `29/29` non-zero crates (`422,831 B` `.text`, `14,006` global symbols, **`475`** in `Alagaësia: World`, `+70.3%` over Wave 44). Separately, `quarz_workspace_builder`'s multi-wave DAG `.rlib`+`.qmeta` probe builds all **`572/572` (`0` errors)** crates across all `32` `Alagaësia: World` `Cargo.lock` waves (`565` registry + `7` members, `18,752` `.rs` files, `458,789/552,551` functions, `130.88 MB` `.rlib`s, `5.15 MB` `.qmeta`).
-- **818-crate / 20,226-file registry corpus & 52-crate NLL borrowck (`quarz_rust_typeck`):** holds **`1,289/1,289` (`100.00%`, `0` diags)** NLL borrowck clean across `52` crates (`46,751` fns), and scans `818` crates / `20,226` `.rs` files at **`20,179/20,226` (`99.77%`) parse clean**, **`19,947/20,226` (`98.62%`, `408,344` fns) typeck clean**, and **`19,956/20,226` (`98.67%`, `427,833` fns) borrowck clean**.
-- **`Alagaësia: World` derive expansion & 60-module `libquarz_core_src.a`:** `quarz_proc_macro_host` (`89/89`) expands **`1,023/1,065`** derive invocations across `175` `Alagaësia: World` `.rs` files (`305/305` expanded parse OK, `0` parse errors), and `quarz_std_llvm` (`21/21`) expands `libquarz_core_src.a` to `60` modules / `388` `#[no_mangle]` functions.
+- **`12/18` (`66.7%`) byte-exact pure-LLVM crates.io `RUN_PARITY` (`quarz_real_crates_llvm` `24/24`):** `once_cell 1.21.3` (`76 ms`/`8,240 B` vs `rustc 243 ms`/`544,608 B`) and `hex 0.4.3` (`134 ms`/`43,400 B` vs `rustc 399 ms`/`550,600 B`) joined `cfg-if`, `fnv`, `adler2`, `bitflags`, `unicode-ident`, `byteorder`, `subtle`, `fastrand`, `log`, and `serde` (`parse 18/18`, `typeck 18/18`, `mir 18/18`, `O0 13/18`, `O3 13/18`, `oracle 18/18`, `parity 12/18`).
+- **`quarz_bevy_llvm` (`19/19` tests, real-body LLVM `-O3`) & `quarz_workspace_builder` (`26/26`, 32-wave DAG probe):** `quarz_bevy_llvm` lowers **`14,885`** real-body LLVM `-O3` functions across `29/29` non-zero crates (`443,020 B` `.text`, `14,914` global symbols, **`660`** in `Alagaësia: World`, `+38.9%` over Wave 45). Separately, `quarz_workspace_builder`'s multi-wave DAG `.rlib`+`.qmeta` probe builds all **`572/572` (`0` errors)** crates across all `32` `Alagaësia: World` `Cargo.lock` waves (`565` registry + `7` members, `18,752` `.rs` files, `458,789/552,551` functions, `130.88 MB` `.rlib`s, `5.15 MB` `.qmeta`).
+- **818-crate / 20,226-file registry corpus & 52-crate NLL borrowck (`quarz_rust_typeck`):** holds **`1,289/1,289` (`100.00%`, `0` diags)** NLL borrowck clean across `52` crates (`46,164` fns), and scans `818` crates / `20,226` `.rs` files at **`20,179/20,226` (`99.77%`) parse clean**, **`20,031/20,226` (`99.04%`, `457` errs, `-99.92%`, `408,344` fns) typeck clean**, and **`20,125/20,226` (`99.50%`, `209` diags, `-84.4%`, `421,825` fns) borrowck clean**.
+- **100% `Alagaësia: World` derive expansion & 70-module `libquarz_core_src.a`:** `quarz_proc_macro_host` (`90/90`) expands **`1,065/1,065` (`100.0%`, `0` unsupported, `0` errs)** derive invocations across `175` `Alagaësia: World` `.rs` files (`312/312` expanded parse OK, `0` parse errors), and `quarz_std_llvm` expands `libquarz_core_src.a` to `70` modules / `455+` `#[no_mangle]` functions.
 
 ### Live Unmodified Crates.io Head-to-Head (`6/12` Canonical / `7/18` Extended Full `RUN_PARITY`)
 

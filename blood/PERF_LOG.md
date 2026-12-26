@@ -5,6 +5,22 @@ All measurements use `--release --opt 3` pure-Blood binaries built from Blood so
 
 ---
 
+## Wave 46: `2,764/2,764` Native Tests, `parity 12/18` (`66.7%`), `14,885` Bevy+Alagaësia Fns (`660` Alagaësia), `100%` Derive Expand (`1,065/1,065`), 818-Crate `99.04%` Typeck / `99.50%` Borrowck & `70`-Mod `core` (`feat/w46-unified`, Blood `v0.0.23`)
+
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,764/2,764 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)** on both standard `PATH` and `rustc`-free `PATH`; RO corpus `quarz fmt --check` **0/488 diffs**.
+- **Binary:** `quarz` (`18 MB`, `--release --opt 3`), **155** Pure Blood packages (`897` `.blood` files, `0` non-Blood files).
+- **Wave 46 highlights:** `quarz_real_crates_llvm` (`24/24`) reached **`parity 12/18` (`66.7%`)** with `once_cell 1.21.3` (`76 ms`/`8,240 B` vs `rustc 243 ms`/`544,608 B`) and `hex 0.4.3` (`134 ms`/`43,400 B` vs `rustc 399 ms`/`550,600 B`) joining `cfg-if`, `fnv`, `adler2`, `bitflags`, `unicode-ident`, `byteorder`, `subtle`, `fastrand`, `log`, and `serde` (`O0 13/18`, `O3 13/18`); `quarz_bevy_llvm` (`19/19`) lowered **`14,885` real-body compiled LLVM `-O3` functions** (`+908`, `443,020 B` `.text`, `14,914` global syms, **`660`** in `Alagaësia: World`, `+38.9%`); `quarz_rust_typeck` (`80/80`) held `1,289/1,289` (`100.00%`, `0` diags) 52-crate NLL borrowck and lifted the `818`-crate / `20,226`-file corpus to **`20,179/20,226` (`99.77%`) parse**, **`20,031/20,226` (`99.04%`, `457` errs vs `539,860`, `-99.92%`) typeck**, and **`20,125/20,226` (`99.50%`, `209` diags vs `1,344`, `-84.4%`) borrowck**; `quarz_proc_macro_host` (`90/90`) expanded **`1,065/1,065` (`100.0%`, `0` errs)** derives across `175` `Alagaësia: World` files (`312/312` parse OK); `quarz_std_llvm` grew `libquarz_core_src.a` to `70` modules / `455+` fns; `quarz_workspace_builder` (`26/26`) built all `572/572` (`0` err) crates across all `32` `Alagaësia: World` waves in its multi-wave DAG `.rlib`+`.qmeta` probe (`458,789/552,551` fns, `130.88 MB` `.rlib`s, `5.15 MB` `.qmeta`).
+
+| Metric | Wave 45 (`4b18327304`) | Wave 46 (`feat/w46-unified`) | Delta / Milestone |
+|---|---:|---:|---|
+| **`quarz_real_crates_llvm` Unified 18-Crate LLVM** | `O0 10/18`, `O3 13/18`, `parity 10/18` (`55.6%`) | **`parse 18/18`, `typeck 18/18`, `mir 18/18`, `O0 13/18`, `O3 13/18`, `oracle 18/18`, `parity 12/18` (`66.7%`)** | **`+2` `RUN_PARITY` (`+once_cell`, `+hex`), `+3` `O0`** |
+| **`quarz_bevy_llvm` RO 29-Crate Real-Body `-O3`** | `13,977` fns (`475` Alagaesia) | **`14,885` real-body LLVM `-O3` fns (`29/29`, `443,020 B` `.text`, `660` Alagaesia)** | **`+908` fns (`+185` / `+38.9%` Alagaesia)** |
+| **`quarz_rust_typeck` 818-Crate Registry Corpus** | `98.62%` typeck (`539,860` errs), `98.67%` borrowck (`1,344` diags) | **`99.04%` typeck (`457` errs, `-99.92%`), `99.50%` borrowck (`209` diags, `-84.4%`) + `1,289/1,289` 52-crate borrowck** | **99%+ typeck and 99.5% borrowck across 20,226 `.rs` files** |
+| **`quarz_proc_macro_host` & `quarz_std_llvm`** | `1,023/1,065` derives, `60`-mod `core` | **`1,065/1,065` (`100.0%`) derives (`312/312` parse OK) + `70`-mod `core` (`455+` fns) + `572/572` 32-wave DAG probe** | **100% `Alagaësia: World` derive expansion** |
+| Native workspace test suite (`--all-reaching --engine native`) | `2,749/2,749` | **`2,764/2,764`** | **+15 native tests (`0` failed, `0` lint)** |
+
+---
+
 ## Wave 45: `2,749/2,749` Native Tests, `parity 10/18` (`+serde 1.0.219`), `13,977` Bevy+Alagaësia Fns (`475` Alagaësia), 818-Crate Corpus & `572/572` 32-Wave DAG Probe (`feat/w45-unified`, Blood `v0.0.23`)
 
 - **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,749/2,749 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)** on both standard `PATH` and `rustc`-free `PATH`; RO corpus `quarz fmt --check` **0/488 diffs**.

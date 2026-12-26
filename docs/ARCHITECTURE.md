@@ -1,7 +1,7 @@
 # Architecture
 
 Quarz is a single-workspace, 100% Pure Blood `v0.0.23` repository rooted at [`/blood/workspace.blood`](/blood/workspace.blood).
-The workspace holds **155 packages** (`897` `.blood` source files) written exclusively in Pure Blood. On the Wave 45 unified build (`feat/w45-unified`), native tests pass **2,749/2,749** with **918/918** live E2E checks (including `rustc`-free `PATH`) and **0** lint findings.
+The workspace holds **155 packages** (`897` `.blood` source files) written exclusively in Pure Blood. On the Wave 46 unified build (`feat/w46-unified`), native tests pass **2,764/2,764** with **918/918** live E2E checks (including `rustc`-free `PATH`) and **0** lint findings.
 
 ## Workspace Layout
 
@@ -15,7 +15,7 @@ The workspace holds **155 packages** (`897` `.blood` source files) written exclu
 | Core tools | [`/blood/tools/`](/blood/tools/README.md) | 51 | LSP server (**62** routed methods), daemon server (`--persist-dir`) & session, Cargo ops, build host, fuzz/bench, **301**-rule linter (`RULE_COUNT = 301`, incl. Rust 1.101.0 `let_underscore_drop_guard`), store codecs, `nm`, `ar`, test runner, doc gen, staticlib bundle, `quarz_proc_macro_host` (compiled `.so` + `dlopen`/`dlsym`), `quarz_registry`, `quarz_crates_scoreboard`, `quarz_e2e_suite`, `quarz_bevy_probe`, and ecosystem replacement submodules (`complexity`, `deadcode`, `hack`, `info`, `package`, `sbom`, `task`, `ws`, etc.) |
 | Libraries | [`/blood/libs/`](/blood/libs/README.md) | 31 | `quarz_par`, `quarz_blake3`, `quarz_zstd`, `quarz_aead`, `quarz_ed25519`, `quarz_http`, `quarz_sql`, `quarz_elf_link`, `quarz_wasm_vm`, `quarz_codedb`, and core data-structure/codec libs |
 
-`quarz_blood_driver` ([`/blood/quarz_blood_driver/`](/blood/quarz_blood_driver/)) declares explicit capability-scoped `deps:` on **75** workspace packages in [`/blood/quarz_blood_driver/package.blood`](/blood/quarz_blood_driver/package.blood). Compiling with `--release --opt 3` produces one ~18 MB native binary (Wave 45). See [`/docs/MEMORY_BUDGET.md`](/docs/MEMORY_BUDGET.md) for section breakdown and per-command `VmHWM` audits.
+`quarz_blood_driver` ([`/blood/quarz_blood_driver/`](/blood/quarz_blood_driver/)) declares explicit capability-scoped `deps:` on **75** workspace packages in [`/blood/quarz_blood_driver/package.blood`](/blood/quarz_blood_driver/package.blood). Compiling with `--release --opt 3` produces one ~18 MB native binary (Wave 46). See [`/docs/MEMORY_BUDGET.md`](/docs/MEMORY_BUDGET.md) for section breakdown and per-command `VmHWM` audits.
 
 ## Compiler Pipeline
 
