@@ -1,0 +1,1325 @@
+namespace quarz_rust_typeck
+
+// Move-tracking, NLL borrow-checking, and dangling-reference analysis pass
+// for Rust source units. Pure Blood v0.0.23, clamped UTF-8 safe.
+
+/// Classification of a borrow-checker diagnostic.
+@derive(Copy, Eq, Hash)
+pub enum BorrowDiagKind {
+    UseAfterMove
+    ConflictingBorrow
+    DanglingRef
+}
+
+/// A single diagnostic emitted by the borrow checker.
+pub struct BorrowDiag {
+    pub kind: BorrowDiagKind
+    pub var_name: str
+    pub line: u64
+    pub msg: str
+}
+
+/// Result returned by checking borrows across a Rust source unit.
+pub struct BorrowReport {
+    pub ok: bool
+    pub diags: Vec<BorrowDiag>
+    pub checked_fns: u64
+}
+
+@derive(Copy, Eq, Hash)
+enum BcTokKind {
+    Ident
+    StrLit
+    CharLit
+    NumLit
+    Punct
+    Eof
+}
+
+struct BcTok {
+    kind: BcTokKind
+    text: str
+    line: u64
+}
+
+struct BcStmt {
+    tokens: Vec<BcTok>
+    line: u64
+}
+
+struct BcParam {
+    name: str
+    ty_str: str
+    is_copy: bool
+}
+
+struct BcVar {
+    name: str
+    is_copy: bool
+    is_param: bool
+    moved: bool
+    moved_line: u64
+    borrows_target: str
+    borrow_is_mut: bool
+    borrow_start_stmt: u64
+    borrow_last_use_stmt: u64
+    borrow_line: u64
+    borrow_active: bool
+}
+
+struct BcBorrowRef {
+    target: str
+    is_mut: bool
+    idx: u64
+}
+
+fn bc_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+fn bc_is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn bc_is_ascii_alnum(b: u8) -> bool {
+    bc_is_ascii_alpha(b) || bc_is_ascii_digit(b)
+}
+
+fn bc_is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13
+}
+
+fn bc_slice_ascii(src: str, start: u64, end: u64) -> str {
+    let n = src.len()
+    let hi = if (end > n) { n } else { end }
+    let lo = if (start > hi) { hi } else { start }
+    let safe_lo = src.floor_char_boundary(lo)
+    let safe_hi = src.floor_char_boundary(hi)
+    if (safe_lo >= safe_hi) {
+        return ""
+    }
+    src[safe_lo..safe_hi].clone()
+}
+
+fn bc_skip_utf8_char(src: str, pos: u64) -> u64 {
+    if (pos >= src.len()) {
+        return src.len()
+    }
+    let b = src.byte(pos)
+    if (b < 128) {
+        return pos + 1
+    }
+    if ((b & 224) == 192 && pos + 2 <= src.len()) {
+        return pos + 2
+    }
+    if ((b & 240) == 224 && pos + 3 <= src.len()) {
+        return pos + 3
+    }
+    if ((b & 248) == 240 && pos + 4 <= src.len()) {
+        return pos + 4
+    }
+    pos + 1
+}
+
+fn bc_tokenize(src: str) -> Vec<BcTok> {
+    let toks: Vec<BcTok> = []
+    let n = src.len()
+    let i: u64 = 0
+    let line: u64 = 1
+
+    while (i < n) {
+        let b = src.byte(i)
+        if (b == 10) {
+            line += 1
+            i += 1
+            continue
+        }
+        if (bc_is_ws(b)) {
+            i += 1
+            continue
+        }
+        // Line comment // ...
+        if (b == 47 && i + 1 < n && src.byte(i + 1) == 47) {
+            i += 2
+            while (i < n && src.byte(i) != 10) {
+                i = bc_skip_utf8_char(src, i)
+            }
+            continue
+        }
+        // Block comment /* ... */ with nesting
+        if (b == 47 && i + 1 < n && src.byte(i + 1) == 42) {
+            let depth: u64 = 1
+            i += 2
+            while (i < n && depth > 0) {
+                let c = src.byte(i)
+                if (c == 10) {
+                    line += 1
+                    i += 1
+                } else if (c == 47 && i + 1 < n && src.byte(i + 1) == 42) {
+                    depth += 1
+                    i += 2
+                } else if (c == 42 && i + 1 < n && src.byte(i + 1) == 47) {
+                    depth -= 1
+                    i += 2
+                } else {
+                    i = bc_skip_utf8_char(src, i)
+                }
+            }
+            continue
+        }
+        // Raw string literal r"..." or r#"..."#
+        if (b == 114 && i + 1 < n && (src.byte(i + 1) == 34 || src.byte(i + 1) == 35)) {
+            let start_line = line
+            let j = i + 1
+            let hashes: u64 = 0
+            while (j < n && src.byte(j) == 35) {
+                hashes += 1
+                j += 1
+            }
+            if (j < n && src.byte(j) == 34) {
+                j += 1
+                let closed = false
+                while (j < n && !closed) {
+                    let c = src.byte(j)
+                    if (c == 10) {
+                        line += 1
+                        j += 1
+                    } else if (c == 34) {
+                        let k: u64 = 0
+                        while (k < hashes && j + 1 + k < n && src.byte(j + 1 + k) == 35) {
+                            k += 1
+                        }
+                        if (k == hashes) {
+                            j = j + 1 + hashes
+                            closed = true
+                        } else {
+                            j += 1
+                        }
+                    } else {
+                        j = bc_skip_utf8_char(src, j)
+                    }
+                }
+                toks.push(BcTok { kind: .StrLit, text: "\"\"", line: start_line })
+                i = j
+                continue
+            }
+        }
+        // Byte string literal b"..."
+        if (b == 98 && i + 1 < n && src.byte(i + 1) == 34) {
+            let start_line = line
+            i += 2
+            while (i < n) {
+                let c = src.byte(i)
+                if (c == 10) {
+                    line += 1
+                    i += 1
+                } else if (c == 92 && i + 1 < n) {
+                    i += 2
+                } else if (c == 34) {
+                    i += 1
+                    break
+                } else {
+                    i = bc_skip_utf8_char(src, i)
+                }
+            }
+            toks.push(BcTok { kind: .StrLit, text: "b\"\"", line: start_line })
+            continue
+        }
+        // Normal string literal "..."
+        if (b == 34) {
+            let start_line = line
+            i += 1
+            while (i < n) {
+                let c = src.byte(i)
+                if (c == 10) {
+                    line += 1
+                    i += 1
+                } else if (c == 92 && i + 1 < n) {
+                    i += 2
+                } else if (c == 34) {
+                    i += 1
+                    break
+                } else {
+                    i = bc_skip_utf8_char(src, i)
+                }
+            }
+            toks.push(BcTok { kind: .StrLit, text: "\"\"", line: start_line })
+            continue
+        }
+        // Char literal vs lifetime 'a
+        if (b == 39) {
+            let start_line = line
+            if (i + 2 < n && src.byte(i + 1) == 92) {
+                // Escaped char literal like '\n', '\'', '\u{...}'
+                let j = i + 2
+                while (j < n && src.byte(j) != 39 && src.byte(j) != 10) {
+                    j = bc_skip_utf8_char(src, j)
+                }
+                if (j < n && src.byte(j) == 39) {
+                    j += 1
+                }
+                toks.push(BcTok { kind: .CharLit, text: "' '", line: start_line })
+                i = j
+                continue
+            }
+            let next_pos = bc_skip_utf8_char(src, i + 1)
+            if (next_pos < n && src.byte(next_pos) == 39) {
+                toks.push(BcTok { kind: .CharLit, text: "' '", line: start_line })
+                i = next_pos + 1
+                continue
+            }
+            // Otherwise lifetime token: 'ident
+            i += 1
+            let start = i
+            while (i < n && bc_is_ascii_alnum(src.byte(i))) {
+                i += 1
+            }
+            let lt_name = bc_slice_ascii(src, start, i)
+            toks.push(BcTok { kind: .Punct, text: "'${lt_name}", line: start_line })
+            continue
+        }
+        // Identifier or keyword
+        if (bc_is_ascii_alpha(b)) {
+            let start = i
+            while (i < n && bc_is_ascii_alnum(src.byte(i))) {
+                i += 1
+            }
+            let ident = bc_slice_ascii(src, start, i)
+            toks.push(BcTok { kind: .Ident, text: ident, line: line })
+            continue
+        }
+        // Number literal
+        if (bc_is_ascii_digit(b)) {
+            let start = i
+            while (i < n && (bc_is_ascii_alnum(src.byte(i)) || src.byte(i) == 95)) {
+                i += 1
+            }
+            // Handle float fractional part only when next is digit (avoid eating 0..10 range!)
+            if (i + 1 < n && src.byte(i) == 46 && bc_is_ascii_digit(src.byte(i + 1))) {
+                i += 1
+                while (i < n && (bc_is_ascii_alnum(src.byte(i)) || src.byte(i) == 95)) {
+                    i += 1
+                }
+            }
+            let num = bc_slice_ascii(src, start, i)
+            toks.push(BcTok { kind: .NumLit, text: num, line: line })
+            continue
+        }
+        // Multi-char punctuation
+        if (b == 58 && i + 1 < n && src.byte(i + 1) == 58) {
+            toks.push(BcTok { kind: .Punct, text: "::", line: line })
+            i += 2
+            continue
+        }
+        if (b == 45 && i + 1 < n && src.byte(i + 1) == 62) {
+            toks.push(BcTok { kind: .Punct, text: "->", line: line })
+            i += 2
+            continue
+        }
+        if (b == 61 && i + 1 < n && src.byte(i + 1) == 62) {
+            toks.push(BcTok { kind: .Punct, text: "=>", line: line })
+            i += 2
+            continue
+        }
+        if (b == 46 && i + 2 < n && src.byte(i + 1) == 46 && src.byte(i + 2) == 61) {
+            toks.push(BcTok { kind: .Punct, text: "..=", line: line })
+            i += 3
+            continue
+        }
+        if (b == 46 && i + 1 < n && src.byte(i + 1) == 46) {
+            toks.push(BcTok { kind: .Punct, text: "..", line: line })
+            i += 2
+            continue
+        }
+        if ((b == 61 || b == 33 || b == 60 || b == 62 || b == 43 || b == 45 || b == 42 || b == 47 || b == 37 || b == 38 || b == 124 || b == 94) && i + 1 < n && src.byte(i + 1) == 61) {
+            let p2 = bc_slice_ascii(src, i, i + 2)
+            toks.push(BcTok { kind: .Punct, text: p2, line: line })
+            i += 2
+            continue
+        }
+        if (b == 38 && i + 1 < n && src.byte(i + 1) == 38) {
+            toks.push(BcTok { kind: .Punct, text: "&&", line: line })
+            i += 2
+            continue
+        }
+        if (b == 124 && i + 1 < n && src.byte(i + 1) == 124) {
+            toks.push(BcTok { kind: .Punct, text: "||", line: line })
+            i += 2
+            continue
+        }
+        if (b < 128) {
+            let p1 = bc_slice_ascii(src, i, i + 1)
+            toks.push(BcTok { kind: .Punct, text: p1, line: line })
+            i += 1
+        } else {
+            // Non-ASCII outside comments/strings: advance safely by full UTF-8 char
+            i = bc_skip_utf8_char(src, i)
+        }
+    }
+    toks
+}
+
+fn bc_tok_is(toks: Vec<BcTok>, idx: u64, text: str) -> bool {
+    if (idx >= toks.len()) {
+        return false
+    }
+    toks[idx].text == text
+}
+
+fn bc_tok_is_ident(toks: Vec<BcTok>, idx: u64) -> bool {
+    if (idx >= toks.len()) {
+        return false
+    }
+    toks[idx].kind == .Ident
+}
+
+fn bc_is_keyword(name: str) -> bool {
+    name == "let" || name == "mut" || name == "fn" || name == "return" ||
+    name == "if" || name == "else" || name == "while" || name == "for" ||
+    name == "in" || name == "loop" || name == "match" || name == "break" ||
+    name == "continue" || name == "true" || name == "false" || name == "as" ||
+    name == "ref" || name == "move" || name == "const" || name == "static" ||
+    name == "pub" || name == "struct" || name == "enum" || name == "impl" ||
+    name == "trait" || name == "type" || name == "use" || name == "mod" ||
+    name == "where" || name == "unsafe" || name == "async" || name == "await" ||
+    name == "dyn" || name == "extern" || name == "crate" || name == "super" ||
+    name == "Self"
+}
+
+fn bc_is_prim_copy(name: str) -> bool {
+    name == "bool" || name == "char" ||
+    name == "i8" || name == "i16" || name == "i32" || name == "i64" || name == "i128" ||
+    name == "u8" || name == "u16" || name == "u32" || name == "u64" || name == "u128" ||
+    name == "isize" || name == "usize" || name == "f32" || name == "f64" ||
+    name == "()"
+}
+
+fn bc_is_range_copy(name: str) -> bool {
+    name == "Range" || name == "RangeInclusive" || name == "RangeFrom" ||
+    name == "RangeTo" || name == "RangeToInclusive" || name == "RangeFull"
+}
+
+fn bc_is_known_non_copy(name: str) -> bool {
+    name == "String" || name == "Vec" || name == "Box" || name == "PathBuf" ||
+    name == "OsString" || name == "CString" || name == "HashMap" || name == "HashSet" ||
+    name == "BTreeMap" || name == "BTreeSet" || name == "VecDeque" || name == "LinkedList" ||
+    name == "BinaryHeap" || name == "Mutex" || name == "RwLock" || name == "Rc" || name == "Arc"
+}
+
+fn bc_strip_generic_base(ty: str) -> str {
+    let trimmed = ty.trim()
+    let lt = trimmed.find("<") catch { NotFound { .. } => trimmed.len() }
+    let base = bc_slice_ascii(trimmed, 0, lt).trim()
+    // Strip leading module path (e.g. core::range::Range -> Range)
+    let last_colon = base.len()
+    let i: u64 = 0
+    while (i + 1 < base.len()) {
+        if (base.byte(i) == 58 && base.byte(i + 1) == 58) {
+            last_colon = i + 2
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    if (last_colon < base.len()) {
+        return bc_slice_ascii(base, last_colon, base.len()).trim()
+    }
+    base
+}
+
+fn bc_is_copy_type_str(raw: str, copy_types: Set<str>) -> bool {
+    let s = raw.trim()
+    if (s == "" || s == "()") {
+        return true
+    }
+    // Shared reference &T / &'a T is Copy; &mut T is NOT Copy.
+    if (s.starts_with("&")) {
+        let rest = bc_slice_ascii(s, 1, s.len()).trim()
+        if (rest.starts_with("'")) {
+            let sp = rest.find(" ") catch { NotFound { .. } => rest.len() }
+            if (sp < rest.len()) {
+                rest = bc_slice_ascii(rest, sp + 1, rest.len()).trim()
+            }
+        }
+        if (rest.starts_with("mut ") || rest == "mut") {
+            return false
+        }
+        return true
+    }
+    // Raw pointers are Copy.
+    if (s.starts_with("*const ") || s.starts_with("*mut ")) {
+        return true
+    }
+    // Strip tuple parens
+    if (s.starts_with("(") && s.ends_with(")")) {
+        let inner = bc_slice_ascii(s, 1, s.len() - 1).trim()
+        if (inner == "") {
+            return true
+        }
+        let parts = inner.split(",")
+        for p in parts {
+            if (!bc_is_copy_type_str(p, copy_types)) {
+                return false
+            }
+        }
+        return true
+    }
+    let base = bc_strip_generic_base(s)
+    if (bc_is_prim_copy(base) || bc_is_range_copy(base)) {
+        return true
+    }
+    if (bc_is_known_non_copy(base)) {
+        return false
+    }
+    copy_types.contains(base)
+}
+
+fn bc_find_matching(toks: Vec<BcTok>, open_idx: u64, open_ch: str, close_ch: str) -> u64 {
+    let depth: u64 = 0
+    let i = open_idx
+    while (i < toks.len()) {
+        if (toks[i].text == open_ch) {
+            depth += 1
+        } else if (toks[i].text == close_ch) {
+            if (depth == 1) {
+                return i
+            }
+            depth -= 1
+        }
+        i += 1
+    }
+    toks.len()
+}
+
+/// Collect names of structs/enums annotated with #[derive(... Copy ...)].
+fn bc_collect_copy_types(toks: Vec<BcTok>) -> Set<str> {
+    let copy_types: Set<str> = Set.new()
+    let pending_copy = false
+    let i: u64 = 0
+    while (i < toks.len()) {
+        // #[ ... ] attribute
+        if (toks[i].text == "#" && i + 1 < toks.len() && toks[i + 1].text == "[") {
+            let end = bc_find_matching(toks, i + 1, "[", "]")
+            if (i + 2 < end && toks[i + 2].text == "derive" && i + 3 < end && toks[i + 3].text == "(") {
+                let paren_end = bc_find_matching(toks, i + 3, "(", ")")
+                let j = i + 4
+                while (j < paren_end && j < toks.len()) {
+                    if (toks[j].kind == .Ident && toks[j].text == "Copy") {
+                        pending_copy = true
+                    }
+                    j += 1
+                }
+            }
+            i = if (end < toks.len()) { end + 1 } else { toks.len() }
+            continue
+        }
+        if (pending_copy) {
+            if (toks[i].text == "pub" || toks[i].text == "(" || toks[i].text == "crate" || toks[i].text == "super" || toks[i].text == ")") {
+                i += 1
+                continue
+            }
+            if ((toks[i].text == "struct" || toks[i].text == "enum") && i + 1 < toks.len() && toks[i + 1].kind == .Ident) {
+                copy_types.insert(toks[i + 1].text.clone())
+                pending_copy = false
+                i += 2
+                continue
+            }
+            if (toks[i].text == ";" || toks[i].text == "fn" || toks[i].text == "impl" || toks[i].text == "trait") {
+                pending_copy = false
+            }
+        }
+        i += 1
+    }
+    copy_types
+}
+
+fn bc_tokens_to_str(toks: Vec<BcTok>, start: u64, end: u64) -> str {
+    let out = ""
+    let i = start
+    while (i < end && i < toks.len()) {
+        if (i > start) {
+            let prev = toks[i - 1].text
+            let cur = toks[i].text
+            if (prev != "&" && prev != "::" && cur != "::" && cur != "," && cur != "<" && cur != ">" && prev != "<") {
+                out.push(" ")
+            }
+        }
+        out.push(toks[i].text)
+        i += 1
+    }
+    out
+}
+
+fn bc_parse_params(toks: Vec<BcTok>, open_paren: u64, close_paren: u64, copy_types: Set<str>) -> Vec<BcParam> {
+    let params: Vec<BcParam> = []
+    let i = open_paren + 1
+    while (i < close_paren && i < toks.len()) {
+        // Skip commas
+        if (toks[i].text == ",") {
+            i += 1
+            continue
+        }
+        // Find end of this parameter (at depth 0 comma)
+        let depth: u64 = 0
+        let end = i
+        while (end < close_paren && end < toks.len()) {
+            let t = toks[end].text
+            if (t == "<" || t == "(" || t == "[" || t == "{") {
+                depth += 1
+            } else if (t == ">" || t == ")" || t == "]" || t == "}") {
+                if (depth > 0) {
+                    depth -= 1
+                }
+            } else if (t == "," && depth == 0) {
+                break
+            }
+            end += 1
+        }
+        // Handle &self, &mut self, mut self, self
+        let p = i
+        if (p < end && toks[p].text == "&") {
+            let is_mut = false
+            let q = p + 1
+            if (q < end && toks[q].text.starts_with("'")) {
+                q += 1
+            }
+            if (q < end && toks[q].text == "mut") {
+                is_mut = true
+                q += 1
+            }
+            if (q < end && toks[q].text == "self") {
+                params.push(BcParam { name: "self", ty_str: if (is_mut) { "&mut Self" } else { "&Self" }, is_copy: !is_mut })
+                i = end + 1
+                continue
+            }
+        }
+        if (p < end && toks[p].text == "mut") {
+            p += 1
+        }
+        if (p < end && toks[p].text == "self") {
+            params.push(BcParam { name: "self", ty_str: "Self", is_copy: false })
+            i = end + 1
+            continue
+        }
+        // name: Ty
+        if (p < end && toks[p].kind == .Ident) {
+            let pname = toks[p].text.clone()
+            let ty_str = ""
+            if (p + 1 < end && toks[p + 1].text == ":") {
+                ty_str = bc_tokens_to_str(toks, p + 2, end)
+            }
+            let is_copy = if (ty_str == "") { false } else { bc_is_copy_type_str(ty_str, copy_types) }
+            params.push(BcParam { name: pname, ty_str: ty_str, is_copy: is_copy })
+        }
+        i = end + 1
+    }
+    params
+}
+
+fn bc_find_var(vars: Vec<BcVar>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while (i < vars.len()) {
+        if (vars[i].name == name) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn bc_clone_tok(t: BcTok) -> BcTok {
+    BcTok { kind: t.kind, text: t.text.clone(), line: t.line }
+}
+
+fn bc_push_stmt(mut stmts: Vec<BcStmt>, move cur: Vec<BcTok>) {
+    if (cur.len() > 0) {
+        let ln = cur[0].line
+        stmts.push(BcStmt { tokens: cur, line: ln })
+    }
+}
+
+fn bc_flatten_block(toks: Vec<BcTok>, start: u64, end: u64, mut stmts: Vec<BcStmt>) {
+    let i = start
+    let cur: Vec<BcTok> = []
+    while (i < end && i < toks.len()) {
+        let t = toks[i].text
+        if (t == ";") {
+            bc_push_stmt(mut stmts, move cur)
+            cur = []
+            i += 1
+            continue
+        }
+        if (t == "{") {
+            let close = bc_find_matching(toks, i, "{", "}")
+            // If `cur` looks like a struct literal or let RHS (`let x = S { ... }`), keep it inside cur.
+            let is_struct_or_expr = false
+            if (cur.len() > 0) {
+                let last = cur[cur.len() - 1].text
+                let first = cur[0].text
+                if (first == "let" || first == "return") {
+                    is_struct_or_expr = true
+                } else if (last == "=" || last == "(" || last == "," || last == ":") {
+                    is_struct_or_expr = true
+                }
+            }
+            if (is_struct_or_expr && close < end) {
+                let j = i
+                while (j <= close && j < end) {
+                    cur.push(bc_clone_tok(toks[j]))
+                    j += 1
+                }
+                i = close + 1
+                continue
+            }
+            // Control-flow or bare block: flush header (e.g. `if cond`), then flatten inner block.
+            bc_push_stmt(mut stmts, move cur)
+            cur = []
+            if (close <= end) {
+                bc_flatten_block(toks, i + 1, close, mut stmts)
+            }
+            i = if (close < end) { close + 1 } else { end }
+            continue
+        }
+        if (t == "(") {
+            let close = bc_find_matching(toks, i, "(", ")")
+            let j = i
+            while (j <= close && j < end) {
+                cur.push(bc_clone_tok(toks[j]))
+                j += 1
+            }
+            i = if (close < end) { close + 1 } else { end }
+            continue
+        }
+        if (t == "[") {
+            let close = bc_find_matching(toks, i, "[", "]")
+            let j = i
+            while (j <= close && j < end) {
+                cur.push(bc_clone_tok(toks[j]))
+                j += 1
+            }
+            i = if (close < end) { close + 1 } else { end }
+            continue
+        }
+        cur.push(bc_clone_tok(toks[i]))
+        i += 1
+    }
+    bc_push_stmt(mut stmts, move cur)
+}
+
+fn bc_is_borrowing_macro(toks: Vec<BcTok>, ident_idx: u64) -> bool {
+    if (ident_idx + 1 >= toks.len() || toks[ident_idx + 1].text != "!") {
+        return false
+    }
+    let name = toks[ident_idx].text
+    name == "println" || name == "eprintln" || name == "print" || name == "eprint" ||
+    name == "format" || name == "write" || name == "writeln" || name == "assert" ||
+    name == "assert_eq" || name == "assert_ne" || name == "dbg" || name == "panic" ||
+    name == "todo" || name == "unimplemented" || name == "unreachable"
+}
+
+fn bc_has_borrow_before(toks: Vec<BcTok>, idx: u64) -> bool {
+    if (idx == 0) {
+        return false
+    }
+    let prev = toks[idx - 1].text
+    if (prev == "&") {
+        return true
+    }
+    if (prev == "mut" && idx >= 2 && toks[idx - 2].text == "&") {
+        return true
+    }
+    if (prev == "*" && idx >= 2 && toks[idx - 2].text == "&") {
+        return true
+    }
+    if (prev == "mut" && idx >= 3 && toks[idx - 3].text == "&" && toks[idx - 2].text.starts_with("'")) {
+        return true
+    }
+    if (idx >= 2 && toks[idx - 2].text == "&" && toks[idx - 1].text.starts_with("'")) {
+        return true
+    }
+    false
+}
+
+fn bc_expr_contains_range(toks: Vec<BcTok>, start: u64) -> bool {
+    let i = start
+    while (i < toks.len()) {
+        if (toks[i].text == ".." || toks[i].text == "..=") {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn bc_infer_rhs_is_copy(
+    toks: Vec<BcTok>,
+    rhs_start: u64,
+    vars: Vec<BcVar>,
+    copy_types: Set<str>,
+) -> bool {
+    if (rhs_start >= toks.len()) {
+        return true
+    }
+    let first = toks[rhs_start]
+    if (first.kind == .NumLit || first.kind == .CharLit) {
+        return true
+    }
+    if (first.kind == .StrLit) {
+        return true
+    }
+    if (first.text == "true" || first.text == "false" || first.text == "()") {
+        return true
+    }
+    // Check range literal: 0..10, 0..=10, ..10, 0.., ..
+    if (bc_expr_contains_range(toks, rhs_start)) {
+        return true
+    }
+    // Unit tuple ()
+    if (first.text == "(" && rhs_start + 1 < toks.len() && toks[rhs_start + 1].text == ")") {
+        return true
+    }
+    // Reference: &T is Copy, &mut T is not Copy
+    if (first.text == "&") {
+        let j = rhs_start + 1
+        if (j < toks.len() && toks[j].text.starts_with("'")) {
+            j += 1
+        }
+        if (j < toks.len() && toks[j].text == "mut") {
+            return false
+        }
+        return true
+    }
+    // Check vec![...] or format!(...)
+    if (first.kind == .Ident && rhs_start + 1 < toks.len() && toks[rhs_start + 1].text == "!") {
+        if (first.text == "vec" || first.text == "format") {
+            return false
+        }
+    }
+    // Path / constructor: Type::new(...) or Type { ... }
+    if (first.kind == .Ident) {
+        if (rhs_start + 1 < toks.len() && (toks[rhs_start + 1].text == "::" || toks[rhs_start + 1].text == "{")) {
+            let base = first.text
+            // Handle core::range::Range { ... } or similar
+            if (rhs_start + 2 < toks.len() && toks[rhs_start + 1].text == "::") {
+                let last_seg = base
+                let j = rhs_start
+                while (j + 2 < toks.len() && toks[j + 1].text == "::" && toks[j + 2].kind == .Ident) {
+                    last_seg = toks[j + 2].text
+                    j += 2
+                }
+                if (bc_is_range_copy(last_seg) || bc_is_prim_copy(last_seg) || copy_types.contains(last_seg)) {
+                    return true
+                }
+                if (bc_is_known_non_copy(base) || bc_is_known_non_copy(last_seg)) {
+                    return false
+                }
+            }
+            return bc_is_copy_type_str(base, copy_types)
+        }
+        // Single variable copy/move: inherit its Copy-ness
+        if (rhs_start + 1 == toks.len()) {
+            let .Some(vi) = bc_find_var(vars, first.text) else {
+                return true
+            }
+            return vars[vi].is_copy
+        }
+    }
+    true
+}
+
+/// If toks[start..] is directly `&target` or `&mut target` (or `&target.field` / `&target[..]`),
+/// returns (target, is_mut). Otherwise empty target.
+fn bc_parse_direct_borrow(toks: Vec<BcTok>, start: u64) -> BcBorrowRef {
+    if (start >= toks.len() || toks[start].text != "&") {
+        return BcBorrowRef { target: "", is_mut: false, idx: start }
+    }
+    let j = start + 1
+    let is_mut = false
+    if (j < toks.len() && toks[j].text.starts_with("'")) {
+        j += 1
+    }
+    if (j < toks.len() && toks[j].text == "mut") {
+        is_mut = true
+        j += 1
+    }
+    if (j < toks.len() && toks[j].kind == .Ident && !bc_is_keyword(toks[j].text)) {
+        return BcBorrowRef { target: toks[j].text.clone(), is_mut: is_mut, idx: j }
+    }
+    BcBorrowRef { target: "", is_mut: is_mut, idx: start }
+}
+
+/// Extract all `&target` and `&mut target` borrow expressions in toks[start..].
+fn bc_collect_expr_borrows(toks: Vec<BcTok>, start: u64) -> Vec<BcBorrowRef> {
+    let out: Vec<BcBorrowRef> = []
+    let i = start
+    while (i < toks.len()) {
+        if (toks[i].text == "&") {
+            let b = bc_parse_direct_borrow(toks, i)
+            if (b.target != "") {
+                // Skip `&*param` reborrows (they don't borrow a local directly in the same sense)
+                let next_i = b.idx + 1
+                out.push(move b)
+                i = next_i
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+fn bc_parse_let_rhs_start(toks: Vec<BcTok>) -> (str, str, u64) {
+    // Expects toks[0] == "let"
+    let i: u64 = 1
+    if (i < toks.len() && toks[i].text == "mut") {
+        i += 1
+    }
+    if (i >= toks.len() || toks[i].kind != .Ident) {
+        return ("", "", toks.len())
+    }
+    let var_name = toks[i].text.clone()
+    i += 1
+    let ty_str = ""
+    if (i < toks.len() && toks[i].text == ":") {
+        let ty_start = i + 1
+        while (i < toks.len() && toks[i].text != "=") {
+            i += 1
+        }
+        ty_str = bc_tokens_to_str(toks, ty_start, i)
+    }
+    if (i < toks.len() && toks[i].text == "=") {
+        return (var_name, ty_str, i + 1)
+    }
+    (var_name, ty_str, toks.len())
+}
+
+fn bc_is_simple_assign(toks: Vec<BcTok>) -> bool {
+    toks.len() >= 3 && toks[0].kind == .Ident && !bc_is_keyword(toks[0].text) && toks[1].text == "="
+}
+
+fn bc_check_same_stmt_borrow_conflicts(
+    borrows: Vec<BcBorrowRef>,
+    line: u64,
+    mut diags: Vec<BorrowDiag>,
+) {
+    let i: u64 = 0
+    while (i < borrows.len()) {
+        let j = i + 1
+        while (j < borrows.len()) {
+            if (borrows[i].target == borrows[j].target && (borrows[i].is_mut || borrows[j].is_mut)) {
+                let kind_desc = if (borrows[i].is_mut && borrows[j].is_mut) {
+                    "cannot borrow '${borrows[i].target}' as mutable more than once at a time"
+                } else {
+                    "cannot borrow '${borrows[i].target}' as immutable and mutable at the same time"
+                }
+                diags.push(BorrowDiag {
+                    kind: .ConflictingBorrow,
+                    var_name: borrows[i].target.clone(),
+                    line: line,
+                    msg: kind_desc,
+                })
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+fn bc_check_active_borrow_conflicts(
+    stmt_idx: u64,
+    borrows: Vec<BcBorrowRef>,
+    vars: Vec<BcVar>,
+    line: u64,
+    ignore_var: str,
+    mut diags: Vec<BorrowDiag>,
+) {
+    let bi: u64 = 0
+    while (bi < borrows.len()) {
+        let br = borrows[bi]
+        let vi: u64 = 0
+        while (vi < vars.len()) {
+            let v = vars[vi]
+            if (v.name != ignore_var && v.borrow_active && v.borrows_target == br.target) {
+                // NLL liveness: borrow `v` is live at `stmt_idx` iff it started before
+                // `stmt_idx` and its last use is strictly at or after `stmt_idx`.
+                if (v.borrow_start_stmt < stmt_idx && v.borrow_last_use_stmt >= stmt_idx) {
+                    if (v.borrow_is_mut || br.is_mut) {
+                        let msg = if (v.borrow_is_mut && br.is_mut) {
+                            "cannot borrow '${br.target}' as mutable more than once at a time (active borrow '${v.name}' from line ${v.borrow_line})"
+                        } else {
+                            "cannot borrow '${br.target}' as immutable because it is also borrowed as mutable ('${v.name}' from line ${v.borrow_line})"
+                        }
+                        diags.push(BorrowDiag {
+                            kind: .ConflictingBorrow,
+                            var_name: br.target.clone(),
+                            line: line,
+                            msg: msg,
+                        })
+                    }
+                }
+            }
+            vi += 1
+        }
+        bi += 1
+    }
+}
+
+/// Checks uses of moved variables inside toks[start..] and returns variables moved by value.
+fn bc_check_uses_and_collect_moves(
+    toks: Vec<BcTok>,
+    start: u64,
+    line: u64,
+    vars: Vec<BcVar>,
+    is_let_or_assign_rhs: bool,
+    mut diags: Vec<BorrowDiag>,
+) -> Vec<str> {
+    let moves: Vec<str> = []
+    if (start >= toks.len()) {
+        return moves
+    }
+    let in_macro_parens: u64 = 0
+    let paren_depth: u64 = 0
+    let i = start
+    while (i < toks.len()) {
+        let t = toks[i]
+        if (t.text == "(") {
+            paren_depth += 1
+            if (i >= 2 && toks[i - 1].text == "!" && toks[i - 2].kind == .Ident && bc_is_borrowing_macro(toks, i - 2)) {
+                if (in_macro_parens == 0) {
+                    in_macro_parens = paren_depth
+                }
+            }
+            i += 1
+            continue
+        }
+        if (t.text == ")") {
+            if (in_macro_parens > 0 && paren_depth == in_macro_parens) {
+                in_macro_parens = 0
+            }
+            if (paren_depth > 0) {
+                paren_depth -= 1
+            }
+            i += 1
+            continue
+        }
+        if (t.kind != .Ident || bc_is_keyword(t.text)) {
+            i += 1
+            continue
+        }
+        // Skip field names / method names after `.` and path segments after `::`.
+        if (i > 0 && (toks[i - 1].text == "." || toks[i - 1].text == "::")) {
+            i += 1
+            continue
+        }
+        // Skip macro names like `println!`.
+        if (i + 1 < toks.len() && toks[i + 1].text == "!") {
+            i += 1
+            continue
+        }
+        // Skip function call name itself (e.g. `consume(x)` skips `consume`).
+        if (i + 1 < toks.len() && toks[i + 1].text == "(") {
+            i += 1
+            continue
+        }
+        let .Some(vi) = bc_find_var(vars, t.text) else {
+            i += 1
+            continue
+        }
+        if (vars[vi].moved) {
+            diags.push(BorrowDiag {
+                kind: .UseAfterMove,
+                var_name: t.text.clone(),
+                line: line,
+                msg: "use of moved value '${t.text}' (moved on line ${vars[vi].moved_line})",
+            })
+            i += 1
+            continue
+        }
+        // Decide if this occurrence moves `vars[vi]` by value.
+        if (!vars[vi].is_copy && in_macro_parens == 0 && !bc_has_borrow_before(toks, i)) {
+            let next_is_dot = i + 1 < toks.len() && toks[i + 1].text == "."
+            let prev_is_star = i > 0 && toks[i - 1].text == "*"
+            if (!next_is_dot && !prev_is_star) {
+                // Direct RHS: `let y = x;` or `y = x;`
+                if (is_let_or_assign_rhs && i == start && i + 1 == toks.len()) {
+                    moves.push(t.text.clone())
+                } else if (paren_depth > 0) {
+                    // Passed as bare argument to a function call: `consume(x)`
+                    let prev_ok = i > 0 && (toks[i - 1].text == "(" || toks[i - 1].text == ",")
+                    let next_ok = i + 1 < toks.len() && (toks[i + 1].text == ")" || toks[i + 1].text == ",")
+                    if (prev_ok && next_ok) {
+                        moves.push(t.text.clone())
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    moves
+}
+
+fn bc_check_dangling_return(
+    toks: Vec<BcTok>,
+    expr_start: u64,
+    line: u64,
+    vars: Vec<BcVar>,
+    mut diags: Vec<BorrowDiag>,
+) {
+    if (expr_start >= toks.len()) {
+        return
+    }
+    // Case 1: `return &local;` or tail `&local` / `&mut local`
+    if (toks[expr_start].text == "&") {
+        let br = bc_parse_direct_borrow(toks, expr_start)
+        if (br.target != "") {
+            let .Some(vi) = bc_find_var(vars, br.target) else {
+                return
+            }
+            if (!vars[vi].is_param) {
+                diags.push(BorrowDiag {
+                    kind: .DanglingRef,
+                    var_name: br.target.clone(),
+                    line: line,
+                    msg: "cannot return reference to local variable '${br.target}'",
+                })
+            }
+        }
+        return
+    }
+    // Case 2: returning a local borrow variable `r` that borrows a local variable
+    if (expr_start + 1 == toks.len() && toks[expr_start].kind == .Ident) {
+        let .Some(vi) = bc_find_var(vars, toks[expr_start].text) else {
+            return
+        }
+        if (vars[vi].borrows_target != "") {
+            let .Some(ti) = bc_find_var(vars, vars[vi].borrows_target) else {
+                return
+            }
+            if (!vars[ti].is_param) {
+                diags.push(BorrowDiag {
+                    kind: .DanglingRef,
+                    var_name: vars[vi].borrows_target.clone(),
+                    line: line,
+                    msg: "cannot return value referencing local variable '${vars[vi].borrows_target}'",
+                })
+            }
+        }
+    }
+}
+
+fn bc_check_fn_body(
+    params: Vec<BcParam>,
+    body_toks: Vec<BcTok>,
+    body_start: u64,
+    body_end: u64,
+    copy_types: Set<str>,
+    mut diags: Vec<BorrowDiag>,
+) {
+    let stmts: Vec<BcStmt> = []
+    bc_flatten_block(body_toks, body_start, body_end, mut stmts)
+
+    // Initialize parameter bindings
+    let vars: Vec<BcVar> = []
+    let pi: u64 = 0
+    while (pi < params.len()) {
+        vars.push(BcVar {
+            name: params[pi].name.clone(),
+            is_copy: params[pi].is_copy,
+            is_param: true,
+            moved: false,
+            moved_line: 0,
+            borrows_target: "",
+            borrow_is_mut: false,
+            borrow_start_stmt: 0,
+            borrow_last_use_stmt: 0,
+            borrow_line: 0,
+            borrow_active: false,
+        })
+        pi += 1
+    }
+
+    // Pass A: pre-scan declarations and NLL borrow live ranges [start_stmt, last_use_stmt].
+    let si: u64 = 0
+    while (si < stmts.len()) {
+        let st = stmts[si]
+        let toks = st.tokens
+        if (toks.len() > 0 && toks[0].text == "let") {
+            let (vname, ty_str, rhs_start) = bc_parse_let_rhs_start(toks)
+            if (vname != "") {
+                // First, update last-use for any existing borrow var referenced on RHS.
+                let ti = rhs_start
+                while (ti < toks.len()) {
+                    if (toks[ti].kind == .Ident && !bc_is_keyword(toks[ti].text)) {
+                        if (bc_find_var(vars, toks[ti].text) is .Some(vi)) {
+                            if (vars[vi].borrow_active) {
+                                vars[vi].borrow_last_use_stmt = si
+                            }
+                        }
+                    }
+                    ti += 1
+                }
+                let br = bc_parse_direct_borrow(toks, rhs_start)
+                let is_copy = if (ty_str != "") {
+                    bc_is_copy_type_str(ty_str, copy_types)
+                } else {
+                    bc_infer_rhs_is_copy(toks, rhs_start, vars, copy_types)
+                }
+                let has_borrow = br.target != ""
+                vars.push(BcVar {
+                    name: vname,
+                    is_copy: is_copy,
+                    is_param: false,
+                    moved: false,
+                    moved_line: 0,
+                    borrows_target: if (has_borrow) { br.target } else { "" },
+                    borrow_is_mut: if (has_borrow) { br.is_mut } else { false },
+                    borrow_start_stmt: si,
+                    borrow_last_use_stmt: si,
+                    borrow_line: st.line,
+                    borrow_active: has_borrow,
+                })
+            }
+        } else {
+            // Update last-use for any borrow var referenced in this statement.
+            let ti: u64 = 0
+            while (ti < toks.len()) {
+                if (toks[ti].kind == .Ident && !bc_is_keyword(toks[ti].text)) {
+                    if (bc_find_var(vars, toks[ti].text) is .Some(vi)) {
+                        if (vars[vi].borrow_active) {
+                            vars[vi].borrow_last_use_stmt = si
+                        }
+                    }
+                }
+                ti += 1
+            }
+        }
+        si += 1
+    }
+
+    // Pass B: enforce use-after-move, NLL conflicting borrows, and dangling ref checks.
+    si = 0
+    while (si < stmts.len()) {
+        let st = stmts[si]
+        let toks = st.tokens
+        if (toks.len() == 0) {
+            si += 1
+            continue
+        }
+        if (toks[0].text == "return") {
+            bc_check_dangling_return(toks, 1, st.line, vars, mut diags)
+            let borrows = bc_collect_expr_borrows(toks, 1)
+            bc_check_same_stmt_borrow_conflicts(borrows, st.line, mut diags)
+            bc_check_active_borrow_conflicts(si, borrows, vars, st.line, "", mut diags)
+            let _ = bc_check_uses_and_collect_moves(toks, 1, st.line, vars, false, mut diags)
+            si += 1
+            continue
+        }
+        if (toks[0].text == "let") {
+            let (vname, _, rhs_start) = bc_parse_let_rhs_start(toks)
+            let borrows = bc_collect_expr_borrows(toks, rhs_start)
+            bc_check_same_stmt_borrow_conflicts(borrows, st.line, mut diags)
+            bc_check_active_borrow_conflicts(si, borrows, vars, st.line, vname, mut diags)
+            let moves = bc_check_uses_and_collect_moves(toks, rhs_start, st.line, vars, true, mut diags)
+            let mi: u64 = 0
+            while (mi < moves.len()) {
+                if (bc_find_var(vars, moves[mi]) is .Some(vi)) {
+                    vars[vi].moved = true
+                    vars[vi].moved_line = st.line
+                }
+                mi += 1
+            }
+            si += 1
+            continue
+        }
+        if (bc_is_simple_assign(toks)) {
+            let lhs = toks[0].text
+            let borrows = bc_collect_expr_borrows(toks, 2)
+            bc_check_same_stmt_borrow_conflicts(borrows, st.line, mut diags)
+            bc_check_active_borrow_conflicts(si, borrows, vars, st.line, lhs, mut diags)
+            let moves = bc_check_uses_and_collect_moves(toks, 2, st.line, vars, true, mut diags)
+            let mi: u64 = 0
+            while (mi < moves.len()) {
+                if (bc_find_var(vars, moves[mi]) is .Some(vi)) {
+                    vars[vi].moved = true
+                    vars[vi].moved_line = st.line
+                }
+                mi += 1
+            }
+            // Re-assigning a variable restores it from moved state.
+            if (bc_find_var(vars, lhs) is .Some(li)) {
+                vars[li].moved = false
+                vars[li].moved_line = 0
+                let br = bc_parse_direct_borrow(toks, 2)
+                if (br.target != "") {
+                    vars[li].borrows_target = br.target
+                    vars[li].borrow_is_mut = br.is_mut
+                    vars[li].borrow_start_stmt = si
+                    vars[li].borrow_line = st.line
+                    vars[li].borrow_active = true
+                }
+            }
+            si += 1
+            continue
+        }
+        // Expression statement (or tail expression of function body).
+        if (si + 1 == stmts.len()) {
+            bc_check_dangling_return(toks, 0, st.line, vars, mut diags)
+        }
+        let borrows = bc_collect_expr_borrows(toks, 0)
+        bc_check_same_stmt_borrow_conflicts(borrows, st.line, mut diags)
+        bc_check_active_borrow_conflicts(si, borrows, vars, st.line, "", mut diags)
+        let moves = bc_check_uses_and_collect_moves(toks, 0, st.line, vars, false, mut diags)
+        let mi: u64 = 0
+        while (mi < moves.len()) {
+            if (bc_find_var(vars, moves[mi]) is .Some(vi)) {
+                vars[vi].moved = true
+                vars[vi].moved_line = st.line
+            }
+            mi += 1
+        }
+        si += 1
+    }
+}
+
+/// Run move-tracking, NLL borrow checking, and dangling-reference checking on Rust source.
+pub fn check_borrows_source(src: str) -> BorrowReport {
+    let toks = bc_tokenize(src)
+    let copy_types = bc_collect_copy_types(toks)
+    let diags: Vec<BorrowDiag> = []
+    let checked_fns: u64 = 0
+
+    let i: u64 = 0
+    while (i < toks.len()) {
+        if (toks[i].text == "fn" && i + 1 < toks.len() && toks[i + 1].kind == .Ident) {
+            let j = i + 2
+            // Skip optional generic parameter list `<...>`
+            if (j < toks.len() && toks[j].text == "<") {
+                let gen_end = bc_find_matching(toks, j, "<", ">")
+                j = if (gen_end < toks.len()) { gen_end + 1 } else { toks.len() }
+            }
+            if (j < toks.len() && toks[j].text == "(") {
+                let close_paren = bc_find_matching(toks, j, "(", ")")
+                let params = bc_parse_params(toks, j, close_paren, copy_types)
+                let k = if (close_paren < toks.len()) { close_paren + 1 } else { toks.len() }
+                // Advance to function body `{` or declaration `;`
+                while (k < toks.len() && toks[k].text != "{" && toks[k].text != ";") {
+                    k += 1
+                }
+                if (k < toks.len() && toks[k].text == "{") {
+                    let close_brace = bc_find_matching(toks, k, "{", "}")
+                    bc_check_fn_body(params, toks, k + 1, close_brace, copy_types, mut diags)
+                    checked_fns += 1
+                    i = if (close_brace < toks.len()) { close_brace + 1 } else { toks.len() }
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+
+    BorrowReport {
+        ok: diags.len() == 0,
+        diags: diags,
+        checked_fns: checked_fns,
+    }
+}
