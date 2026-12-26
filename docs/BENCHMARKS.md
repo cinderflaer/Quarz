@@ -2,7 +2,7 @@
 
 Interactive charts and scoreboard: **[quarz.xenoo.dev](https://quarz.xenoo.dev)**
 
-Verified `--release --opt 3` measurements from `quarz 0.1.0 (pure blood v0.0.23)` (`17 MB` binary, Pure Blood Rust 1.101.0 frontend + LLVM IR / `lld` backend & optional fast native dev backend, **2,604/2,604** native tests, **918/918** live E2E scenarios, **0** lint findings, **155** Pure Blood packages).
+Verified `--release --opt 3` measurements from `quarz 0.1.0 (pure blood v0.0.23)` (`18 MB` binary, Pure Blood Rust 1.101.0 frontend + LLVM IR / `lld` backend & optional fast native dev backend, **2,632/2,632** native tests, **918/918** live E2E scenarios, **0** lint findings, **155** Pure Blood packages).
 
 **Host:** Linux 7.3.10 x86-64, AMD Ryzen 5 7600 (6-Core / 12 logical CPUs). Baseline tools: `rustc 1.95.0`, `cargo 1.95.0`, `rustfmt 1.9.0`.
 **Raw records:** [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md), [`/blood/BENCHMARKS.md`](/blood/BENCHMARKS.md), [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md).
@@ -37,7 +37,7 @@ Across the **canonical 12-crate suite** (unmodified crates.io tarballs): `FETCH 
 
 Across the **extended 18-crate suite**: `FETCH 18/18`, `CHECK 18/18`, `LINT 18/18`, `FMT 16/18` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 7/18`**, **`RUN_PARITY 7/18`**, `RUSTC_ORACLE 18/18`. Mean build speedup across the 7 full-green builds is **`14.09x`** (`126 ms` vs `1,306 ms`), and mean binary size ratio is **`70.22x`**.
 
-Separately, the **`quarz_llvm_crates` LLVM harness suite** achieves **`12/12` (100%) exact byte-for-byte stdout `RUN_PARITY`** (`LLVM 21 -O0` == `LLVM 21 -O3` == `rustc 1.95.0 -O`, ~34x smaller binaries at `16.0-16.2 KB` vs `540-545 KB`) plus `rust-1.101-showcase` PASS at `-O0`/`-O3`. In Wave 38, **`quarz_real_crates_llvm`** (`12/12` tests) reaches **`parse 18/18`**, **`typeck 18/18`**, **`mir 18/18`**, **`O0 3/18`**, **`O3 3/18`**, **`oracle 18/18`**, and **`parity 3/18`** (`cfg-if` `60 ms`/`6,376 B`, `fnv` `68 ms`/`6,888 B`, `unicode-ident` `78 ms`/`6,768 B`), while **`quarz_bevy_llvm`** (`7/7` tests) lowers **`7,595` real compiled LLVM `-O3` functions** (`208,805 B` `.text`, `7,613` global symbols) across `18/18` RO Bevy 0.19 Wave 0-3 and `Alagaësia: World` Wave 10 crates.
+Separately, the **`quarz_llvm_crates` LLVM harness suite** achieves **`12/12` (100%) exact byte-for-byte stdout `RUN_PARITY`** (`LLVM 21 -O0` == `LLVM 21 -O3` == `rustc 1.95.0 -O`, ~34x smaller binaries at `16.0-16.2 KB` vs `540-545 KB`) plus `rust-1.101-showcase` PASS at `-O0`/`-O3`. In Wave 39, **`quarz_real_crates_llvm`** (`13/13` tests) reaches **`parse 18/18`**, **`typeck 18/18`**, **`mir 18/18`**, **`O0 6/18`**, **`O3 6/18`**, **`oracle 18/18`**, and **`parity 3/18`** (`cfg-if` `67 ms`/`6,376 B`, `fnv` `72 ms`/`6,784 B`, `unicode-ident` `85 ms`/`6,768 B` with byte-exact `RUN_PARITY`, plus `bitflags` `82 ms`/`6,552 B`, `log` `78 ms`/`6,648 B`, and `memchr` `228 ms`/`6,368 B` live compiled and executed at `-O0`/`-O3`), while **`quarz_bevy_llvm`** (`11/11` tests) lowers **`8,935` real compiled LLVM `-O3` functions** (`277,363 B` `.text`, `8,964` global symbols) across `29/29` RO Bevy 0.19 Wave 0-9 and `Alagaësia: World` Wave 10 crates.
 
 ### Build Time (`█` = Quarz, `░` = `rustc 1.95.0`, Wave 37 run)
 

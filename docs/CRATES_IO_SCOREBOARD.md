@@ -1,22 +1,22 @@
-# Quarz Crates.io Compilation Scoreboard (Wave 38 Unified)
+# Quarz Crates.io Compilation Scoreboard (Wave 39 Unified)
 
-The pure-Blood runner at [blood/tools/quarz_crates_scoreboard/](/blood/tools/quarz_crates_scoreboard/) times `quarz` (`quarz 0.1.0 (pure blood v0.0.23)`, Wave 38 unified build) against 12 canonical and 18 extended unmodified crates.io crates.
+The pure-Blood runner at [blood/tools/quarz_crates_scoreboard/](/blood/tools/quarz_crates_scoreboard/) times `quarz` (`quarz 0.1.0 (pure blood v0.0.23)`, Wave 39 unified build) against 12 canonical and 18 extended unmodified crates.io crates.
 
-- **Wave 38 Unified Build:** `feat/w38-unified` (**2,604/2,604** native tests, **918/918** live E2E, **0** lint findings, `17 MB` binary, **155** Pure Blood packages, `887` `.blood` files)
+- **Wave 39 Unified Build:** `feat/w39-unified` (**2,632/2,632** native tests, **918/918** live E2E, **0** lint findings, `18 MB` binary, **155** Pure Blood packages, `888` `.blood` files)
 - **Flags:** `--check-rustfmt --verify-rustc` (+ `--extended` 18-crate Tier-4 preview: `CHECK 18/18`, `LINT 18/18`, `0 FMT_MISMATCH` across all 18 crates, **`NATIVE_BUILD 7/18`**, **`RUN_PARITY 7/18`**, `RUSTC_ORACLE 18/18`)
-- **Wave 38 `quarz_real_crates_llvm` Unified Live 18-Crate Real-LLVM Scoreboard (`12/12` tests):** **`parse 18/18`**, **`typeck 18/18`** (`100%`), **`mir 18/18`** (`100%`), **`O0 3/18`**, **`O3 3/18`**, **`oracle 18/18`**, and **`parity 3/18`** (`cfg-if` `60 ms`/`6,376 B`, `fnv` `68 ms`/`6,888 B`, `unicode-ident` `78 ms`/`6,768 B`, byte-exact stdout against `rustc 1.95.0 -O`; distinct from the `12/12` `quarz_llvm_crates` canonical harness suite and the native-backend driver scoreboard below).
-- **Wave 38 `quarz_bevy_llvm` (`7/7` tests) and Bevy 0.19 + `Alagaësia: World` Probes:** RO Bevy 0.19 Wave 0-3 + `Alagaësia: World` Wave 10 probe lowers **`7,595` real compiled LLVM `-O3` functions** (`7,470` Bevy + `125` `Alagaësia: World`, `208,805 B` `.text`, `7,613` global symbols across `18/18` non-stub `.rlib`s: `glam` `7,297`, `bevy_math` `134`, `alagaesia_world` `68`, `alagaesia_core_types` `38`, `bevy_ecs` `25`, `alagaesia_character` `18`, `hashbrown` `8`, `bevy_platform` `4`, `fixedbitset` `1`, `foldhash` `1`, `alagaesia_data_loader` `1`, plus `6 B` anchor objects on the remaining `7` crates). Separately, `quarz_bevy_probe` retains **`29/29` `quarz check` PASS and `29/29` isolated `--lib` `.rlib` PASS** under `mode=stub-meta` (`.qmeta` + ELF64 `.o` stubs).
+- **Wave 39 `quarz_real_crates_llvm` Unified Live 18-Crate Real-LLVM Scoreboard (`13/13` tests):** **`parse 18/18`**, **`typeck 18/18`** (`100%`), **`mir 18/18`** (`100%`), **`O0 6/18`** (up from `3/18`), **`O3 6/18`** (up from `3/18`), **`oracle 18/18`**, and **`parity 3/18`** (`cfg-if` `67 ms`/`6,376 B`, `fnv` `72 ms`/`6,784 B`, `unicode-ident` `85 ms`/`6,768 B` with byte-exact `RUN_PARITY` against `rustc 1.95.0 -O`, plus `bitflags` `82 ms`/`6,552 B`, `log` `78 ms`/`6,648 B`, and `memchr` `228 ms`/`6,368 B` live compiled and executed at `-O0`/`-O3`; distinct from the `12/12` `quarz_llvm_crates` canonical harness suite and the native-backend driver scoreboard below).
+- **Wave 39 `quarz_bevy_llvm` (`11/11` tests) and 29-Crate Bevy 0.19 + `Alagaësia: World` Probes:** RO Bevy 0.19 Wave 0-9 + `Alagaësia: World` Wave 10 probe lowers **`8,935` real compiled LLVM `-O3` functions** (`+1,340` over Wave 38, `277,363 B` `.text`, `8,964` global symbols across `29/29` crates) plus live 6-crate real `.rlib` ELF64 execution. On the 29-crate typeck scoreboard (`quarz_rust_typeck`), **`1,028/1,028`** files parse with `0` errors and **`1,007/1,028`** files are typeck-clean (**`97.96%`**, `70` errors across `39,744` checked functions, with `0` errors across `Alagaësia: World` Wave 10 `7/7`, `glam` `205/205`, and `wgpu` `180/180`). Separately, `quarz_bevy_probe` retains **`29/29` `quarz check` PASS and `29/29` isolated `--lib` `.rlib` PASS** under `mode=stub-meta` (`.qmeta` + ELF64 `.o` stubs).
 - **Offline mode:** `false` (live sparse-index fetch + SHA-256 verification via `quarz_registry`)
 
-## Wave 29 -> Wave 38 Progression (Canonical 12-Crate Unmodified)
+## Wave 29 -> Wave 39 Progression (Canonical 12-Crate Unmodified)
 
-| Stage | Wave 29 | Wave 30-35 | Wave 36 | Wave 37 | Wave 38 Unified | Milestone |
+| Stage | Wave 29 | Wave 30-36 | Wave 37 | Wave 38 | Wave 39 Unified | Milestone |
 | --- | :---: | :---: | :---: | :---: | :---: | --- |
 | **FETCH** | `12/12` | `12/12` | `12/12` | `12/12` | **`12/12`** | 100% (`18/18` extended) |
 | **CHECK** | `12/12` | `12/12` | `12/12` | `12/12` | **`12/12`** | 100% (`18/18` extended + `29/29` Bevy Waves 0-10) |
 | **LINT** | `12/12` | `12/12` | `12/12` | `12/12` | **`12/12`** | 100% (`301` rules incl. Rust 1.101.0 `let_underscore_drop_guard`) |
 | **FMT** | `10/12` | `10/12` | `10/12` | `10/12` | **`10/12`** | `0 FMT_MISMATCH` across all 18 crates |
-| **NATIVE_BUILD** | `5/12` | `6/12` | `6/12` | `6/12` | **`6/12`** (`7/18` extended) | +`quarz_real_crates_llvm` (`18/18` typeck/MIR, `3/18` parity) & `quarz_bevy_llvm` (`7,595` fns) |
+| **NATIVE_BUILD** | `5/12` | `6/12` | `6/12` | `6/12` | **`6/12`** (`7/18` extended) | +`quarz_real_crates_llvm` (`O0/O3 6/18`, `parity 3/18`) & `quarz_bevy_llvm` (`8,935` fns) |
 | **RUN_PARITY** | `4/12` | `6/12` | `6/12` | `6/12` | **`6/12`** (`7/18` extended) | `cfg-if`, `fnv`, `adler2`, `bitflags`, `unicode-ident`, `once_cell`, `byteorder` |
 | **RUSTC_ORACLE** | `12/12` | `12/12` | `12/12` | `12/12` | **`12/12`** (`18/18` extended) | 100% live `rustc 1.95.0` oracle |
 

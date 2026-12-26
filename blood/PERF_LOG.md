@@ -5,7 +5,24 @@ All measurements use `--release --opt 3` pure-Blood binaries built from Blood so
 
 ---
 
-## Wave 38: `2,604/2,604` Native Tests, `18/18` Real-LLVM `typeck`/`mir` + `3/18` `RUN_PARITY`, `7,595` Bevy+Alagaësia LLVM `-O3` Functions & `161`-Symbol `quarz_std_llvm` (`feat/w38-unified`, Blood `v0.0.23`)
+## Wave 39: `2,632/2,632` Native Tests, `O0/O3 6/18` Real-LLVM Crates, `8,935` Bevy+Alagaësia `-O3` Fns, `97.96%` 29-Crate Typeck & `216`-Symbol `quarz_std_llvm` (`feat/w39-unified`, Blood `v0.0.23`)
+
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,632/2,632 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)**; RO corpus `quarz fmt --check` **0/488 diffs**.
+- **Binary:** `quarz` (`18 MB`, `--release --opt 3`), **155** Pure Blood packages (`888` `.blood` files, `0` non-Blood files).
+- **Wave 39 highlights:** `quarz_real_crates_llvm` (`13/13`) advanced to **`parse 18/18`**, **`typeck 18/18`**, **`mir 18/18`**, **`O0 6/18`**, **`O3 6/18`**, **`oracle 18/18`**, and **`parity 3/18`** (`cfg-if` `67 ms`/`6,376 B`, `fnv` `72 ms`/`6,784 B`, `unicode-ident` `85 ms`/`6,768 B` with byte-exact `RUN_PARITY`, plus `bitflags` `82 ms`/`6,552 B`, `log` `78 ms`/`6,648 B`, and `memchr` `228 ms`/`6,368 B` live compiled and executed at `-O0`/`-O3`); `quarz_bevy_llvm` (`11/11`) lowered **`8,935` real compiled LLVM `-O3` functions** (`+1,340` over Wave 38, `277,363 B` `.text`, `8,964` global symbols across `29/29` Bevy Wave 0-9 + `Alagaësia: World` Wave 10 crates) plus live 6-crate real `.rlib` ELF64 execution; `quarz_rust_typeck` reached **`1,007/1,028`** clean files (**`97.96%`**, `70` errors across `39,744` checked functions, down `99.05%` from `7,359`, with `0` errors on `Alagaësia: World` `7/7`, `glam` `205/205`, and `wgpu` `180/180`); `quarz_std_llvm` expanded to **`216` exported LLVM `-O3` symbols** (`+55`), paired with real `TokenStream` `.so` proc-macro ABI, 4-crate virtual Cargo workspace LLVM `-O3` E2E, and `quarz_mir_codegen` (`40/40`) slice arg ABI, closure combinators, and UFCS/cross-module `_RQ` symbol resolution.
+
+| Metric | Wave 38 (`a1c23df426`) | Wave 39 (`feat/w39-unified`) | Delta / Milestone |
+|---|---:|---:|---|
+| **`quarz_real_crates_llvm` Unified 18-Crate LLVM** | `O0 3/18`, `O3 3/18`, `parity 3/18` | **`parse 18/18`, `typeck 18/18`, `mir 18/18`, `O0 6/18`, `O3 6/18`, `oracle 18/18`, `parity 3/18`** | **`2x` live `-O0`/`-O3` crates (`+bitflags`, `+log`, `+memchr`)** |
+| **`quarz_bevy_llvm` RO 29-Crate Bevy + `Alagaësia: World` `-O3`** | `7,595` fns (`18/18` crates, `208,805 B`) | **`8,935` real LLVM `-O3` fns (`29/29` crates, `277,363 B` `.text`, `8,964` global syms)** | **`+1,340` fns + 6-crate live real `.rlib` ELF64 exec** |
+| **`quarz_rust_typeck` 29-Crate Typeck Scoreboard** | `7,359` errors (baseline) | **`1,007/1,028` clean (`97.96%`, `70` errors across `39,744` fns; `W10 7/7`, `glam`, `wgpu` `0` errs)** | **`99.05%` error reduction** |
+| **`quarz_std_llvm` + Proc-Macro ABI + `mir_codegen`** | `161` symbols | **`216` symbols + real `TokenStream` `.so` ABI + 4-crate ws `-O3` + `40/40` `mir_codegen`** | **`+55` std symbols + slice/closure/UFCS lowering** |
+| Master E2E suite (`quarz e2e-test run`) | `918/918` | **`918/918`** | 100% live E2E pass (`0/488` RO fmt diffs) |
+| Native workspace test suite (`--all-reaching --engine native`) | `2,604/2,604` | **`2,632/2,632`** | **+28 native tests (`0` failed, `0` lint)** |
+
+---
+
+## Wave 38: `2,604/2,604` Native Tests, `18/18` Real-LLVM `typeck`/`mir` + `3/18` `RUN_PARITY`, `7,595` Bevy+Alagaësia LLVM `-O3` Functions & `161`-Symbol `quarz_std_llvm` (`a1c23df426`, Blood `v0.0.23`)
 
 - **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,604/2,604 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)**; RO corpus `quarz fmt --check` **0/488 diffs**.
 - **Binary:** `quarz` (`17 MB`, `--release --opt 3`), **155** Pure Blood packages (`887` `.blood` files, `0` non-Blood files).
