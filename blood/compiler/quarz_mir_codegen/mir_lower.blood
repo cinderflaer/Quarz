@@ -92,6 +92,14 @@ pub struct MirConstArray {
     pub values: Vec<i64>
 }
 
+/// Vtable metadata entry for a `(trait_name, concrete_type)` dynamic dispatch pair.
+pub struct MirVtable {
+    pub symbol: str
+    pub trait_name: str
+    pub concrete_type: str
+    pub method_symbols: Vec<str>
+}
+
 /// Declared external C symbol from an `extern "C"` block.
 pub struct MirExternFn {
     pub name: str
@@ -1142,6 +1150,8 @@ priv struct LowerCtx {
     drops: Vec<DropEntry>
     consts: Vec<ConstEntry>
     const_arrays: Vec<MirConstArray>
+    vtables: Vec<MirVtable>
+    vtable_map: Map<str, u32>
     closure_infos: Vec<MirClosureInfo>
     closure_counter: u32
     emitted_funcs: Vec<MirFunc>
@@ -1181,6 +1191,7 @@ priv struct FnBuilder {
     local_array_len: Map<u32, u64>
     local_tuple_fields: Map<u32, Vec<FieldOffset>>
     local_u128_hi: Map<u32, u32>
+    local_dyn_trait: Map<u32, str>
     closure_targets: Map<str, str>
     closure_envs: Map<str, u32>
     scope_stack: Vec<Vec<u32>>
@@ -1408,6 +1419,9 @@ priv fn lookup_extern_fn(ctx: LowerCtx, name: str) -> Option<MirExternFn> {
 
 priv fn ml_resolve_alias_path(ctx: LowerCtx, raw_path: str) -> str {
     let p = ml_strip_crate_prefix(raw_path)
+    if p.starts_with("<") {
+        return p
+    }
     if ctx.use_aliases.lookup(p) is .Some(target) {
         return target.clone()
     }
@@ -1468,6 +1482,7 @@ priv fn new_fn_builder(
         local_array_len: Map.new(),
         local_tuple_fields: Map.new(),
         local_u128_hi: Map.new(),
+        local_dyn_trait: Map.new(),
         closure_targets: Map.new(),
         closure_envs: Map.new(),
         scope_stack: scopes,
@@ -1507,6 +1522,9 @@ priv fn fb_copy_meta(mut fb: FnBuilder, dst: u32, src: u32) {
     if fb.local_u128_hi.lookup(src) is .Some(hi_l) {
         fb.local_u128_hi.insert(dst, hi_l)
     }
+    if fb.local_dyn_trait.lookup(src) is .Some(tr) {
+        fb.local_dyn_trait.insert(dst, tr.clone())
+    }
 }
 
 priv fn fb_elem_size(fb: FnBuilder, lid: u32) -> u64 {
@@ -1528,6 +1546,7 @@ priv fn fb_is_fresh_agg_local(fb: FnBuilder, lid: u32) -> bool {
         || nm.starts_with("__slice_")
         || nm.starts_with("__vec_")
         || nm.starts_with("__utf8_")
+        || nm.starts_with("__dyn_")
         || nm.starts_with("__ret_")
         || nm.starts_with("__mret_")
         || nm.starts_with("__tstruct_")
@@ -4026,8 +4045,170 @@ priv fn ml_infer_int_suffix_type(raw: str) -> str {
     ""
 }
 
+priv fn ml_is_dyn_trait_type_name(ty_raw: str) -> Option<str> {
+    let t = ml_trim(ml_strip_ref_prefix(ty_raw))
+    if t.starts_with("Box<") && t.ends_with(">") {
+        t = ml_trim(ml_slice(t, 4, t.len() - 1))
+    }
+    if !t.starts_with("dyn ") {
+        return .None
+    }
+    let rest = ml_trim(ml_slice(t, 4, t.len()))
+    // Strip trailing `+ Send + Sync` style supertrait bounds.
+    let plus_pos: u64 = rest.len()
+    let angle_depth: i64 = 0
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '<' {
+            angle_depth += 1
+        } else if b == '>' {
+            if angle_depth > 0 {
+                angle_depth -= 1
+            }
+        } else if b == '+' && angle_depth == 0 {
+            plus_pos = i
+            break
+        }
+    }
+    let tr = ml_split_last_segment(ml_strip_generics(ml_trim(ml_slice(rest, 0, plus_pos))))
+    if tr.is_empty() {
+        .None
+    } else {
+        .Some(tr)
+    }
+}
+
+priv fn ml_sanitize_sym_part(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if ml_is_ident_cont(b) {
+            out = "${out}${b}"
+        } else {
+            out = "${out}_"
+        }
+    }
+    out
+}
+
+priv fn lookup_trait_methods(ctx: LowerCtx, trait_name: str) -> Vec<str> {
+    let tr_short = ml_split_last_segment(ml_strip_generics(trait_name))
+    let out: Vec<str> = []
+    for i in 0..ctx.table.traits.len() {
+        let tr = ctx.table.traits[i]
+        if ml_is_node_disabled(ctx, tr.node_id) {
+            continue
+        }
+        if ml_split_last_segment(tr.name) == tr_short {
+            for j in 0..tr.methods.len() {
+                let msig = tr.methods[j]
+                if !ml_is_node_disabled(ctx, msig.node_id) {
+                    out.push(msig.name.clone())
+                }
+            }
+            return out
+        }
+    }
+    out
+}
+
+priv fn lookup_trait_method_slot(ctx: LowerCtx, trait_name: str, method_name: str) -> Option<u64> {
+    let methods = lookup_trait_methods(ctx, trait_name)
+    for i in 0..methods.len() {
+        if methods[i] == method_name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ensure_vtable(mut ctx: LowerCtx, trait_name: str, concrete_type: str) -> u32 {
+    let tr_short = ml_split_last_segment(ml_strip_generics(trait_name))
+    let conc_base = ml_split_last_segment(ml_strip_generics(ml_strip_ref_prefix(concrete_type)))
+    let key = "${tr_short}::${conc_base}"
+    if ctx.vtable_map.lookup(key) is .Some(existing) {
+        return existing
+    }
+    let mnames = lookup_trait_methods(ctx, tr_short)
+    let msyms: Vec<str> = []
+    let zeros: Vec<i64> = []
+    let vt_sym = "__quarz_vtable_${ml_sanitize_sym_part(tr_short)}_${ml_sanitize_sym_part(conc_base)}"
+    let enc = "__quarz_vtable__${vt_sym}"
+    for i in 0..mnames.len() {
+        let mn = mnames[i]
+        let sym = match lookup_method_symbol(ctx, conc_base, tr_short, mn) {
+            .Some(s) => s
+            .None => match lookup_method_symbol(ctx, conc_base, "", mn) {
+                .Some(s) => s
+                .None => ""
+            }
+        }
+        msyms.push(sym.clone())
+        zeros.push(0)
+        enc = "${enc}\t${sym}"
+    }
+    ctx.vtables.push(MirVtable {
+        symbol: vt_sym.clone(),
+        trait_name: tr_short,
+        concrete_type: conc_base,
+        method_symbols: msyms,
+    })
+    let table_idx = ctx.const_arrays.len().to_u32()
+    ctx.const_arrays.push(MirConstArray {
+        name: enc,
+        elem_size: 8,
+        values: zeros,
+    })
+    ctx.vtable_map.insert(key, table_idx)
+    table_idx
+}
+
+priv fn emit_coerce_to_dyn_trait(
+    mut ctx: LowerCtx,
+    mut fb: FnBuilder,
+    data_ptr_local: u32,
+    trait_name: str,
+    concrete_type: str,
+) -> u32 {
+    let table_idx = ensure_vtable(mut ctx, trait_name, concrete_type)
+    let vt_ptr = fb_temp(mut fb)
+    fb_emit(mut fb, .ConstArrayPtr { dst: vt_ptr, table_idx: table_idx })
+    let fat = fb_temp_sized(mut fb, "__dyn_", 16, 8)
+    fb_emit(mut fb, .StoreField { base: fat, offset: 0, size: 8, src: data_ptr_local })
+    fb_emit(mut fb, .StoreField { base: fat, offset: 8, size: 8, src: vt_ptr })
+    fb.local_dyn_trait.insert(fat, trait_name.clone())
+    fat
+}
+
+priv fn ml_infer_dyn_concrete_type(ctx: LowerCtx, fb: FnBuilder, expr_node: u64, expr_local: u32) -> str {
+    let raw = ml_trim(ml_node_text(ctx.src, ctx.ast, expr_node))
+    if expr_node < ctx.ast.nodes.len()
+        && ctx.ast.nodes[expr_node].kind == .ExprUnary
+        && raw.starts_with("&")
+        && ml_child_count(ctx.ast, expr_node) > 0
+    {
+        let inner = ml_child(ctx.ast, expr_node, 0)
+        return ml_strip_generics(ml_strip_ref_prefix(ml_infer_arg_type(ctx, fb, inner, expr_local)))
+    }
+    if expr_node < ctx.ast.nodes.len() && ctx.ast.nodes[expr_node].kind == .ExprCall && ml_child_count(ctx.ast, expr_node) >= 2 {
+        let callee_raw = ml_trim(ml_node_text(ctx.src, ctx.ast, ml_child(ctx.ast, expr_node, 0)))
+        if callee_raw == "Box::new" || callee_raw == "std::boxed::Box::new" {
+            let inner = ml_child(ctx.ast, expr_node, 1)
+            return ml_strip_generics(ml_strip_ref_prefix(ml_infer_arg_type(ctx, fb, inner, expr_local)))
+        }
+    }
+    ml_strip_generics(ml_strip_ref_prefix(ml_infer_arg_type(ctx, fb, expr_node, expr_local)))
+}
+
 priv fn ml_infer_arg_type(ctx: LowerCtx, fb: FnBuilder, arg_node: u64, arg_local: u32) -> str {
     let raw = ml_trim(ml_node_text(ctx.src, ctx.ast, arg_node))
+    if arg_node < ctx.ast.nodes.len()
+        && ctx.ast.nodes[arg_node].kind == .ExprUnary
+        && raw.starts_with("&")
+        && ml_child_count(ctx.ast, arg_node) > 0
+    {
+        return ml_strip_ref_prefix(ml_infer_arg_type(ctx, fb, ml_child(ctx.ast, arg_node, 0), arg_local))
+    }
     let suf = ml_infer_int_suffix_type(raw)
     if !suf.is_empty() {
         return suf
@@ -5157,12 +5338,15 @@ priv fn lower_call_expr(
     }
 
     // Path call (Type::method, Trait::method, mod::Type::method, or <T as Trait>::method).
-    if ml_split_two_segments(callee_base) is .Some((prefix, mname)) {
+    let path_for_split = if callee_resolved.starts_with("<") { callee_resolved } else { callee_base }
+    if ml_split_two_segments(path_for_split) is .Some((prefix, mname_raw)) {
+        let mname = ml_strip_generics(mname_raw)
         let ufcs = ml_parse_ufcs_prefix(prefix)
         let resolved_sym: Option<str> = match ufcs {
             .Some((utype, utrait)) => {
-                let s1 = lookup_method_symbol(ctx, utype, utrait, mname)
-                if s1.is_some() { s1 } else { lookup_method_symbol(ctx, utype, "", mname) }
+                let eff_utype = ml_split_last_segment(ml_strip_generics(ml_strip_ref_prefix(ml_apply_active_subst(ctx, utype))))
+                let s1 = lookup_method_symbol(ctx, eff_utype, utrait, mname)
+                if s1.is_some() { s1 } else { lookup_method_symbol(ctx, eff_utype, "", mname) }
             }
             .None => .None
         }
@@ -5242,6 +5426,9 @@ priv fn lower_call_expr(
                             let praw = ml_trim(gsig.params[pi].raw_ty)
                             if praw == gname || ml_strip_ref_prefix(praw) == gname {
                                 inferred = ml_infer_arg_type(ctx, fb, ml_child(ctx.ast, call_node, pi + 1), arg_locals[pi])
+                                if praw.starts_with("&") {
+                                    inferred = ml_strip_ref_prefix(inferred)
+                                }
                                 break
                             }
                         }
@@ -5292,18 +5479,55 @@ priv fn lower_call_expr(
 
     // Direct free function call.
     if ctx.fn_symbols.lookup(callee_base) is .Some(sym) {
+        let callee_sig_idx: Option<u64> = for si in 0..ctx.table.fns.len() {
+            let cs = ctx.table.fns[si]
+            if cs.name == callee_base && !ml_is_node_disabled(ctx, cs.node_id) {
+                break .Some(si)
+            }
+        } else {
+            .None
+        }
         let pass_args: Vec<u32> = Vec.with_capacity(arg_locals.len())
         for ai in 0..arg_locals.len() {
             let al = arg_locals[ai]
-            let needs_addr = (lookup_fn_param_is_agg(ctx, sym, ai) || fb.local_is_slice.contains(al) || fb.local_is_vec.contains(al))
-                && al.to_u64() < fb.locals.len()
-                && !fb.locals[al.to_u64()].is_ptr
-            if needs_addr {
-                let ptr_t = fb_temp(mut fb)
-                fb_emit(mut fb, .AddrOf { dst: ptr_t, local: al })
-                pass_args.push(ptr_t)
+            let param_dyn: Option<str> = match callee_sig_idx {
+                .Some(si) => {
+                    let csig = ctx.table.fns[si]
+                    if ai < csig.params.len() {
+                        ml_is_dyn_trait_type_name(csig.params[ai].raw_ty)
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+            if param_dyn is .Some(tr_name) {
+                if fb.local_dyn_trait.contains(al) {
+                    let ptr_t = fb_temp(mut fb)
+                    if al.to_u64() < fb.locals.len() && !fb.locals[al.to_u64()].is_ptr {
+                        fb_emit(mut fb, .AddrOf { dst: ptr_t, local: al })
+                        pass_args.push(ptr_t)
+                    } else {
+                        pass_args.push(al)
+                    }
+                } else {
+                    let conc_ty = ml_infer_dyn_concrete_type(ctx, fb, ml_child(ctx.ast, call_node, ai + 1), al)
+                    let fat = emit_coerce_to_dyn_trait(mut ctx, mut fb, al, tr_name, conc_ty)
+                    let ptr_t = fb_temp(mut fb)
+                    fb_emit(mut fb, .AddrOf { dst: ptr_t, local: fat })
+                    pass_args.push(ptr_t)
+                }
             } else {
-                pass_args.push(al)
+                let needs_addr = (lookup_fn_param_is_agg(ctx, sym, ai) || fb.local_is_slice.contains(al) || fb.local_is_vec.contains(al) || fb.local_dyn_trait.contains(al))
+                    && al.to_u64() < fb.locals.len()
+                    && !fb.locals[al.to_u64()].is_ptr
+                if needs_addr {
+                    let ptr_t = fb_temp(mut fb)
+                    fb_emit(mut fb, .AddrOf { dst: ptr_t, local: al })
+                    pass_args.push(ptr_t)
+                } else {
+                    pass_args.push(al)
+                }
             }
         }
         let ret_sz = lookup_fn_ret_size(ctx, sym)
@@ -5432,6 +5656,40 @@ priv fn lower_method_call(
 
     let recv_tmp = fb_temp(mut fb)
     let recv_local = lower_expr(mut ctx, mut fb, recv_node, recv_tmp, depth + 1)
+
+    // Dynamic dispatch on `&dyn Trait` / `&mut dyn Trait` / `Box<dyn Trait>` fat pointers.
+    let dyn_trait_opt: Option<str> = match fb.local_dyn_trait.lookup(recv_local) {
+        .Some(tr) => .Some(tr.clone())
+        .None => match fb.var_types.lookup(recv_raw) {
+            .Some(vt) => ml_is_dyn_trait_type_name(vt)
+            .None => .None
+        }
+    }
+    if dyn_trait_opt is .Some(dyn_tr) {
+        if lookup_trait_method_slot(ctx, dyn_tr, mname) is .Some(slot_idx) {
+            let recv_is_ptr = recv_local.to_u64() < fb.locals.len() && fb.locals[recv_local.to_u64()].is_ptr
+            let data_ptr = fb_temp(mut fb)
+            let vt_ptr = fb_temp(mut fb)
+            if recv_is_ptr {
+                fb_emit(mut fb, .LoadIndirect { dst: data_ptr, ptr_local: recv_local, offset: 0, size: 8 })
+                fb_emit(mut fb, .LoadIndirect { dst: vt_ptr, ptr_local: recv_local, offset: 8, size: 8 })
+            } else {
+                fb_emit(mut fb, .LoadField { dst: data_ptr, base: recv_local, offset: 0, size: 8 })
+                fb_emit(mut fb, .LoadField { dst: vt_ptr, base: recv_local, offset: 8, size: 8 })
+            }
+            let fn_ptr = fb_temp(mut fb)
+            fb_emit(mut fb, .LoadIndirect { dst: fn_ptr, ptr_local: vt_ptr, offset: slot_idx * 8, size: 8 })
+            let raw_args: Vec<u32> = []
+            for i in 1..cc {
+                let arg_t = fb_temp(mut fb)
+                let arg_l = lower_expr(mut ctx, mut fb, ml_child(ctx.ast, call_node, i), arg_t, depth + 1)
+                raw_args.push(arg_l)
+            }
+            let call_args = fb_prepare_call_args(mut fb, raw_args.view_of())
+            fb_emit(mut fb, .CallIndirect { dst: dst, fn_ptr: fn_ptr, env_ptr: data_ptr, args: call_args })
+            return dst
+        }
+    }
 
     let recv_ty_name = ml_strip_ref_prefix(match fb.var_types.lookup(recv_raw) {
         .Some(t) => t.clone()
@@ -5791,9 +6049,45 @@ priv fn lower_method_call(
         return res_opt
     }
     if mname == "get_or_init" && cc == 2 {
-        let cl_node = ml_child(ctx.ast, call_node, 1)
-        if ml_extract_closure_params_and_body(ctx.src, ctx.ast, cl_node) is .Some((_, cb)) {
-            return lower_expr(mut ctx, mut fb, cb, dst, depth + 1)
+        let has_user_impl = false
+        let rbase = ml_strip_generics(recv_ty_name)
+        if !rbase.is_empty() {
+            for mi in 0..ctx.methods.len() {
+                let m = ctx.methods[mi]
+                if m.method_name == "get_or_init" && !m.is_blanket && !m.is_trait_owner && ml_strip_generics(m.type_name) == rbase {
+                    let msig = ctx.table.impls[m.owner_idx].methods[m.method_idx]
+                    if msig.generics.len() == 0 {
+                        has_user_impl = true
+                        break
+                    }
+                }
+            }
+            if !has_user_impl {
+                for ii in 0..ctx.table.impls.len() {
+                    let imp = ctx.table.impls[ii]
+                    if ml_is_node_disabled(ctx, imp.node_id) {
+                        continue
+                    }
+                    if ml_strip_generics(imp.self_ty_raw) == rbase {
+                        for mi in 0..imp.methods.len() {
+                            let msig = imp.methods[mi]
+                            if msig.name == "get_or_init" && !ml_is_node_disabled(ctx, msig.node_id) && msig.generics.len() == 0 {
+                                has_user_impl = true
+                                break
+                            }
+                        }
+                    }
+                    if has_user_impl {
+                        break
+                    }
+                }
+            }
+        }
+        if !has_user_impl {
+            let cl_node = ml_child(ctx.ast, call_node, 1)
+            if ml_extract_closure_params_and_body(ctx.src, ctx.ast, cl_node) is .Some((_, cb)) {
+                return lower_expr(mut ctx, mut fb, cb, dst, depth + 1)
+            }
         }
     }
 
@@ -6382,8 +6676,12 @@ priv fn lower_stmt_let(
     let is_decl_vec = false
     let decl_elem_size: u64 = 8
     let decl_tuple_fields: Vec<FieldOffset> = []
+    let decl_dyn_trait = ml_is_dyn_trait_type_name(declared_ty_raw)
     if !declared_ty_raw.is_empty() {
-        if ml_is_slice_type_name(declared_ty_raw) {
+        if decl_dyn_trait.is_some() {
+            size = 16
+            align = 8
+        } else if ml_is_slice_type_name(declared_ty_raw) {
             size = 16
             align = 8
             is_decl_slice = true
@@ -6434,7 +6732,10 @@ priv fn lower_stmt_let(
         dsym,
     )
     if !declared_ty_raw.is_empty() {
-        fb.var_types.insert(var_name.clone(), if is_decl_slice || is_decl_vec { declared_ty_raw.clone() } else { declared_ty.clone() })
+        fb.var_types.insert(var_name.clone(), if is_decl_slice || is_decl_vec || decl_dyn_trait.is_some() { declared_ty_raw.clone() } else { declared_ty.clone() })
+    }
+    if decl_dyn_trait is .Some(tr_name) {
+        fb.local_dyn_trait.insert(local_id, tr_name.clone())
     }
     if !decl_tuple_fields.is_empty() {
         fb.local_tuple_fields.insert(local_id, decl_tuple_fields)
@@ -6468,21 +6769,26 @@ priv fn lower_stmt_let(
             let init_dst = if want_f32 || want_f64 { fb_temp(mut fb) } else { local_id }
             let res = lower_expr(mut ctx, mut fb, init_node, init_dst, depth + 1)
             let is_fresh_agg = res != local_id && fb_is_fresh_agg_local(fb, res)
-            let res_is_float = fb.local_is_float.contains(res)
-            let res_is_f32 = fb.local_is_f32.contains(res)
-            if is_fresh_agg && !want_f32 && !want_f64 {
-                // Rebind directly to the properly-sized aggregate/slice/vec/option slot.
-                bound_local = res
-            } else if want_f32 && res_is_float && !res_is_f32 && fb_cur_is_open(fb) {
-                fb_emit(mut fb, .FloatCast { dst: local_id, src: res, to_f32: true })
-                fb.local_is_float.insert(local_id)
-                fb.local_is_f32.insert(local_id)
-            } else if want_f64 && res_is_float && res_is_f32 && fb_cur_is_open(fb) {
-                fb_emit(mut fb, .FloatCast { dst: local_id, src: res, to_f32: false })
-                fb.local_is_float.insert(local_id)
-            } else if res != local_id && fb_cur_is_open(fb) {
-                fb_emit(mut fb, .CopyLocal { dst: local_id, src: res })
-                fb_copy_meta(mut fb, local_id, res)
+            if decl_dyn_trait is .Some(tr_name) && !fb.local_dyn_trait.contains(res) {
+                let conc_ty = ml_infer_dyn_concrete_type(ctx, fb, init_node, res)
+                bound_local = emit_coerce_to_dyn_trait(mut ctx, mut fb, res, tr_name, conc_ty)
+            } else {
+                let res_is_float = fb.local_is_float.contains(res)
+                let res_is_f32 = fb.local_is_f32.contains(res)
+                if is_fresh_agg && !want_f32 && !want_f64 {
+                    // Rebind directly to the properly-sized aggregate/slice/vec/option slot.
+                    bound_local = res
+                } else if want_f32 && res_is_float && !res_is_f32 && fb_cur_is_open(fb) {
+                    fb_emit(mut fb, .FloatCast { dst: local_id, src: res, to_f32: true })
+                    fb.local_is_float.insert(local_id)
+                    fb.local_is_f32.insert(local_id)
+                } else if want_f64 && res_is_float && res_is_f32 && fb_cur_is_open(fb) {
+                    fb_emit(mut fb, .FloatCast { dst: local_id, src: res, to_f32: false })
+                    fb.local_is_float.insert(local_id)
+                } else if res != local_id && fb_cur_is_open(fb) {
+                    fb_emit(mut fb, .CopyLocal { dst: local_id, src: res })
+                    fb_copy_meta(mut fb, local_id, res)
+                }
             }
             // Track inferred struct/enum type from initializer expression text.
             if declared_ty.is_empty() {
@@ -6999,6 +7305,13 @@ priv fn lower_expr(
                     target_ty = ml_trim(ml_slice(cast_raw, pos, cast_raw.len()))
                 }
             }
+            if ml_is_dyn_trait_type_name(target_ty) is .Some(tr_name) {
+                if fb.local_dyn_trait.contains(src_l) {
+                    return src_l
+                }
+                let conc_ty = ml_infer_dyn_concrete_type(ctx, fb, ml_child(ctx.ast, expr_id, 0), src_l)
+                return emit_coerce_to_dyn_trait(mut ctx, mut fb, src_l, tr_name, conc_ty)
+            }
             let to_float = ml_is_float_type_name(target_ty)
             let to_f32 = ml_is_f32_type_name(target_ty)
             let from_float = fb.local_is_float.contains(src_l)
@@ -7401,7 +7714,11 @@ priv fn lower_single_fn(
         let is_vec = ml_is_vec_or_string_type_name(praw)
         let is_opt_res = ml_is_option_type_name(praw) || ml_is_result_type_name(praw)
         let is_tuple_p = ml_is_tuple_type_name(praw)
-        let pass_by_ptr = tl.size > 8 || is_slice || is_vec || is_opt_res || is_tuple_p
+        let is_dyn_p = ml_is_dyn_trait_type_name(praw)
+        let is_ref_agg = praw.starts_with("&")
+            && (lookup_struct_layout(ctx, ml_strip_generics(ml_strip_ref_prefix(praw))).is_some()
+                || lookup_enum_layout(ctx, ml_strip_generics(ml_strip_ref_prefix(praw))).is_some())
+        let pass_by_ptr = tl.size > 8 || is_slice || is_vec || is_opt_res || is_tuple_p || is_ref_agg || is_dyn_p.is_some()
         let pl = fb_add_local(
             mut fb,
             pname,
@@ -7415,7 +7732,10 @@ priv fn lower_single_fn(
         fb.params.push(pl)
         fb.var_locals.insert(pname.clone(), pl)
         if !pty_name.is_empty() {
-            fb.var_types.insert(pname.clone(), if is_slice || is_vec { praw.clone() } else { pty_name })
+            fb.var_types.insert(pname.clone(), if is_slice || is_vec || is_dyn_p.is_some() { praw.clone() } else { pty_name })
+        }
+        if is_dyn_p is .Some(tr_name) {
+            fb.local_dyn_trait.insert(pl, tr_name.clone())
         }
         if is_tuple_p {
             let (_, _, tf) = ml_compute_tuple_layout(ml_split_tuple_type_elems(praw))
@@ -7918,6 +8238,8 @@ priv fn build_lower_ctx(
         drops: [],
         consts: [],
         const_arrays: [],
+        vtables: [],
+        vtable_map: Map.new(),
         closure_infos: [],
         closure_counter: 0,
         emitted_funcs: [],
