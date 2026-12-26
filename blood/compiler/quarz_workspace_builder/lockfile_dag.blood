@@ -1,0 +1,815 @@
+namespace quarz_workspace_builder
+
+// Fast O(N) Cargo.lock v3/v4 parser, Kahn topological wave scheduler, and
+// virtual workspace member resolver supporting glob patterns (e.g. `crates/*`).
+
+/// A single dependency reference parsed from a `Cargo.lock` `dependencies` array.
+pub struct LockDepSpec {
+    pub name: str,
+    pub version: str,
+    pub source: str,
+}
+
+/// A package node parsed from a `Cargo.lock` `[[package]]` table.
+pub struct LockPackageNode {
+    pub id: str,
+    pub name: str,
+    pub version: str,
+    pub source: str,
+    pub checksum: str,
+    pub is_registry: bool,
+    pub deps: Vec<LockDepSpec>,
+}
+
+/// Parsed `Cargo.lock` v3 or v4 document.
+pub struct CargoLockV3V4 {
+    pub version: i64,
+    pub packages: Vec<LockPackageNode>,
+}
+
+/// Topological wave schedule computed over a `Cargo.lock` v3/v4 graph.
+pub struct LockfileTopoDag {
+    pub lock_version: i64,
+    pub total_packages: i64,
+    pub unique_crate_names: i64,
+    pub registry_packages: i64,
+    pub path_packages: i64,
+    pub wave_count: i64,
+    pub max_wave_width: i64,
+    pub topo_order: Vec<str>,
+    pub waves: Vec<Vec<str>>,
+    pub pkg_wave: Map<str, i64>,
+}
+
+/// Combined virtual workspace members and resolved `Cargo.lock` topological DAG.
+pub struct WorkspaceLockDag {
+    pub workspace_dir: str,
+    pub members: Vec<str>,
+    pub member_pkg_names: Vec<str>,
+    pub lock_dag: LockfileTopoDag,
+}
+
+priv fn ld_utf8_len(b: u8) -> u64 {
+    if b < 0x80 {
+        return 1
+    }
+    if (b & 0xE0) == 0xC0 {
+        return 2
+    }
+    if (b & 0xF0) == 0xE0 {
+        return 3
+    }
+    if (b & 0xF8) == 0xF0 {
+        return 4
+    }
+    1
+}
+
+priv fn ld_slice(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    let a = if start > n { n } else { start }
+    let b = if end > n { n } else { end }
+    if a >= b {
+        return ""
+    }
+    let ca = s.floor_char_boundary(a)
+    let cb = s.floor_char_boundary(b)
+    if ca >= cb {
+        return ""
+    }
+    s[ca..cb].clone()
+}
+
+priv fn ld_strip_cr(line: str) -> str {
+    let n = line.len()
+    if n > 0 && line.byte(n - 1) == '\r' {
+        return ld_slice(line, 0, n - 1)
+    }
+    line.clone()
+}
+
+priv fn ld_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r'
+}
+
+priv fn ld_strip_comment(line: str) -> str {
+    let n = line.len()
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if escaped {
+            escaped = false
+            i += ld_utf8_len(b)
+            continue
+        }
+        if in_double {
+            if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_double = false
+            }
+            i += ld_utf8_len(b)
+            continue
+        }
+        if in_single {
+            if b == '\'' {
+                in_single = false
+            }
+            i += ld_utf8_len(b)
+            continue
+        }
+        if b == '"' {
+            in_double = true
+        } else if b == '\'' {
+            in_single = true
+        } else if b == '#' {
+            return ld_slice(line, 0, i).trim()
+        }
+        i += ld_utf8_len(b)
+    }
+    line.trim()
+}
+
+priv fn ld_split_kv(line: str) -> Option<(str, str)> {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if b == '=' {
+            let k = ld_slice(line, 0, i).trim()
+            let v = ld_slice(line, i + 1, n).trim()
+            return .Some((k, v))
+        }
+        if b == '"' || b == '\'' {
+            return .None
+        }
+        i += ld_utf8_len(b)
+    }
+    .None
+}
+
+priv fn ld_parse_quoted(s: str, start: u64) -> Result<(str, u64), str> {
+    let n = s.len()
+    if start >= n {
+        return .Err("expected quoted string in lockfile")
+    }
+    let quote = s.byte(start)
+    if quote != '"' && quote != '\'' {
+        return .Err("expected opening quote in lockfile")
+    }
+    let out = std.bytes.Bytes.with_capacity(n - start)
+    let i: u64 = start + 1
+    let escaped = false
+    while i < n {
+        let b = s.byte(i)
+        if quote == '"' {
+            if escaped {
+                match b {
+                    'n' => out.push_byte('\n'),
+                    'r' => out.push_byte('\r'),
+                    't' => out.push_byte('\t'),
+                    '\\' => out.push_byte('\\'),
+                    '"' => out.push_byte('"'),
+                    _ => {
+                        out.push_byte('\\')
+                        out.push_byte(b)
+                    }
+                }
+                escaped = false
+                i += 1
+                continue
+            }
+            if b == '\\' {
+                escaped = true
+                i += 1
+                continue
+            }
+            if b == '"' {
+                let text = out.to_str() catch {
+                    std.Malformed { .. } => ld_slice(s, start + 1, i),
+                }
+                return .Ok((text, i + 1))
+            }
+        } else if b == '\'' {
+            return .Ok((ld_slice(s, start + 1, i), i + 1))
+        }
+        let step = ld_utf8_len(b)
+        let end = if i + step > n { n } else { i + step }
+        let j: u64 = i
+        while j < end {
+            out.push_byte(s.byte(j))
+            j += 1
+        }
+        i = end
+    }
+    .Err("unterminated quoted string in lockfile")
+}
+
+priv fn ld_parse_string_val(val: str) -> Result<str, str> {
+    let t = val.trim()
+    if t.is_empty() {
+        return .Err("empty string value in lockfile")
+    }
+    let (s, _next) = ld_parse_quoted(t, 0)?
+    .Ok(s)
+}
+
+priv fn ld_parse_i64(s: str) -> Result<i64, str> {
+    let t = s.trim()
+    if t.is_empty() {
+        return .Err("empty integer in Cargo.lock")
+    }
+    let acc: i64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' {
+            return .Err("invalid integer '$t' in Cargo.lock")
+        }
+        acc = acc * 10 + (b - '0').to_i64()
+        i += 1
+    }
+    .Ok(acc)
+}
+
+/// Parses a `Cargo.lock` dependency string of the form:
+/// - `"foo"`
+/// - `"foo 1.2.3"`
+/// - `"foo 1.2.3 (registry+https://github.com/rust-lang/crates.io-index)"`
+/// - `"foo (git+https://...)"`
+priv fn ld_parse_dep_entry(entry: str) -> LockDepSpec {
+    let t = entry.trim()
+    let n = t.len()
+    if n == 0 {
+        return LockDepSpec { name: "", version: "", source: "" }
+    }
+    let p1: u64 = 0
+    while p1 < n && !ld_is_ws(t.byte(p1)) {
+        p1 += ld_utf8_len(t.byte(p1))
+    }
+    let name = ld_slice(t, 0, p1)
+    let p2 = p1
+    while p2 < n && ld_is_ws(t.byte(p2)) {
+        p2 += 1
+    }
+    if p2 >= n {
+        return LockDepSpec { name: name, version: "", source: "" }
+    }
+    if t.byte(p2) == '(' {
+        let src_end = if t.byte(n - 1) == ')' { n - 1 } else { n }
+        return LockDepSpec { name: name, version: "", source: ld_slice(t, p2 + 1, src_end).trim() }
+    }
+    let p3 = p2
+    while p3 < n && !ld_is_ws(t.byte(p3)) {
+        p3 += ld_utf8_len(t.byte(p3))
+    }
+    let version = ld_slice(t, p2, p3)
+    let p4 = p3
+    while p4 < n && ld_is_ws(t.byte(p4)) {
+        p4 += 1
+    }
+    let source = ""
+    if p4 < n && t.byte(p4) == '(' {
+        let src_end = if t.byte(n - 1) == ')' { n - 1 } else { n }
+        source = ld_slice(t, p4 + 1, src_end).trim()
+    }
+    LockDepSpec { name: name, version: version, source: source }
+}
+
+priv fn ld_parse_array_items(line: str, mut out: Vec<str>) -> Result<bool, str> {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if ld_is_ws(b) || b == ',' || b == '[' {
+            i += 1
+            continue
+        }
+        if b == ']' {
+            return .Ok(true)
+        }
+        if b == '"' || b == '\'' {
+            let (item, next_idx) = ld_parse_quoted(line, i)?
+            out.push(item)
+            i = next_idx
+            continue
+        }
+        if b == '#' {
+            return .Ok(false)
+        }
+        i += ld_utf8_len(b)
+    }
+    .Ok(false)
+}
+
+priv fn ld_pkg_id(name: str, version: str) -> str {
+    if version.is_empty() {
+        name.clone()
+    } else {
+        "${name}@${version}"
+    }
+}
+
+priv fn ld_empty_node() -> LockPackageNode {
+    LockPackageNode {
+        id: "",
+        name: "",
+        version: "",
+        source: "",
+        checksum: "",
+        is_registry: false,
+        deps: [],
+    }
+}
+
+priv fn ld_finalize_node(node: LockPackageNode) -> LockPackageNode {
+    let is_reg = node.source.starts_with("registry+")
+    let id = ld_pkg_id(node.name, node.version)
+    LockPackageNode {
+        id: id,
+        name: node.name.clone(),
+        version: node.version.clone(),
+        source: node.source.clone(),
+        checksum: node.checksum.clone(),
+        is_registry: is_reg,
+        deps: node.deps.clone(),
+    }
+}
+
+/// Parses a real `Cargo.lock` (v3 or v4) into package nodes preserving duplicate versions.
+pub fn parse_cargo_lock_v3_v4(lock_text: str) -> Result<CargoLockV3V4, str> {
+    let lines = lock_text.split("\n")
+    let lock_version: i64 = 0
+    let packages: Vec<LockPackageNode> = []
+    let in_pkg = false
+    let in_deps = false
+    let cur = ld_empty_node()
+
+    for li in 0..lines.len() {
+        let raw = ld_strip_cr(lines[li])
+        let line = ld_strip_comment(raw)
+        if line.is_empty() {
+            continue
+        }
+        if in_deps {
+            let items: Vec<str> = []
+            let closed = ld_parse_array_items(line, mut items)?
+            for ii in 0..items.len() {
+                let dep = ld_parse_dep_entry(items[ii])
+                if !dep.name.is_empty() {
+                    cur.deps.push(dep)
+                }
+            }
+            if closed {
+                in_deps = false
+            }
+            continue
+        }
+        if line == "[[package]]" {
+            if in_pkg && !cur.name.is_empty() {
+                packages.push(ld_finalize_node(cur))
+            }
+            in_pkg = true
+            cur = ld_empty_node()
+            continue
+        }
+        if line.starts_with("[") {
+            if in_pkg && !cur.name.is_empty() {
+                packages.push(ld_finalize_node(cur))
+            }
+            in_pkg = false
+            continue
+        }
+        let kv_opt = ld_split_kv(line)
+        if kv_opt is .Some((key, val)) {
+            if !in_pkg {
+                if key == "version" {
+                    lock_version = ld_parse_i64(val)?
+                }
+                continue
+            }
+            match key {
+                "name" => {
+                    cur.name = ld_parse_string_val(val)?
+                },
+                "version" => {
+                    cur.version = ld_parse_string_val(val)?
+                },
+                "source" => {
+                    cur.source = ld_parse_string_val(val)?
+                },
+                "checksum" => {
+                    cur.checksum = ld_parse_string_val(val)?
+                },
+                "dependencies" => {
+                    if val.starts_with("[") {
+                        let items: Vec<str> = []
+                        let closed = ld_parse_array_items(val, mut items)?
+                        for ii in 0..items.len() {
+                            let dep = ld_parse_dep_entry(items[ii])
+                            if !dep.name.is_empty() {
+                                cur.deps.push(dep)
+                            }
+                        }
+                        if !closed {
+                            in_deps = true
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    if in_pkg && !cur.name.is_empty() {
+        packages.push(ld_finalize_node(cur))
+    }
+
+    if lock_version != 3 && lock_version != 4 {
+        return .Err("unsupported Cargo.lock version $lock_version (expected 3 or 4)")
+    }
+
+    .Ok(CargoLockV3V4 {
+        version: lock_version,
+        packages: packages,
+    })
+}
+
+priv fn ld_resolve_dep_index(
+    dep: LockDepSpec,
+    id_to_idx: Map<str, u64>,
+    name_to_indices: Map<str, Vec<u64>>,
+    packages: [LockPackageNode],
+) -> Option<u64> {
+    if !dep.version.is_empty() {
+        let key = ld_pkg_id(dep.name, dep.version)
+        if id_to_idx.lookup(key) is .Some(idx) {
+            return .Some(idx)
+        }
+    }
+    let cand_opt = name_to_indices.lookup(dep.name)
+    let .Some(cands) = cand_opt else {
+        return .None
+    }
+    if cands.is_empty() {
+        return .None
+    }
+    if cands.len() == 1 {
+        return .Some(cands[0])
+    }
+    if !dep.source.is_empty() {
+        for ci in 0..cands.len() {
+            let idx = cands[ci]
+            if packages[idx].source == dep.source {
+                return .Some(idx)
+            }
+        }
+    }
+    if !dep.version.is_empty() {
+        for ci in 0..cands.len() {
+            let idx = cands[ci]
+            if packages[idx].version == dep.version {
+                return .Some(idx)
+            }
+        }
+    }
+    // Prefer a local path package if only one matches when disambiguation is omitted.
+    let local_idx: Option<u64> = .None
+    let local_count: i64 = 0
+    for ci in 0..cands.len() {
+        let idx = cands[ci]
+        if packages[idx].source.is_empty() {
+            local_idx = .Some(idx)
+            local_count += 1
+        }
+    }
+    if local_count == 1 {
+        return local_idx
+    }
+    .Some(cands[0])
+}
+
+/// Computes an O(V + E) Kahn topological wave schedule over a parsed `Cargo.lock` graph.
+/// Nodes are keyed by `name@version` so multiple versions of the same crate coexist safely.
+pub fn build_lockfile_topo_dag(lock: CargoLockV3V4) -> Result<LockfileTopoDag, str> {
+    let n = lock.packages.len()
+    let id_to_idx: Map<str, u64> = Map.new()
+    let name_to_indices: Map<str, Vec<u64>> = Map.new()
+    let unique_names: Set<str> = Set.new()
+    let registry_count: i64 = 0
+    let path_count: i64 = 0
+
+    for i in 0..n {
+        let pkg = lock.packages[i]
+        let id = if pkg.id.is_empty() { ld_pkg_id(pkg.name, pkg.version) } else { pkg.id.clone() }
+        if id_to_idx.lookup(id).is_none() {
+            id_to_idx.insert(id, i)
+        }
+        unique_names.insert(pkg.name.clone())
+        if pkg.is_registry {
+            registry_count += 1
+        } else if pkg.source.is_empty() {
+            path_count += 1
+        }
+        match name_to_indices.lookup(pkg.name) {
+            .Some(list) => {
+                let next_list = list.clone()
+                next_list.push(i)
+                name_to_indices.insert(pkg.name.clone(), next_list)
+            },
+            .None => {
+                name_to_indices.insert(pkg.name.clone(), [i])
+            },
+        }
+    }
+
+    let indegree: Vec<i64> = []
+    let dependents: Vec<Vec<u64>> = []
+    for _i in 0..n {
+        indegree.push(0)
+        dependents.push([])
+    }
+
+    for i in 0..n {
+        let seen_edges: Set<u64> = Set.new()
+        let deps = lock.packages[i].deps.view_of()
+        for di in 0..deps.len() {
+            if ld_resolve_dep_index(deps[di], id_to_idx, name_to_indices, lock.packages.view_of()) is .Some(dep_idx) {
+                if dep_idx == i {
+                    return .Err("Cargo.lock self-dependency cycle on '${lock.packages[i].id}'")
+                }
+                if !seen_edges.contains(dep_idx) {
+                    seen_edges.insert(dep_idx)
+                    dependents[dep_idx].push(i)
+                    indegree[i] = indegree[i] + 1
+                }
+            }
+        }
+    }
+
+    let current_wave: Vec<u64> = []
+    for i in 0..n {
+        if indegree[i] == 0 {
+            current_wave.push(i)
+        }
+    }
+
+    let waves: Vec<Vec<str>> = []
+    let topo_order: Vec<str> = []
+    let pkg_wave: Map<str, i64> = Map.new()
+    let processed: u64 = 0
+    let max_wave_width: i64 = 0
+
+    while !current_wave.is_empty() {
+        let wave_idx = waves.len().to_i64()
+        let wave_ids: Vec<str> = []
+        let next_wave: Vec<u64> = []
+
+        if current_wave.len().to_i64() > max_wave_width {
+            max_wave_width = current_wave.len().to_i64()
+        }
+
+        for wi in 0..current_wave.len() {
+            let u = current_wave[wi]
+            let uid = if lock.packages[u].id.is_empty() {
+                ld_pkg_id(lock.packages[u].name, lock.packages[u].version)
+            } else {
+                lock.packages[u].id.clone()
+            }
+            wave_ids.push(uid.clone())
+            topo_order.push(uid.clone())
+            pkg_wave.insert(uid, wave_idx)
+            processed += 1
+
+            let children = dependents[u].view_of()
+            for ci in 0..children.len() {
+                let v = children[ci]
+                indegree[v] = indegree[v] - 1
+                if indegree[v] == 0 {
+                    next_wave.push(v)
+                }
+            }
+        }
+
+        waves.push(wave_ids)
+        current_wave = next_wave
+    }
+
+    if processed != n {
+        let cycle_nodes: Vec<str> = []
+        for i in 0..n {
+            if indegree[i] > 0 && cycle_nodes.len() < 8 {
+                let cid = if lock.packages[i].id.is_empty() {
+                    ld_pkg_id(lock.packages[i].name, lock.packages[i].version)
+                } else {
+                    lock.packages[i].id.clone()
+                }
+                cycle_nodes.push(cid)
+            }
+        }
+        return .Err("Cargo.lock dependency cycle detected involving: ${std.text.join(cycle_nodes, ", ")}")
+    }
+
+    .Ok(LockfileTopoDag {
+        lock_version: lock.version,
+        total_packages: n.to_i64(),
+        unique_crate_names: unique_names.len().to_i64(),
+        registry_packages: registry_count,
+        path_packages: path_count,
+        wave_count: waves.len().to_i64(),
+        max_wave_width: max_wave_width,
+        topo_order: topo_order,
+        waves: waves,
+        pkg_wave: pkg_wave,
+    })
+}
+
+priv fn ld_parse_workspace_members_raw(cargo_toml: str) -> Result<Vec<str>, str> {
+    let lines = cargo_toml.split("\n")
+    let in_ws = false
+    let in_members = false
+    let members: Vec<str> = []
+
+    for li in 0..lines.len() {
+        let line = ld_strip_comment(ld_strip_cr(lines[li]))
+        if line.is_empty() {
+            continue
+        }
+        if in_members {
+            let items: Vec<str> = []
+            let closed = ld_parse_array_items(line, mut items)?
+            for ii in 0..items.len() {
+                if !items[ii].is_empty() {
+                    members.push(items[ii].clone())
+                }
+            }
+            if closed {
+                in_members = false
+            }
+            continue
+        }
+        if line.starts_with("[") {
+            in_ws = line == "[workspace]"
+            continue
+        }
+        if !in_ws {
+            continue
+        }
+        if ld_split_kv(line) is .Some((key, val)) {
+            if key == "members" && val.starts_with("[") {
+                let items: Vec<str> = []
+                let closed = ld_parse_array_items(val, mut items)?
+                for ii in 0..items.len() {
+                    if !items[ii].is_empty() {
+                        members.push(items[ii].clone())
+                    }
+                }
+                if !closed {
+                    in_members = true
+                }
+            }
+        }
+    }
+    .Ok(members)
+}
+
+priv fn ld_parse_package_name(cargo_toml: str) -> str {
+    let lines = cargo_toml.split("\n")
+    let in_pkg = false
+    for li in 0..lines.len() {
+        let line = ld_strip_comment(ld_strip_cr(lines[li]))
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("[") {
+            in_pkg = line == "[package]"
+            continue
+        }
+        if in_pkg {
+            if ld_split_kv(line) is .Some((key, val)) {
+                if key == "name" {
+                    if ld_parse_string_val(val) is .Ok(name) {
+                        return name
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn ld_expand_member_pattern(
+    workspace_dir: str,
+    pattern: str,
+) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if !pattern.ends_with("/*") {
+        let candidate = std.path.join(workspace_dir, pattern)
+        let manifest = std.path.join(candidate, "Cargo.toml")
+        let exists = std.sys.Fs.exists(manifest) catch { std.sys.IoError { .. } => false }
+        if exists {
+            out.push(pattern.clone())
+        }
+        return out
+    }
+    let prefix = ld_slice(pattern, 0, pattern.len() - 2)
+    let parent_dir = if prefix.is_empty() {
+        workspace_dir.clone()
+    } else {
+        std.path.join(workspace_dir, prefix)
+    }
+    let entries = std.sys.Fs.list(parent_dir) catch {
+        std.sys.IoError { .. } => { return out },
+    }
+    for i in 0..entries.len() {
+        let entry = entries[i].name
+        if entry == "." || entry == ".." {
+            continue
+        }
+        let rel = if prefix.is_empty() {
+            entry.clone()
+        } else {
+            "${prefix}/${entry}"
+        }
+        let manifest = std.path.join(std.path.join(workspace_dir, rel), "Cargo.toml")
+        let exists = std.sys.Fs.exists(manifest) catch { std.sys.IoError { .. } => false }
+        if exists {
+            out.push(rel)
+        }
+    }
+    out
+}
+
+/// Resolves a root virtual workspace's `[workspace] members` (including `dir/*` globs)
+/// together with its `Cargo.lock` v3/v4 into a `WorkspaceLockDag`.
+pub fn resolve_virtual_workspace_dag(
+    workspace_dir: str,
+) -> Result<WorkspaceLockDag, str> needs { std.sys.Fs } {
+    if workspace_dir.trim().is_empty() {
+        return .Err("resolve_virtual_workspace_dag: workspace_dir must not be empty")
+    }
+    let root_manifest_path = std.path.join(workspace_dir, "Cargo.toml")
+    let root_manifest = std.sys.Fs.read_text(root_manifest_path) catch {
+        std.sys.IoError { kind, path } => {
+            return .Err("failed to read workspace Cargo.toml '$path': $kind")
+        },
+        std.Malformed { .. } => {
+            return .Err("workspace Cargo.toml is not valid UTF-8")
+        },
+    }
+    let lock_path = std.path.join(workspace_dir, "Cargo.lock")
+    let lock_text = std.sys.Fs.read_text(lock_path) catch {
+        std.sys.IoError { kind, path } => {
+            return .Err("failed to read workspace Cargo.lock '$path': $kind")
+        },
+        std.Malformed { .. } => {
+            return .Err("workspace Cargo.lock is not valid UTF-8")
+        },
+    }
+
+    let raw_members = ld_parse_workspace_members_raw(root_manifest)?
+    let expanded_members: Vec<str> = []
+    let seen_members: Set<str> = Set.new()
+    let member_pkg_names: Vec<str> = []
+
+    for mi in 0..raw_members.len() {
+        let found = ld_expand_member_pattern(workspace_dir, raw_members[mi])
+        for fi in 0..found.len() {
+            let rel = found[fi]
+            if !seen_members.contains(rel) {
+                seen_members.insert(rel.clone())
+                expanded_members.push(rel.clone())
+                let m_path = std.path.join(std.path.join(workspace_dir, rel), "Cargo.toml")
+                let m_text = std.sys.Fs.read_text(m_path) catch {
+                    std.sys.IoError { kind, path } => {
+                        return .Err("failed to read member Cargo.toml '$path': $kind")
+                    },
+                    std.Malformed { .. } => {
+                        return .Err("member Cargo.toml '$m_path' is not valid UTF-8")
+                    },
+                }
+                let pkg_name = ld_parse_package_name(m_text)
+                if !pkg_name.is_empty() {
+                    member_pkg_names.push(pkg_name)
+                }
+            }
+        }
+    }
+
+    let lock = parse_cargo_lock_v3_v4(lock_text)?
+    let dag = build_lockfile_topo_dag(lock)?
+    .Ok(WorkspaceLockDag {
+        workspace_dir: workspace_dir.clone(),
+        members: expanded_members,
+        member_pkg_names: member_pkg_names,
+        lock_dag: dag,
+    })
+}
+
+/// Formats a concise summary of a resolved `Cargo.lock` topological DAG.
+pub fn format_lockfile_dag_summary(dag: LockfileTopoDag) -> str {
+    "Cargo.lock v${dag.lock_version}: ${dag.total_packages} packages (${dag.unique_crate_names} unique, ${dag.registry_packages} registry, ${dag.path_packages} path), ${dag.wave_count} waves, max_width=${dag.max_wave_width}"
+}
