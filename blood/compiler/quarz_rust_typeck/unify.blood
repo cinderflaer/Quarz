@@ -44,6 +44,8 @@ pub struct InferCtx {
     pub expr_types: Map<u64, u32>
     pub self_ty: u32
     pub generics: Vec<GenericParamDef>
+    pub local_fns: Vec<FnSig>
+    pub shadowed_adts: Vec<str>
 }
 
 /// Result returned from checking a single function body.
@@ -79,6 +81,8 @@ pub fn new_infer_ctx() -> InferCtx {
         expr_types: Map.new(),
         self_ty: TY_ID_ERROR,
         generics: [],
+        local_fns: [],
+        shadowed_adts: [],
     }
 }
 
@@ -1042,11 +1046,19 @@ fn unify_or_report_t(
                         if (unify(mut ctx, mut arena, a, tgt) is .Ok(u)) {
                             return u
                         }
+                        if (unify(mut ctx, mut arena, inner_a, tgt) is .Ok(u)) {
+                            return u
+                        }
                     }
                 }
                 .Param(_, pname) => {
-                    if (ty_kind(arena, resolve_ty(mut ctx, arena, inner_a)) is .Prim(.Str)) {
+                    let ia_kind = ty_kind(arena, resolve_ty(mut ctx, arena, inner_a))
+                    if (ia_kind is .Prim(.Str)) {
                         if (param_has_deref_str_bound(ctx, arena, table, pname)) {
+                            return ra
+                        }
+                    } else if (ia_kind is .Slice(_)) {
+                        if (param_has_deref_slice_bound(ctx, arena, table, pname)) {
                             return ra
                         }
                     }
@@ -1075,6 +1087,40 @@ fn generic_bounds_deref_to_str(table: ItemTable, bounds: Vec<str>) -> bool {
                         return true
                     }
                 }
+            }
+        }
+    }
+    false
+}
+
+fn generic_bounds_deref_to_slice(table: ItemTable, bounds: Vec<str>) -> bool {
+    for bi in 0..bounds.len() {
+        let b = bounds[bi].trim()
+        if (b.contains("Deref") && b.contains("Target") && b.contains("[")) {
+            return true
+        }
+        let b_base = assoc_base_name(b)
+        for ti in 0..table.traits.len() {
+            if (table.traits[ti].name == b_base) {
+                let supers = table.traits[ti].supertraits
+                for si in 0..supers.len() {
+                    let s = supers[si].trim()
+                    if (s.contains("Deref") && s.contains("Target") && s.contains("[")) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn param_has_deref_slice_bound(ctx: InferCtx, arena: TyArena, table: ItemTable, pname: str) -> bool {
+    for i in 0..ctx.generics.len() {
+        let g = ctx.generics[i]
+        if (!g.is_lifetime && !g.is_const && g.name == pname) {
+            if (generic_bounds_deref_to_slice(table, g.bounds)) {
+                return true
             }
         }
     }
@@ -3155,18 +3201,23 @@ fn bind_stmt_item_local(
         }
         let ik = ast.nodes[icid].kind
         if (ik == .ItemFn) {
-            let fsig = collect_fn_sig(table, mut arena, src, ast, icid, 0, ctx.generics, ctx.self_ty)
-            if (fsig.name.len() > 0 && count_ty_generics(fsig.generics) == 0) {
-                let pts: Vec<u32> = Vec.with_capacity(fsig.params.len())
-                for pi in 0..fsig.params.len() {
-                    pts.push(fsig.params[pi].ty)
+            // In Rust, nested `fn` items cannot capture the enclosing function's type parameters.
+            let fsig = collect_fn_sig(table, mut arena, src, ast, icid, 0, [], ctx.self_ty)
+            if (fsig.name.len() > 0) {
+                if (count_ty_generics(fsig.generics) == 0) {
+                    let pts: Vec<u32> = Vec.with_capacity(fsig.params.len())
+                    for pi in 0..fsig.params.len() {
+                        pts.push(fsig.params[pi].ty)
+                    }
+                    let fty = ty_fn_ptr(mut arena, pts, fsig.ret_ty)
+                    scope.push(LocalBinding {
+                        name: fsig.name.clone(),
+                        ty: fty,
+                        is_mut: false,
+                    })
+                } else {
+                    ctx.local_fns.push(fsig)
                 }
-                let fty = ty_fn_ptr(mut arena, pts, fsig.ret_ty)
-                scope.push(LocalBinding {
-                    name: fsig.name.clone(),
-                    ty: fty,
-                    is_mut: false,
-                })
             }
         } else if (ik == .ItemConst || ik == .ItemStatic) {
             let cdef = collect_const_def(table, mut arena, src, ast, icid, 0, ctx.generics, ctx.self_ty)
@@ -3176,6 +3227,13 @@ fn bind_stmt_item_local(
                     ty: cdef.ty,
                     is_mut: cdef.is_mut,
                 })
+            }
+        } else if (ik == .ItemStruct || ik == .ItemEnum || ik == .ItemUnion) {
+            let kw = if (ik == .ItemEnum) { "enum" } else if (ik == .ItemUnion) { "union" } else { "struct" }
+            let an = ast.nodes[icid]
+            let sname = extract_item_name(src, an.start, an.end, kw)
+            if (sname.len() > 0) {
+                ctx.shadowed_adts.push(sname)
             }
         }
     }
@@ -3246,6 +3304,8 @@ fn check_stmt_list_block(
     depth: u32,
 ) -> u32 {
     let scope = clone_locals(locals)
+    let saved_shadowed = ctx.shadowed_adts.len()
+    let saved_local_fns = ctx.local_fns.len()
     let count = unify_child_count(ast, block_id)
     for pre in 0..count {
         let pcid = unify_child_id(ast, block_id, pre)
@@ -3325,7 +3385,14 @@ fn check_stmt_list_block(
                 }
                 let exp_for_stmt: Option<u32> = if (is_last && !has_semi) { expected } else { .None }
                 let ety = check_expr_depth(table, mut arena, mut ctx, src, ast, expr_id, scope, exp_for_stmt, ret_ty, depth + 1)
-                if (is_never_ty(arena, resolve_ty(mut ctx, arena, ety))) {
+                let tail_macro_diverges = is_last && has_semi && ast.nodes[expr_id].kind == .ExprMacroCall && match expected {
+                    .Some(exp) => {
+                        let er = resolve_ty(mut ctx, arena, exp)
+                        er != TY_ID_UNIT && er != TY_ID_ERROR && !(ty_kind(arena, er) is .Infer(_))
+                    }
+                    .None => false
+                }
+                if (tail_macro_diverges || is_never_ty(arena, resolve_ty(mut ctx, arena, ety))) {
                     block_diverges = true
                 }
                 if (is_last && !has_semi) {
@@ -3354,6 +3421,12 @@ fn check_stmt_list_block(
     }
     if (expected is .Some(exp)) {
         result_ty = unify_or_report_t(mut ctx, mut arena, table, exp, result_ty, ast.nodes[block_id].start, ast.nodes[block_id].end)
+    }
+    while (ctx.shadowed_adts.len() > saved_shadowed) {
+        let _ = ctx.shadowed_adts.pop() catch { std.NotFound { .. } => break }
+    }
+    while (ctx.local_fns.len() > saved_local_fns) {
+        let _ = ctx.local_fns.pop() catch { std.NotFound { .. } => break }
     }
     record_expr_ty(mut ctx, block_id, result_ty)
 }
@@ -3475,23 +3548,73 @@ fn binary_op_trait_name(op: u64) -> str {
     ""
 }
 
-fn find_trait_op_impl_rhs(
+fn lookup_op_output_bound(ctx: InferCtx, arena: TyArena, tname: str, param_idx: u32, param_name: str) -> Option<u32> {
+    if (tname.len() == 0) {
+        return .None
+    }
+    for i in 0..ctx.generics.len() {
+        let gp = ctx.generics[i]
+        if (gp.is_lifetime || gp.is_const) {
+            continue
+        }
+        if (gp.name != param_name && gp.index != param_idx) {
+            continue
+        }
+        for bi in 0..gp.bounds.len() {
+            let b = gp.bounds[bi].trim()
+            let has_trait = b.starts_with("${tname}<") || b.contains("::${tname}<")
+            if (!has_trait) {
+                continue
+            }
+            if (b.contains("Output =") || b.contains("Output=")) {
+                let marker = if (b.contains("Output =")) { "Output =" } else { "Output=" }
+                let parts = b.split(marker)
+                if (parts.len() >= 2) {
+                    let rhs_raw = parts[1].trim()
+                    let end_i: u64 = 0
+                    while (end_i < rhs_raw.len()) {
+                        let ch = rhs_raw.byte(end_i)
+                        if (ch == ',' || ch == '>' || ch == '+' || is_ws_byte(ch)) {
+                            break
+                        }
+                        end_i += 1
+                    }
+                    let out_name = unify_slice(rhs_raw, 0, end_i)
+                    for oi in 0..ctx.generics.len() {
+                        let og = ctx.generics[oi]
+                        if (!og.is_lifetime && !og.is_const && og.name == out_name) {
+                            return .Some(og.index)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn find_trait_op_impl_rhs_exp(
     table: ItemTable,
     mut ctx: InferCtx,
     arena: TyArena,
     trait_name: str,
     lhs_ty: u32,
     rhs_ty: u32,
+    expected_out: Option<u32>,
 ) -> Option<u64> {
     if (trait_name.len() == 0) {
         return .None
     }
     let cur_l = resolve_ty(mut ctx, arena, lhs_ty)
-    match ty_kind(arena, cur_l) {
-        .Ref(_, inner) => {
-            cur_l = resolve_ty(mut ctx, arena, inner)
+    let l_steps: u32 = 0
+    while (l_steps < MAX_DEREF_STEPS) {
+        match ty_kind(arena, cur_l) {
+            .Ref(_, inner) => {
+                cur_l = resolve_ty(mut ctx, arena, inner)
+                l_steps += 1
+            }
+            _ => break
         }
-        _ => {}
     }
     let cur_r = resolve_ty(mut ctx, arena, rhs_ty)
     let lhs_is_adt = ty_kind(arena, cur_l) is .Adt(_, _)
@@ -3499,7 +3622,9 @@ fn find_trait_op_impl_rhs(
     if (!lhs_is_adt && !rhs_is_adt) {
         return .None
     }
-    let first_match: Option<u64> = .None
+    let r_is_infer = ty_kind(arena, cur_r) is .Infer(_)
+    let match_count: u64 = 0
+    let only_match: Option<u64> = .None
     for i in 0..table.impls.len() {
         let imp = table.impls[i]
         if (!imp.is_trait_impl) {
@@ -3508,10 +3633,11 @@ fn find_trait_op_impl_rhs(
         let tn = imp.trait_name
         if (tn == trait_name || tn.ends_with("::$trait_name")) {
             if (impl_matches_self(arena, imp, cur_l)) {
-                if (first_match is .None) {
-                    first_match = .Some(i)
+                match_count += 1
+                if (only_match is .None) {
+                    only_match = .Some(i)
                 }
-                if (imp.methods.len() > 0 && imp.methods[0].params.len() >= 2) {
+                if (!r_is_infer && imp.methods.len() > 0 && imp.methods[0].params.len() >= 2) {
                     let prhs = imp.methods[0].params[1].ty
                     if (ty_exact_for_overload(mut ctx, arena, prhs, cur_r, 0)) {
                         return .Some(i)
@@ -3520,26 +3646,60 @@ fn find_trait_op_impl_rhs(
             }
         }
     }
-    for i in 0..table.impls.len() {
-        let imp = table.impls[i]
-        if (!imp.is_trait_impl) {
-            continue
-        }
-        let tn = imp.trait_name
-        if (tn == trait_name || tn.ends_with("::$trait_name")) {
-            if (impl_matches_self(arena, imp, cur_l) && imp.methods.len() > 0 && imp.methods[0].params.len() >= 2) {
-                let prhs = imp.methods[0].params[1].ty
-                if (ty_compat_for_overload(mut ctx, arena, prhs, cur_r, 0)) {
-                    return .Some(i)
+    if (!r_is_infer) {
+        for i in 0..table.impls.len() {
+            let imp = table.impls[i]
+            if (!imp.is_trait_impl) {
+                continue
+            }
+            let tn = imp.trait_name
+            if (tn == trait_name || tn.ends_with("::$trait_name")) {
+                if (impl_matches_self(arena, imp, cur_l) && imp.methods.len() > 0 && imp.methods[0].params.len() >= 2) {
+                    let prhs = imp.methods[0].params[1].ty
+                    if (ty_compat_for_overload(mut ctx, arena, prhs, cur_r, 0)) {
+                        return .Some(i)
+                    }
                 }
             }
         }
     }
-    if (lhs_is_adt) {
-        first_match
+    if (expected_out is .Some(exp) && match_count > 1) {
+        let exp_r = resolve_ty(mut ctx, arena, exp)
+        if (!(ty_kind(arena, exp_r) is .Infer(_))) {
+            for i in 0..table.impls.len() {
+                let imp = table.impls[i]
+                if (!imp.is_trait_impl) {
+                    continue
+                }
+                let tn = imp.trait_name
+                if ((tn == trait_name || tn.ends_with("::$trait_name")) && impl_matches_self(arena, imp, cur_l)) {
+                    for j in 0..imp.assoc_types.len() {
+                        if (imp.assoc_types[j].name == "Output" && ty_exact_for_overload(mut ctx, arena, imp.assoc_types[j].ty, exp_r, 0)) {
+                            return .Some(i)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (lhs_is_adt && match_count == 1) {
+        only_match
+    } else if (lhs_is_adt && r_is_infer) {
+        only_match
     } else {
         .None
     }
+}
+
+fn find_trait_op_impl_rhs(
+    table: ItemTable,
+    mut ctx: InferCtx,
+    arena: TyArena,
+    trait_name: str,
+    lhs_ty: u32,
+    rhs_ty: u32,
+) -> Option<u64> {
+    find_trait_op_impl_rhs_exp(table, mut ctx, arena, trait_name, lhs_ty, rhs_ty, .None)
 }
 
 fn find_trait_op_impl(table: ItemTable, mut ctx: InferCtx, arena: TyArena, trait_name: str, lhs_ty: u32) -> Option<u64> {
@@ -3547,11 +3707,15 @@ fn find_trait_op_impl(table: ItemTable, mut ctx: InferCtx, arena: TyArena, trait
         return .None
     }
     let cur_l = resolve_ty(mut ctx, arena, lhs_ty)
-    match ty_kind(arena, cur_l) {
-        .Ref(_, inner) => {
-            cur_l = resolve_ty(mut ctx, arena, inner)
+    let l_steps: u32 = 0
+    while (l_steps < MAX_DEREF_STEPS) {
+        match ty_kind(arena, cur_l) {
+            .Ref(_, inner) => {
+                cur_l = resolve_ty(mut ctx, arena, inner)
+                l_steps += 1
+            }
+            _ => break
         }
-        _ => {}
     }
     if (!(ty_kind(arena, cur_l) is .Adt(_, _))) {
         return .None
@@ -3842,14 +4006,64 @@ fn check_expr_depth(
                     let tname = binary_op_trait_name(op)
                     if (find_trait_op_impl_rhs(table, mut ctx, arena, tname, lty, rty) is .Some(_)) {
                         TY_ID_BOOL
+                    } else if (find_trait_op_impl_rhs(table, mut ctx, arena, tname, rty, lty) is .Some(_)) {
+                        TY_ID_BOOL
                     } else {
                         let eff_l = peel_ref_ty(arena, resolve_ty(mut ctx, arena, lty))
                         let eff_r = peel_ref_ty(arena, resolve_ty(mut ctx, arena, rty))
+                        let lb_c = resolve_ty(mut ctx, arena, eff_l)
+                        let ls_c: u32 = 0
+                        while (ls_c < MAX_DEREF_STEPS) {
+                            match ty_kind(arena, lb_c) {
+                                .Ref(_, inner) => { lb_c = resolve_ty(mut ctx, arena, inner); ls_c += 1 }
+                                _ => break
+                            }
+                        }
+                        let rb_c = resolve_ty(mut ctx, arena, eff_r)
+                        let rs_c: u32 = 0
+                        while (rs_c < MAX_DEREF_STEPS) {
+                            match ty_kind(arena, rb_c) {
+                                .Ref(_, inner) => { rb_c = resolve_ty(mut ctx, arena, inner); rs_c += 1 }
+                                _ => break
+                            }
+                        }
                         let kl = ty_kind(arena, eff_l)
                         let kr = ty_kind(arena, eff_r)
+                        let sym_str_adt = ((kl is .Adt(_, _)) && (ty_kind(arena, rb_c) is .Prim(.Str)))
+                            || ((kr is .Adt(_, _)) && (ty_kind(arena, lb_c) is .Prim(.Str)))
+                        let has_str_adt_impl = if (sym_str_adt) {
+                            let target_adt = if (kl is .Adt(_, _)) { eff_l } else { eff_r }
+                            for ii in 0..table.impls.len() {
+                                let imp = table.impls[ii]
+                                if (!imp.is_trait_impl) {
+                                    continue
+                                }
+                                let tn = imp.trait_name
+                                if (tn != tname && !tn.ends_with("::$tname")) {
+                                    continue
+                                }
+                                if (impl_matches_self(arena, imp, target_adt)) {
+                                    break true
+                                }
+                                if (ty_kind(arena, peel_ref_ty(arena, imp.self_ty)) is .Prim(.Str)) {
+                                    if (imp.methods.len() > 0 && imp.methods[0].params.len() >= 2) {
+                                        let pr = peel_ref_ty(arena, imp.methods[0].params[1].ty)
+                                        if (ty_kind(arena, pr) is .Adt(paid, _) && (match ty_kind(arena, target_adt) { .Adt(taid, _) => paid == taid, _ => false })) {
+                                            break true
+                                        }
+                                    }
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
                         let l_num_or_infer = kl is .Prim(_) || kl is .InferInt(_) || kl is .InferFloat(_) || kl is .Infer(_)
                         let r_num_or_infer = kr is .Prim(_) || kr is .InferInt(_) || kr is .InferFloat(_) || kr is .Infer(_)
-                        if (l_num_or_infer && r_num_or_infer) {
+                        if (has_str_adt_impl) {
+                            TY_ID_BOOL
+                        } else if (l_num_or_infer && r_num_or_infer) {
                             let _ = unify_or_report_t(mut ctx, mut arena, table, eff_l, eff_r, node.start, node.end)
                         } else if (kl is .Param(_, _) || kr is .Param(_, _) || kl is .Assoc(_, _, _) || kr is .Assoc(_, _, _)) {
                             // Generic/associated operand may satisfy PartialEq<Rhs>/PartialOrd<Rhs>.
@@ -3862,7 +4076,7 @@ fn check_expr_depth(
                     lty
                 } else {
                     let tname = binary_op_trait_name(op)
-                    if (find_trait_op_impl_rhs(table, mut ctx, arena, tname, lty, rty) is .Some(imp_idx)) {
+                    if (find_trait_op_impl_rhs_exp(table, mut ctx, arena, tname, lty, rty, expected) is .Some(imp_idx)) {
                         let imp = table.impls[imp_idx]
                         let out_ty: Option<u32> = .None
                         for j in 0..imp.assoc_types.len() {
@@ -3898,7 +4112,24 @@ fn check_expr_depth(
                             if (!is_same_param && (kr is .Param(_, _) || kr is .Assoc(_, _, _))) {
                                 fresh_var(mut ctx, mut arena)
                             } else {
-                                eff_l
+                                let bound_out: Option<u32> = match kl {
+                                    .Param(ia, na) => match lookup_op_output_bound(ctx, arena, tname, ia, na) {
+                                        .Some(oidx) => {
+                                            let oname = ""
+                                            for ogi in 0..ctx.generics.len() {
+                                                let og = ctx.generics[ogi]
+                                                if (!og.is_lifetime && !og.is_const && og.index == oidx) {
+                                                    oname = og.name.clone()
+                                                    break
+                                                }
+                                            }
+                                            .Some(ty_param(mut arena, oidx, oname))
+                                        }
+                                        .None => .None
+                                    }
+                                    _ => .None
+                                }
+                                bound_out ?? eff_l
                             }
                         } else if (kl is .Adt(_, _) && (r_is_num_prim || kr is .InferInt(_) || kr is .InferFloat(_) || kr is .Param(_, _))) {
                             // Cross-file operator impl such as `impl Sub<u32> for BigInt`.
@@ -4092,8 +4323,24 @@ fn check_expr_depth(
                     if (adt_opt is .None) {
                         adt_opt = find_adt(table, clean_t)
                     }
+                } else if (name == "Self" && ctx.self_ty != TY_ID_ERROR) {
+                    match ty_kind(arena, ctx.self_ty) {
+                        .Adt(sid, _) => {
+                            adt_opt = .Some(sid)
+                        }
+                        _ => {}
+                    }
                 } else {
-                    adt_opt = find_adt(table, name)
+                    let is_shadowed = for si in 0..ctx.shadowed_adts.len() {
+                        if (ctx.shadowed_adts[si] == name) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if (!is_shadowed) {
+                        adt_opt = find_adt(table, name)
+                    }
                 }
                 let subst: Vec<u32> = []
                 let out_ty = if (adt_opt is .Some(aid)) {
@@ -4277,6 +4524,16 @@ fn check_expr_depth(
                     if (expected_variant_ty is .Some(vty)) {
                         check_call_args(table, mut arena, mut ctx, src, ast, node_id, 1, [], locals, ret_ty, next)
                         vty
+                    } else if (callee_raw.len() > 0 && !callee_raw.contains("::") && (lookup_local(locals, callee_raw) is .None) && (find_const(table, callee_raw) is .None) && (lookup_local_generic_fn(ctx, callee_raw) is .Some(lfsig))) {
+                        let subst = fresh_subst_for_count(mut ctx, mut arena, count_ty_generics(lfsig.generics))
+                        let inst = instantiate_fn_sig(mut ctx, mut arena, lfsig, subst)
+                        let pts: Vec<u32> = Vec.with_capacity(inst.params.len())
+                        for pi in 0..inst.params.len() {
+                            pts.push(inst.params[pi].ty)
+                        }
+                        let _ = record_expr_ty(mut ctx, callee_id, ty_fn_ptr(mut arena, pts, inst.ret_ty))
+                        check_call_args_variadic(table, mut arena, mut ctx, src, ast, node_id, 1, pts, inst.is_variadic, locals, ret_ty, next)
+                        inst.ret_ty
                     } else if (callee_raw.len() > 0 && !callee_raw.contains("::") && (lookup_local(locals, callee_raw) is .None) && (find_const(table, callee_raw) is .None) && count_fns_named(table, callee_raw) > 1) {
                         let arg_count = if (count > 1) { count - 1 } else { 0 }
                         let arg_tys: Vec<u32> = Vec.with_capacity(arg_count)
@@ -4284,7 +4541,7 @@ fn check_expr_depth(
                             let aid = unify_child_id(ast, node_id, ai)
                             arg_tys.push(check_expr_depth(table, mut arena, mut ctx, src, ast, aid, locals, .None, ret_ty, next))
                         }
-                        if (find_overloaded_fn_for_call(mut ctx, mut arena, table, callee_raw, arg_tys) is .Some(fsig)) {
+                        if (find_overloaded_fn_for_call_exp(mut ctx, mut arena, table, callee_raw, arg_tys, expected) is .Some(fsig)) {
                             let pts: Vec<u32> = Vec.with_capacity(fsig.params.len())
                             for pi in 0..fsig.params.len() {
                                 pts.push(fsig.params[pi].ty)
@@ -4398,6 +4655,40 @@ fn check_expr_depth(
                     } else {
                         fresh_var(mut ctx, mut arena)
                     }
+                } else if (arg_count == 2 && mname == "map_or") {
+                    let def_id = unify_child_id(ast, node_id, 1)
+                    let fn_id = unify_child_id(ast, node_id, 2)
+                    let def_ty = check_expr_depth(table, mut arena, mut ctx, src, ast, def_id, locals, expected, ret_ty, next)
+                    let _ = check_expr_depth(table, mut arena, mut ctx, src, ast, fn_id, locals, .None, ret_ty, next)
+                    def_ty
+                } else if (arg_count == 1 && (mname == "split_at_mut" || mname == "split_at")) {
+                    let mid_id = unify_child_id(ast, node_id, 1)
+                    let _ = check_expr_depth(table, mut arena, mut ctx, src, ast, mid_id, locals, .None, ret_ty, next)
+                    let rr = resolve_ty(mut ctx, arena, recv_ty)
+                    match ty_kind(arena, rr) {
+                        .Ref(is_mut, inner) => {
+                            let ir = resolve_ty(mut ctx, arena, inner)
+                            match ty_kind(arena, ir) {
+                                .Slice(elem) => {
+                                    let out_mut = mname == "split_at_mut" && is_mut
+                                    let sref = ty_ref(mut arena, out_mut, ty_slice(mut arena, elem))
+                                    ty_tuple(mut arena, [sref, sref])
+                                }
+                                .Array(elem, _) => {
+                                    let out_mut = mname == "split_at_mut" && is_mut
+                                    let sref = ty_ref(mut arena, out_mut, ty_slice(mut arena, elem))
+                                    ty_tuple(mut arena, [sref, sref])
+                                }
+                                .Prim(.Str) => {
+                                    let out_mut = mname == "split_at_mut" && is_mut
+                                    let sref = ty_ref(mut arena, out_mut, TY_ID_STR)
+                                    ty_tuple(mut arena, [sref, sref])
+                                }
+                                _ => fresh_var(mut ctx, mut arena)
+                            }
+                        }
+                        _ => fresh_var(mut ctx, mut arena)
+                    }
                 } else {
                 let recv_base = peel_ref_ty(arena, resolve_ty(mut ctx, arena, recv_ty))
                 let recv_is_generic = ty_kind(arena, recv_base) is .Param(_, _) || ty_kind(arena, recv_base) is .Assoc(_, _, _)
@@ -4408,7 +4699,33 @@ fn check_expr_depth(
                         let aid = unify_child_id(ast, node_id, ai)
                         arg_tys.push(check_expr_depth(table, mut arena, mut ctx, src, ast, aid, locals, .None, ret_ty, next))
                     }
-                    if (resolve_method_autoref_with_args_exp(mut ctx, mut arena, table, recv_ty, mname, arg_tys, expected) is .Some(rm)) {
+                    let str_cmp_self = false
+                    if (arg_count == 1 && (mname == "eq" || mname == "ne" || mname == "partial_cmp" || mname == "cmp" || mname == "lt" || mname == "le" || mname == "gt" || mname == "ge")) {
+                        let lb_s = resolve_ty(mut ctx, arena, recv_base)
+                        let ls: u32 = 0
+                        while (ls < MAX_DEREF_STEPS) {
+                            match ty_kind(arena, lb_s) {
+                                .Ref(_, inner) => { lb_s = resolve_ty(mut ctx, arena, inner); ls += 1 }
+                                _ => break
+                            }
+                        }
+                        let rb_s = resolve_ty(mut ctx, arena, arg_tys[0])
+                        let rs: u32 = 0
+                        while (rs < MAX_DEREF_STEPS) {
+                            match ty_kind(arena, rb_s) {
+                                .Ref(_, inner) => { rb_s = resolve_ty(mut ctx, arena, inner); rs += 1 }
+                                _ => break
+                            }
+                        }
+                        str_cmp_self = (ty_kind(arena, lb_s) is .Prim(.Str)) && (ty_kind(arena, rb_s) is .Prim(.Str))
+                    }
+                    if (str_cmp_self) {
+                        if (mname == "partial_cmp" || mname == "cmp") {
+                            fresh_var(mut ctx, mut arena)
+                        } else {
+                            TY_ID_BOOL
+                        }
+                    } else if (resolve_method_autoref_with_args_exp(mut ctx, mut arena, table, recv_ty, mname, arg_tys, expected) is .Some(rm)) {
                         for ai in 1..count {
                             let idx = ai - 1
                             if (1 + idx < rm.sig.params.len()) {
@@ -4758,12 +5075,14 @@ fn check_expr_depth(
             TY_ID_UNIT
         }
         .ExprAsync => {
-            let _ = check_stmt_list_block(table, mut arena, mut ctx, src, ast, node_id, locals, .None, ret_ty, next)
+            let async_ret = fresh_var(mut ctx, mut arena)
+            let _ = check_stmt_list_block(table, mut arena, mut ctx, src, ast, node_id, locals, .None, async_ret, next)
             let tid = find_trait(table, "Future") ?? 0
             ty_impl_trait(mut arena, tid)
         }
         .ExprGen => {
-            let _ = check_stmt_list_block(table, mut arena, mut ctx, src, ast, node_id, locals, .None, ret_ty, next)
+            let gen_ret = fresh_var(mut ctx, mut arena)
+            let _ = check_stmt_list_block(table, mut arena, mut ctx, src, ast, node_id, locals, .None, gen_ret, next)
             let is_async = (node.aux & quarz_rust_parser.FLAG_ASYNC) != 0
             let tname = if (is_async) { "AsyncIterator" } else { "Iterator" }
             let tid = find_trait(table, tname) ?? 0
@@ -4899,6 +5218,14 @@ fn let_else_has_diverge_helper(src: str, ast: quarz_rust_parser.Ast, block_id: u
                     }
                 }
             }
+        } else if (i + 1 == count && ast.nodes[cid].kind == .StmtExpr) {
+            let ec = unify_child_count(ast, cid)
+            for j in 0..ec {
+                let ecid = unify_child_id(ast, cid, j)
+                if (ecid < ast.nodes.len() && ast.nodes[ecid].kind == .ExprMacroCall) {
+                    return true
+                }
+            }
         }
     }
     false
@@ -4914,12 +5241,24 @@ fn count_fns_named(table: ItemTable, name: str) -> u32 {
     n
 }
 
-fn find_overloaded_fn_for_call(
+fn lookup_local_generic_fn(ctx: InferCtx, name: str) -> Option<FnSig> {
+    let i = ctx.local_fns.len()
+    while (i > 0) {
+        i -= 1
+        if (ctx.local_fns[i].name == name) {
+            return .Some(clone_fn_sig_u(ctx.local_fns[i]))
+        }
+    }
+    .None
+}
+
+fn find_overloaded_fn_for_call_exp(
     mut ctx: InferCtx,
     mut arena: TyArena,
     table: ItemTable,
     name: str,
     arg_tys: Vec<u32>,
+    expected: Option<u32>,
 ) -> Option<FnSig> {
     let matches: u32 = 0
     for i in 0..table.fns.len() {
@@ -4930,7 +5269,14 @@ fn find_overloaded_fn_for_call(
     if (matches <= 1) {
         return .None
     }
-    let first_arity: Option<FnSig> = .None
+    let first_ok: Option<FnSig> = .None
+    let has_exp = match expected {
+        .Some(e) => {
+            let er = resolve_ty(mut ctx, arena, e)
+            er != TY_ID_ERROR && !(ty_kind(arena, er) is .Infer(_))
+        }
+        .None => false
+    }
     for i in 0..table.fns.len() {
         let fsig = table.fns[i]
         if (fsig.name != name) {
@@ -4941,9 +5287,6 @@ fn find_overloaded_fn_for_call(
         }
         let subst = fresh_subst_for_count(mut ctx, mut arena, count_ty_generics(fsig.generics))
         let inst = instantiate_fn_sig(mut ctx, mut arena, fsig, subst)
-        if (first_arity is .None) {
-            first_arity = .Some(clone_fn_sig_u(inst))
-        }
         let check_len = if (arg_tys.len() < inst.params.len()) { arg_tys.len() } else { inst.params.len() }
         let ok = for k in 0..check_len {
             if (!ty_compat_for_overload(mut ctx, arena, inst.params[k].ty, arg_tys[k], 0)) {
@@ -4953,13 +5296,34 @@ fn find_overloaded_fn_for_call(
             true
         }
         if (ok) {
-            return .Some(inst)
+            if (has_exp) {
+                match expected {
+                    .Some(exp) => {
+                        if (ty_compat_for_overload(mut ctx, arena, exp, inst.ret_ty, 0)) {
+                            return .Some(inst)
+                        }
+                        if (first_ok is .None) {
+                            first_ok = .Some(clone_fn_sig_u(inst))
+                        }
+                    }
+                    .None => return .Some(inst)
+                }
+            } else {
+                return .Some(inst)
+            }
         }
     }
-    if (first_arity is .Some(_)) {
-        return .None
-    }
-    .None
+    first_ok
+}
+
+fn find_overloaded_fn_for_call(
+    mut ctx: InferCtx,
+    mut arena: TyArena,
+    table: ItemTable,
+    name: str,
+    arg_tys: Vec<u32>,
+) -> Option<FnSig> {
+    find_overloaded_fn_for_call_exp(mut ctx, mut arena, table, name, arg_tys, .None)
 }
 
 /// Type check a single expression node against an optional expected type.
@@ -4986,6 +5350,70 @@ pub fn check_fn_body(
     ast: quarz_rust_parser.Ast,
     sig: FnSig,
 ) -> BodyCheckResult {
+    for si in 0..sig.generics.len() {
+        let sg = sig.generics[si]
+        if (sg.is_lifetime || sg.is_const || sg.bounds.len() == 0) {
+            continue
+        }
+        let matched = for ci in 0..ctx.generics.len() {
+            if (!ctx.generics[ci].is_lifetime && !ctx.generics[ci].is_const && ctx.generics[ci].name == sg.name) {
+                if (ctx.generics[ci].bounds.len() == 0) {
+                    for bi in 0..sg.bounds.len() {
+                        ctx.generics[ci].bounds.push(sg.bounds[bi].clone())
+                    }
+                }
+                break true
+            }
+        } else {
+            false
+        }
+        if (!matched) {
+            let bs: Vec<str> = Vec.with_capacity(sg.bounds.len())
+            for bi in 0..sg.bounds.len() {
+                bs.push(sg.bounds[bi].clone())
+            }
+            ctx.generics.push(GenericParamDef {
+                name: sg.name.clone(),
+                index: sg.index,
+                is_lifetime: false,
+                is_const: false,
+                bounds: bs,
+            })
+        }
+    }
+    if (ctx.self_ty != TY_ID_ERROR) {
+        for ii in 0..table.impls.len() {
+            let imp = table.impls[ii]
+            if (imp.self_ty != ctx.self_ty) {
+                continue
+            }
+            let has_sig = for mi in 0..imp.methods.len() {
+                if (imp.methods[mi].id == sig.id && imp.methods[mi].name == sig.name && imp.methods[mi].body_node == sig.body_node) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if (!has_sig) {
+                continue
+            }
+            for ig in 0..imp.generics.len() {
+                let g = imp.generics[ig]
+                if (g.is_lifetime || g.is_const || g.bounds.len() == 0) {
+                    continue
+                }
+                for ci in 0..ctx.generics.len() {
+                    if (!ctx.generics[ci].is_lifetime && !ctx.generics[ci].is_const && ctx.generics[ci].name == g.name && ctx.generics[ci].bounds.len() == 0) {
+                        for bi in 0..g.bounds.len() {
+                            ctx.generics[ci].bounds.push(g.bounds[bi].clone())
+                        }
+                        break
+                    }
+                }
+            }
+            break
+        }
+    }
     let locals: Vec<LocalBinding> = Vec.with_capacity(sig.params.len())
     for i in 0..sig.params.len() {
         let p = sig.params[i]
