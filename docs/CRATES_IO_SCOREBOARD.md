@@ -1,22 +1,22 @@
-# Quarz Crates.io Compilation Scoreboard (Wave 40 Unified)
+# Quarz Crates.io Compilation Scoreboard (Wave 41 Unified)
 
-The pure-Blood runner at [blood/tools/quarz_crates_scoreboard/](/blood/tools/quarz_crates_scoreboard/) times `quarz` (`quarz 0.1.0 (pure blood v0.0.23)`, Wave 40 unified build) against 12 canonical and 18 extended unmodified crates.io crates.
+The pure-Blood runner at [blood/tools/quarz_crates_scoreboard/](/blood/tools/quarz_crates_scoreboard/) times `quarz` (`quarz 0.1.0 (pure blood v0.0.23)`, Wave 41 unified build) against 12 canonical and 18 extended unmodified crates.io crates.
 
-- **Wave 40 Unified Build:** `feat/w40-unified` (**2,666/2,666** native tests, **918/918** live E2E, **0** lint findings, `18 MB` binary, **155** Pure Blood packages, `893` `.blood` files)
+- **Wave 41 Unified Build:** `feat/w41-unified` (**2,691/2,691** native tests, **918/918** live E2E including `rustc`-free `PATH`, **0** lint findings, `18 MB` binary, **155** Pure Blood packages, `895` `.blood` files)
 - **Flags:** `--check-rustfmt --verify-rustc` (+ `--extended` 18-crate Tier-4 preview: `CHECK 18/18`, `LINT 18/18`, `0 FMT_MISMATCH` across all 18 crates, **`NATIVE_BUILD 7/18`**, **`RUN_PARITY 7/18`**, `RUSTC_ORACLE 18/18`)
-- **Wave 40 `quarz_real_crates_llvm` Unified Live 18-Crate Real-LLVM Scoreboard (`16/16` tests):** **`parse 18/18`**, **`typeck 18/18`** (`100%`), **`mir 18/18`** (`100%`), **`O0 7/18`** (up from `6/18`), **`O3 8/18`** (up from `6/18`), **`oracle 18/18`**, and **`parity 3/18`** (`cfg-if` `64 ms`/`6,376 B`, `fnv` `66 ms`/`6,784 B`, `unicode-ident` `75 ms`/`6,768 B` with byte-exact `RUN_PARITY` against `rustc 1.95.0 -O`, plus `bitflags` `77 ms`/`6,520 B`, `fastrand` `82 ms`/`7,464 B`, `log` `74 ms`/`6,568 B`, `memchr` `238 ms`/`6,672 B` at `-O0`/`-O3`, and `subtle` `73 ms`/`6,328 B` at `-O3`; distinct from the `12/12` `quarz_llvm_crates` canonical harness suite and the native-backend driver scoreboard below).
-- **Wave 40 `quarz_bevy_llvm` (`12/12` tests), 29-Crate Typeck, and Proc-Macro Probes:** RO Bevy 0.19 Wave 0-9 + `Alagaësia: World` Wave 10 probe lowers **`9,773` real compiled LLVM `-O3` functions** (`+838` over Wave 39, `317,699 B` `.text`, `9,802` global symbols across `29/29` crates, `141` in `Alagaësia: World`). On the 29-crate typeck scoreboard (`quarz_rust_typeck`), **`1,028/1,028` (`100.00%`)** files parse and typeck cleanly (`0` parse errors, `0` typeck errors across `39,744` checked functions). On the proc-macro crate probe (`quarz_proc_macro_host`, `80/80` tests), **`113/114`** files parse OK and **`110/114`** typeck OK across `proc-macro2`, `quote`, `syn`, `serde_derive`, and `bevy_ecs_macros`. Separately, `quarz_bevy_probe` retains **`29/29` `quarz check` PASS and `29/29` isolated `--lib` `.rlib` PASS** under `mode=stub-meta` (`.qmeta` + ELF64 `.o` stubs).
+- **Wave 41 `quarz_real_crates_llvm` Unified Live 18-Crate Real-LLVM Scoreboard (`16/16` tests):** **`parse 18/18`**, **`typeck 18/18`** (`100%`), **`mir 18/18`** (`100%`), **`O0 11/18`** (up from `7/18`), **`O3 12/18`** (up from `8/18`), **`oracle 18/18`**, and **`parity 3/18`** (`cfg-if` `59 ms`/`6,376 B`, `fnv` `62 ms`/`6,784 B`, `unicode-ident` `77 ms`/`6,768 B` with byte-exact `RUN_PARITY` against `rustc 1.95.0 -O`, plus `bitflags`, `byteorder`, `fastrand`, `hex`, `ryu`, `log`, `memchr`, `serde` at `-O0`/`-O3`, and `itoa` at `-O3`; distinct from the `12/12` `quarz_llvm_crates` canonical harness suite and the native-backend driver scoreboard below).
+- **Wave 41 `quarz_bevy_llvm` (`14/14` tests), 29-Crate Typeck, and Proc-Macro Probes:** RO Bevy 0.19 Wave 0-9 + `Alagaësia: World` Wave 10 probe lowers **`10,128` real compiled LLVM `-O3` functions** (`+355` over Wave 40, `327,102 B` `.text`, `10,157` global symbols across `29/29` crates, all `7/7` `Alagaësia: World` crates lowered with `178` fns) plus live 10-crate ELF64 execution. On the 29-crate typeck scoreboard (`quarz_rust_typeck`), **`1,028/1,028` (`100.00%`)** files parse and typeck cleanly (`0` parse errors, `0` typeck errors across `39,744` checked functions). On the proc-macro crate probe (`quarz_proc_macro_host`, `83/83` tests), **`114/114` (`100.00%`)** files parse OK and **`114/114` (`100.00%`)** typeck OK across `proc-macro2`, `quote`, `syn`, `serde_derive`, and `bevy_ecs_macros` (`5/5` LLVM `.rlib` probe OK). Separately, `quarz_bevy_probe` retains **`29/29` `quarz check` PASS and `29/29` isolated `--lib` `.rlib` PASS** under `mode=stub-meta` (`.qmeta` + ELF64 `.o` stubs).
 - **Offline mode:** `false` (live sparse-index fetch + SHA-256 verification via `quarz_registry`)
 
-## Wave 29 -> Wave 40 Progression (Canonical 12-Crate Unmodified)
+## Wave 29 -> Wave 41 Progression (Canonical 12-Crate Unmodified)
 
-| Stage | Wave 29 | Wave 30-37 | Wave 38 | Wave 39 | Wave 40 Unified | Milestone |
+| Stage | Wave 29 | Wave 30-38 | Wave 39 | Wave 40 | Wave 41 Unified | Milestone |
 | --- | :---: | :---: | :---: | :---: | :---: | --- |
 | **FETCH** | `12/12` | `12/12` | `12/12` | `12/12` | **`12/12`** | 100% (`18/18` extended) |
-| **CHECK** | `12/12` | `12/12` | `12/12` | `12/12` | **`12/12`** | 100% (`18/18` extended + `1,028/1,028` Bevy+Alagaësia typeck) |
+| **CHECK** | `12/12` | `12/12` | `12/12` | `12/12` | **`12/12`** | 100% (`18/18` + `1,028/1,028` Bevy + `114/114` proc-macro typeck) |
 | **LINT** | `12/12` | `12/12` | `12/12` | `12/12` | **`12/12`** | 100% (`301` rules incl. Rust 1.101.0 `let_underscore_drop_guard`) |
 | **FMT** | `10/12` | `10/12` | `10/12` | `10/12` | **`10/12`** | `0 FMT_MISMATCH` across all 18 crates |
-| **NATIVE_BUILD** | `5/12` | `6/12` | `6/12` | `6/12` | **`6/12`** (`7/18` extended) | +`quarz_real_crates_llvm` (`O0 7/18`, `O3 8/18`) & `quarz_bevy_llvm` (`9,773` fns) |
+| **NATIVE_BUILD** | `5/12` | `6/12` | `6/12` | `6/12` | **`6/12`** (`7/18` extended) | +`quarz_real_crates_llvm` (`O0 11/18`, `O3 12/18`) & `quarz_bevy_llvm` (`10,128` fns) |
 | **RUN_PARITY** | `4/12` | `6/12` | `6/12` | `6/12` | **`6/12`** (`7/18` extended) | `cfg-if`, `fnv`, `adler2`, `bitflags`, `unicode-ident`, `once_cell`, `byteorder` |
 | **RUSTC_ORACLE** | `12/12` | `12/12` | `12/12` | `12/12` | **`12/12`** (`18/18` extended) | 100% live `rustc 1.95.0` oracle |
 
