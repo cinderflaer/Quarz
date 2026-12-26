@@ -5,6 +5,23 @@ All measurements use `--release --opt 3` pure-Blood binaries built from Blood so
 
 ---
 
+## Wave 36: `2,551/2,551` Native Tests, `155` Packages, `quarz_real_crates_llvm`, `quarz_bevy_llvm` Non-Stub `-O3` `.rlib`s, `.qrs` Desugaring & `quarz_game_rt_llvm` (`feat/w36-unified`, Blood `v0.0.23`)
+
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,551/2,551 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)**; RO corpus `quarz fmt --check` **0/488 diffs**.
+- **Binary:** `quarz` (`16 MB`, `--release --opt 3`), **155** Pure Blood packages (`883` `.blood` files, `0` non-Blood files).
+- **Wave 36 highlights:** `quarz_real_crates_llvm` (`7/7` tests; live 18-crate unmodified crates.io real-LLVM baseline: `parse 17/18`, `typeck 3/18`, `mir 3/18`, `cfg-if` compiled and executed live via LLVM `-O0`/`-O3` at `98 ms` and `6,968 B`), `quarz_bevy_llvm` (`4/4` tests; live 4-`.rlib` `lld` execution of `foldhash`, `fixedbitset`, `glam`, and `bevy_math` at `-O3`; RO Wave 0-3 Bevy 0.19 probe lowered `2` real functions in `glam` (`152 B`) and `13` real functions in `bevy_math` (`693 B`) and emitted `6 B` anchor objects for the remaining `9` crates), `quarz_qrs_desugar` (`13/13` tests incl. `4` live LLVM `-O0`/`-O3` tests for opt-in `.qrs` `defer`, `f"..."`, default/named args, and `#[hot_reload]`, leaving `.rs` files as unchanged Rust 1.101.0), `quarz_game_rt_llvm` (`4/4` tests; `21`-symbol SHA-256 cached LLVM `-O3` runtime with 4-thread async pool, `<4 x float>` SIMD Vec4/Mat4, `<16 x i8>` `memchr`, and dynamic `dlopen` `libvulkan.so.1` and `libwayland-client.so.0` probes), and an `antislop-code` comments-only sweep across `124` `.blood` files (`-892` net comment lines, `0` code changes).
+
+| Metric | Wave 35 (`0c92db77de`) | Wave 36 (`feat/w36-unified`) | Delta / Milestone |
+|---|---:|---:|---|
+| **`quarz_real_crates_llvm` Live 18-Crate LLVM Baseline** | - | **`7/7` tests; `parse 17/18`, `typeck 3/18`, `mir 3/18`, `cfg-if` live `-O0`/`-O3` (`98 ms`, `6,968 B`)** | **Live unmodified crates.io real-LLVM baseline** |
+| **`quarz_bevy_llvm` Non-Stub `-O3` `.rlib` + `lld` Exec** | `stub-meta` only | **`4/4` tests; 4-`.rlib` live `lld` exec; RO W0-3 `glam` (`2` fns / `152 B`) + `bevy_math` (`13` fns / `693 B`)** | **Real LLVM `-O3` `.rlib` execution across 4 Bevy crates** |
+| **`.qrs` Desugaring & `quarz_game_rt_llvm`** | - | **`13/13` `.qrs` tests (`4` live LLVM) + `4/4` `21`-sym cached LLVM `-O3` async/SIMD/Vulkan/Wayland rt** | **Opt-in `.qrs` ergonomics + cached game runtime** |
+| **Unmodified Crates.io `NATIVE_BUILD` / `RUN_PARITY`** | `6/12` (`16.15x`) / `7/18` (`16.98x`) | **`6/12` (`15.82x`, `81 vs 1,105 ms`) / `7/18` (`12.83x`, `151 vs 1,324 ms`)** (`18/18` oracle, `0 FMT_MISMATCH`) | 7/7 full-green preserved (`0/488` RO fmt diffs) |
+| Master E2E suite (`quarz e2e-test run`) | `918/918` | **`918/918`** | 100% live E2E pass |
+| Native workspace test suite (`--all-reaching --engine native`) | `2,523/2,523` | **`2,551/2,551`** | **+28 native tests across 4 new packages (`155` pkgs)** |
+
+---
+
 ## Wave 35: `2,523/2,523` Native Tests (2,500+ Milestone), `12/12` LLVM Harness `RUN_PARITY`, Live `--backend llvm` CLI, NLL Borrowck, `129`-Symbol `quarz_std_llvm` & `29/29` Bevy Waves 0-10 (`feat/w35-unified`, Blood `v0.0.23`)
 
 - **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,523/2,523 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)**; RO corpus `quarz fmt --check` **0/488 diffs**.

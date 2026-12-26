@@ -436,6 +436,18 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 | **Unmodified Crates.io Scoreboards** | Canonical **`6/12`** (`16.15x` speedup, `80.00x` smaller, `237 vs 3,311 ms`); Extended **`7/18`** (`16.98x`, `70.22x`, `443 vs 4,772 ms`, `18/18` oracle, `0 FMT_MISMATCH`) | W34: `6/12` / `7/18` | **7/7 full-green preserved (`0/488` RO fmt diffs)** |
 | **Test & E2E Suites** | **`2,523/2,523` native tests**; **`918/918` live E2E**; **`0` lint findings** | `2,492/2,492` native; `918/918` E2E | **2,500+ native test milestone (+31 native tests)** |
 
+## Wave 36: `2,551/2,551` Native Tests, `155` Packages, `quarz_real_crates_llvm`, `quarz_bevy_llvm` Non-Stub `-O3` `.rlib`s, `.qrs` Desugaring & `quarz_game_rt_llvm`
+
+Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 logical CPUs), **Blood `0.0.23`**, unified `--release --opt 3` binary (`16 MB`, **2,551/2,551 native tests passing, 0 lint findings, 918/918 master E2E suite passing**, **155** Pure Blood packages, `883` `.blood` files).
+
+| Benchmark | `quarz` (Wave 36) | `rustc 1.95.0` / Wave 35 | Delta / Milestone |
+|---|---|---|---|
+| **`quarz_real_crates_llvm` Live 18-Crate LLVM Baseline** | **`7/7` tests**: `parse 17/18`, `typeck 3/18`, `mir 3/18`, `cfg-if` compiled and executed live via LLVM `-O0`/`-O3` (`98 ms`, `6,968 B`) | New in Wave 36 | **First live unmodified crates.io real-LLVM pipeline baseline** |
+| **`quarz_bevy_llvm` Non-Stub `-O3` `.rlib` + `lld` Exec** | **`4/4` tests**: 4-`.rlib` live `lld` exec (`foldhash`, `fixedbitset`, `glam`, `bevy_math`); RO Wave 0-3 probe lowered `2` fns in `glam` (`152 B`) and `13` fns in `bevy_math` (`693 B`), `6 B` anchor objects for `9` crates | New in Wave 36 | **Real LLVM `-O3` `.rlib` linking across 4 Bevy foundation crates** |
+| **`quarz_qrs_desugar` & `quarz_game_rt_llvm`** | **`.qrs` desugar (`13/13` tests, `4` live LLVM `-O0`/`-O3`):** `defer`, `f"..."`, default/named args, `#[hot_reload]` (`.rs` unchanged); **game runtime (`4/4`):** `21`-symbol SHA-256 cached LLVM `-O3` (4-thread async pool, `<4 x float>` SIMD, `<16 x i8>` `memchr`, `dlopen` Vulkan/Wayland probes) | New in Wave 36 | **Opt-in `.qrs` ergonomics + cached LLVM game runtime** |
+| **Unmodified Crates.io Scoreboards** | Canonical **`6/12`** (`15.82x` speedup, `80.00x` smaller, `81 vs 1,105 ms`); Extended **`7/18`** (`12.83x`, `70.22x`, `151 vs 1,324 ms`, `18/18` oracle, `0 FMT_MISMATCH`) | W35: `6/12` / `7/18` | **7/7 full-green preserved (`0/488` RO fmt diffs)** |
+| **Test, E2E & Comment Hygiene** | **`2,551/2,551` native tests**; **`918/918` live E2E**; **`0` lint findings**; `antislop-code` sweep cleaned `124` `.blood` files (`-892` net comment lines, `0` code changes) | `2,523/2,523` native; `918/918` E2E | **+28 native tests across 4 new compiler packages (`155` pkgs)** |
+
 ## Reproducing a Benchmark
 
 In `/nix/blood.nix`, `build-quarz-blood [OUT] [BLOOD_DIR]` builds `quarz_blood_driver` inside `nix develop` using an isolated temp `--db` and `--release --opt 3` (pure Nix build sandboxes without `nix-ld` cannot invoke `blood` through `ld-linux-x86-64.so.2`, because `/proc/self/exe` points to the loader and fails Blood's `std-store` K2 sysroot check).
@@ -443,7 +455,7 @@ In `/nix/blood.nix`, `build-quarz-blood [OUT] [BLOOD_DIR]` builds `quarz_blood_d
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 export BLOOD_CACHE_DIR=/tmp/blood-cache-w13
-export BLOOD_CC=/run/current-system/sw/bin/clang
+export BLOOD_CC="$(command -v clang)"
 cd blood/pkg/quarz_hash
 blood --db /tmp/bs-quarz_hash build --release --opt 3 quarz_hash.main -o /tmp/quarz_hash
 /tmp/quarz_hash bench 64 1024

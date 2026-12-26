@@ -1,7 +1,7 @@
 # Architecture
 
 Quarz is a single-workspace, 100% Pure Blood `v0.0.23` repository rooted at [`/blood/workspace.blood`](/blood/workspace.blood).
-The workspace holds **151 packages** (`855` `.blood` source files) written exclusively in Pure Blood. On the Wave 35 unified build (`feat/w35-unified`), native tests pass **2,523/2,523** with **918/918** live E2E checks and **0** lint findings.
+The workspace holds **155 packages** (`883` `.blood` source files) written exclusively in Pure Blood. On the Wave 36 unified build (`feat/w36-unified`), native tests pass **2,551/2,551** with **918/918** live E2E checks and **0** lint findings.
 
 ## Workspace Layout
 
@@ -11,11 +11,11 @@ The workspace holds **151 packages** (`855` `.blood` source files) written exclu
 | Ecosystem | [`/blood/pkg/`](/blood/pkg/README.md) | 17 | Lexer/CST/AST/cfg, Cargo manifest/lock/deps/pins, SemVer, glob, LZ4, hashing, CAS, bundle, `inotify` watcher, diagnostics |
 | Utilities | [`/blood/utils/`](/blood/utils/README.md) | 11 | `quarz_fmt`, `quarz_lsp_core`, `quarz_daemon_client`, `quarz_store_gc`, `quarz_scaffold`, `quarz_bench`, `quarz_find`, `quarz_diff`, `quarz_diag_parse`, `quarz_perf_suite`, `quarz_union_find` |
 | Extra tools | `/blood/tools_extra/` | 2 | `quarz_mcp`, `quarz_store_audit` |
-| Compiler | [`/blood/compiler/`](/blood/compiler/README.md) | 33 | Rust 1.101.0 frontend/semantic, macros/layout/traits, `quarz_build_script`, `quarz_resolve`, MIR/SSA/opt/mono, runtime/archive (`quarz_rust_rt`), object formats & 4 native dev backends (`quarz_x86_64`, `quarz_aarch64`, `quarz_wasm_emit`, `quarz_pe64`, plus `quarz_macho64`), Wave 30-33 engine packages (`quarz_cargo_graph`, `quarz_rust_typeck`, `quarz_std_catalog`, `quarz_crate_cache`, `quarz_hir_mir`, `quarz_workspace_builder`, `quarz_mir_codegen`), and Wave 34 LLVM + `lld` stack (`quarz_llvm_backend`, `quarz_llvm_crates`, `quarz_std_llvm`) |
+| Compiler | [`/blood/compiler/`](/blood/compiler/README.md) | 37 | Rust 1.101.0 frontend/semantic, macros/layout/traits, `quarz_build_script`, `quarz_resolve`, MIR/SSA/opt/mono, runtime/archive (`quarz_rust_rt`), object formats & 4 native dev backends (`quarz_x86_64`, `quarz_aarch64`, `quarz_wasm_emit`, `quarz_pe64`, plus `quarz_macho64`), Wave 30-33 engine packages (`quarz_cargo_graph`, `quarz_rust_typeck`, `quarz_std_catalog`, `quarz_crate_cache`, `quarz_hir_mir`, `quarz_workspace_builder`, `quarz_mir_codegen`), and Wave 34-36 LLVM + `lld` stack (`quarz_llvm_backend`, `quarz_llvm_crates`, `quarz_std_llvm`, `quarz_real_crates_llvm`, `quarz_bevy_llvm`, `quarz_qrs_desugar`, `quarz_game_rt_llvm`) |
 | Core tools | [`/blood/tools/`](/blood/tools/README.md) | 51 | LSP server (**62** routed methods), daemon server (`--persist-dir`) & session, Cargo ops, build host, fuzz/bench, **301**-rule linter (`RULE_COUNT = 301`, incl. Rust 1.101.0 `let_underscore_drop_guard`), store codecs, `nm`, `ar`, test runner, doc gen, staticlib bundle, `quarz_proc_macro_host` (compiled `.so` + `dlopen`/`dlsym`), `quarz_registry`, `quarz_crates_scoreboard`, `quarz_e2e_suite`, `quarz_bevy_probe`, and ecosystem replacement submodules (`complexity`, `deadcode`, `hack`, `info`, `package`, `sbom`, `task`, `ws`, etc.) |
 | Libraries | [`/blood/libs/`](/blood/libs/README.md) | 31 | `quarz_par`, `quarz_blake3`, `quarz_zstd`, `quarz_aead`, `quarz_ed25519`, `quarz_http`, `quarz_sql`, `quarz_elf_link`, `quarz_wasm_vm`, `quarz_codedb`, and core data-structure/codec libs |
 
-`quarz_blood_driver` ([`/blood/quarz_blood_driver/`](/blood/quarz_blood_driver/)) declares explicit capability-scoped `deps:` on **73** workspace packages in [`/blood/quarz_blood_driver/package.blood`](/blood/quarz_blood_driver/package.blood). Compiling with `--release --opt 3` produces one ~16 MB native binary (Wave 35). See [`/docs/MEMORY_BUDGET.md`](/docs/MEMORY_BUDGET.md) for section breakdown and per-command `VmHWM` audits.
+`quarz_blood_driver` ([`/blood/quarz_blood_driver/`](/blood/quarz_blood_driver/)) declares explicit capability-scoped `deps:` on **73** workspace packages in [`/blood/quarz_blood_driver/package.blood`](/blood/quarz_blood_driver/package.blood). Compiling with `--release --opt 3` produces one ~16 MB native binary (Wave 36). See [`/docs/MEMORY_BUDGET.md`](/docs/MEMORY_BUDGET.md) for section breakdown and per-command `VmHWM` audits.
 
 ## Compiler Pipeline
 
@@ -90,7 +90,8 @@ Message kinds include `RUN` (`2`), `PING` (`3`), `PONG` (`4`), `STDOUT` (`8`), `
 - **`quarz_rust_rt` (`/blood/compiler/quarz_rust_rt/`):** Runtime object emitter and static archive bridge (`emit_stdlib_object`, `build_static_archive`, `link_with_external_deps`).
 - **`quarz_test_runner`:** Transitive BLAKE3 skip cache for `#[test] fn` runs (bypass with `--no-skip` or `--all`).
 - **`quarz_crates_scoreboard` (`/blood/tools/quarz_crates_scoreboard/`):** Timed head-to-head parity runner against unmodified crates.io crates, `rustfmt`, and `rustc 1.95.0`. See [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md).
-- **`quarz_e2e_suite` (`/blood/tools/quarz_e2e_suite/`):** Pure-Blood E2E harness driving a compiled `quarz` binary inside isolated `TempDir` directories (**918/918** passing on Wave 35).
+- **`quarz_real_crates_llvm`, `quarz_bevy_llvm`, `quarz_qrs_desugar`, `quarz_game_rt_llvm` (`/blood/compiler/`):** Wave 36 LLVM + `.qrs` packages: `quarz_real_crates_llvm` (`7/7` tests; live 18-crate unmodified crates.io real-LLVM baseline: `parse 17/18`, `typeck 3/18`, `mir 3/18`, `cfg-if` compiled and executed live via LLVM `-O0`/`-O3` at `98 ms` and `6,968 B`), `quarz_bevy_llvm` (`4/4` tests; live 4-`.rlib` `lld` execution of `foldhash`, `fixedbitset`, `glam`, and `bevy_math` at `-O3`, plus RO Wave 0-3 Bevy 0.19 probe lowering `2` real functions in `glam` (`152 B`) and `13` real functions in `bevy_math` (`693 B`) and `6 B` anchor objects for the remaining `9` crates), `quarz_qrs_desugar` (`13/13` tests including `4` live LLVM `-O0`/`-O3` tests for opt-in `.qrs` `defer`, `f"..."`, default/named args, and `#[hot_reload]`, leaving `.rs` files as unchanged Rust 1.101.0), and `quarz_game_rt_llvm` (`4/4` tests; `21`-symbol SHA-256 cached LLVM `-O3` runtime with 4-thread async task pool, `<4 x float>` SIMD Vec4/Mat4, `<16 x i8>` `memchr`, and dynamic `dlopen` `libvulkan.so.1` and `libwayland-client.so.0` probes).
+- **`quarz_e2e_suite` (`/blood/tools/quarz_e2e_suite/`):** Pure-Blood E2E harness driving a compiled `quarz` binary inside isolated `TempDir` directories (**918/918** passing on Wave 36).
 
 ## Toolchain and Distribution
 
