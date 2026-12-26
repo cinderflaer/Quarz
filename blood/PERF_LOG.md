@@ -5,7 +5,23 @@ All measurements use `--release --opt 3` pure-Blood binaries built from Blood so
 
 ---
 
-## Wave 44: `2,732/2,732` Native Tests, `parity 9/18` (`50%`!), `1,289/1,289` (`100%`) 52-Crate NLL Borrowck, `12,892` Bevy+Alagaësia Fns, `3,855/3,887` (`99.18%`) Proc-Macro LLVM & `47/47` Alagaësia Multi-Wave DAG Build (`feat/w44-unified`, Blood `v0.0.23`)
+## Wave 45: `2,749/2,749` Native Tests, `parity 10/18` (`+serde 1.0.219`), `13,977` Bevy+Alagaësia Fns (`475` Alagaësia), 818-Crate Corpus & `572/572` 32-Wave DAG Probe (`feat/w45-unified`, Blood `v0.0.23`)
+
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,749/2,749 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)** on both standard `PATH` and `rustc`-free `PATH`; RO corpus `quarz fmt --check` **0/488 diffs**.
+- **Binary:** `quarz` (`18 MB`, `--release --opt 3`), **155** Pure Blood packages (`897` `.blood` files, `0` non-Blood files).
+- **Wave 45 highlights:** `quarz_real_crates_llvm` (`23/23`) reached double-digit **`parity 10/18` (`55.6%`)** with `serde 1.0.219` byte-exact `RUN_PARITY` (`373 ms`/`381 ms`/`6,712 B` vs `rustc 1,882 ms`/`544,912 B`, `4.9x` faster and `81.2x` smaller); `quarz_bevy_llvm` (`18/18`) lowered **`13,977` real-body compiled LLVM `-O3` functions** (`+1,085`, `422,831 B` `.text`, `14,006` global syms, **`475`** in `Alagaësia: World`, `+70.3%`); `quarz_rust_typeck` held `1,289/1,289` (`100.00%`, `0` diags) 52-crate NLL borrowck and scanned `818` crates / `20,226` `.rs` files (`20,179/20,226` = `99.77%` parse, `19,947/20,226` = `98.62%` typeck, `19,956/20,226` = `98.67%` borrowck); `quarz_proc_macro_host` (`89/89`) expanded `1,023/1,065` derives across `175` `Alagaësia: World` files (`305/305` parse OK); `quarz_std_llvm` (`21/21`) grew `libquarz_core_src.a` to `60` modules / `388` fns; `quarz_workspace_builder` (`25/25`) built all `572/572` (`0` err) crates across all `32` `Alagaësia: World` waves in its multi-wave DAG `.rlib`+`.qmeta` probe (`18,752` `.rs` files, `458,789/552,551` functions, `130.88 MB` `.rlib`s, `5.15 MB` `.qmeta`).
+
+| Metric | Wave 44 (`958f5edfa7`) | Wave 45 (`feat/w45-unified`) | Delta / Milestone |
+|---|---:|---:|---|
+| **`quarz_real_crates_llvm` Unified 18-Crate LLVM** | `O0 10/18`, `O3 13/18`, `parity 9/18` | **`parse 18/18`, `typeck 18/18`, `mir 18/18`, `O0 10/18`, `O3 13/18`, `oracle 18/18`, `parity 10/18` (`55.6%`)** | **Double-digit parity (`+serde 1.0.219`, `81.2x` smaller)** |
+| **`quarz_bevy_llvm` RO 29-Crate Real-Body `-O3`** | `12,892` fns (`279` Alagaesia) | **`13,977` real-body LLVM `-O3` fns (`29/29`, `422,831 B` `.text`, `475` Alagaesia)** | **`+1,085` fns (`+196` / `+70.3%` Alagaesia)** |
+| **`quarz_rust_typeck` 818-Crate Registry Corpus** | 52 crates (`1,289/1,289` borrowck) | **`818` crates / `20,226` files (`99.77%` parse, `98.62%` typeck, `98.67%` borrowck) + `1,289/1,289` borrowck** | **20k+ `.rs` files probed + `traits.blood` coherence/depth fixes** |
+| **`quarz_workspace_builder` 32-Wave DAG Probe** | `47/47` crates (`5,036` fns) | **`572/572` (`0` err) across all `32` waves (`458,789` fns, `130.88 MB` `.rlib`, `5.15 MB` `.qmeta`) + `1,023/1,065` derives** | **Full 32-wave `Alagaësia: World` DAG probe + `60`-mod `core`** |
+| Native workspace test suite (`--all-reaching --engine native`) | `2,732/2,732` | **`2,749/2,749`** | **+17 native tests (`0` failed, `0` lint)** |
+
+---
+
+## Wave 44: `2,732/2,732` Native Tests, `parity 9/18` (`50%`!), `1,289/1,289` (`100%`) 52-Crate NLL Borrowck, `12,892` Bevy+Alagaësia Fns, `3,855/3,887` (`99.18%`) Proc-Macro LLVM & `47/47` Alagaësia Multi-Wave DAG Build (`958f5edfa7`, Blood `v0.0.23`)
 
 - **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,732/2,732 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)** on both standard `PATH` and `rustc`-free `PATH`; RO corpus `quarz fmt --check` **0/488 diffs**.
 - **Binary:** `quarz` (`18 MB`, `--release --opt 3`), **155** Pure Blood packages (`896` `.blood` files, `0` non-Blood files).
