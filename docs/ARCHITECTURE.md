@@ -1,7 +1,7 @@
 # Architecture
 
 Quarz is a single-workspace, 100% Pure Blood `v0.0.23` repository rooted at [`/blood/workspace.blood`](/blood/workspace.blood).
-The workspace contains **151 packages** (`855` `.blood` source files) and zero `.zig`, `.py`, `.js`, `.c`, `.rs`, or `.sh` files. On the Wave 35 unified build (`feat/w35-unified`), native tests pass **2,523/2,523** with **918/918** live E2E checks and **0** lint findings.
+The workspace holds **151 packages** (`855` `.blood` source files) written exclusively in Pure Blood. On the Wave 35 unified build (`feat/w35-unified`), native tests pass **2,523/2,523** with **918/918** live E2E checks and **0** lint findings.
 
 ## Workspace Layout
 
@@ -15,11 +15,11 @@ The workspace contains **151 packages** (`855` `.blood` source files) and zero `
 | Core tools | [`/blood/tools/`](/blood/tools/README.md) | 51 | LSP server (**62** routed methods), daemon server (`--persist-dir`) & session, Cargo ops, build host, fuzz/bench, **301**-rule linter (`RULE_COUNT = 301`, incl. Rust 1.101.0 `let_underscore_drop_guard`), store codecs, `nm`, `ar`, test runner, doc gen, staticlib bundle, `quarz_proc_macro_host` (compiled `.so` + `dlopen`/`dlsym`), `quarz_registry`, `quarz_crates_scoreboard`, `quarz_e2e_suite`, `quarz_bevy_probe`, and ecosystem replacement submodules (`complexity`, `deadcode`, `hack`, `info`, `package`, `sbom`, `task`, `ws`, etc.) |
 | Libraries | [`/blood/libs/`](/blood/libs/README.md) | 31 | `quarz_par`, `quarz_blake3`, `quarz_zstd`, `quarz_aead`, `quarz_ed25519`, `quarz_http`, `quarz_sql`, `quarz_elf_link`, `quarz_wasm_vm`, `quarz_codedb`, and core data-structure/codec libs |
 
-`quarz_blood_driver` ([`/blood/quarz_blood_driver/`](/blood/quarz_blood_driver/)) declares explicit capability-scoped `deps:` on **73** workspace packages in [`/blood/quarz_blood_driver/package.blood`](/blood/quarz_blood_driver/package.blood), producing a single ~16 MB `--release --opt 3` native binary (Wave 35). See [`/docs/MEMORY_BUDGET.md`](/docs/MEMORY_BUDGET.md) for section breakdown and per-command `VmHWM` audits.
+`quarz_blood_driver` ([`/blood/quarz_blood_driver/`](/blood/quarz_blood_driver/)) declares explicit capability-scoped `deps:` on **73** workspace packages in [`/blood/quarz_blood_driver/package.blood`](/blood/quarz_blood_driver/package.blood). Compiling with `--release --opt 3` produces one ~16 MB native binary (Wave 35). See [`/docs/MEMORY_BUDGET.md`](/docs/MEMORY_BUDGET.md) for section breakdown and per-command `VmHWM` audits.
 
 ## Compiler Pipeline
 
-`quarz_blood_driver/lib.blood` chains the compiler stages sequentially with zero external compiler or linker dependencies for standalone builds:
+`quarz_blood_driver/lib.blood` chains these stages in order for standalone builds:
 
 ```mermaid
 flowchart LR
@@ -43,23 +43,23 @@ flowchart LR
 
 ### Four Native Backends
 
-1. **x86-64 Linux ELF64 (`quarz_x86_64` + `quarz_elf64` + `quarz_elf_link`):** Default backend (`--emit elf64`). Supports single-object and multi-object emission (`--link-mode multi-obj`), virtual Cargo workspace linking, and dynamic Linux/NixOS ELF64 linking when `-l`/`-L`/`#[link]`/`extern "C"` is detected (`w24_cmds.blood`, `dyn_ffi_codegen.blood`).
-2. **AArch64 Linux ELF64 (`quarz_aarch64`):** Invoked with `--emit aarch64` or `--target aarch64-unknown-linux-gnu`. Emits valid `EM_AARCH64` ELF64 executables with an integrated pure-Blood simulator for testing.
-3. **WebAssembly 1.0 (`quarz_wasm_emit` + `quarz_wasm_vm`):** Invoked with `--emit wasm`. Paired with the pure-Blood `quarz_wasm_vm` interpreter for live differential parity checks against x86-64 ELF64 execution.
-4. **Windows x86-64 PE32+ (`quarz_pe64`):** Invoked with `--emit pe64` or `--target x86_64-pc-windows-msvc`. Emits validated standalone Windows console executables.
+1. **x86-64 Linux ELF64 (`quarz_x86_64` + `quarz_elf64` + `quarz_elf_link`):** Default backend (`--emit elf64`). Supports single-object and multi-object emission (`--link-mode multi-obj`), virtual Cargo workspace linking, and dynamic Linux/NixOS ELF64 linking when it finds `-l`, `-L`, `#[link]`, or `extern "C"` (`w24_cmds.blood`, `dyn_ffi_codegen.blood`).
+2. **AArch64 Linux ELF64 (`quarz_aarch64`):** Run with `--emit aarch64` or `--target aarch64-unknown-linux-gnu`. Emits valid `EM_AARCH64` ELF64 executables with an integrated pure-Blood simulator for testing.
+3. **WebAssembly 1.0 (`quarz_wasm_emit` + `quarz_wasm_vm`):** Run with `--emit wasm`. Pairs with the pure-Blood `quarz_wasm_vm` interpreter for live differential parity checks against x86-64 ELF64 execution.
+4. **Windows x86-64 PE32+ (`quarz_pe64`):** Run with `--emit pe64` or `--target x86_64-pc-windows-msvc`. Emits validated standalone Windows console executables.
 
 An object emitter for Mach-O 64-bit (`quarz_macho64`) also lives in [`/blood/compiler/`](/blood/compiler/README.md).
 
 ## Core Subsystems
 
-### Content-Addressed Cache (`quarz_cas`) & Compression
+### Content-Addressed Cache (`quarz_cas`) and Compression
 
 - `quarz_cas` stores content-addressed artifacts in v1 and v2 compact layouts (`v2-raw`, `v2-zstd`).
 - Hashing uses `quarz_hash` (`xxh64`, `fnv1a64`, `sha256`) and `quarz_blake3`.
 - Compression uses `quarz_lz4` (`QRZC` v1 framed and raw block), `quarz_zstd` (RFC 8878), and `quarz_store_flate` (Deflate/Inflate and Gzip).
 - `quarz_store_gc` implements dry-run inspection (`store status`) and eviction planning (`store gc`).
 
-### Resident Daemon (`quarz_daemon_server` & `quarz_daemon_client`) & `inotify` Watcher
+### Resident Daemon (`quarz_daemon_server` and `quarz_daemon_client`) and `inotify` Watcher
 
 The daemon listens on a Unix domain socket using the `QRZD` v1 binary wire protocol (`daemon_check.blood`, matched byte-for-byte by `quarz_daemon_client`):
 
@@ -69,32 +69,32 @@ header (16B LE): magic("QRZD") | version(u16=1) | kind(u8) | flags(u8=0) | len(u
 
 Message kinds include `RUN` (`2`), `PING` (`3`), `PONG` (`4`), `STDOUT` (`8`), `STDERR` (`9`), `DONE` (`10`), and `ERR` (`12`). Passing `--persist-dir DIR` enables the LZ4+BLAKE3 warm workspace cache.
 
-`quarz check` connects to a running daemon automatically unless `--no-daemon` is passed, falling back to in-process checking if no socket is listening. `quarz_watch` provides Linux `inotify` watching with debouncing (`--debounce-ms`, default `50` ms) and `--cmd check|lint|fmt|test` triggers routed through the daemon when available.
+`quarz check` connects to a running daemon unless you pass `--no-daemon`, falling back to in-process checking if no socket listens. `quarz_watch` provides Linux `inotify` watching with debouncing (`--debounce-ms`, default `50` ms) and `--cmd check|lint|fmt|test` triggers routed through the daemon when available.
 
-### LSP Server (`quarz_lsp_server` & `quarz_lsp_core`)
+### LSP Server (`quarz_lsp_server` and `quarz_lsp_core`)
 
-`quarz_lsp_server` runs a stdio JSON-RPC 2.0 `Content-Length`-framed event loop backed by `quarz_lsp_core`, exposing **62** routed LSP 3.17 methods (verified against `blood/tools/quarz_lsp_server/main.blood`). On `initialize`, it scans the workspace with `12` threads (`DEFAULT_SCAN_THREADS`) and maintains incremental UTF-16 document state across edits. Formatting delegates directly to `quarz_fmt`, and diagnostics integrate `quarz_lint_core` (**300** rules). See [`/docs/LSP.md`](/docs/LSP.md) for the method table and latency benchmarks.
+`quarz_lsp_server` runs a stdio JSON-RPC 2.0 `Content-Length`-framed event loop backed by `quarz_lsp_core`, exposing **62** routed LSP 3.17 methods (verified against `blood/tools/quarz_lsp_server/main.blood`). On `initialize`, it scans the workspace with `12` threads (`DEFAULT_SCAN_THREADS`) and maintains incremental UTF-16 document state across edits. Formatting delegates to `quarz_fmt`, and diagnostics integrate `quarz_lint_core` (**300** rules). See [`/docs/LSP.md`](/docs/LSP.md) for the method table and latency benchmarks.
 
 ### CodeDB (`quarz_codedb`)
 
 [`/blood/libs/quarz_codedb/`](/blood/libs/quarz_codedb/) is a BLAKE3 content-addressed semantic store for Rust items (`fn`, `struct`, `enum`, `trait`, `impl`, `mod`, `const`, `type`, `use`), call-graph edges, and LZ4-compressed binary snapshots. It supports streaming `db import`, `db stats [--json]`, `db grep [--json]`, `db log [--limit N] [--json]`, `db symbols`, `db blame`, and `git-import`/`git-diff` within tight peak RSS budgets (see [`/docs/MEMORY_BUDGET.md`](/docs/MEMORY_BUDGET.md)).
 
-### Registry, Proc-Macros, Runtime, Scoreboard & E2E Suite
+### Registry, Proc-Macros, Runtime, Scoreboard, and E2E Suite
 
 - **`quarz_registry` (`/blood/tools/quarz_registry/`):** RFC 2789 crates.io sparse registry client with SHA-256 verification, safe gzip/tar unpacking (`fetch`, `update`, `search`), offline `vendor`, and `add` auto-version resolution.
 - **`quarz_proc_macro_host` (`/blood/tools/quarz_proc_macro_host/`):** Pure-Blood procedural macro host (`75/75` tests) combining built-in derive expansion (`syn_lite`, `quote_engine`, **22+** Bevy/Serde/Encase/Clap/Thiserror/std derives) with content-addressed cached multi-derive `.so` compilation (`so_compiler.blood`: `Serialize`/`Deserialize`/`Component`/`Resource`/`Reflect`/custom derives via LLVM IR -> `clang -shared -fPIC -O2`) and live `dlopen`/`dlsym`/`dlclose` execution.
 - **`quarz_llvm_backend`, `quarz_std_llvm`, `quarz_llvm_crates` (`/blood/compiler/`):** Wave 34-35 LLVM IR + `lld` stack wired live into `quarz build --backend llvm` (`-O0`..`-O3`, `-Clto=thin`, `-Cembed-metadata`, `--trim-paths`, `--lib` `mode=llvm-o3` real `ET_REL` `.o` `.rlib`): typed LLVM IR builder + `MirProgram -> .ll` translator (`PrintFormatted`, `PrintStrSlice`, `const_arrays`), **129**-symbol cached LLVM `-O3` `core`/`alloc`/`std` runtime (incl. live 4-pthread `Thread::spawn` + `Mutex` + atomics, `OnceLock`, `BTreeMap`, `VecDeque`, `Instant`, `fmt`), and `quarz_llvm_crates` achieving **`12/12` (100%) exact byte-for-byte stdout `RUN_PARITY`** (`LLVM 21 -O0` == `-O3` == `rustc -O`) + `rust-1.101-showcase` on the canonical LLVM harness suite.
-- **`quarz_cargo_graph`, `quarz_rust_typeck`, `quarz_std_catalog`, `quarz_crate_cache`, `quarz_hir_mir`, `quarz_workspace_builder`, `quarz_mir_codegen` (`/blood/compiler/`):** Rust 1.101.0 compiler engine packages (`!` Never type, `#[optimize]`, `algebraic_*`, C-ABI variadics, `DropGuard`, `Allocator`, plus two-pass NLL move/borrow checker `borrowck.blood`), Cargo workspace/feature DAG planning (`quarz check --workspace`: `570`-pkg / `30`-wave Bevy 0.19 DAG), `.qmeta`/SHA-256/Unix `.rlib` multi-crate caching (real on-disk Cargo workspace + compiled `build.rs` + `quarz_std_llvm` -> LLVM `-O0`/`-O3` + `lld`, `100%` warm cache hit; `12/12` tests), and zero-string-rewrite x86-64 ELF64 backend (`21/21` live tests).
+- **`quarz_cargo_graph`, `quarz_rust_typeck`, `quarz_std_catalog`, `quarz_crate_cache`, `quarz_hir_mir`, `quarz_workspace_builder`, `quarz_mir_codegen` (`/blood/compiler/`):** Rust 1.101.0 compiler engine packages (`!` Never type, `#[optimize]`, `algebraic_*`, C-ABI variadics, `DropGuard`, `Allocator`, plus two-pass NLL move/borrow checker `borrowck.blood`), Cargo workspace/feature DAG planning (`quarz check --workspace`: `570`-pkg / `30`-wave Bevy 0.19 DAG), `.qmeta`/SHA-256/Unix `.rlib` multi-crate caching (real on-disk Cargo workspace + compiled `build.rs` + `quarz_std_llvm` -> LLVM `-O0`/`-O3` + `lld`, `100%` warm cache hit; `12/12` tests), and MIR-to-x86-64 ELF64 backend (`21/21` live tests).
 - **`quarz_elf_link` (`/blood/libs/quarz_elf_link/`):** Distro-agnostic dynamic ELF64 `DT_NEEDED`/`PT_INTERP`/`DT_RUNPATH`/PLT/GOT linker supporting `libc.so.6`, `libm.so.6`, `libdl.so.2`, `libpthread.so.0`, `libvulkan.so.1`, and `libwayland-client.so.0`.
-- **`quarz_bevy_probe` (`/blood/tools/quarz_bevy_probe/`):** Bevy 0.19 + `Alagaësia: World` Waves 0-10 probe runner & blocker matrix emitter (**29/29** `quarz check` pass, **29/29** isolated `--lib` `.rlib` `quarz build` pass: `11/11` Wave 0-3, `11/11` Wave 4-9, `7/7` Wave 10 workspace members; `mode=stub-meta` `.qmeta` + ELF64 `.o` stubs for full Bevy crates, vs `mode=llvm-o0`/`llvm-o3` real LLVM codegen on supported Rust crates).
+- **`quarz_bevy_probe` (`/blood/tools/quarz_bevy_probe/`):** Bevy 0.19 + `Alagaësia: World` Waves 0-10 probe runner and blocker matrix emitter (**29/29** `quarz check` pass, **29/29** isolated `--lib` `.rlib` `quarz build` pass: `11/11` Wave 0-3, `11/11` Wave 4-9, `7/7` Wave 10 workspace members; `mode=stub-meta` `.qmeta` + ELF64 `.o` stubs for full Bevy crates, distinct from `mode=llvm-o0`/`llvm-o3` real LLVM codegen on supported Rust crates).
 - **`quarz_rust_rt` (`/blood/compiler/quarz_rust_rt/`):** Runtime object emitter and static archive bridge (`emit_stdlib_object`, `build_static_archive`, `link_with_external_deps`).
 - **`quarz_test_runner`:** Transitive BLAKE3 skip cache for `#[test] fn` runs (bypass with `--no-skip` or `--all`).
 - **`quarz_crates_scoreboard` (`/blood/tools/quarz_crates_scoreboard/`):** Timed head-to-head parity runner against unmodified crates.io crates, `rustfmt`, and `rustc 1.95.0`. See [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md).
 - **`quarz_e2e_suite` (`/blood/tools/quarz_e2e_suite/`):** Pure-Blood E2E harness driving a compiled `quarz` binary inside isolated `TempDir` directories (**918/918** passing on Wave 35).
 
-## Toolchain & Distribution
+## Toolchain and Distribution
 
-[`/flake.nix`](/flake.nix) and [`/nix/blood.nix`](/nix/blood.nix) pin Blood `v0.0.23` by SHA-256 across `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`. The official Blood binary is kept byte-identical (`dontFixup = true`, `dontStrip = true`) so `std-store` K2 sysroot integrity checks pass.
+[`/flake.nix`](/flake.nix) and [`/nix/blood.nix`](/nix/blood.nix) pin Blood `v0.0.23` by SHA-256 across `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`. The derivation preserves the official Blood binary byte-for-byte (`dontFixup = true`, `dontStrip = true`) so `std-store` K2 sysroot integrity checks pass.
 
 ## Related Docs
 

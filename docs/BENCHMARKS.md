@@ -4,8 +4,8 @@ Interactive charts and scoreboard: **[quarz.xenoo.dev](https://quarz.xenoo.dev)*
 
 Verified `--release --opt 3` measurements from `quarz 0.1.0 (pure blood v0.0.23)` (`16 MB` binary, Pure Blood Rust 1.101.0 frontend + LLVM IR / `lld` backend & optional fast native dev backend, **2,523/2,523** native tests, **918/918** live E2E scenarios, **0** lint findings).
 
-**Host:** Linux 7.3.10 x86-64 · AMD Ryzen 5 7600 (6-Core / 12 logical CPUs) · compared against `rustc 1.95.0`, `cargo 1.95.0`, `rustfmt 1.9.0`.
-**Raw records:** [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) · [`/blood/BENCHMARKS.md`](/blood/BENCHMARKS.md) · [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md)
+**Host:** Linux 7.3.10 x86-64, AMD Ryzen 5 7600 (6-Core / 12 logical CPUs). Baseline tools: `rustc 1.95.0`, `cargo 1.95.0`, `rustfmt 1.9.0`.
+**Raw records:** [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md), [`/blood/BENCHMARKS.md`](/blood/BENCHMARKS.md), [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md).
 
 ## At a Glance
 
@@ -82,7 +82,7 @@ See [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) for all 18 
 
 ## 2. Native Execution Speed (`Quarz -O3` vs `rustc -O`)
 
-All programs run with bit-exact stdout parity. Quarz emits native x86-64 ELF64 directly with no LLVM and no external linker.
+All programs run with bit-exact stdout parity. Quarz emits standalone x86-64 ELF64 binaries from its native backend.
 
 ```text
 Runtime comparison (█ = Quarz -O3, ░ = rustc -O 100%)
@@ -151,6 +151,6 @@ quarz bench-toolchain && quarz daemon bench-pipe 2000 16
 quarz lsp bench path/to/rust-workspace
 ```
 
-For interactive tabbed charts and a filterable 18-crate scoreboard, visit **[https://quarz.xenoo.dev](https://quarz.xenoo.dev)**.
+Interactive tabbed charts and a filterable 18-crate scoreboard live at **[https://quarz.xenoo.dev](https://quarz.xenoo.dev)**.
 
-For historical wave-by-wave measurements, low-level kernel throughput, and Blood vs. Zig `0.17.1` parity data, see [`/blood/BENCHMARKS.md`](/blood/BENCHMARKS.md).
+Historical wave-by-wave measurements, low-level kernel throughput, and Blood vs. Zig `0.17.1` parity data sit in [`/blood/BENCHMARKS.md`](/blood/BENCHMARKS.md).

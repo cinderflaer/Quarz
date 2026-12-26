@@ -1,11 +1,11 @@
 # Quarz Crates.io Compilation Scoreboard (Wave 35 Unified)
 
-Live timed scoreboard of `quarz` (`quarz 0.1.0 (pure blood v0.0.23)`, Wave 35 unified build) against 12 canonical + 18 extended real, unmodified crates.io crates using the pure-Blood runner at [blood/tools/quarz_crates_scoreboard/](/blood/tools/quarz_crates_scoreboard/).
+The pure-Blood runner at [blood/tools/quarz_crates_scoreboard/](/blood/tools/quarz_crates_scoreboard/) times `quarz` (`quarz 0.1.0 (pure blood v0.0.23)`, Wave 35 unified build) against 12 canonical and 18 extended unmodified crates.io crates.
 
 - **Wave 35 Unified Build:** `feat/w35-unified` (**2,523/2,523** native tests, **918/918** live E2E, **0** lint findings, `16 MB` binary, **151** Pure Blood packages)
 - **Flags:** `--check-rustfmt --verify-rustc` (+ `--extended` 18-crate Tier-4 preview: `CHECK 18/18`, `LINT 18/18`, `0 FMT_MISMATCH` across all 18 crates, **`NATIVE_BUILD 7/18`**, **`RUN_PARITY 7/18`**, `RUSTC_ORACLE 18/18`)
 - **Wave 35 `quarz_llvm_crates` Canonical Harness Suite (distinct from unmodified crates.io tarballs below):** **`12/12` (100%) exact byte-for-byte stdout `RUN_PARITY`** (`LLVM 21 -O0` == `LLVM 21 -O3` == `rustc 1.95.0 -O`, ~34x smaller binaries at `16.0-16.2 KB` vs `540-545 KB`) + `rust-1.101-showcase` PASS at `-O0`/`-O3`.
-- **Bevy 0.19 + `Alagaësia: World` Full Probe (Waves 0-10, isolated crate `--lib` `.rlib`):** **`29/29` `quarz check` PASS (100%) AND `29/29` isolated `--lib` `.rlib` `quarz build` PASS (100% GREEN, 0 blockers!)** (`11/11` Wave 0-3, `11/11` Wave 4-9, `7/7` Wave 10 `Alagaësia: World` members; emitted as `mode=stub-meta` `.qmeta` + ELF64 `.o` stubs for full Bevy crates, vs `mode=llvm-o0`/`llvm-o3` real LLVM codegen on supported Rust crates).
+- **Bevy 0.19 + `Alagaësia: World` Full Probe (Waves 0-10, isolated crate `--lib` `.rlib`):** **`29/29` `quarz check` PASS (100%) and `29/29` isolated `--lib` `.rlib` `quarz build` PASS (100%, 0 blockers)** (`11/11` Wave 0-3, `11/11` Wave 4-9, `7/7` Wave 10 `Alagaësia: World` members; emitted as `mode=stub-meta` `.qmeta` + ELF64 `.o` stubs for full Bevy crates, distinct from `mode=llvm-o0`/`llvm-o3` real LLVM codegen on supported Rust crates).
 - **Offline mode:** `false` (live sparse-index fetch + SHA-256 verification via `quarz_registry`)
 
 ## Wave 29 -> Wave 35 Progression (Canonical 12-Crate Unmodified)
@@ -44,7 +44,7 @@ Live timed scoreboard of `quarz` (`quarz 0.1.0 (pure blood v0.0.23)`, Wave 35 un
 
 ## Extended 18-Crate Tier-4 Results (`--extended --check-rustfmt --verify-rustc`)
 
-`FETCH 18/18` · `CHECK 18/18` (`6/6` Tier 4) · `LINT 18/18` (`6/6` Tier 4) · `FMT 16/18` (**`0 FMT_MISMATCH`** across all 18 crates!) · **`NATIVE_BUILD 7/18`** · **`RUN_PARITY 7/18`** · **`RUSTC_ORACLE 18/18`**.
+`FETCH 18/18`, `CHECK 18/18` (`6/6` Tier 4), `LINT 18/18` (`6/6` Tier 4), `FMT 16/18` (**`0 FMT_MISMATCH`** across all 18 crates), **`NATIVE_BUILD 7/18`**, **`RUN_PARITY 7/18`**, **`RUSTC_ORACLE 18/18`**.
 
 | Crate | Version | Tier | FETCH | CHECK | LINT | FMT | NATIVE_BUILD | RUN_PARITY | First Error |
 | --- | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | --- |
