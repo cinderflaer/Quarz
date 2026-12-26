@@ -5,6 +5,22 @@ All measurements use `--release --opt 3` pure-Blood binaries built from Blood so
 
 ---
 
+## Wave 48: `2,792/2,792` Native Tests, `18/18` Link & `parity 13/18` (`+itoa`), `15,332` Bevy+Alagaësia Fns (`704` Alagaësia), 818-Crate `99.97%`/`99.67%`/`99.86%`, 7-Crate `lld-strict` Link & `90`-Mod `core` (`feat/w48-unified`, Blood `v0.0.23`)
+
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,792/2,792 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)** on both standard `PATH` and `rustc`-free `PATH`; RO corpus `quarz fmt --check` **0/488 diffs**.
+- **Binary:** `quarz` (`18 MB`, `--release --opt 3`), **155** Pure Blood packages (`897` `.blood` files, `0` non-Blood files).
+- **Wave 48 highlights:** `quarz_real_crates_llvm` (`27/27`) reached **`18/18` clean ELF64 link**, **`O0 15/18`**, **`O3 15/18`**, and **`parity 13/18` (`72.2%`)** (`itoa 1.0.15` `80 ms`/`99 ms`/`9,080 B` vs `rustc 191 ms`/`544,576 B` flipped to byte-exact `RUN_PARITY`, joining `cfg-if`, `fnv`, `adler2`, `bitflags`, `unicode-ident`, `once_cell`, `byteorder`, `subtle`, `fastrand`, `hex`, `log`, `serde`; `memchr 2.7.4` passed `O0`/`O3` and `ryu 1.0.20` passed `O3`); `quarz_bevy_llvm` (`21/21`) lowered **`15,332` real-body compiled LLVM `-O3` functions** (`+54`, `453,611 B` `.text`, `15,361` global syms, **`704`** in `Alagaësia: World`); `quarz_rust_typeck` (`86/86`) held `1,289/1,289` (`100.00%`, `0` diags) 52-crate NLL borrowck and lifted the `818`-crate / `20,226`-file corpus to **`20,220/20,226` (`99.97%`, `6` errs) parse**, **`20,159/20,226` (`99.67%`, `117` errs, `-54.8%`) typeck**, and **`20,197/20,226` (`99.86%`, `58` diags, `-57.0%`, `0` `DanglingRef`) borrowck**; `quarz_proc_macro_host` (`92/92`) held **`1,065/1,065` (`100.0%`)** derives (`312/312` parse OK); `quarz_std_llvm` grew `libquarz_core_src.a` to `90` modules / `595+` fns; `quarz_workspace_builder` (`29/29`) linked all 7 `Alagaësia: World` member crates in its Wave 29->30->31 DAG `.rlib`+`.qmeta`+3-runtime `lld-strict` probe (`pm_extract_and_emit_crate_rlib_ir`, `1,403` fns, `47,304 B` ELF64, live exit `0`) and built all `572/572` (`0` err) crates across all `32` waves (`458,791/552,551` fns, `130.88 MB` `.rlib`s, `5.15 MB` `.qmeta`).
+
+| Metric | Wave 47 (`3ea9f19113`) | Wave 48 (`feat/w48-unified`) | Delta / Milestone |
+|---|---:|---:|---|
+| **`quarz_real_crates_llvm` Unified 18-Crate LLVM** | `O0 14/18`, `O3 13/18`, `parity 12/18` (`66.7%`) | **`18/18` link, `O0 15/18`, `O3 15/18`, `oracle 18/18`, `parity 13/18` (`72.2%`)** | **`+1` `RUN_PARITY` (`+itoa`), `+2` `O3`, `18/18` clean `lld` link** |
+| **`quarz_bevy_llvm` RO 29-Crate Real-Body `-O3`** | `15,278` fns (`690` Alagaesia) | **`15,332` real-body LLVM `-O3` fns (`29/29`, `453,611 B` `.text`, `704` Alagaesia)** | **`+54` fns (`+14` Alagaesia)** |
+| **`quarz_rust_typeck` 818-Crate Registry Corpus** | `99.87%` parse, `99.30%` typeck, `99.65%` borrowck | **`99.97%` parse (`6` errs), `99.67%` typeck (`117` errs, `-54.8%`), `99.86%` borrowck (`58` diags, `0` `DanglingRef`)** | **99.97% parse / 99.67% typeck / 99.86% borrowck** |
+| **`quarz_std_llvm` & `quarz_workspace_builder`** | `80`-mod `core`, `572/572` DAG probe | **`90`-mod `core` (`595+` fns) + 7-crate `lld-strict` probe (`47,304 B` ELF64, exit `0`) + `572/572` DAG probe** | **`+10` core mods + live 7-crate `lld-strict` link** |
+| Native workspace test suite (`--all-reaching --engine native`) | `2,778/2,778` | **`2,792/2,792`** | **+14 native tests (`0` failed, `0` lint)** |
+
+---
+
 ## Wave 47: `2,778/2,778` Native Tests, `O0 14/18` (`+semver`), `15,278` Bevy+Alagaësia Fns (`690` Alagaësia), 818-Crate `99.87%` Parse / `99.30%` Typeck / `99.65%` Borrowck & `80`-Mod `core` (`feat/w47-unified`, Blood `v0.0.23`)
 
 - **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,778/2,778 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)** on both standard `PATH` and `rustc`-free `PATH`; RO corpus `quarz fmt --check` **0/488 diffs**.
