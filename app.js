@@ -7,8 +7,8 @@
 
   var BENCH_DATA = {
     crates: {
-      summary: "Unmodified crates.io compilation time: Quarz vs rustc 1.95.0 (7 full-green builds, mean 13.51x faster / 128 vs 1,283 ms; canonical 12-crate 6 green, mean 15.22x faster / 82 vs 1,131 ms).",
-      legend: "Crimson bar = Quarz build time (% of rustc). Muted track = rustc 1.95.0 baseline (100%). Min bar width 2%.",
+      summary: "Unmodified crates.io compilation time: Quarz vs rustc 1.95.0 (7 green builds, mean 13.51x faster, 128 vs 1,283 ms; canonical 12-crate 6 green, mean 15.22x faster, 82 vs 1,131 ms).",
+      legend: "Crimson bar: Quarz build time (% of rustc). Striped track: rustc 1.95.0 baseline (100%). Visual floor: 2%.",
       rows: [
         {
           name: "fnv 1.0.7",
@@ -69,8 +69,8 @@
       ]
     },
     size: {
-      summary: "Standalone ELF64 binary size: Quarz optional fast native dev backend (hybrid LLVM + lld + native) vs rustc 1.95.0 (mean 70.22x smaller across 7 extended crates; 80.00x across canonical 6).",
-      legend: "Crimson bar = Quarz ELF64 bytes (% of rustc). Muted track = rustc 1.95.0 baseline (100%). Min bar width 2%.",
+      summary: "Standalone ELF64 binary size: Quarz optional native dev backend (hybrid LLVM, lld, and native) vs rustc 1.95.0 (mean 70.22x smaller across 7 extended crates; 80.00x across canonical 6).",
+      legend: "Crimson bar: Quarz ELF64 bytes (% of rustc). Striped track: rustc 1.95.0 baseline (100%). Visual floor: 2%.",
       rows: [
         {
           name: "cfg-if 1.0.0",
@@ -193,8 +193,8 @@
       ]
     },
     tools: {
-      summary: "Daily toolchain latency vs rustfmt 1.9.0 and cargo clippy. Formatting achieves 0/488 diffs across ripgrep, serde, and Alagaesia.",
-      legend: "Crimson bar = Quarz time (% of baseline). Muted track = upstream tool baseline (100%). Min bar width 2%.",
+      summary: "Daily toolchain latency vs rustfmt 1.9.0 and cargo clippy. Formatting hits 0/488 diffs across ripgrep, serde, and Alagaesia.",
+      legend: "Crimson bar: Quarz time (% of baseline). Striped track: upstream tool baseline (100%). Visual floor: 2%.",
       rows: [
         {
           name: "fmt Alagaesia",
@@ -248,7 +248,7 @@
     },
     lsp: {
       summary: "LSP memory and cold indexing vs rust-analyzer. 62 routed LSP 3.17 methods + rust-analyzer/ssr; daemon RPC (QRZD v1 pipe) 1.6 us p50 / 1.9 us p99.",
-      legend: "Crimson bar = Quarz RSS or latency (% of rust-analyzer). Muted track = rust-analyzer baseline (100%). Min bar width 2%.",
+      legend: "Crimson bar: Quarz RSS or latency (% of rust-analyzer). Striped track: rust-analyzer baseline (100%). Visual floor: 2%.",
       rows: [
         {
           name: "LSP RAM (ripgrep)",
@@ -362,8 +362,9 @@
       var trackEl = el("div", "bench-track");
       var baselineEl = el("div", "bench-baseline");
       var barEl = el("div", "bench-bar");
+      var scale = Number((pct / 100).toFixed(4));
       barEl.setAttribute("data-width", String(pct));
-      barEl.style.width = immediate ? pct + "%" : "0%";
+      barEl.style.transform = immediate ? "scaleX(" + scale + ")" : "scaleX(0)";
       baselineEl.appendChild(barEl);
       trackEl.appendChild(baselineEl);
 
@@ -374,7 +375,7 @@
       rowEl.appendChild(el("div", "bench-ref", row.ref));
 
       frag.appendChild(rowEl);
-      bars.push({ node: barEl, pct: pct });
+      bars.push({ node: barEl, scale: scale });
     });
 
     container.replaceChildren(frag);
@@ -383,7 +384,7 @@
       window.requestAnimationFrame(function () {
         window.requestAnimationFrame(function () {
           bars.forEach(function (item) {
-            item.node.style.width = item.pct + "%";
+            item.node.style.transform = "scaleX(" + item.scale + ")";
           });
         });
       });
