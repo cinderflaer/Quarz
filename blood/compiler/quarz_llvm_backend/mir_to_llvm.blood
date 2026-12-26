@@ -528,6 +528,7 @@ priv struct FuncCtx {
     local_ty_ids: Map<u32, u32>
     ref_target_sizes: Map<u32, u64>
     str_slice_locals: Set<u32>
+    str_slice_result_locals: Set<u32>
 }
 
 priv fn get_local_ptr(mut f: LlvmFnBuilder, mut ctx: FuncCtx, id: u32) -> str {
@@ -663,11 +664,13 @@ priv fn lower_func(
         local_ty_ids: Map.new(),
         ref_target_sizes: Map.new(),
         str_slice_locals: Set.new(),
+        str_slice_result_locals: Set.new(),
     }
 
     // Pre-scan for aggregate-returning core intrinsic calls so destination slots
     // are sized large enough to hold the returned aggregate without stack OOB reads.
     let min_local_sizes: Map<u32, u64> = Map.new()
+    let str_res_locals: Set<u32> = Set.new()
     for bi in 0..func.blocks.len() {
         let blk = func.blocks[bi]
         for ii in 0..blk.insts.len() {
@@ -676,6 +679,9 @@ priv fn lower_func(
                     if (!fn_ret_sizes.contains(symbol)) {
                         let m_name = decode_mangled_leaf_name(symbol)
                         let asz = il_method_agg_size(m_name, args.len())
+                        if (m_name == "from_utf8") {
+                            let _ = str_res_locals.insert(dst)
+                        }
                         // Keep 16-byte split_at tuple slots as { &s1, &s2 } rather than widening to 32B.
                         let skip_split = (m_name == "split_at" || m_name == "split_at_mut")
                         if (asz > 0 && !skip_split) {
@@ -683,10 +689,39 @@ priv fn lower_func(
                             if (asz > prev) {
                                 min_local_sizes.insert(dst, asz)
                             }
+                        } else if ((m_name == "unwrap" || m_name == "unwrap_unchecked" || (m_name == "expect" && args.len() == 2))
+                            && args.len() >= 1) {
+                            let arg_min = min_local_sizes.lookup(args[0]) ?? 0
+                            if (arg_min >= 24) {
+                                let pay_sz = arg_min - 8
+                                let prev = min_local_sizes.lookup(dst) ?? 0
+                                if (pay_sz > prev) {
+                                    min_local_sizes.insert(dst, pay_sz)
+                                }
+                            }
                         }
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+    if (!str_res_locals.is_empty()) {
+        for bi in 0..func.blocks.len() {
+            let blk = func.blocks[bi]
+            for ii in 0..blk.insts.len() {
+                match (blk.insts[ii]) {
+                    .LoadField { dst, base, offset, size } => {
+                        let _ = size
+                        if (offset == 8 && str_res_locals.contains(base)) {
+                            let prev = min_local_sizes.lookup(dst) ?? 0
+                            if (16 > prev) {
+                                min_local_sizes.insert(dst, 16)
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -1831,6 +1866,26 @@ priv fn try_lower_core_intrinsic_call(
         }
     }
 
+    // Unwrapping a 24B+ Result/Option with a >=16B payload (e.g. Result<&str, Utf8Error>
+    // from from_utf8) copies the full payload at offset +8 instead of only the first 8B word.
+    if ((method == "unwrap" || method == "unwrap_unchecked" || (method == "expect" && arg_count == 2))
+        && (arg_count == 1 || arg_count == 2)) {
+        let src_sz = get_local_size(ctx, args[0])
+        let dst_sz_u = get_local_size(ctx, dst)
+        if (src_sz >= 24 && dst_sz_u >= 16) {
+            let src_ptr = get_local_ptr(mut f, mut ctx, args[0])
+            let pay_p = emit_gep_byte_offset(mut f, src_ptr, "8")
+            let dst_ptr = get_local_ptr(mut f, mut ctx, dst)
+            let max_pay = src_sz - 8
+            let copy_sz = if (dst_sz_u < max_pay) { dst_sz_u } else { max_pay }
+            emit_memcpy(mut m, mut f, dst_ptr, pay_p, "$copy_sz", false)
+            if (ctx.str_slice_result_locals.contains(args[0])) {
+                let _ = ctx.str_slice_locals.insert(dst)
+            }
+            return true
+        }
+    }
+
     let dst_reg = fresh_reg(mut f)
     let il_ir = ""
     let il_tmp = f.next_reg
@@ -1868,6 +1923,9 @@ priv fn try_lower_core_intrinsic_call(
             emit_memcpy(mut m, mut f, dst_ptr, src_ptr, "$copy_sz", false)
             if (method == "encode" || method == "encode_upper" || method == "to_string" || method == "from_utf8_unchecked") {
                 let _ = ctx.str_slice_locals.insert(dst)
+            }
+            if (method == "from_utf8") {
+                let _ = ctx.str_slice_result_locals.insert(dst)
             }
         } else if (is_ptr_ret) {
             let addr = emit_cast(mut f, "ptrtoint", .Ptr, dst_reg, .I64)
@@ -1936,6 +1994,11 @@ priv fn lower_inst(
             } else {
                 let _ = ctx.str_slice_locals.remove(dst)
             }
+            if (ctx.str_slice_result_locals.contains(src)) {
+                let _ = ctx.str_slice_result_locals.insert(dst)
+            } else {
+                let _ = ctx.str_slice_result_locals.remove(dst)
+            }
             match (ctx.ref_target_sizes.lookup(src)) {
                 .Some(tsz) => ctx.ref_target_sizes.insert(dst, tsz)
                 .None => {}
@@ -1974,6 +2037,12 @@ priv fn lower_inst(
         .LoadField { dst, base, offset, size } => {
             let bp = get_local_ptr(mut f, mut ctx, base)
             let addr = offset_ptr(mut f, bp, offset)
+            if (offset == 8 && ctx.str_slice_result_locals.contains(base) && get_local_size(ctx, dst) >= 16) {
+                let dp = get_local_ptr(mut f, mut ctx, dst)
+                emit_memcpy(mut m, mut f, dp, addr, "16", false)
+                let _ = ctx.str_slice_locals.insert(dst)
+                return
+            }
             if (size == 16) {
                 let v = emit_load_aligned(mut f, .I128, addr, 1)
                 store_local_i128(mut f, mut ctx, dst, v)
