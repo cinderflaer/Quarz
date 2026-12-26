@@ -74,6 +74,27 @@ pub enum MirIntrinsicKind {
     CountOnes
 }
 
+/// Format specifier kind for `MirInst.PrintFormatted`.
+@derive(Copy, Eq)
+pub enum MirFmtKind {
+    Dec
+    Unsigned
+    HexLower
+    HexUpper
+    Bool
+    StrSlice
+    Float
+    Char
+    Debug
+}
+
+/// Compile-time constant array or byte-string lookup table emitted in `.rodata`.
+pub struct MirConstArray {
+    pub name: str
+    pub elem_size: u64
+    pub values: Vec<i64>
+}
+
 /// Declared external C symbol from an `extern "C"` block.
 pub struct MirExternFn {
     pub name: str
@@ -113,8 +134,12 @@ pub enum MirInst {
     CallExtern { dst: u32, symbol: str, args: Vec<u32>, arg_is_float: Vec<bool>, ret_is_float: bool }
     CallIndirect { dst: u32, fn_ptr: u32, env_ptr: u32, args: Vec<u32> }
     PrintStr { rodata_id: u32, len: u64 }
+    PrintStrSlice { ptr_local: u32, len_local: u32 }
     PrintInt { src: u32 }
+    PrintFormatted { val: u32, kind: MirFmtKind, width: u32, prec: u32, pad_zero: bool }
     PrintNewline
+    LoadConstArrayElem { dst: u32, table_idx: u32, idx_local: u32 }
+    ConstArrayPtr { dst: u32, table_idx: u32 }
     DropCall { local: u32, symbol: str }
     Nop
 }
@@ -170,6 +195,7 @@ pub struct MirProgram {
     pub is_lib: bool
     pub funcs: Vec<MirFunc>
     pub rodata: Vec<RodataStr>
+    pub const_arrays: Vec<MirConstArray>
     pub struct_layouts: Vec<StructLayout>
     pub enum_layouts: Vec<EnumLayout>
     pub closures: Vec<MirClosureInfo>
@@ -668,7 +694,10 @@ priv fn ml_compute_tuple_layout(elems: Vec<str>) -> (u64, u64, Vec<FieldOffset>)
     let cur: u64 = 0
     let max_align: u64 = 8
     for i in 0..elems.len() {
-        let (sz, al, tid) = ml_scalar_ty_layout(elems[i])
+        let (raw_sz, raw_al, tid) = ml_scalar_ty_layout(elems[i])
+        // Keep scalar tuple slots 8-byte aligned to match `lower_tuple_expr`.
+        let sz = if raw_sz < 8 { 8 } else { raw_sz }
+        let al = if raw_al < 8 { 8 } else { raw_al }
         let off = align_up(cur, al)
         fields.push(FieldOffset {
             name: "$i",
@@ -703,6 +732,13 @@ priv fn ml_strip_ref_prefix(ty_raw: str) -> str {
     let t = ml_trim(ty_raw)
     if t.starts_with("&") {
         t = ml_trim(ml_slice(t, 1, t.len()))
+        if t.starts_with("'") {
+            let sp: u64 = 1
+            while sp < t.len() && !ml_is_ws(t.byte(sp)) {
+                sp += 1
+            }
+            t = ml_trim(ml_slice(t, sp, t.len()))
+        }
         if t.starts_with("mut ") {
             t = ml_trim(ml_slice(t, 4, t.len()))
         }
@@ -716,11 +752,11 @@ priv fn ml_is_slice_type_name(ty_raw: str) -> bool {
         return true
     }
     if t.starts_with("&") {
-        let rest = ml_trim(ml_slice(t, 1, t.len()))
-        if rest.starts_with("mut ") {
-            rest = ml_trim(ml_slice(rest, 4, rest.len()))
+        let inner = ml_strip_ref_prefix(t)
+        if inner == "str" {
+            return true
         }
-        return rest.starts_with("[") && !rest.contains(";")
+        return inner.starts_with("[")
     }
     false
 }
@@ -1035,6 +1071,7 @@ priv struct LowerCtx {
     methods: Vec<MethodEntry>
     drops: Vec<DropEntry>
     consts: Vec<ConstEntry>
+    const_arrays: Vec<MirConstArray>
     closure_infos: Vec<MirClosureInfo>
     closure_counter: u32
     emitted_funcs: Vec<MirFunc>
@@ -1064,6 +1101,7 @@ priv struct FnBuilder {
     local_is_f32: Set<u32>
     local_array_len: Map<u32, u64>
     local_tuple_fields: Map<u32, Vec<FieldOffset>>
+    local_u128_hi: Map<u32, u32>
     closure_targets: Map<str, str>
     closure_envs: Map<str, u32>
     scope_stack: Vec<Vec<u32>>
@@ -1329,6 +1367,7 @@ priv fn new_fn_builder(
         local_is_f32: Set.new(),
         local_array_len: Map.new(),
         local_tuple_fields: Map.new(),
+        local_u128_hi: Map.new(),
         closure_targets: Map.new(),
         closure_envs: Map.new(),
         scope_stack: scopes,
@@ -1365,6 +1404,9 @@ priv fn fb_copy_meta(mut fb: FnBuilder, dst: u32, src: u32) {
     if fb.local_tuple_fields.lookup(src) is .Some(tfields) {
         fb.local_tuple_fields.insert(dst, ml_clone_field_offsets(tfields))
     }
+    if fb.local_u128_hi.lookup(src) is .Some(hi_l) {
+        fb.local_u128_hi.insert(dst, hi_l)
+    }
 }
 
 priv fn fb_elem_size(fb: FnBuilder, lid: u32) -> u64 {
@@ -1385,6 +1427,11 @@ priv fn fb_is_fresh_agg_local(fb: FnBuilder, lid: u32) -> bool {
         || nm.starts_with("__opt_")
         || nm.starts_with("__slice_")
         || nm.starts_with("__vec_")
+        || nm.starts_with("__utf8_")
+        || nm.starts_with("__ret_")
+        || nm.starts_with("__mret_")
+        || nm.starts_with("__tstruct_")
+        || nm.starts_with("__cstruct_")
         || nm.starts_with("__arr_")
         || nm.starts_with("__tuple_")
         || nm.starts_with("__str_")
@@ -1588,6 +1635,73 @@ priv fn prim_ty_id_by_name(name: str) -> Option<u32> {
     .None
 }
 
+priv fn ml_eval_const_int_expr(raw: str) -> Option<i64> {
+    let t = ml_trim(raw)
+    if t.is_empty() {
+        return .None
+    }
+    // Strip optional tuple-struct constructor wrapper like `Perms(1 << 0)`.
+    if t.ends_with(")") {
+        let lp: u64 = t.len()
+        for i in 0..t.len() {
+            if t.byte(i) == '(' {
+                lp = i
+                break
+            }
+        }
+        if lp > 0 && lp + 1 < t.len() {
+            let inner = ml_trim(ml_slice(t, lp + 1, t.len() - 1))
+            return ml_eval_const_int_expr(inner)
+        }
+    }
+    // Simple binary constant expressions: <<, >>, |, &, ^, +, -, *.
+    let n = t.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        let b0 = t.byte(i)
+        let b1 = t.byte(i + 1)
+        if b0 == '<' && b1 == '<' {
+            if ml_eval_const_int_expr(ml_slice(t, 0, i)) is .Some(lv) {
+                if ml_eval_const_int_expr(ml_slice(t, i + 2, n)) is .Some(rv) {
+                    return .Some(lv << (rv & 63))
+                }
+            }
+        } else if b0 == '>' && b1 == '>' {
+            if ml_eval_const_int_expr(ml_slice(t, 0, i)) is .Some(lv) {
+                if ml_eval_const_int_expr(ml_slice(t, i + 2, n)) is .Some(rv) {
+                    return .Some(lv >> (rv & 63))
+                }
+            }
+        }
+        i += 1
+    }
+    for j in 0..n {
+        let b = t.byte(j)
+        if b == '|' || b == '&' || b == '^' {
+            if ml_eval_const_int_expr(ml_slice(t, 0, j)) is .Some(lv) {
+                if ml_eval_const_int_expr(ml_slice(t, j + 1, n)) is .Some(rv) {
+                    if b == '|' { return .Some(lv | rv) }
+                    if b == '&' { return .Some(lv & rv) }
+                    return .Some(lv ^ rv)
+                }
+            }
+        }
+    }
+    for j in 0..n {
+        let b = t.byte(j)
+        if j > 0 && (b == '+' || b == '-' || b == '*') {
+            if ml_eval_const_int_expr(ml_slice(t, 0, j)) is .Some(lv) {
+                if ml_eval_const_int_expr(ml_slice(t, j + 1, n)) is .Some(rv) {
+                    if b == '+' { return .Some(lv + rv) }
+                    if b == '-' { return .Some(lv - rv) }
+                    return .Some(lv * rv)
+                }
+            }
+        }
+    }
+    ml_parse_int_lit(t)
+}
+
 priv fn resolve_assoc_const_val(mut ctx: LowerCtx, type_name: str, const_name: str) -> Option<i64> {
     let base = ml_strip_generics(type_name)
     let builtin = builtin_assoc_const_i64(base, const_name)
@@ -1605,7 +1719,7 @@ priv fn resolve_assoc_const_val(mut ctx: LowerCtx, type_name: str, const_name: s
     }
     if self_ty != quarz_rust_typeck.TY_ID_ERROR {
         if quarz_rust_typeck.resolve_assoc_const(ctx.table, mut ctx.arena, self_ty, const_name) is .Some(rc) {
-            if ml_parse_int_lit(rc.value_raw) is .Some(v) {
+            if ml_eval_const_int_expr(rc.value_raw) is .Some(v) {
                 ctx.assoc_consts_resolved += 1
                 return .Some(v)
             }
@@ -1619,7 +1733,7 @@ priv fn resolve_assoc_const_val(mut ctx: LowerCtx, type_name: str, const_name: s
             for j in 0..imp.assoc_consts.len() {
                 let c = imp.assoc_consts[j]
                 if c.name == const_name {
-                    if ml_parse_int_lit(c.init_raw) is .Some(v) {
+                    if ml_eval_const_int_expr(c.init_raw) is .Some(v) {
                         ctx.assoc_consts_resolved += 1
                         return .Some(v)
                     }
@@ -1915,11 +2029,16 @@ priv fn lower_array_expr(
 ) -> u32 {
     let node = ctx.ast.nodes[arr_node]
     let cc = ml_child_count(ctx.ast, arr_node)
-    let elem_size = if hint_elem_size == 1 { 1 } else { 8 }
+    let elem_size: u64 = if hint_elem_size == 1 { 1 } else { 8 }
     if node.aux == 1 && cc >= 2 {
         // Repeat array literal: `[val; count]`.
+        let val_node = ml_child(ctx.ast, arr_node, 0)
+        let val_raw = ml_trim(ml_node_text(ctx.src, ctx.ast, val_node))
+        if val_raw.ends_with("u8") || val_raw.ends_with("i8") {
+            elem_size = 1
+        }
         let val_t = fb_temp(mut fb)
-        let val_l = lower_expr(mut ctx, mut fb, ml_child(ctx.ast, arr_node, 0), val_t, depth + 1)
+        let val_l = lower_expr(mut ctx, mut fb, val_node, val_t, depth + 1)
         let cnt_raw = ml_trim(ml_node_text(ctx.src, ctx.ast, ml_child(ctx.ast, arr_node, 1)))
         let count: u64 = match ml_parse_int_lit(cnt_raw) {
             .Some(n) => if n > 0 { n.to_u64() } else { 0 }
@@ -2057,6 +2176,14 @@ priv fn lower_index_expr(
     }
     let base_node = ml_child(ctx.ast, idx_node, 0)
     let sub_node = ml_child(ctx.ast, idx_node, 1)
+    // Fast path: compile-time `const` array / byte-string table indexing.
+    let base_raw = ml_resolve_alias_path(ctx, ml_trim(ml_node_text(ctx.src, ctx.ast, base_node)))
+    if !base_raw.is_empty() && lookup_const_array(ctx, base_raw) is .Some((tidx, _, _)) {
+        let i_t = fb_temp(mut fb)
+        let i_l = lower_expr(mut ctx, mut fb, sub_node, i_t, depth + 1)
+        fb_emit(mut fb, .LoadConstArrayElem { dst: dst, table_idx: tidx, idx_local: i_l })
+        return dst
+    }
     let base_t = fb_temp(mut fb)
     let base_l = lower_expr(mut ctx, mut fb, base_node, base_t, depth + 1)
     let (ptr_l, len_l, es) = fb_extract_ptr_and_len(mut fb, base_l)
@@ -2084,6 +2211,130 @@ priv fn lower_index_expr(
     dst
 }
 
+priv fn ml_method_name_of_call(src: str, ast: quarz_rust_parser.Ast, call_node: u64) -> str {
+    if call_node >= ast.nodes.len() || ast.nodes[call_node].kind != .ExprMethodCall {
+        return ""
+    }
+    if ml_child_count(ast, call_node) == 0 {
+        return ""
+    }
+    let recv_node = ml_child(ast, call_node, 0)
+    let full = ml_node_text(src, ast, call_node)
+    let recv_end = ast.nodes[recv_node].end
+    let base_start = ast.nodes[call_node].start
+    let rel = if recv_end > base_start { recv_end - base_start } else { 0 }
+    let tail = ml_slice(full, rel, full.len())
+    let dot_pos: u64 = 0
+    let k: u64 = 0
+    while k < tail.len() {
+        if tail.byte(k) == '.' {
+            dot_pos = k + 1
+            break
+        }
+        k += 1
+    }
+    ml_extract_first_ident(ml_slice(tail, dot_pos, tail.len()))
+}
+
+priv fn ml_split_tuple_pat_pair(raw_pat: str) -> Option<(str, str)> {
+    let t = ml_trim(raw_pat)
+    if t.starts_with("(") && t.ends_with(")") && t.len() >= 2 {
+        let inner = ml_trim(ml_slice(t, 1, t.len() - 1))
+        let parts = ml_split_top_level_commas(inner)
+        if parts.len() >= 2 {
+            let a = ml_extract_binding_name(ml_trim(parts[0]))
+            let b = ml_extract_binding_name(ml_trim(parts[1]))
+            return .Some((a, b))
+        }
+    }
+    .None
+}
+
+priv fn ml_extract_closure_params_and_body(src: str, ast: quarz_rust_parser.Ast, closure_node: u64) -> Option<(Vec<str>, u64)> {
+    if closure_node >= ast.nodes.len() || ast.nodes[closure_node].kind != .ExprClosure {
+        return .None
+    }
+    let cc = ml_child_count(ast, closure_node)
+    if cc == 0 {
+        return .None
+    }
+    let body_node = ml_child(ast, closure_node, cc - 1)
+    let params: Vec<str> = []
+    if cc >= 2 {
+        for i in 0..(cc - 1) {
+            let pn = ml_child(ast, closure_node, i)
+            let ptxt = ml_trim(ml_node_text(src, ast, pn))
+            let bname = ml_extract_binding_name(ptxt)
+            if !bname.is_empty() {
+                params.push(bname)
+            }
+        }
+    } else {
+        let raw = ml_trim(ml_node_text(src, ast, closure_node))
+        let n = raw.len()
+        if n >= 2 && raw.byte(0) == '|' {
+            let end_bar: u64 = n
+            for i in 1..n {
+                if raw.byte(i) == '|' {
+                    end_bar = i
+                    break
+                }
+            }
+            if end_bar < n {
+                let p_inner = ml_trim(ml_slice(raw, 1, end_bar))
+                if !p_inner.is_empty() {
+                    let parts = ml_split_top_level_commas(p_inner)
+                    for i in 0..parts.len() {
+                        let bname = ml_extract_binding_name(ml_trim(parts[i]))
+                        if !bname.is_empty() {
+                            params.push(bname)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Some((params, body_node))
+}
+
+priv fn ml_unwrap_iter_chain(
+    src: str,
+    ast: quarz_rust_parser.Ast,
+    iter_node: u64,
+) -> (u64, bool, u64, bool, u64) {
+    // Returns (base_node, is_enumerate, chunks_arg_node_or_0, has_chunks, map_closure_node_or_0)
+    let cur = iter_node
+    let is_enum = false
+    let has_chunks = false
+    let chunks_arg: u64 = 0
+    let map_closure: u64 = 0
+    let steps: u32 = 0
+    while steps < 8 && cur < ast.nodes.len() && ast.nodes[cur].kind == .ExprMethodCall {
+        steps += 1
+        let mn = ml_method_name_of_call(src, ast, cur)
+        let cc = ml_child_count(ast, cur)
+        if cc == 0 {
+            break
+        }
+        if mn == "iter" || mn == "iter_mut" || mn == "into_iter" || mn == "chars" {
+            cur = ml_child(ast, cur, 0)
+        } else if mn == "enumerate" {
+            is_enum = true
+            cur = ml_child(ast, cur, 0)
+        } else if mn == "chunks" && cc >= 2 {
+            has_chunks = true
+            chunks_arg = ml_child(ast, cur, 1)
+            cur = ml_child(ast, cur, 0)
+        } else if mn == "map" && cc >= 2 {
+            map_closure = ml_child(ast, cur, 1)
+            cur = ml_child(ast, cur, 0)
+        } else {
+            break
+        }
+    }
+    (cur, is_enum, chunks_arg, has_chunks, map_closure)
+}
+
 priv fn lower_for_expr(
     mut ctx: LowerCtx,
     mut fb: FnBuilder,
@@ -2102,22 +2353,37 @@ priv fn lower_for_expr(
         raw_pat = ml_trim(ml_slice(raw_pat, 1, raw_pat.len()))
     }
     let loop_var = ml_extract_binding_name(raw_pat)
-    let iter_kind = ctx.ast.nodes[iter_node].kind
+    let (base_iter_node, is_enum, chunks_arg_node, has_chunks, map_closure_node) = ml_unwrap_iter_chain(ctx.src, ctx.ast, iter_node)
+    let iter_kind = ctx.ast.nodes[base_iter_node].kind
 
     let idx_local = fb_add_local(mut fb, "__for_i_${fb.locals.len()}", 8, 8, quarz_rust_typeck.TY_ID_I64, false, false, "")
-    let one_t = fb_temp(mut fb)
-    fb_emit(mut fb, .ConstInt { dst: one_t, val: 1 })
+    let step_val = fb_temp(mut fb)
+    fb_emit(mut fb, .ConstInt { dst: step_val, val: 1 })
 
-    let is_range = iter_kind == .ExprRange
+    let is_range = iter_kind == .ExprRange && !has_chunks
     let end_local = fb_temp(mut fb)
     let col_ptr: u32 = 0
     let col_es: u64 = 8
     let var_local: u32 = idx_local
+    let enum_idx_var = ""
+    let enum_val_var = ""
+    if is_enum {
+        if ml_split_tuple_pat_pair(raw_pat) is .Some((a, b)) {
+            enum_idx_var = a
+            enum_val_var = b
+        }
+    }
+
+    if has_chunks {
+        let cs_t = fb_temp(mut fb)
+        let cs_l = lower_expr(mut ctx, mut fb, chunks_arg_node, cs_t, depth + 1)
+        fb_emit(mut fb, .CopyLocal { dst: step_val, src: cs_l })
+    }
 
     if is_range {
         let zero_end = fb_temp(mut fb)
         fb_emit(mut fb, .ConstInt { dst: zero_end, val: 0 })
-        let (sv, ev) = lower_range_bounds(mut ctx, mut fb, iter_node, zero_end, depth + 1)
+        let (sv, ev) = lower_range_bounds(mut ctx, mut fb, base_iter_node, zero_end, depth + 1)
         fb_emit(mut fb, .CopyLocal { dst: idx_local, src: sv })
         fb_emit(mut fb, .CopyLocal { dst: end_local, src: ev })
         if !loop_var.is_empty() && loop_var != "_" {
@@ -2125,13 +2391,19 @@ priv fn lower_for_expr(
         }
     } else {
         let col_t = fb_temp(mut fb)
-        let col_l = lower_expr(mut ctx, mut fb, iter_node, col_t, depth + 1)
+        let col_l = lower_expr(mut ctx, mut fb, base_iter_node, col_t, depth + 1)
         let (p_l, l_l, es) = fb_extract_ptr_and_len(mut fb, col_l)
         col_ptr = p_l
         col_es = es
         fb_emit(mut fb, .ConstInt { dst: idx_local, val: 0 })
         fb_emit(mut fb, .CopyLocal { dst: end_local, src: l_l })
-        if !loop_var.is_empty() && loop_var != "_" {
+        if has_chunks {
+            var_local = fb_add_local(mut fb, if !loop_var.is_empty() && loop_var != "_" { loop_var.clone() } else { "__chunk_${fb.locals.len()}" }, 16, 8, quarz_rust_typeck.TY_ID_I64, false, false, "")
+            fb.local_is_slice.insert(var_local)
+            fb.local_elem_size.insert(var_local, col_es)
+        } else if !enum_val_var.is_empty() && enum_val_var != "_" {
+            var_local = fb_add_local(mut fb, enum_val_var, 8, 8, quarz_rust_typeck.TY_ID_I64, false, false, "")
+        } else if !loop_var.is_empty() && loop_var != "_" {
             var_local = fb_add_local(mut fb, loop_var, 8, 8, quarz_rust_typeck.TY_ID_I64, false, false, "")
         }
     }
@@ -2149,11 +2421,89 @@ priv fn lower_for_expr(
 
     fb.cur_bb = body_bb
     fb_push_scope(mut fb)
-    if !loop_var.is_empty() && loop_var != "_" {
-        if is_range {
-            fb_emit(mut fb, .CopyLocal { dst: var_local, src: idx_local })
+    if has_chunks {
+        let rem_len = fb_temp(mut fb)
+        fb_emit(mut fb, .BinOp { dst: rem_len, op: .Sub, lhs: end_local, rhs: idx_local })
+        let lt_cs = fb_temp(mut fb)
+        fb_emit(mut fb, .BinOp { dst: lt_cs, op: .Lt, lhs: rem_len, rhs: step_val })
+        let ch_len = fb_temp(mut fb)
+        let small_bb = fb_new_block(mut fb)
+        let full_bb = fb_new_block(mut fb)
+        let ch_join_bb = fb_new_block(mut fb)
+        fb_set_term(mut fb, fb.cur_bb, .Branch { cond: lt_cs, then_bb: small_bb, else_bb: full_bb })
+        fb.cur_bb = small_bb
+        fb_emit(mut fb, .CopyLocal { dst: ch_len, src: rem_len })
+        fb_set_term(mut fb, fb.cur_bb, .Goto { target: ch_join_bb })
+        fb.cur_bb = full_bb
+        fb_emit(mut fb, .CopyLocal { dst: ch_len, src: step_val })
+        fb_set_term(mut fb, fb.cur_bb, .Goto { target: ch_join_bb })
+        fb.cur_bb = ch_join_bb
+        let byte_off = fb_temp(mut fb)
+        if col_es > 1 {
+            let es_t = fb_temp(mut fb)
+            fb_emit(mut fb, .ConstInt { dst: es_t, val: col_es.to_i64() })
+            fb_emit(mut fb, .BinOp { dst: byte_off, op: .Mul, lhs: idx_local, rhs: es_t })
         } else {
-            fb_emit(mut fb, .LoadIndex { dst: var_local, ptr_local: col_ptr, idx_local: idx_local, elem_size: col_es })
+            fb_emit(mut fb, .CopyLocal { dst: byte_off, src: idx_local })
+        }
+        let ch_ptr = fb_temp(mut fb)
+        fb_emit(mut fb, .BinOp { dst: ch_ptr, op: .Add, lhs: col_ptr, rhs: byte_off })
+        fb_emit(mut fb, .StoreField { base: var_local, offset: 0, size: 8, src: ch_ptr })
+        fb_emit(mut fb, .StoreField { base: var_local, offset: 8, size: 8, src: ch_len })
+        if !loop_var.is_empty() && loop_var != "_" {
+            fb.var_locals.insert(loop_var.clone(), var_local)
+        }
+    } else if is_enum {
+        if !enum_idx_var.is_empty() && enum_idx_var != "_" {
+            let eidx_l = fb_add_local(mut fb, enum_idx_var, 8, 8, quarz_rust_typeck.TY_ID_USIZE, false, false, "")
+            fb_emit(mut fb, .CopyLocal { dst: eidx_l, src: idx_local })
+            fb.var_locals.insert(enum_idx_var.clone(), eidx_l)
+        }
+        if !enum_val_var.is_empty() && enum_val_var != "_" {
+            let raw_elem = fb_temp(mut fb)
+            if is_range {
+                fb_emit(mut fb, .CopyLocal { dst: raw_elem, src: idx_local })
+            } else {
+                fb_emit(mut fb, .LoadIndex { dst: raw_elem, ptr_local: col_ptr, idx_local: idx_local, elem_size: col_es })
+            }
+            if map_closure_node > 0 {
+                if ml_extract_closure_params_and_body(ctx.src, ctx.ast, map_closure_node) is .Some((mp, mb)) {
+                    if mp.len() > 0 && !mp[0].is_empty() {
+                        fb.var_locals.insert(mp[0].clone(), raw_elem)
+                    }
+                    let mt = lower_expr(mut ctx, mut fb, mb, var_local, depth + 1)
+                    if mt != var_local {
+                        fb_emit(mut fb, .CopyLocal { dst: var_local, src: mt })
+                    }
+                } else {
+                    fb_emit(mut fb, .CopyLocal { dst: var_local, src: raw_elem })
+                }
+            } else {
+                fb_emit(mut fb, .CopyLocal { dst: var_local, src: raw_elem })
+            }
+            fb.var_locals.insert(enum_val_var.clone(), var_local)
+        }
+    } else if !loop_var.is_empty() && loop_var != "_" {
+        let raw_elem = fb_temp(mut fb)
+        if is_range {
+            fb_emit(mut fb, .CopyLocal { dst: raw_elem, src: idx_local })
+        } else {
+            fb_emit(mut fb, .LoadIndex { dst: raw_elem, ptr_local: col_ptr, idx_local: idx_local, elem_size: col_es })
+        }
+        if map_closure_node > 0 {
+            if ml_extract_closure_params_and_body(ctx.src, ctx.ast, map_closure_node) is .Some((mp, mb)) {
+                if mp.len() > 0 && !mp[0].is_empty() {
+                    fb.var_locals.insert(mp[0].clone(), raw_elem)
+                }
+                let mt = lower_expr(mut ctx, mut fb, mb, var_local, depth + 1)
+                if mt != var_local {
+                    fb_emit(mut fb, .CopyLocal { dst: var_local, src: mt })
+                }
+            } else {
+                fb_emit(mut fb, .CopyLocal { dst: var_local, src: raw_elem })
+            }
+        } else {
+            fb_emit(mut fb, .CopyLocal { dst: var_local, src: raw_elem })
         }
         fb.var_locals.insert(loop_var.clone(), var_local)
     }
@@ -2174,7 +2524,7 @@ priv fn lower_for_expr(
 
     fb.cur_bb = step_bb
     let next_i = fb_temp(mut fb)
-    fb_emit(mut fb, .BinOp { dst: next_i, op: .Add, lhs: idx_local, rhs: one_t })
+    fb_emit(mut fb, .BinOp { dst: next_i, op: .Add, lhs: idx_local, rhs: step_val })
     fb_emit(mut fb, .CopyLocal { dst: idx_local, src: next_i })
     fb_set_term(mut fb, fb.cur_bb, .Goto { target: hdr_bb })
 
@@ -2406,8 +2756,15 @@ priv fn lookup_fn_param_is_agg(ctx: LowerCtx, symbol: str, param_idx: u64) -> bo
         let sig = ctx.table.fns[i]
         if ctx.fn_symbols.lookup(sig.name) is .Some(s) {
             if s == symbol && param_idx < sig.params.len() {
-                let tl = compute_ty_layout(ctx.arena, ctx.table, sig.params[param_idx].ty)
+                let p = sig.params[param_idx]
+                let praw = ml_trim(p.raw_ty)
+                let tl = compute_ty_layout(ctx.arena, ctx.table, p.ty)
                 return tl.size > 8
+                    || ml_is_slice_type_name(praw)
+                    || ml_is_vec_or_string_type_name(praw)
+                    || ml_is_option_type_name(praw)
+                    || ml_is_result_type_name(praw)
+                    || ml_is_tuple_type_name(praw)
             }
         }
     }
@@ -2551,6 +2908,259 @@ priv fn lookup_fn_ret_size(ctx: LowerCtx, symbol: str) -> u64 {
     8
 }
 
+priv fn ml_is_unsigned_type_name(ty_raw: str) -> bool {
+    let t = ml_strip_ref_prefix(ml_trim(ty_raw))
+    t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "u128" || t == "usize"
+}
+
+priv fn ml_infer_local_fmt_kind(fb: FnBuilder, lid: u32, var_name: str) -> MirFmtKind {
+    if fb.local_is_float.contains(lid) {
+        return .Float
+    }
+    if fb.local_is_slice.contains(lid) {
+        return .StrSlice
+    }
+    if lid.to_u64() < fb.locals.len() {
+        let tid = fb.locals[lid.to_u64()].ty_id
+        if tid == quarz_rust_typeck.TY_ID_BOOL {
+            return .Bool
+        }
+        if tid == quarz_rust_typeck.TY_ID_CHAR {
+            return .Char
+        }
+        if tid == quarz_rust_typeck.TY_ID_STR {
+            return .StrSlice
+        }
+        if tid == quarz_rust_typeck.TY_ID_U8
+            || tid == quarz_rust_typeck.TY_ID_U16
+            || tid == quarz_rust_typeck.TY_ID_U32
+            || tid == quarz_rust_typeck.TY_ID_U64
+            || tid == quarz_rust_typeck.TY_ID_U128
+            || tid == quarz_rust_typeck.TY_ID_USIZE
+        {
+            return .Unsigned
+        }
+    }
+    if !var_name.is_empty() {
+        if fb.var_types.lookup(var_name) is .Some(tname) {
+            let ct = ml_strip_ref_prefix(ml_trim(tname))
+            if ct == "bool" {
+                return .Bool
+            }
+            if ct == "char" {
+                return .Char
+            }
+            if ct == "str" || ml_is_slice_type_name(tname) {
+                return .StrSlice
+            }
+            if ml_is_float_type_name(ct) {
+                return .Float
+            }
+            if ml_is_unsigned_type_name(ct) {
+                return .Unsigned
+            }
+        }
+    }
+    .Dec
+}
+
+priv fn ml_parse_fmt_spec(spec: str) -> (MirFmtKind, u32, u32, bool, bool) {
+    let s = ml_trim(spec)
+    if s.is_empty() {
+        return (.Dec, 0, 0, false, false)
+    }
+    if s == "?" || s == "#?" {
+        return (.Debug, 0, 0, false, true)
+    }
+    let n = s.len()
+    let i: u64 = 0
+    let pad_zero = false
+    let width: u32 = 0
+    let prec: u32 = 0
+    let has_prec = false
+    if i < n && s.byte(i) == '0' {
+        pad_zero = true
+        i += 1
+    }
+    while i < n && ml_is_digit(s.byte(i)) {
+        width = width * 10 + (s.byte(i) - 48).to_u32()
+        i += 1
+    }
+    if i < n && s.byte(i) == '.' {
+        has_prec = true
+        i += 1
+        while i < n && ml_is_digit(s.byte(i)) {
+            prec = prec * 10 + (s.byte(i) - 48).to_u32()
+            i += 1
+        }
+    }
+    if i < n {
+        let ch = s.byte(i)
+        if ch == 'x' {
+            return (.HexLower, width, prec, pad_zero, true)
+        }
+        if ch == 'X' {
+            return (.HexUpper, width, prec, pad_zero, true)
+        }
+        if ch == '?' {
+            return (.Debug, width, prec, pad_zero, true)
+        }
+        if ch == 'e' || ch == 'E' || ch == 'f' {
+            return (.Float, width, prec, pad_zero, true)
+        }
+    }
+    if has_prec {
+        return (.Float, width, prec, pad_zero, true)
+    }
+    if width > 0 || pad_zero {
+        return (.Unsigned, width, prec, pad_zero, true)
+    }
+    (.Dec, 0, 0, false, false)
+}
+
+priv fn ml_parse_byte_str_bytes(raw: str) -> Option<Vec<i64>> {
+    let t = ml_trim(raw)
+    if !ml_is_byte_str_lit(t) {
+        return .None
+    }
+    let unesc = ml_unescape_str(t)
+    let out: Vec<i64> = []
+    for i in 0..unesc.len() {
+        out.push(unesc.byte(i).to_i64())
+    }
+    .Some(out)
+}
+
+priv fn ml_parse_const_array(name: str, ty_raw: str, init_raw: str) -> Option<MirConstArray> {
+    let t = ml_trim(init_raw)
+    if t.is_empty() {
+        return .None
+    }
+    if ml_parse_byte_str_bytes(t) is .Some(bvals) {
+        return .Some(MirConstArray {
+            name: name.clone(),
+            elem_size: 1,
+            values: bvals,
+        })
+    }
+    if t.starts_with("[") && t.ends_with("]") && t.len() >= 2 {
+        let inner = ml_trim(ml_slice(t, 1, t.len() - 1))
+        let es = ml_type_elem_size(ty_raw)
+        if es == 0 {
+            es = 8
+        }
+        if inner.is_empty() {
+            return .Some(MirConstArray {
+                name: name.clone(),
+                elem_size: es,
+                values: [],
+            })
+        }
+        // Check repeat syntax `[val; count]` at top level.
+        let semi_pos: u64 = inner.len()
+        let pdepth: i64 = 0
+        for i in 0..inner.len() {
+            let b = inner.byte(i)
+            if b == '(' || b == '[' || b == '{' {
+                pdepth += 1
+            } else if b == ')' || b == ']' || b == '}' {
+                pdepth -= 1
+            } else if b == ';' && pdepth == 0 {
+                semi_pos = i
+                break
+            }
+        }
+        if semi_pos < inner.len() {
+            let val_txt = ml_trim(ml_slice(inner, 0, semi_pos))
+            let cnt_txt = ml_trim(ml_slice(inner, semi_pos + 1, inner.len()))
+            if ml_parse_int_lit(val_txt) is .Some(v) {
+                if ml_parse_int_lit(cnt_txt) is .Some(cnt) && cnt >= 0 && cnt <= 4096 {
+                    let vals: Vec<i64> = []
+                    let k: i64 = 0
+                    while k < cnt {
+                        vals.push(v)
+                        k += 1
+                    }
+                    return .Some(MirConstArray {
+                        name: name.clone(),
+                        elem_size: es,
+                        values: vals,
+                    })
+                }
+            }
+            return .None
+        }
+        let parts = ml_split_top_level_commas(inner)
+        let vals: Vec<i64> = []
+        for i in 0..parts.len() {
+            let p = ml_trim(parts[i])
+            if p.is_empty() {
+                continue
+            }
+            if ml_parse_int_lit(p) is .Some(v) {
+                vals.push(v)
+            } else {
+                return .None
+            }
+        }
+        return .Some(MirConstArray {
+            name: name.clone(),
+            elem_size: es,
+            values: vals,
+        })
+    }
+    .None
+}
+
+priv fn lookup_const_array(ctx: LowerCtx, name: str) -> Option<(u32, u64, u64)> {
+    let short = ml_split_last_segment(name)
+    for i in 0..ctx.const_arrays.len() {
+        let ca = ctx.const_arrays[i]
+        if ca.name == name || ca.name == short {
+            return .Some((i.to_u32(), ca.values.len(), ca.elem_size))
+        }
+    }
+    .None
+}
+
+priv fn ml_eval_cfg_macro(raw: str) -> Option<bool> {
+    let t = ml_trim(raw)
+    if !t.starts_with("cfg!") {
+        return .None
+    }
+    let open_pos: u64 = t.len()
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == '(' || b == '[' || b == '{' {
+            open_pos = i
+            break
+        }
+    }
+    if open_pos >= t.len() || t.len() <= open_pos + 1 {
+        return .None
+    }
+    let inner = ml_trim(ml_slice(t, open_pos + 1, t.len() - 1))
+    if inner.contains("target_pointer_width") {
+        return .Some(inner.contains("\"64\""))
+    }
+    if inner.contains("target_endian") {
+        return .Some(inner.contains("\"little\""))
+    }
+    if inner.contains("target_arch") {
+        return .Some(inner.contains("\"x86_64\""))
+    }
+    if inner.contains("target_os") {
+        return .Some(inner.contains("\"linux\""))
+    }
+    if inner.contains("unix") {
+        return .Some(true)
+    }
+    if inner.contains("windows") || inner.contains("macos") {
+        return .Some(false)
+    }
+    .Some(false)
+}
+
 priv fn lower_print_macro(
     mut ctx: LowerCtx,
     mut fb: FnBuilder,
@@ -2590,6 +3200,30 @@ priv fn lower_print_macro(
     let j: u64 = 0
     while j < fn_len {
         let b = fmt.byte(j)
+        if b == '{' && j + 1 < fn_len && fmt.byte(j + 1) == '{' {
+            if j > seg_start {
+                let lit = ml_slice(fmt, seg_start, j)
+                let (rid, rlen) = intern_rodata(mut ctx, lit)
+                fb_emit(mut fb, .PrintStr { rodata_id: rid, len: rlen })
+            }
+            let (rid, rlen) = intern_rodata(mut ctx, "{")
+            fb_emit(mut fb, .PrintStr { rodata_id: rid, len: rlen })
+            j += 2
+            seg_start = j
+            continue
+        }
+        if b == '}' && j + 1 < fn_len && fmt.byte(j + 1) == '}' {
+            if j > seg_start {
+                let lit = ml_slice(fmt, seg_start, j)
+                let (rid, rlen) = intern_rodata(mut ctx, lit)
+                fb_emit(mut fb, .PrintStr { rodata_id: rid, len: rlen })
+            }
+            let (rid, rlen) = intern_rodata(mut ctx, "}")
+            fb_emit(mut fb, .PrintStr { rodata_id: rid, len: rlen })
+            j += 2
+            seg_start = j
+            continue
+        }
         if b == '{' && j + 1 < fn_len {
             let next = fmt.byte(j + 1)
             if next == '}' || next == ':' {
@@ -2604,15 +3238,185 @@ priv fn lower_print_macro(
                 while k < fn_len && fmt.byte(k) != '}' {
                     k += 1
                 }
+                let spec_txt = if next == ':' && k > j + 2 {
+                    ml_slice(fmt, j + 2, k)
+                } else {
+                    ""
+                }
+                let (spec_kind, spec_width, spec_prec, spec_pad_zero, has_spec) = ml_parse_fmt_spec(spec_txt)
                 if arg_idx < parts.len() {
                     let arg_txt = ml_trim(parts[arg_idx])
                     arg_idx += 1
+                    let cast_ty = ""
+                    if arg_txt.contains(" as ") {
+                        let as_pos: u64 = arg_txt.len()
+                        let ai: u64 = 0
+                        while ai + 4 <= arg_txt.len() {
+                            if ml_slice(arg_txt, ai, ai + 4) == " as " {
+                                as_pos = ai
+                                break
+                            }
+                            ai += 1
+                        }
+                        if as_pos < arg_txt.len() {
+                            cast_ty = ml_trim(ml_slice(arg_txt, as_pos + 4, arg_txt.len()))
+                            arg_txt = ml_trim(ml_slice(arg_txt, 0, as_pos))
+                        }
+                    }
                     if fb.var_locals.lookup(arg_txt) is .Some(lid) {
-                        fb_emit(mut fb, .PrintInt { src: lid })
+                        let eff_kind: MirFmtKind = if has_spec {
+                            spec_kind
+                        } else if !cast_ty.is_empty() && ml_is_unsigned_type_name(cast_ty) {
+                            .Unsigned
+                        } else {
+                            ml_infer_local_fmt_kind(fb, lid, arg_txt)
+                        }
+                        if eff_kind == .StrSlice && !has_spec {
+                            let (p_l, l_l, _) = fb_extract_ptr_and_len(mut fb, lid)
+                            fb_emit(mut fb, .PrintStrSlice { ptr_local: p_l, len_local: l_l })
+                        } else if eff_kind == .Dec && !has_spec && spec_width == 0 && spec_prec == 0 && !spec_pad_zero {
+                            fb_emit(mut fb, .PrintInt { src: lid })
+                        } else {
+                            fb_emit(mut fb, .PrintFormatted {
+                                val: lid,
+                                kind: eff_kind,
+                                width: spec_width,
+                                prec: spec_prec,
+                                pad_zero: spec_pad_zero,
+                            })
+                        }
+                    } else if arg_txt == "true" || arg_txt == "false" {
+                        let bval = arg_txt == "true"
+                        let tmp = fb_temp(mut fb)
+                        fb_emit(mut fb, .ConstBool { dst: tmp, val: bval })
+                        fb_emit(mut fb, .PrintFormatted {
+                            val: tmp,
+                            kind: if has_spec { spec_kind } else { .Bool },
+                            width: spec_width,
+                            prec: spec_prec,
+                            pad_zero: spec_pad_zero,
+                        })
+                    } else if ml_is_str_or_bstr_lit(arg_txt) {
+                        let lit_s = ml_unescape_str(arg_txt)
+                        let (rid, rlen) = intern_rodata(mut ctx, lit_s)
+                        fb_emit(mut fb, .PrintStr { rodata_id: rid, len: rlen })
+                    } else if arg_txt.len() >= 3 && arg_txt.byte(0) == '\'' && arg_txt.byte(arg_txt.len() - 1) == '\'' {
+                        if ml_parse_int_lit(arg_txt) is .Some(cv) {
+                            let tmp = fb_temp(mut fb)
+                            fb_emit(mut fb, .ConstInt { dst: tmp, val: cv })
+                            fb_emit(mut fb, .PrintFormatted {
+                                val: tmp,
+                                kind: if has_spec { spec_kind } else { .Char },
+                                width: spec_width,
+                                prec: spec_prec,
+                                pad_zero: spec_pad_zero,
+                            })
+                        }
+                    } else if ml_parse_float_bits_typed(arg_txt) is .Some((fbits, _)) {
+                        let tmp = fb_temp(mut fb)
+                        fb_emit(mut fb, .ConstFloatBits { dst: tmp, bits: fbits })
+                        fb.local_is_float.insert(tmp)
+                        fb_emit(mut fb, .PrintFormatted {
+                            val: tmp,
+                            kind: if has_spec { spec_kind } else { .Float },
+                            width: spec_width,
+                            prec: spec_prec,
+                            pad_zero: spec_pad_zero,
+                        })
                     } else if ml_parse_int_lit(arg_txt) is .Some(v) {
                         let tmp = fb_temp(mut fb)
                         fb_emit(mut fb, .ConstInt { dst: tmp, val: v })
-                        fb_emit(mut fb, .PrintInt { src: tmp })
+                        if has_spec || spec_width > 0 || spec_prec > 0 || spec_pad_zero {
+                            fb_emit(mut fb, .PrintFormatted {
+                                val: tmp,
+                                kind: spec_kind,
+                                width: spec_width,
+                                prec: spec_prec,
+                                pad_zero: spec_pad_zero,
+                            })
+                        } else {
+                            fb_emit(mut fb, .PrintInt { src: tmp })
+                        }
+                    } else if arg_txt.starts_with("core::str::from_utf8(") || arg_txt.starts_with("std::str::from_utf8(") || arg_txt.starts_with("str::from_utf8(") {
+                        let inner_s = arg_txt.clone()
+                        if inner_s.ends_with(".to_string()") {
+                            inner_s = ml_trim(ml_slice(inner_s, 0, inner_s.len() - 12))
+                        }
+                        if inner_s.ends_with(".unwrap()") {
+                            inner_s = ml_trim(ml_slice(inner_s, 0, inner_s.len() - 9))
+                        }
+                        let lp: u64 = 0
+                        for pi in 0..inner_s.len() {
+                            if inner_s.byte(pi) == '(' {
+                                lp = pi + 1
+                                break
+                            }
+                        }
+                        let rp = if inner_s.ends_with(")") && inner_s.len() > lp { inner_s.len() - 1 } else { inner_s.len() }
+                        let vname = ml_trim(ml_slice(inner_s, lp, rp))
+                        if vname.starts_with("&mut ") {
+                            vname = ml_trim(ml_slice(vname, 5, vname.len()))
+                        } else if vname.starts_with("&") {
+                            vname = ml_trim(ml_slice(vname, 1, vname.len()))
+                        }
+                        if fb.var_locals.lookup(vname) is .Some(sl_lid) {
+                            let (p_l, l_l, _) = fb_extract_ptr_and_len(mut fb, sl_lid)
+                            fb_emit(mut fb, .PrintStrSlice { ptr_local: p_l, len_local: l_l })
+                        } else {
+                            let (rid, rlen) = intern_rodata(mut ctx, arg_txt)
+                            fb_emit(mut fb, .PrintStr { rodata_id: rid, len: rlen })
+                        }
+                    } else if arg_txt.ends_with("()") && arg_txt.len() > 2 {
+                        let fname = ml_trim(ml_slice(arg_txt, 0, arg_txt.len() - 2))
+                        let short_fn = ml_split_last_segment(fname)
+                        if ctx.fn_symbols.lookup(short_fn) is .Some(sym) {
+                            let ret_ty = match ctx.fn_ret_types.lookup(short_fn) {
+                                .Some(rt) => rt.clone()
+                                .None => ""
+                            }
+                            let is_sl = ml_is_slice_type_name(ret_ty)
+                            let is_fl = ml_is_float_type_name(ret_ty)
+                            let tmp = if is_sl {
+                                fb_temp_sized(mut fb, "__fmt_ret_", 16, 8)
+                            } else {
+                                fb_temp(mut fb)
+                            }
+                            if is_sl {
+                                fb.local_is_slice.insert(tmp)
+                            }
+                            if is_fl {
+                                fb.local_is_float.insert(tmp)
+                            }
+                            fb_emit(mut fb, .CallDirect { dst: tmp, symbol: sym.clone(), args: [] })
+                            if is_sl && !has_spec {
+                                let (p_l, l_l, _) = fb_extract_ptr_and_len(mut fb, tmp)
+                                fb_emit(mut fb, .PrintStrSlice { ptr_local: p_l, len_local: l_l })
+                            } else {
+                                let eff_kind: MirFmtKind = if has_spec {
+                                    spec_kind
+                                } else if is_fl {
+                                    .Float
+                                } else if ml_is_unsigned_type_name(ret_ty) {
+                                    .Unsigned
+                                } else {
+                                    .Dec
+                                }
+                                if eff_kind == .Dec && !has_spec {
+                                    fb_emit(mut fb, .PrintInt { src: tmp })
+                                } else {
+                                    fb_emit(mut fb, .PrintFormatted {
+                                        val: tmp,
+                                        kind: eff_kind,
+                                        width: spec_width,
+                                        prec: spec_prec,
+                                        pad_zero: spec_pad_zero,
+                                    })
+                                }
+                            }
+                        } else {
+                            let (rid, rlen) = intern_rodata(mut ctx, arg_txt)
+                            fb_emit(mut fb, .PrintStr { rodata_id: rid, len: rlen })
+                        }
                     } else if arg_txt.contains(".") {
                         let dot_pos: u64 = 0
                         let found_dot = for di in 0..arg_txt.len() {
@@ -2625,7 +3429,65 @@ priv fn lower_print_macro(
                         }
                         let base_name = if found_dot { ml_trim(ml_slice(arg_txt, 0, dot_pos)) } else { "" }
                         let field_name = if found_dot { ml_trim(ml_slice(arg_txt, dot_pos + 1, arg_txt.len())) } else { "" }
-                        if !base_name.is_empty() && fb.var_locals.lookup(base_name) is .Some(base_lid) {
+                        if !base_name.is_empty() && field_name.contains("(") && field_name.ends_with(")") && fb.var_locals.lookup(base_name) is .Some(base_lid) {
+                            let lp: u64 = 0
+                            for pi in 0..field_name.len() {
+                                if field_name.byte(pi) == '(' {
+                                    lp = pi
+                                    break
+                                }
+                            }
+                            let mname = ml_trim(ml_slice(field_name, 0, lp))
+                            let inner_arg = ml_trim(ml_slice(field_name, lp + 1, field_name.len() - 1))
+                            let base_ty = match fb.var_types.lookup(base_name) {
+                                .Some(t) => ml_strip_ref_prefix(t)
+                                .None => ""
+                            }
+                            if lookup_method_symbol(ctx, base_ty, "", mname) is .Some(msym) {
+                                let self_a = if fb.locals[base_lid.to_u64()].is_ptr {
+                                    base_lid
+                                } else if lookup_struct_layout(ctx, base_ty).is_some() || lookup_enum_layout(ctx, base_ty).is_some() {
+                                    let ptr_t = fb_temp(mut fb)
+                                    fb_emit(mut fb, .AddrOf { dst: ptr_t, local: base_lid })
+                                    ptr_t
+                                } else {
+                                    base_lid
+                                }
+                                let call_args: Vec<u32> = [self_a]
+                                if !inner_arg.is_empty() {
+                                    if fb.var_locals.lookup(inner_arg) is .Some(alid) {
+                                        call_args.push(alid)
+                                    } else if ml_split_two_segments(inner_arg) is .Some((at, ac)) {
+                                        let eff_at = if at == "Self" { fb.self_type_name } else { ml_strip_generics(at) }
+                                        if resolve_assoc_const_val(mut ctx, eff_at, ac) is .Some(cv) {
+                                            let ct = fb_temp(mut fb)
+                                            fb_emit(mut fb, .ConstInt { dst: ct, val: cv })
+                                            call_args.push(ct)
+                                        }
+                                    } else if ml_parse_int_lit(inner_arg) is .Some(iv) {
+                                        let ct = fb_temp(mut fb)
+                                        fb_emit(mut fb, .ConstInt { dst: ct, val: iv })
+                                        call_args.push(ct)
+                                    }
+                                }
+                                let rtmp = fb_temp(mut fb)
+                                fb_emit(mut fb, .CallDirect { dst: rtmp, symbol: msym, args: call_args })
+                                if has_spec || spec_width > 0 || spec_prec > 0 || spec_pad_zero {
+                                    fb_emit(mut fb, .PrintFormatted {
+                                        val: rtmp,
+                                        kind: spec_kind,
+                                        width: spec_width,
+                                        prec: spec_prec,
+                                        pad_zero: spec_pad_zero,
+                                    })
+                                } else {
+                                    fb_emit(mut fb, .PrintInt { src: rtmp })
+                                }
+                            } else {
+                                let (rid, rlen) = intern_rodata(mut ctx, arg_txt)
+                                fb_emit(mut fb, .PrintStr { rodata_id: rid, len: rlen })
+                            }
+                        } else if !base_name.is_empty() && fb.var_locals.lookup(base_name) is .Some(base_lid) {
                             let foff: u64 = 0
                             let fsize: u64 = 8
                             if fb.var_types.lookup(base_name) is .Some(tname) {
@@ -2642,7 +3504,17 @@ priv fn lower_print_macro(
                             } else {
                                 fb_emit(mut fb, .LoadField { dst: tmp, base: base_lid, offset: foff, size: fsize })
                             }
-                            fb_emit(mut fb, .PrintInt { src: tmp })
+                            if has_spec || spec_width > 0 || spec_prec > 0 || spec_pad_zero {
+                                fb_emit(mut fb, .PrintFormatted {
+                                    val: tmp,
+                                    kind: spec_kind,
+                                    width: spec_width,
+                                    prec: spec_prec,
+                                    pad_zero: spec_pad_zero,
+                                })
+                            } else {
+                                fb_emit(mut fb, .PrintInt { src: tmp })
+                            }
                         } else {
                             let (rid, rlen) = intern_rodata(mut ctx, arg_txt)
                             fb_emit(mut fb, .PrintStr { rodata_id: rid, len: rlen })
@@ -3055,6 +3927,17 @@ priv fn lower_call_expr(
         return v_local
     }
 
+    if (callee_base == "core::str::from_utf8" || callee_base == "std::str::from_utf8" || callee_base == "str::from_utf8") && cc >= 2 {
+        let s_t = fb_temp_sized(mut fb, "__utf8_", 16, 8)
+        let s_l = lower_expr(mut ctx, mut fb, ml_child(ctx.ast, call_node, 1), s_t, depth + 1)
+        if s_l != s_t && s_l.to_u64() < fb.locals.len() && fb.locals[s_l.to_u64()].size >= 16 {
+            fb.local_is_slice.insert(s_l)
+            return s_l
+        }
+        fb.local_is_slice.insert(s_t)
+        return s_t
+    }
+
     // Enum tuple variant constructor (e.g. Msg::Add(a, b), Option::Some(v), Result::Ok(v)).
     if ml_split_two_segments(callee_base) is .Some((ename, vname)) {
         if lookup_enum_variant(ctx, ename, vname) is .Some((el, vl)) {
@@ -3280,6 +4163,31 @@ priv fn lower_method_call(
     if mname == "to_bits" && (fb.local_is_float.contains(recv_local) || ml_is_float_type_name(recv_ty_name)) {
         let is_f32 = fb.local_is_f32.contains(recv_local) || ml_is_f32_type_name(recv_ty_name)
         fb_emit(mut fb, .FloatToBits { dst: dst, src: recv_local, is_f32: is_f32 })
+        if dst.to_u64() < fb.locals.len() {
+            fb.locals[dst.to_u64()].ty_id = if is_f32 { quarz_rust_typeck.TY_ID_U32 } else { quarz_rust_typeck.TY_ID_U64 }
+        }
+        return dst
+    }
+    if (mname == "algebraic_add" || mname == "algebraic_sub" || mname == "algebraic_mul" || mname == "algebraic_div" || mname == "algebraic_rem") && cc >= 2 {
+        let rt = fb_temp(mut fb)
+        let rl = lower_expr(mut ctx, mut fb, ml_child(ctx.ast, call_node, 1), rt, depth + 1)
+        let is_f32 = fb.local_is_f32.contains(recv_local) || ml_is_f32_type_name(recv_ty_name)
+        let fop: MirBinKind = if mname == "algebraic_add" {
+            .Add
+        } else if mname == "algebraic_sub" {
+            .Sub
+        } else if mname == "algebraic_mul" {
+            .Mul
+        } else if mname == "algebraic_div" {
+            .Div
+        } else {
+            .Rem
+        }
+        fb_emit(mut fb, .FloatBinOp { dst: dst, op: fop, lhs: recv_local, rhs: rl, is_f32: is_f32 })
+        fb.local_is_float.insert(dst)
+        if is_f32 {
+            fb.local_is_f32.insert(dst)
+        }
         return dst
     }
 
@@ -3300,6 +4208,9 @@ priv fn lower_method_call(
         return dst
     }
     if mname == "unwrap" {
+        if fb.local_is_slice.contains(recv_local) {
+            return recv_local
+        }
         let is_ptr = recv_local.to_u64() < fb.locals.len() && fb.locals[recv_local.to_u64()].is_ptr
         if is_ptr {
             fb_emit(mut fb, .LoadIndirect { dst: dst, ptr_local: recv_local, offset: 8, size: 8 })
@@ -3307,6 +4218,33 @@ priv fn lower_method_call(
             fb_emit(mut fb, .LoadField { dst: dst, base: recv_local, offset: 8, size: 8 })
         }
         return dst
+    }
+    if mname == "to_string" && fb.local_is_slice.contains(recv_local) {
+        let (src_ptr, src_len, _) = fb_extract_ptr_and_len(mut fb, recv_local)
+        let min_cap = fb_temp(mut fb)
+        fb_emit(mut fb, .ConstInt { dst: min_cap, val: 16 })
+        let cap_l = fb_temp(mut fb)
+        fb_emit(mut fb, .CopyLocal { dst: cap_l, src: src_len })
+        let lt_min = fb_temp(mut fb)
+        fb_emit(mut fb, .BinOp { dst: lt_min, op: .Lt, lhs: cap_l, rhs: min_cap })
+        let bump_bb = fb_new_block(mut fb)
+        let alloc_bb = fb_new_block(mut fb)
+        fb_set_term(mut fb, fb.cur_bb, .Branch { cond: lt_min, then_bb: bump_bb, else_bb: alloc_bb })
+        fb.cur_bb = bump_bb
+        fb_emit(mut fb, .CopyLocal { dst: cap_l, src: min_cap })
+        fb_set_term(mut fb, fb.cur_bb, .Goto { target: alloc_bb })
+        fb.cur_bb = alloc_bb
+        let buf_ptr = fb_temp(mut fb)
+        fb_emit(mut fb, .HeapAlloc { dst: buf_ptr, size_local: cap_l })
+        fb_emit(mut fb, .MemCopy { dst_ptr: buf_ptr, src_ptr: src_ptr, len_local: src_len })
+        let owned = fb_temp_sized(mut fb, "__vec_", 24, 8)
+        fb_emit(mut fb, .StoreField { base: owned, offset: 0, size: 8, src: buf_ptr })
+        fb_emit(mut fb, .StoreField { base: owned, offset: 8, size: 8, src: src_len })
+        fb_emit(mut fb, .StoreField { base: owned, offset: 16, size: 8, src: cap_l })
+        fb.local_is_vec.insert(owned)
+        fb.local_is_slice.insert(owned)
+        fb.local_elem_size.insert(owned, 1)
+        return owned
     }
     if mname == "unwrap_or" && cc >= 2 {
         let is_ptr = recv_local.to_u64() < fb.locals.len() && fb.locals[recv_local.to_u64()].is_ptr
@@ -3339,6 +4277,102 @@ priv fn lower_method_call(
         fb_emit(mut fb, .CopyLocal { dst: dst, src: def_l })
         fb_set_term(mut fb, fb.cur_bb, .Goto { target: join_bb })
         fb.cur_bb = join_bb
+        return dst
+    }
+
+    // Iterator methods: .iter(), .iter_mut(), .into_iter(), .chars(), .fold(init, |acc, x| ...).
+    if mname == "iter" || mname == "iter_mut" || mname == "into_iter" || mname == "chars" {
+        let (p_l, l_l, es) = fb_extract_ptr_and_len(mut fb, recv_local)
+        return fb_make_fat_ptr(mut fb, p_l, l_l, if mname == "chars" { 1 } else { es })
+    }
+    if mname == "fold" && cc >= 3 {
+        let (base_iter_node, is_enum, chunks_arg_node, has_chunks, map_closure_node) = ml_unwrap_iter_chain(ctx.src, ctx.ast, recv_node)
+        let init_node = ml_child(ctx.ast, call_node, 1)
+        let closure_node = ml_child(ctx.ast, call_node, 2)
+        let init_l = lower_expr(mut ctx, mut fb, init_node, dst, depth + 1)
+        if init_l != dst {
+            fb_emit(mut fb, .CopyLocal { dst: dst, src: init_l })
+        }
+        let col_t = fb_temp(mut fb)
+        let col_l = lower_expr(mut ctx, mut fb, base_iter_node, col_t, depth + 1)
+        let (col_ptr, col_len, col_es) = fb_extract_ptr_and_len(mut fb, col_l)
+        let idx_l = fb_add_local(mut fb, "__fold_i_${fb.locals.len()}", 8, 8, quarz_rust_typeck.TY_ID_I64, false, false, "")
+        fb_emit(mut fb, .ConstInt { dst: idx_l, val: 0 })
+        let step_l = fb_temp(mut fb)
+        if has_chunks {
+            let cs_t = fb_temp(mut fb)
+            let cs_l = lower_expr(mut ctx, mut fb, chunks_arg_node, cs_t, depth + 1)
+            fb_emit(mut fb, .CopyLocal { dst: step_l, src: cs_l })
+        } else {
+            fb_emit(mut fb, .ConstInt { dst: step_l, val: 1 })
+        }
+        let hdr_bb = fb_new_block(mut fb)
+        let body_bb = fb_new_block(mut fb)
+        let step_bb = fb_new_block(mut fb)
+        let exit_bb = fb_new_block(mut fb)
+        fb_set_term(mut fb, fb.cur_bb, .Goto { target: hdr_bb })
+        fb.cur_bb = hdr_bb
+        let cond_l = fb_temp(mut fb)
+        fb_emit(mut fb, .BinOp { dst: cond_l, op: .Lt, lhs: idx_l, rhs: col_len })
+        fb_set_term(mut fb, fb.cur_bb, .Branch { cond: cond_l, then_bb: body_bb, else_bb: exit_bb })
+        fb.cur_bb = body_bb
+        fb_push_scope(mut fb)
+        if ml_extract_closure_params_and_body(ctx.src, ctx.ast, closure_node) is .Some((fparams, fbody)) {
+            if fparams.len() >= 1 && !fparams[0].is_empty() {
+                fb.var_locals.insert(fparams[0].clone(), dst)
+            }
+            if fparams.len() >= 2 && !fparams[1].is_empty() {
+                let raw_elem = fb_temp(mut fb)
+                if has_chunks {
+                    let slice_l = fb_add_local(mut fb, fparams[1].clone(), 16, 8, quarz_rust_typeck.TY_ID_I64, false, false, "")
+                    fb.local_is_slice.insert(slice_l)
+                    fb.local_elem_size.insert(slice_l, col_es)
+                    let byte_off = fb_temp(mut fb)
+                    if col_es > 1 {
+                        let es_t = fb_temp(mut fb)
+                        fb_emit(mut fb, .ConstInt { dst: es_t, val: col_es.to_i64() })
+                        fb_emit(mut fb, .BinOp { dst: byte_off, op: .Mul, lhs: idx_l, rhs: es_t })
+                    } else {
+                        fb_emit(mut fb, .CopyLocal { dst: byte_off, src: idx_l })
+                    }
+                    let ch_ptr = fb_temp(mut fb)
+                    fb_emit(mut fb, .BinOp { dst: ch_ptr, op: .Add, lhs: col_ptr, rhs: byte_off })
+                    fb_emit(mut fb, .StoreField { base: slice_l, offset: 0, size: 8, src: ch_ptr })
+                    fb_emit(mut fb, .StoreField { base: slice_l, offset: 8, size: 8, src: step_l })
+                    fb.var_locals.insert(fparams[1].clone(), slice_l)
+                } else {
+                    let _ = is_enum
+                    fb_emit(mut fb, .LoadIndex { dst: raw_elem, ptr_local: col_ptr, idx_local: idx_l, elem_size: col_es })
+                    if map_closure_node > 0 {
+                        if ml_extract_closure_params_and_body(ctx.src, ctx.ast, map_closure_node) is .Some((mp, mb)) {
+                            if mp.len() > 0 && !mp[0].is_empty() {
+                                fb.var_locals.insert(mp[0].clone(), raw_elem)
+                            }
+                            let mapped = fb_temp(mut fb)
+                            let mr = lower_expr(mut ctx, mut fb, mb, mapped, depth + 1)
+                            fb.var_locals.insert(fparams[1].clone(), mr)
+                        } else {
+                            fb.var_locals.insert(fparams[1].clone(), raw_elem)
+                        }
+                    } else {
+                        fb.var_locals.insert(fparams[1].clone(), raw_elem)
+                    }
+                }
+            }
+            let res_t = fb_temp(mut fb)
+            let res_l = lower_expr(mut ctx, mut fb, fbody, res_t, depth + 1)
+            fb_emit(mut fb, .CopyLocal { dst: dst, src: res_l })
+        }
+        fb_pop_scope(mut ctx, mut fb)
+        if fb_cur_is_open(fb) {
+            fb_set_term(mut fb, fb.cur_bb, .Goto { target: step_bb })
+        }
+        fb.cur_bb = step_bb
+        let next_i = fb_temp(mut fb)
+        fb_emit(mut fb, .BinOp { dst: next_i, op: .Add, lhs: idx_l, rhs: step_l })
+        fb_emit(mut fb, .CopyLocal { dst: idx_l, src: next_i })
+        fb_set_term(mut fb, fb.cur_bb, .Goto { target: hdr_bb })
+        fb.cur_bb = exit_bb
         return dst
     }
 
@@ -3438,6 +4472,61 @@ priv fn lower_method_call(
         let rt = fb_temp(mut fb)
         let rl = lower_expr(mut ctx, mut fb, ml_child(ctx.ast, call_node, 1), rt, depth + 1)
         fb_emit(mut fb, .BinOp { dst: dst, op: .Mul, lhs: recv_local, rhs: rl })
+        if recv_raw.contains("u128") || ml_trim(ml_node_text(ctx.src, ctx.ast, ml_child(ctx.ast, call_node, 1))).contains("u128") {
+            let mask32 = fb_temp(mut fb)
+            fb_emit(mut fb, .ConstInt { dst: mask32, val: 0xFFFFFFFF })
+            let sh32 = fb_temp(mut fb)
+            fb_emit(mut fb, .ConstInt { dst: sh32, val: 32 })
+            let a0 = fb_temp(mut fb)
+            let a1 = fb_temp(mut fb)
+            let b0 = fb_temp(mut fb)
+            let b1 = fb_temp(mut fb)
+            if recv_local.to_u64() < fb.locals.len() { fb.locals[recv_local.to_u64()].ty_id = quarz_rust_typeck.TY_ID_U64 }
+            if rl.to_u64() < fb.locals.len() { fb.locals[rl.to_u64()].ty_id = quarz_rust_typeck.TY_ID_U64 }
+            fb_emit(mut fb, .BinOp { dst: a0, op: .BitAnd, lhs: recv_local, rhs: mask32 })
+            fb_emit(mut fb, .BinOp { dst: a1, op: .Shr, lhs: recv_local, rhs: sh32 })
+            fb_emit(mut fb, .BinOp { dst: b0, op: .BitAnd, lhs: rl, rhs: mask32 })
+            fb_emit(mut fb, .BinOp { dst: b1, op: .Shr, lhs: rl, rhs: sh32 })
+            let p00 = fb_temp(mut fb)
+            let p01 = fb_temp(mut fb)
+            let p10 = fb_temp(mut fb)
+            let p11 = fb_temp(mut fb)
+            fb_emit(mut fb, .BinOp { dst: p00, op: .Mul, lhs: a0, rhs: b0 })
+            fb_emit(mut fb, .BinOp { dst: p01, op: .Mul, lhs: a0, rhs: b1 })
+            fb_emit(mut fb, .BinOp { dst: p10, op: .Mul, lhs: a1, rhs: b0 })
+            fb_emit(mut fb, .BinOp { dst: p11, op: .Mul, lhs: a1, rhs: b1 })
+            let p00_hi = fb_temp(mut fb)
+            let p01_lo = fb_temp(mut fb)
+            let p01_hi = fb_temp(mut fb)
+            let p10_lo = fb_temp(mut fb)
+            let p10_hi = fb_temp(mut fb)
+            if p00.to_u64() < fb.locals.len() { fb.locals[p00.to_u64()].ty_id = quarz_rust_typeck.TY_ID_U64 }
+            if p01.to_u64() < fb.locals.len() { fb.locals[p01.to_u64()].ty_id = quarz_rust_typeck.TY_ID_U64 }
+            if p10.to_u64() < fb.locals.len() { fb.locals[p10.to_u64()].ty_id = quarz_rust_typeck.TY_ID_U64 }
+            fb_emit(mut fb, .BinOp { dst: p00_hi, op: .Shr, lhs: p00, rhs: sh32 })
+            fb_emit(mut fb, .BinOp { dst: p01_lo, op: .BitAnd, lhs: p01, rhs: mask32 })
+            fb_emit(mut fb, .BinOp { dst: p01_hi, op: .Shr, lhs: p01, rhs: sh32 })
+            fb_emit(mut fb, .BinOp { dst: p10_lo, op: .BitAnd, lhs: p10, rhs: mask32 })
+            fb_emit(mut fb, .BinOp { dst: p10_hi, op: .Shr, lhs: p10, rhs: sh32 })
+            let mid0 = fb_temp(mut fb)
+            let mid = fb_temp(mut fb)
+            let carry = fb_temp(mut fb)
+            fb_emit(mut fb, .BinOp { dst: mid0, op: .Add, lhs: p00_hi, rhs: p01_lo })
+            fb_emit(mut fb, .BinOp { dst: mid, op: .Add, lhs: mid0, rhs: p10_lo })
+            if mid.to_u64() < fb.locals.len() { fb.locals[mid.to_u64()].ty_id = quarz_rust_typeck.TY_ID_U64 }
+            fb_emit(mut fb, .BinOp { dst: carry, op: .Shr, lhs: mid, rhs: sh32 })
+            let h0 = fb_temp(mut fb)
+            let h1 = fb_temp(mut fb)
+            let hi = fb_temp(mut fb)
+            fb_emit(mut fb, .BinOp { dst: h0, op: .Add, lhs: p11, rhs: p01_hi })
+            fb_emit(mut fb, .BinOp { dst: h1, op: .Add, lhs: h0, rhs: p10_hi })
+            fb_emit(mut fb, .BinOp { dst: hi, op: .Add, lhs: h1, rhs: carry })
+            fb.local_u128_hi.insert(dst, hi)
+        }
+        return dst
+    }
+    if mname == "wrapping_neg" {
+        fb_emit(mut fb, .UnOp { dst: dst, op: .Neg, src: recv_local })
         return dst
     }
     if (mname == "checked_add" || mname == "checked_sub" || mname == "checked_mul") && cc >= 2 {
@@ -3495,8 +4584,23 @@ priv fn lower_method_call(
         }
     }
     let self_arg = recv_local
+    let sym_expects_ptr = false
+    for mi in 0..ctx.methods.len() {
+        let me = ctx.methods[mi]
+        if me.symbol == sym {
+            let owner_ty = if me.is_trait_owner {
+                ""
+            } else {
+                ml_strip_generics(ctx.table.impls[me.owner_idx].self_ty_raw)
+            }
+            if !owner_ty.is_empty() && (lookup_struct_layout(ctx, owner_ty).is_some() || lookup_enum_layout(ctx, owner_ty).is_some()) {
+                sym_expects_ptr = true
+            }
+            break
+        }
+    }
     if recv_local.to_u64() < fb.locals.len() && !fb.locals[recv_local.to_u64()].is_ptr {
-        if lookup_method_takes_ref_self(ctx, sym) || lookup_struct_layout(ctx, recv_ty_name).is_some() || lookup_enum_layout(ctx, recv_ty_name).is_some() {
+        if sym_expects_ptr || lookup_method_takes_ref_self(ctx, sym) || lookup_struct_layout(ctx, recv_ty_name).is_some() || lookup_enum_layout(ctx, recv_ty_name).is_some() {
             let ptr_t = fb_temp(mut fb)
             fb_emit(mut fb, .AddrOf { dst: ptr_t, local: recv_local })
             self_arg = ptr_t
@@ -3712,17 +4816,22 @@ priv fn lower_stmt_let(
         }
     }
 
+    let decl_ty_id: u32 = if !declared_ty_raw.is_empty() {
+        let (_, _, tid) = ml_scalar_ty_layout(declared_ty_raw)
+        tid
+    } else {
+        quarz_rust_typeck.TY_ID_I64
+    }
     let local_id = fb_add_local(
         mut fb,
         var_name,
         size,
         align,
-        quarz_rust_typeck.TY_ID_I64,
+        decl_ty_id,
         false,
         false,
         dsym,
     )
-    fb.var_locals.insert(var_name.clone(), local_id)
     if !declared_ty_raw.is_empty() {
         fb.var_types.insert(var_name.clone(), if is_decl_slice || is_decl_vec { declared_ty_raw.clone() } else { declared_ty.clone() })
     }
@@ -3742,6 +4851,7 @@ priv fn lower_stmt_let(
         }
     }
 
+    let bound_local = local_id
     if has_init {
         if ctx.ast.nodes[init_node].kind == .ExprClosure {
             let prev_cidx = ctx.closure_counter
@@ -3750,8 +4860,7 @@ priv fn lower_stmt_let(
             fb.closure_targets.insert(var_name.clone(), csym)
             fb.closure_envs.insert(var_name.clone(), env_ptr)
         } else if ctx.ast.nodes[init_node].kind == .ExprArray {
-            let arr_l = lower_array_expr(mut ctx, mut fb, init_node, decl_elem_size, depth + 1)
-            fb.var_locals.insert(var_name.clone(), arr_l)
+            bound_local = lower_array_expr(mut ctx, mut fb, init_node, decl_elem_size, depth + 1)
         } else {
             let want_f32 = ml_is_f32_type_name(declared_ty_raw)
             let want_f64 = ml_is_float_type_name(declared_ty_raw) && !want_f32
@@ -3762,7 +4871,7 @@ priv fn lower_stmt_let(
             let res_is_f32 = fb.local_is_f32.contains(res)
             if is_fresh_agg && !want_f32 && !want_f64 {
                 // Rebind directly to the properly-sized aggregate/slice/vec/option slot.
-                fb.var_locals.insert(var_name.clone(), res)
+                bound_local = res
             } else if want_f32 && res_is_float && !res_is_f32 && fb_cur_is_open(fb) {
                 fb_emit(mut fb, .FloatCast { dst: local_id, src: res, to_f32: true })
                 fb.local_is_float.insert(local_id)
@@ -3843,6 +4952,7 @@ priv fn lower_stmt_let(
             }
         }
     }
+    fb.var_locals.insert(var_name.clone(), bound_local)
 }
 
 priv fn lower_expr(
@@ -3935,6 +5045,14 @@ priv fn lower_expr(
                 let tname = ml_strip_generics(prefix)
                 let eff_ty = if tname == "Self" { fb.self_type_name } else { tname }
                 if resolve_assoc_const_val(mut ctx, eff_ty, item) is .Some(cv) {
+                    if lookup_struct_layout(ctx, eff_ty) is .Some(sl) {
+                        let s_local = fb_temp_sized(mut fb, "__cstruct_", sl.size, sl.align)
+                        let v_t = fb_temp(mut fb)
+                        fb_emit(mut fb, .ConstInt { dst: v_t, val: cv })
+                        let fsz: u64 = if sl.fields.len() > 0 && sl.fields[0].size > 0 { sl.fields[0].size } else { 8 }
+                        fb_emit(mut fb, .StoreField { base: s_local, offset: 0, size: fsz, src: v_t })
+                        return s_local
+                    }
                     fb_emit(mut fb, .ConstInt { dst: dst, val: cv })
                     return dst
                 }
@@ -3951,6 +5069,13 @@ priv fn lower_expr(
                 }
             }
             let short = ml_split_last_segment(raw)
+            if lookup_const_array(ctx, raw) is .Some((tidx, clen, ces)) {
+                let p_t = fb_temp(mut fb)
+                fb_emit(mut fb, .ConstArrayPtr { dst: p_t, table_idx: tidx })
+                let l_t = fb_temp(mut fb)
+                fb_emit(mut fb, .ConstInt { dst: l_t, val: clen.to_i64() })
+                return fb_make_fat_ptr(mut fb, p_t, l_t, ces)
+            }
             for i in 0..ctx.consts.len() {
                 if ctx.consts[i].name == short {
                     fb_emit(mut fb, .ConstInt { dst: dst, val: ctx.consts[i].val })
@@ -4132,6 +5257,16 @@ priv fn lower_expr(
                 }
                 return dst
             }
+            if bop == .Shr {
+                if fb.local_u128_hi.lookup(lhs_l) is .Some(hi_l) {
+                    if ml_parse_int_lit(ml_trim(ml_node_text(ctx.src, ctx.ast, rhs_node))) is .Some(sh) {
+                        if sh == 64 {
+                            fb_emit(mut fb, .CopyLocal { dst: dst, src: hi_l })
+                            return dst
+                        }
+                    }
+                }
+            }
             fb_emit(mut fb, .BinOp { dst: dst, op: bop, lhs: lhs_l, rhs: rhs_l })
             dst
         }
@@ -4163,7 +5298,8 @@ priv fn lower_expr(
                 let foff: u64 = 0
                 let fsize: u64 = 8
                 if fb.var_types.lookup(base_name) is .Some(tname) {
-                    if lookup_struct_layout(ctx, tname) is .Some(sl) {
+                    let clean_ty = ml_strip_ref_prefix(tname)
+                    if lookup_struct_layout(ctx, clean_ty) is .Some(sl) {
                         if lookup_struct_field(sl, fname) is .Some(fo) {
                             foff = fo.offset
                             fsize = if fo.size == 0 { 8 } else { fo.size }
@@ -4175,6 +5311,10 @@ priv fn lower_expr(
                 } else {
                     fb_emit(mut fb, .StoreField { base: base_l, offset: foff, size: fsize, src: rhs_l })
                 }
+            } else if ctx.ast.nodes[lhs_node].kind == .ExprUnary && ml_child_count(ctx.ast, lhs_node) > 0 && lhs_name.starts_with("*") {
+                let ptr_t = fb_temp(mut fb)
+                let ptr_l = lower_expr(mut ctx, mut fb, ml_child(ctx.ast, lhs_node, 0), ptr_t, depth + 1)
+                fb_emit(mut fb, .StoreIndirect { ptr_local: ptr_l, offset: 0, size: 8, src: rhs_l })
             } else if fb.var_locals.lookup(lhs_name) is .Some(lid) {
                 fb_emit(mut fb, .CopyLocal { dst: lid, src: rhs_l })
             }
@@ -4194,7 +5334,15 @@ priv fn lower_expr(
                 .Some(op) => op
                 .None => .Add
             }
-            if fb.var_locals.lookup(lhs_name) is .Some(lid) {
+            if ctx.ast.nodes[lhs_node].kind == .ExprUnary && ml_child_count(ctx.ast, lhs_node) > 0 && lhs_name.starts_with("*") {
+                let ptr_t = fb_temp(mut fb)
+                let ptr_l = lower_expr(mut ctx, mut fb, ml_child(ctx.ast, lhs_node, 0), ptr_t, depth + 1)
+                let cur_t = fb_temp(mut fb)
+                fb_emit(mut fb, .LoadIndirect { dst: cur_t, ptr_local: ptr_l, offset: 0, size: 8 })
+                let res_t = fb_temp(mut fb)
+                fb_emit(mut fb, .BinOp { dst: res_t, op: bop, lhs: cur_t, rhs: rhs_l })
+                fb_emit(mut fb, .StoreIndirect { ptr_local: ptr_l, offset: 0, size: 8, src: res_t })
+            } else if fb.var_locals.lookup(lhs_name) is .Some(lid) {
                 let tmp = fb_temp(mut fb)
                 if (fb.local_is_float.contains(lid) || fb.local_is_float.contains(rhs_l)) && ml_is_float_bin_op(bop) {
                     let is_f32 = fb.local_is_f32.contains(lid) || fb.local_is_f32.contains(rhs_l)
@@ -4341,6 +5489,9 @@ priv fn lower_expr(
                 fb_emit(mut fb, .LoadIndirect { dst: dst, ptr_local: base_l, offset: foff, size: fsize })
             } else {
                 fb_emit(mut fb, .LoadField { dst: dst, base: base_l, offset: foff, size: fsize })
+            }
+            if dst.to_u64() < fb.locals.len() {
+                fb.locals[dst.to_u64()].ty_id = fty_id
             }
             if ml_ty_id_is_float(fty_id) {
                 fb.local_is_float.insert(dst)
@@ -4490,6 +5641,8 @@ priv fn lower_expr(
                 lower_print_macro(mut ctx, mut fb, expr_id, true)
             } else if raw.starts_with("print!") {
                 lower_print_macro(mut ctx, mut fb, expr_id, false)
+            } else if ml_eval_cfg_macro(raw) is .Some(bval) {
+                fb_emit(mut fb, .ConstBool { dst: dst, val: bval })
             } else {
                 fb_emit(mut fb, .Nop)
             }
@@ -5025,6 +6178,7 @@ priv fn build_lower_ctx(
         methods: [],
         drops: [],
         consts: [],
+        const_arrays: [],
         closure_infos: [],
         closure_counter: 0,
         emitted_funcs: [],
@@ -5052,10 +6206,12 @@ priv fn build_lower_ctx(
     }
     seed_builtin_enums(mut ctx)
 
-    // 3. Collect free const definitions with integer values.
+    // 3. Collect free const definitions (integer scalars and const array/byte-string tables).
     for i in 0..ctx.table.consts.len() {
         let c = ctx.table.consts[i]
-        if ml_parse_int_lit(c.init_raw) is .Some(v) {
+        if ml_parse_const_array(c.name, c.raw_ty, c.init_raw) is .Some(ca) {
+            ctx.const_arrays.push(ca)
+        } else if ml_parse_int_lit(c.init_raw) is .Some(v) {
             ctx.consts.push(ConstEntry { name: c.name.clone(), val: v })
         }
     }
@@ -5238,6 +6394,7 @@ priv fn lower_ast_to_typed_mir_impl(
         is_lib: is_lib,
         funcs: ctx.emitted_funcs,
         rodata: ctx.rodata,
+        const_arrays: ctx.const_arrays,
         struct_layouts: ctx.struct_layouts,
         enum_layouts: ctx.enum_layouts,
         closures: ctx.closure_infos,
