@@ -1,7 +1,7 @@
 # Architecture
 
 Quarz is a single-workspace, 100% Pure Blood `v0.0.23` repository rooted at [`/blood/workspace.blood`](/blood/workspace.blood).
-The workspace holds **155 packages** (`887` `.blood` source files) written exclusively in Pure Blood. On the Wave 38 unified build (`feat/w38-unified`), native tests pass **2,601/2,601** with **918/918** live E2E checks and **0** lint findings.
+The workspace holds **155 packages** (`887` `.blood` source files) written exclusively in Pure Blood. On the Wave 38 unified build (`feat/w38-unified`), native tests pass **2,604/2,604** with **918/918** live E2E checks and **0** lint findings.
 
 ## Workspace Layout
 

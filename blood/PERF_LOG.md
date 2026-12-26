@@ -5,9 +5,9 @@ All measurements use `--release --opt 3` pure-Blood binaries built from Blood so
 
 ---
 
-## Wave 38: `2,601/2,601` Native Tests, `18/18` Real-LLVM `typeck`/`mir` + `3/18` `RUN_PARITY`, `7,595` Bevy+Alagaësia LLVM `-O3` Functions & `161`-Symbol `quarz_std_llvm` (`feat/w38-unified`, Blood `v0.0.23`)
+## Wave 38: `2,604/2,604` Native Tests, `18/18` Real-LLVM `typeck`/`mir` + `3/18` `RUN_PARITY`, `7,595` Bevy+Alagaësia LLVM `-O3` Functions & `161`-Symbol `quarz_std_llvm` (`feat/w38-unified`, Blood `v0.0.23`)
 
-- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,601/2,601 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)**; RO corpus `quarz fmt --check` **0/488 diffs**.
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,604/2,604 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)**; RO corpus `quarz fmt --check` **0/488 diffs**.
 - **Binary:** `quarz` (`17 MB`, `--release --opt 3`), **155** Pure Blood packages (`887` `.blood` files, `0` non-Blood files).
 - **Wave 38 highlights:** unified `quarz_rust_typeck` (`44/44`) + `quarz_real_crates_llvm` (`12/12`) reached **`parse 18/18`**, **`typeck 18/18`** (`100%`), **`mir 18/18`** (`100%`), **`O0 3/18`**, **`O3 3/18`**, **`oracle 18/18`**, and **`parity 3/18`** (`cfg-if` `60 ms`/`6,376 B`, `fnv` `68 ms`/`6,888 B`, `unicode-ident` `78 ms`/`6,768 B`, byte-exact stdout against `rustc 1.95.0 -O`); `quarz_bevy_llvm` (`7/7`) lowered **`7,595` real compiled LLVM `-O3` functions** (`7,470` Bevy Wave 0-3 + `125` `Alagaësia: World` Wave 10, `208,805 B` `.text`, `7,613` global symbols) across `18/18` non-stub `.rlib`s; `quarz_std_llvm` grew to **`161` cached LLVM `-O3` symbols** and `quarz_workspace_builder` wired live `.so` proc-macro `dlopen`/`dlsym` expansion; O(V+E) cycle-guarded memoized ADT layout (`layout.blood`) and O(F+C) `Set`/`Map` symbol resolution (`sym_resolve.blood`) eliminated the `memchr` timeout (`>240 s -> 0.37 s`, full 18-crate suite in `15.8 s`).
 
@@ -17,7 +17,7 @@ All measurements use `--release --opt 3` pure-Blood binaries built from Blood so
 | **`quarz_bevy_llvm` RO Bevy + `Alagaësia: World` `-O3`** | `1,105` fns (`11` Bevy crates, `40,139 B`) | **`7,595` real LLVM `-O3` fns (`18/18` crates, `208,805 B` `.text`, `7,613` global syms)** | **`6.9x` jump (`7,470` Bevy + `125` `Alagaësia: World`)** |
 | **`quarz_std_llvm` + Proc-Macro `.so` + `mir_codegen` Perf** | `129` symbols | **`161` symbols + live `.so` workspace proc-macros + O(V+E) `layout.blood` + O(F+C) `sym_resolve.blood`** | **+32 std symbols + `memchr` `>240 s -> 0.37 s`** |
 | Master E2E suite (`quarz e2e-test run`) | `918/918` | **`918/918`** | 100% live E2E pass (`0/488` RO fmt diffs) |
-| Native workspace test suite (`--all-reaching --engine native`) | `2,581/2,581` | **`2,601/2,601`** | **2,600+ native test milestone (+20 tests)** |
+| Native workspace test suite (`--all-reaching --engine native`) | `2,581/2,581` | **`2,604/2,604`** | **2,600+ native test milestone (+23 tests)** |
 
 ---
 

@@ -2,7 +2,7 @@
 
 Interactive charts and scoreboard: **[quarz.xenoo.dev](https://quarz.xenoo.dev)**
 
-Verified `--release --opt 3` measurements from `quarz 0.1.0 (pure blood v0.0.23)` (`17 MB` binary, Pure Blood Rust 1.101.0 frontend + LLVM IR / `lld` backend & optional fast native dev backend, **2,601/2,601** native tests, **918/918** live E2E scenarios, **0** lint findings, **155** Pure Blood packages).
+Verified `--release --opt 3` measurements from `quarz 0.1.0 (pure blood v0.0.23)` (`17 MB` binary, Pure Blood Rust 1.101.0 frontend + LLVM IR / `lld` backend & optional fast native dev backend, **2,604/2,604** native tests, **918/918** live E2E scenarios, **0** lint findings, **155** Pure Blood packages).
 
 **Host:** Linux 7.3.10 x86-64, AMD Ryzen 5 7600 (6-Core / 12 logical CPUs). Baseline tools: `rustc 1.95.0`, `cargo 1.95.0`, `rustfmt 1.9.0`.
 **Raw records:** [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md), [`/blood/BENCHMARKS.md`](/blood/BENCHMARKS.md), [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md).
