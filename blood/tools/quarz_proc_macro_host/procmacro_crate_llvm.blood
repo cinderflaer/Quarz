@@ -1,0 +1,1010 @@
+namespace quarz_proc_macro_host
+
+// Pure-Blood proc-macro crate compiler driver emitting LLVM 21 opaque-ptr IR
+// embedding the `quarz_pm_ts_*` TokenStream ABI runtime alongside discovered
+// proc-macro entrypoints, plus a concrete Rust-fn -> LLVM 21 `.rlib` extractor.
+
+/// Result metadata for a cached proc-macro `.so` compiled with `quarz_pm_ts_*` embedded.
+@derive(Eq, Show)
+pub struct PmCrateSoResult {
+    pub so_path: str
+    pub cache_key: str
+    pub cache_hit: bool
+    pub entries: Vec<ProcMacroEntrySpec>
+    pub derive_macros: Vec<str>
+    pub attribute_macros: Vec<str>
+    pub fn_macros: Vec<str>
+    pub llvm_ir_bytes: u64
+    pub has_ts_abi: bool
+}
+
+/// Discovered proc-macro entrypoints and parser stats for a crate source.
+pub struct PmCrateMacroDiscovery {
+    pub entries: Vec<ProcMacroEntrySpec>
+    pub parse_errors: u64
+    pub item_fn_count: u64
+}
+
+/// Output and blocker statistics for `pm_extract_and_emit_crate_rlib_ir`.
+pub struct PmRlibIrResult {
+    pub ir: str
+    pub total_fns: u64
+    pub lowered_fns: u64
+    pub skipped_fns: u64
+    pub skip_generic: u64
+    pub skip_async_or_unsafe: u64
+    pub skip_complex_sig: u64
+    pub skip_complex_body: u64
+    pub skip_trait_or_extern: u64
+    pub skip_duplicate: u64
+    pub skip_other: u64
+    pub sample_blocker: str
+}
+
+priv fn pmcl_byte_to_str(b: u8) -> str {
+    let buf = std.bytes.Bytes.with_capacity(1)
+    buf.push_byte(b)
+    buf.to_str() catch { std.Malformed => "?" }
+}
+
+priv fn pmcl_hex_byte(b: u8) -> str {
+    let hi = (b >> 4) & 0x0F
+    let lo = b & 0x0F
+    let h_c: u8 = if hi < 10 { '0' + hi } else { 'a' + (hi - 10) }
+    let l_c: u8 = if lo < 10 { '0' + lo } else { 'a' + (lo - 10) }
+    "${pmcl_byte_to_str(h_c)}${pmcl_byte_to_str(l_c)}"
+}
+
+priv fn pmcl_escape_ir_bytes(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 32 && b <= 126 && b != 34 && b != 92 {
+            out.push(pmcl_byte_to_str(b))
+        } else {
+            out.push("\\")
+            out.push(pmcl_hex_byte(b))
+        }
+    }
+    out
+}
+
+priv fn pmcl_slice(src: str, start: u64, end: u64) -> str {
+    pmso_slice_clamped(src, start, end)
+}
+
+priv fn pmcl_starts_with(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() { return false }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn pmcl_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn pmcl_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn pmcl_is_id_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn pmcl_is_id_cont(b: u8) -> bool {
+    pmcl_is_id_start(b) || pmcl_is_digit(b)
+}
+
+priv fn pmcl_trim_ws(s: str) -> str {
+    let n = s.len()
+    let lo: u64 = 0
+    while lo < n && pmcl_is_ws(s.byte(lo)) {
+        lo += 1
+    }
+    let hi = n
+    while hi > lo && pmcl_is_ws(s.byte(hi - 1)) {
+        hi -= 1
+    }
+    pmcl_slice(s, lo, hi)
+}
+
+priv fn pmcl_extract_fn_name_from_slice(fn_src: str) -> str {
+    let n = fn_src.len()
+    let i: u64 = 0
+    while i + 2 <= n {
+        if fn_src.byte(i) == 'f' && fn_src.byte(i + 1) == 'n' {
+            let prev_ok = i == 0 || !pmcl_is_id_cont(fn_src.byte(i - 1))
+            let next_ok = i + 2 < n && pmcl_is_ws(fn_src.byte(i + 2))
+            if prev_ok && next_ok {
+                let j = i + 2
+                while j < n && pmcl_is_ws(fn_src.byte(j)) {
+                    j += 1
+                }
+                let start = j
+                while j < n && pmcl_is_id_cont(fn_src.byte(j)) {
+                    j += 1
+                }
+                if j > start {
+                    return pmcl_slice(fn_src, start, j)
+                }
+            }
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn pmcl_extract_derive_trait_from_attr(attr_src: str) -> str {
+    let n = attr_src.len()
+    let pos: u64 = 0
+    while pos < n && attr_src.byte(pos) != '(' {
+        pos += 1
+    }
+    if pos >= n { return "" }
+    pos += 1
+    while pos < n && pmcl_is_ws(attr_src.byte(pos)) {
+        pos += 1
+    }
+    let start = pos
+    while pos < n && pmcl_is_id_cont(attr_src.byte(pos)) {
+        pos += 1
+    }
+    if pos > start {
+        pmcl_slice(attr_src, start, pos)
+    } else {
+        ""
+    }
+}
+
+/// Discovers `#[proc_macro_derive(...)]`, `#[proc_macro_attribute]`, and `#[proc_macro]`
+/// entrypoints by parsing `rust_src` with `quarz_rust_parser`.
+pub fn pm_discover_macros_via_parser(rust_src: str) -> PmCrateMacroDiscovery {
+    let ast = quarz_rust_parser.parse(rust_src)
+    let entries: Vec<ProcMacroEntrySpec> = []
+    let fn_count: u64 = 0
+
+    for ni in 0..ast.nodes.len() {
+        let node = ast.nodes[ni]
+        if node.kind != .ItemFn {
+            continue
+        }
+        fn_count += 1
+        let fn_name = ""
+        let found_kind: Option<ProcMacroSoKind> = .None
+        let derive_trait = ""
+        let max_attr_end = node.start
+
+        for ci in 0..node.child_len {
+            let child_id = ast.children[node.child_start + ci]
+            let ch = ast.nodes[child_id]
+            if ch.kind == .Attr {
+                let attr_txt = pmcl_slice(rust_src, ch.start, ch.end)
+                if attr_txt.contains("proc_macro_derive") {
+                    found_kind = .Some(.Derive)
+                    derive_trait = pmcl_extract_derive_trait_from_attr(attr_txt)
+                } else if attr_txt.contains("proc_macro_attribute") {
+                    found_kind = .Some(.Attribute)
+                } else if attr_txt.contains("proc_macro") {
+                    found_kind = .Some(.FunctionLike)
+                }
+                if ch.end > max_attr_end {
+                    max_attr_end = ch.end
+                }
+            }
+        }
+
+        match found_kind {
+            .Some(kind) => {
+                let sig_src = pmcl_slice(rust_src, max_attr_end, node.end)
+                fn_name = pmcl_extract_fn_name_from_slice(sig_src)
+                if fn_name.is_empty() {
+                    fn_name = pmcl_extract_fn_name_from_slice(pmcl_slice(rust_src, node.start, node.end))
+                }
+                if !fn_name.is_empty() {
+                    let final_trait = if kind == .Derive && derive_trait.is_empty() {
+                        fn_name.clone()
+                    } else {
+                        derive_trait.clone()
+                    }
+                    entries.push(ProcMacroEntrySpec {
+                        name: fn_name,
+                        kind: kind,
+                        derive_trait: final_trait,
+                    })
+                }
+            }
+            .None => {}
+        }
+    }
+
+    // Fallback: if parser did not attach attrs as ItemFn children, reuse the scanner.
+    if entries.is_empty() {
+        let fallback = pmso_parse_exported_macros(rust_src)
+        for i in 0..fallback.len() {
+            entries.push(fallback[i].clone())
+        }
+    }
+
+    PmCrateMacroDiscovery {
+        entries: entries,
+        parse_errors: ast.errors.len(),
+        item_fn_count: fn_count,
+    }
+}
+
+priv fn pmcl_entry_symbol(e: ProcMacroEntrySpec) -> str {
+    let safe = pmso_sanitize_token(e.name)
+    match e.kind {
+        .Derive => "quarz_pm_derive_${pmso_sanitize_token(e.derive_trait)}"
+        .Attribute => "quarz_pm_attr_${safe}"
+        .FunctionLike => "quarz_pm_fn_${safe}"
+    }
+}
+
+priv fn pmcl_entry_header(e: ProcMacroEntrySpec) -> str {
+    match e.kind {
+        .Derive => "/* derive:${e.derive_trait} */ "
+        .Attribute => "/* attr:${e.name} */ "
+        .FunctionLike => "/* macro:${e.name} */ "
+    }
+}
+
+/// Emits a combined LLVM 21 opaque-ptr IR module containing both the full
+/// `quarz_pm_ts_*` TokenStream C-ABI runtime and every discovered proc-macro
+/// entrypoint calling `quarz_pm_ts_parse`/`len`/`serialize`/`free` with strict
+/// `0 <= written <= out_cap` guards.
+pub fn pm_emit_crate_so_ll(entries: [ProcMacroEntrySpec]) -> str {
+    let ir = emit_token_tree_abi_ll()
+    ir.push("\n; === Proc-macro crate entrypoints (using quarz_pm_ts_*) ===\n\n")
+    ir.push("define i64 @quarz_pm_crate_entry_count() {\n")
+    ir.push("  ret i64 ${pmso_u64_to_str(entries.len())}\n")
+    ir.push("}\n\n")
+
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let sym = pmcl_entry_symbol(e)
+        let hdr = pmcl_entry_header(e)
+        let hdr_len = hdr.len()
+        let hdr_esc = pmcl_escape_ir_bytes(hdr)
+        let idx_s = pmso_u64_to_str(i)
+        let gname = "@.pmcl_hdr_${idx_s}"
+
+        ir.push("${gname} = private unnamed_addr constant [${pmso_u64_to_str(hdr_len)} x i8] c\"${hdr_esc}\"\n")
+        ir.push("define i64 @${sym}(ptr %in_ptr, i64 %in_len, ptr %out_ptr, i64 %out_cap) {\n")
+        ir.push("entry:\n")
+        ir.push("  %neg_in = icmp slt i64 %in_len, 0\n")
+        ir.push("  %neg_cap = icmp slt i64 %out_cap, 0\n")
+        ir.push("  %out_null = icmp eq ptr %out_ptr, null\n")
+        ir.push("  %in_null = icmp eq ptr %in_ptr, null\n")
+        ir.push("  %in_pos = icmp sgt i64 %in_len, 0\n")
+        ir.push("  %bad_in = and i1 %in_null, %in_pos\n")
+        ir.push("  %b0 = or i1 %neg_in, %neg_cap\n")
+        ir.push("  %b1 = or i1 %out_null, %bad_in\n")
+        ir.push("  %bad = or i1 %b0, %b1\n")
+        ir.push("  br i1 %bad, label %err, label %parse\n")
+        ir.push("parse:\n")
+        ir.push("  %ts = call ptr @quarz_pm_ts_parse(ptr %in_ptr, i64 %in_len, i64 128)\n")
+        ir.push("  %ts_null = icmp eq ptr %ts, null\n")
+        ir.push("  br i1 %ts_null, label %err, label %chk_len\n")
+        ir.push("chk_len:\n")
+        ir.push("  %tok_len = call i64 @quarz_pm_ts_len(ptr %ts)\n")
+        ir.push("  %len_bad = icmp slt i64 %tok_len, 0\n")
+        ir.push("  br i1 %len_bad, label %err_free, label %chk_hdr\n")
+        ir.push("chk_hdr:\n")
+        ir.push("  %hdr_fits = icmp sge i64 %out_cap, ${pmso_u64_to_str(hdr_len)}\n")
+        ir.push("  br i1 %hdr_fits, label %emit_hdr, label %err_free\n")
+        ir.push("emit_hdr:\n")
+        if hdr_len > 0 {
+            ir.push("  call void @llvm.memcpy.p0.p0.i64(ptr %out_ptr, ptr ${gname}, i64 ${pmso_u64_to_str(hdr_len)}, i1 false)\n")
+        }
+        ir.push("  %rem = sub i64 %out_cap, ${pmso_u64_to_str(hdr_len)}\n")
+        ir.push("  %dst = getelementptr i8, ptr %out_ptr, i64 ${pmso_u64_to_str(hdr_len)}\n")
+        ir.push("  %w = call i64 @quarz_pm_ts_serialize(ptr %ts, ptr %dst, i64 %rem)\n")
+        ir.push("  call void @quarz_pm_ts_free(ptr %ts)\n")
+        ir.push("  %w_neg = icmp slt i64 %w, 0\n")
+        ir.push("  %w_gt = icmp sgt i64 %w, %rem\n")
+        ir.push("  %w_bad = or i1 %w_neg, %w_gt\n")
+        ir.push("  br i1 %w_bad, label %err, label %chk_total\n")
+        ir.push("chk_total:\n")
+        ir.push("  %total = add i64 ${pmso_u64_to_str(hdr_len)}, %w\n")
+        ir.push("  %t_neg = icmp slt i64 %total, 0\n")
+        ir.push("  %t_gt = icmp sgt i64 %total, %out_cap\n")
+        ir.push("  %t_bad = or i1 %t_neg, %t_gt\n")
+        ir.push("  br i1 %t_bad, label %err, label %ok\n")
+        ir.push("ok:\n")
+        ir.push("  ret i64 %total\n")
+        ir.push("err_free:\n")
+        ir.push("  call void @quarz_pm_ts_free(ptr %ts)\n")
+        ir.push("  br label %err\n")
+        ir.push("err:\n")
+        ir.push("  ret i64 -1\n")
+        ir.push("}\n\n")
+    }
+    ir
+}
+
+/// Compiles a proc-macro crate into a cached `-shared -fPIC -O3` `.so` plugin
+/// embedding both `quarz_pm_ts_*` and the discovered proc-macro entrypoints.
+pub fn compile_proc_macro_crate_with_ts_abi_cached(
+    crate_name: str,
+    rust_src: str,
+    cache_dir: str,
+) -> Result<PmCrateSoResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if crate_name.trim().is_empty() {
+        return .Err("crate_name must not be empty")
+    }
+    if cache_dir.trim().is_empty() {
+        return .Err("cache_dir must not be empty")
+    }
+    let disc = pm_discover_macros_via_parser(rust_src)
+    if disc.entries.is_empty() {
+        return .Err("no exported proc-macro entrypoints found")
+    }
+    let cache_key = pmso_compute_cache_key("ts_abi_v1:${crate_name}", rust_src)
+    let safe_name = pmso_sanitize_token(crate_name)
+    let so_path = pmso_join_path(cache_dir, "${safe_name}-ts-${cache_key}.so")
+    let ir = pm_emit_crate_so_ll(disc.entries.view_of())
+    let (derive_macros, attribute_macros, fn_macros) = pmso_partition_macro_names(disc.entries.view_of())
+
+    if pmso_fs_exists(so_path) {
+        return .Ok(PmCrateSoResult {
+            so_path: so_path,
+            cache_key: cache_key,
+            cache_hit: true,
+            entries: disc.entries,
+            derive_macros: derive_macros,
+            attribute_macros: attribute_macros,
+            fn_macros: fn_macros,
+            llvm_ir_bytes: ir.len(),
+            has_ts_abi: true,
+        })
+    }
+
+    let dir_err = ""
+    std.sys.Fs.make_dir_all(cache_dir) catch {
+        std.sys.IoError { .. } => {
+            dir_err = "failed to create proc-macro cache directory"
+        }
+    }
+    if !dir_err.is_empty() {
+        return .Err(dir_err)
+    }
+
+    let clang = match pmso_discover_clang() {
+        .Ok(c) => c
+        .Err(e) => return .Err(e)
+    }
+    let pid_s = pmso_u64_to_str(std.sys.Process.pid().to_u64())
+    let ll_path = pmso_join_path(cache_dir, ".tmp-${safe_name}-${pid_s}.ll")
+    std.sys.Fs.write(ll_path, std.bytes.of_str(ir)) catch {
+        std.sys.IoError { .. } => return .Err("failed to write combined proc-macro LLVM IR")
+    }
+    let args: [str] = ["-shared", "-fPIC", "-O3", "-o", so_path.clone(), ll_path.clone()]
+    let res = pmso_run_cmd(clang, args)
+    pmso_rm_quiet(ll_path)
+    match res {
+        .Ok(_) => .Ok(PmCrateSoResult {
+            so_path: so_path,
+            cache_key: cache_key,
+            cache_hit: false,
+            entries: disc.entries,
+            derive_macros: derive_macros,
+            attribute_macros: attribute_macros,
+            fn_macros: fn_macros,
+            llvm_ir_bytes: ir.len(),
+            has_ts_abi: true,
+        })
+        .Err(msg) => .Err("failed to compile proc-macro crate .so: ${msg}")
+    }
+}
+
+// =========================================================================
+// Concrete Rust function -> LLVM 21 opaque-ptr `.rlib` IR extractor
+// =========================================================================
+
+priv struct ScalarType {
+    pub llvm_ty: str
+    pub bits: u64
+    pub is_signed: bool
+    pub is_void: bool
+}
+
+priv fn pmcl_map_scalar_type(raw: str) -> Option<ScalarType> {
+    let t = pmcl_trim_ws(raw)
+    if t == "i8" { return .Some(ScalarType { llvm_ty: "i8", bits: 8, is_signed: true, is_void: false }) }
+    if t == "u8" { return .Some(ScalarType { llvm_ty: "i8", bits: 8, is_signed: false, is_void: false }) }
+    if t == "i16" { return .Some(ScalarType { llvm_ty: "i16", bits: 16, is_signed: true, is_void: false }) }
+    if t == "u16" { return .Some(ScalarType { llvm_ty: "i16", bits: 16, is_signed: false, is_void: false }) }
+    if t == "i32" { return .Some(ScalarType { llvm_ty: "i32", bits: 32, is_signed: true, is_void: false }) }
+    if t == "u32" || t == "char" { return .Some(ScalarType { llvm_ty: "i32", bits: 32, is_signed: false, is_void: false }) }
+    if t == "i64" || t == "isize" { return .Some(ScalarType { llvm_ty: "i64", bits: 64, is_signed: true, is_void: false }) }
+    if t == "u64" || t == "usize" { return .Some(ScalarType { llvm_ty: "i64", bits: 64, is_signed: false, is_void: false }) }
+    if t == "bool" { return .Some(ScalarType { llvm_ty: "i1", bits: 1, is_signed: false, is_void: false }) }
+    if t == "()" || t.is_empty() { return .Some(ScalarType { llvm_ty: "void", bits: 0, is_signed: false, is_void: true }) }
+    .None
+}
+
+priv struct RlibParam {
+    pub name: str
+    pub ty: ScalarType
+}
+
+priv struct RlibIrCtx {
+    pub ir: str
+    pub next_reg: u64
+    pub params: Vec<RlibParam>
+    pub locals: Vec<RlibParam>
+}
+
+priv fn pmcl_ctx_fresh(mut ctx: RlibIrCtx) -> str {
+    let id = ctx.next_reg
+    ctx.next_reg += 1
+    "%r${pmso_u64_to_str(id)}"
+}
+
+priv fn pmcl_ctx_lookup(ctx: RlibIrCtx, name: str) -> Option<(str, ScalarType)> {
+    // Search locals in reverse order for inner shadowing.
+    let li = ctx.locals.len()
+    while li > 0 {
+        li -= 1
+        if ctx.locals[li].name == name {
+            return .Some(("%loc_${pmso_sanitize_token(name)}", ctx.locals[li].ty.clone()))
+        }
+    }
+    for i in 0..ctx.params.len() {
+        if ctx.params[i].name == name {
+            return .Some(("%arg_${pmso_sanitize_token(name)}", ctx.params[i].ty.clone()))
+        }
+    }
+    .None
+}
+
+priv fn pmcl_parse_int_lit(raw: str) -> Option<i64> {
+    let t = pmcl_trim_ws(raw)
+    if t.is_empty() { return .None }
+    let neg = false
+    let i: u64 = 0
+    if t.byte(0) == '-' {
+        neg = true
+        i = 1
+    }
+    if i >= t.len() { return .None }
+    if pmcl_starts_with(pmcl_slice(t, i, t.len()), "0x") || pmcl_starts_with(pmcl_slice(t, i, t.len()), "0X") {
+        i += 2
+        if i >= t.len() { return .None }
+        let acc: u64 = 0
+        let digits: u64 = 0
+        while i < t.len() {
+            let b = t.byte(i)
+            if b == '_' { i += 1; continue }
+            if b >= '0' && b <= '9' {
+                acc = acc * 16 + (b - '0').to_u64()
+                digits += 1
+            } else if b >= 'a' && b <= 'f' {
+                acc = acc * 16 + (10 + b - 'a').to_u64()
+                digits += 1
+            } else if b >= 'A' && b <= 'F' {
+                acc = acc * 16 + (10 + b - 'A').to_u64()
+                digits += 1
+            } else {
+                break
+            }
+            i += 1
+        }
+        if digits == 0 { return .None }
+        let v = acc.to_i64()
+        return .Some(if neg { 0 - v } else { v })
+    }
+    let acc: u64 = 0
+    let digits: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == '_' { i += 1; continue }
+        if pmcl_is_digit(b) {
+            acc = acc * 10 + (b - '0').to_u64()
+            digits += 1
+            i += 1
+        } else {
+            break
+        }
+    }
+    if digits == 0 { return .None }
+    let v = acc.to_i64()
+    .Some(if neg { 0 - v } else { v })
+}
+
+priv fn pmcl_i64_to_str(val: i64) -> str {
+    if val < 0 {
+        let pos = (0 - val).to_u64()
+        "-${pmso_u64_to_str(pos)}"
+    } else {
+        pmso_u64_to_str(val.to_u64())
+    }
+}
+
+priv fn pmcl_emit_cast(mut ctx: RlibIrCtx, val: str, from_ty: ScalarType, to_ty: ScalarType) -> Result<str, str> {
+    if to_ty.is_void { return .Ok("") }
+    if from_ty.is_void { return .Err("cannot cast void to scalar") }
+    if from_ty.bits == to_ty.bits { return .Ok(val.clone()) }
+    let reg = pmcl_ctx_fresh(mut ctx)
+    if from_ty.bits < to_ty.bits {
+        let op = if from_ty.is_signed && from_ty.bits > 1 { "sext" } else { "zext" }
+        ctx.ir.push("  ${reg} = ${op} ${from_ty.llvm_ty} ${val} to ${to_ty.llvm_ty}\n")
+    } else {
+        ctx.ir.push("  ${reg} = trunc ${from_ty.llvm_ty} ${val} to ${to_ty.llvm_ty}\n")
+    }
+    .Ok(reg)
+}
+
+priv fn pmcl_lower_expr(
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    node_id: u64,
+    expected_ty: ScalarType,
+    mut ctx: RlibIrCtx,
+) -> Result<(str, ScalarType), str> {
+    let n = ast.nodes[node_id]
+    match n.kind {
+        .ExprParen => {
+            if n.child_len != 1 { return .Err("empty paren expr") }
+            pmcl_lower_expr(ast, src, ast.children[n.child_start], expected_ty, mut ctx)
+        }
+        .ExprLit => {
+            let txt = pmcl_trim_ws(pmcl_slice(src, n.start, n.end))
+            if txt == "true" {
+                return .Ok(("1", ScalarType { llvm_ty: "i1", bits: 1, is_signed: false, is_void: false }))
+            }
+            if txt == "false" {
+                return .Ok(("0", ScalarType { llvm_ty: "i1", bits: 1, is_signed: false, is_void: false }))
+            }
+            match pmcl_parse_int_lit(txt) {
+                .Some(v) => {
+                    let target = if expected_ty.is_void {
+                        ScalarType { llvm_ty: "i64", bits: 64, is_signed: true, is_void: false }
+                    } else {
+                        expected_ty.clone()
+                    }
+                    .Ok((pmcl_i64_to_str(v), target))
+                }
+                .None => .Err("unsupported literal")
+            }
+        }
+        .ExprIdent => {
+            let name = pmcl_trim_ws(pmcl_slice(src, n.start, n.end))
+            match pmcl_ctx_lookup(ctx, name) {
+                .Some((ptr_or_val, ty)) => {
+                    if pmcl_starts_with(ptr_or_val, "%loc_") {
+                        let reg = pmcl_ctx_fresh(mut ctx)
+                        ctx.ir.push("  ${reg} = load ${ty.llvm_ty}, ptr ${ptr_or_val}\n")
+                        .Ok((reg, ty))
+                    } else {
+                        .Ok((ptr_or_val, ty))
+                    }
+                }
+                .None => .Err("unresolved ident")
+            }
+        }
+        .ExprUnary => {
+            if n.child_len != 1 { return .Err("bad unary arity") }
+            let op_code = n.aux
+            let .Ok((val, ty)) = pmcl_lower_expr(ast, src, ast.children[n.child_start], expected_ty, mut ctx) else {
+                return .Err("unary operand unsupported")
+            }
+            if ty.is_void { return .Err("unary on void") }
+            let reg = pmcl_ctx_fresh(mut ctx)
+            if op_code == 1 {
+                ctx.ir.push("  ${reg} = sub ${ty.llvm_ty} 0, ${val}\n")
+                .Ok((reg, ty))
+            } else if op_code == 2 {
+                let all_ones = if ty.bits == 1 { "1" } else { "-1" }
+                ctx.ir.push("  ${reg} = xor ${ty.llvm_ty} ${val}, ${all_ones}\n")
+                .Ok((reg, ty))
+            } else {
+                .Err("unsupported unary op")
+            }
+        }
+        .ExprBinary => {
+            if n.child_len != 2 { return .Err("bad binary arity") }
+            let op_code = n.aux
+            let .Ok((lv, lt)) = pmcl_lower_expr(ast, src, ast.children[n.child_start], expected_ty, mut ctx) else {
+                return .Err("binary lhs unsupported")
+            }
+            let .Ok((rv, rt)) = pmcl_lower_expr(ast, src, ast.children[n.child_start + 1], lt, mut ctx) else {
+                return .Err("binary rhs unsupported")
+            }
+            if lt.is_void || rt.is_void { return .Err("binary on void") }
+            let common = if lt.bits >= rt.bits { lt.clone() } else { rt.clone() }
+            let .Ok(lv2) = pmcl_emit_cast(mut ctx, lv, lt, common) else { return .Err("lhs cast") }
+            let .Ok(rv2) = pmcl_emit_cast(mut ctx, rv, rt, common) else { return .Err("rhs cast") }
+            let reg = pmcl_ctx_fresh(mut ctx)
+            let bty = ScalarType { llvm_ty: "i1", bits: 1, is_signed: false, is_void: false }
+            if op_code == 1 { ctx.ir.push("  ${reg} = add ${common.llvm_ty} ${lv2}, ${rv2}\n"); return .Ok((reg, common)) }
+            if op_code == 2 { ctx.ir.push("  ${reg} = sub ${common.llvm_ty} ${lv2}, ${rv2}\n"); return .Ok((reg, common)) }
+            if op_code == 3 { ctx.ir.push("  ${reg} = mul ${common.llvm_ty} ${lv2}, ${rv2}\n"); return .Ok((reg, common)) }
+            if op_code == 4 {
+                let op = if common.is_signed { "sdiv" } else { "udiv" }
+                ctx.ir.push("  ${reg} = ${op} ${common.llvm_ty} ${lv2}, ${rv2}\n")
+                return .Ok((reg, common))
+            }
+            if op_code == 5 {
+                let op = if common.is_signed { "srem" } else { "urem" }
+                ctx.ir.push("  ${reg} = ${op} ${common.llvm_ty} ${lv2}, ${rv2}\n")
+                return .Ok((reg, common))
+            }
+            if op_code == 6 { ctx.ir.push("  ${reg} = and ${common.llvm_ty} ${lv2}, ${rv2}\n"); return .Ok((reg, common)) }
+            if op_code == 7 { ctx.ir.push("  ${reg} = or ${common.llvm_ty} ${lv2}, ${rv2}\n"); return .Ok((reg, common)) }
+            if op_code == 8 { ctx.ir.push("  ${reg} = xor ${common.llvm_ty} ${lv2}, ${rv2}\n"); return .Ok((reg, common)) }
+            if op_code == 9 { ctx.ir.push("  ${reg} = shl ${common.llvm_ty} ${lv2}, ${rv2}\n"); return .Ok((reg, common)) }
+            if op_code == 10 {
+                let op = if common.is_signed { "ashr" } else { "lshr" }
+                ctx.ir.push("  ${reg} = ${op} ${common.llvm_ty} ${lv2}, ${rv2}\n")
+                return .Ok((reg, common))
+            }
+            if op_code == 11 {
+                let .Ok(lb) = pmcl_emit_cast(mut ctx, lv2, common, bty) else { return .Err("and cast") }
+                let .Ok(rb) = pmcl_emit_cast(mut ctx, rv2, common, bty) else { return .Err("and cast") }
+                ctx.ir.push("  ${reg} = and i1 ${lb}, ${rb}\n")
+                return .Ok((reg, bty))
+            }
+            if op_code == 12 {
+                let .Ok(lb) = pmcl_emit_cast(mut ctx, lv2, common, bty) else { return .Err("or cast") }
+                let .Ok(rb) = pmcl_emit_cast(mut ctx, rv2, common, bty) else { return .Err("or cast") }
+                ctx.ir.push("  ${reg} = or i1 ${lb}, ${rb}\n")
+                return .Ok((reg, bty))
+            }
+            if op_code == 13 { ctx.ir.push("  ${reg} = icmp eq ${common.llvm_ty} ${lv2}, ${rv2}\n"); return .Ok((reg, bty)) }
+            if op_code == 14 { ctx.ir.push("  ${reg} = icmp ne ${common.llvm_ty} ${lv2}, ${rv2}\n"); return .Ok((reg, bty)) }
+            if op_code == 15 {
+                let pred = if common.is_signed { "slt" } else { "ult" }
+                ctx.ir.push("  ${reg} = icmp ${pred} ${common.llvm_ty} ${lv2}, ${rv2}\n")
+                return .Ok((reg, bty))
+            }
+            if op_code == 16 {
+                let pred = if common.is_signed { "sle" } else { "ule" }
+                ctx.ir.push("  ${reg} = icmp ${pred} ${common.llvm_ty} ${lv2}, ${rv2}\n")
+                return .Ok((reg, bty))
+            }
+            if op_code == 17 {
+                let pred = if common.is_signed { "sgt" } else { "ugt" }
+                ctx.ir.push("  ${reg} = icmp ${pred} ${common.llvm_ty} ${lv2}, ${rv2}\n")
+                return .Ok((reg, bty))
+            }
+            if op_code == 18 {
+                let pred = if common.is_signed { "sge" } else { "uge" }
+                ctx.ir.push("  ${reg} = icmp ${pred} ${common.llvm_ty} ${lv2}, ${rv2}\n")
+                return .Ok((reg, bty))
+            }
+            .Err("unsupported binary op")
+        }
+        .ExprTuple => {
+            if n.child_len == 0 && expected_ty.is_void {
+                .Ok(("", expected_ty.clone()))
+            } else {
+                .Err("non-unit tuple expr")
+            }
+        }
+        _ => .Err("unsupported expr kind")
+    }
+}
+
+priv fn pmcl_lower_block(
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    block_id: u64,
+    ret_ty: ScalarType,
+    mut ctx: RlibIrCtx,
+) -> Result<(str, ScalarType), str> {
+    let b = ast.nodes[block_id]
+    let last_val = ""
+    let last_ty = ScalarType { llvm_ty: "void", bits: 0, is_signed: false, is_void: true }
+    let has_ret = for ci in 0..b.child_len {
+        let sid = ast.children[b.child_start + ci]
+        let sn = ast.nodes[sid]
+        match sn.kind {
+            .StmtEmpty => {}
+            .StmtExpr => {
+                if sn.child_len != 1 { continue }
+                let eid = ast.children[sn.child_start]
+                let en = ast.nodes[eid]
+                if en.kind == .ExprReturn {
+                    if en.child_len == 0 {
+                        if !ret_ty.is_void { return .Err("bare return in non-void fn") }
+                        ctx.ir.push("  ret void\n")
+                        break true
+                    }
+                    let .Ok((rv, rt)) = pmcl_lower_expr(ast, src, ast.children[en.child_start], ret_ty, mut ctx) else {
+                        return .Err("return expr unsupported")
+                    }
+                    let .Ok(rv2) = pmcl_emit_cast(mut ctx, rv, rt, ret_ty) else { return .Err("return cast") }
+                    if ret_ty.is_void {
+                        ctx.ir.push("  ret void\n")
+                    } else {
+                        ctx.ir.push("  ret ${ret_ty.llvm_ty} ${rv2}\n")
+                    }
+                    break true
+                }
+                let .Ok((v, t)) = pmcl_lower_expr(ast, src, eid, ret_ty, mut ctx) else {
+                    return .Err("stmt expr unsupported")
+                }
+                last_val = v
+                last_ty = t
+            }
+            _ => {
+                // Direct expression child (tail expr)
+                let .Ok((v, t)) = pmcl_lower_expr(ast, src, sid, ret_ty, mut ctx) else {
+                    return .Err("unsupported stmt or tail expr")
+                }
+                last_val = v
+                last_ty = t
+            }
+        }
+    } else {
+        false
+    }
+
+    if !has_ret {
+        if ret_ty.is_void {
+            ctx.ir.push("  ret void\n")
+        } else {
+            if last_ty.is_void { return .Err("missing return value") }
+            let .Ok(lv2) = pmcl_emit_cast(mut ctx, last_val, last_ty, ret_ty) else { return .Err("tail cast") }
+            ctx.ir.push("  ret ${ret_ty.llvm_ty} ${lv2}\n")
+        }
+    }
+    .Ok((last_val, last_ty))
+}
+
+priv fn pmcl_extract_impl_type_name(src: str, impl_start: u64, impl_end: u64) -> str {
+    let txt = pmcl_slice(src, impl_start, impl_end)
+    let n = txt.len()
+    let i: u64 = 0
+    while i < n && txt.byte(i) != '{' {
+        i += 1
+    }
+    let header = pmcl_trim_ws(pmcl_slice(txt, 0, i))
+    // Find last identifier before `{` (handles `impl Trait for Type` and `impl Type`)
+    let end = header.len()
+    while end > 0 && !pmcl_is_id_cont(header.byte(end - 1)) {
+        end -= 1
+    }
+    let start = end
+    while start > 0 && pmcl_is_id_cont(header.byte(start - 1)) {
+        start -= 1
+    }
+    if end > start {
+        pmso_sanitize_token(pmcl_slice(header, start, end))
+    } else {
+        "impl"
+    }
+}
+
+priv fn pmcl_contains_sym(syms: [str], candidate: str) -> bool {
+    for i in 0..syms.len() {
+        if syms[i] == candidate { return true }
+    }
+    false
+}
+
+priv fn pmcl_record_blocker(mut res: PmRlibIrResult, msg: str) {
+    if res.sample_blocker.is_empty() {
+        res.sample_blocker = msg.clone()
+    }
+}
+
+/// Parses Rust source files with `quarz_rust_parser`, extracts concrete scalar
+/// top-level and `impl` functions, and emits a valid LLVM 21 opaque-ptr IR module
+/// suitable for `clang -O3 -c` + `ar rcs` into a real `.rlib` archive.
+pub fn pm_extract_and_emit_crate_rlib_ir(crate_prefix: str, srcs: [str]) -> PmRlibIrResult {
+    let safe_prefix = pmso_sanitize_token(crate_prefix)
+    let res = PmRlibIrResult {
+        ir: "; ModuleID = '${safe_prefix}'\n\n",
+        total_fns: 0,
+        lowered_fns: 0,
+        skipped_fns: 0,
+        skip_generic: 0,
+        skip_async_or_unsafe: 0,
+        skip_complex_sig: 0,
+        skip_complex_body: 0,
+        skip_trait_or_extern: 0,
+        skip_duplicate: 0,
+        skip_other: 0,
+        sample_blocker: "",
+    }
+    let emitted_syms: Vec<str> = []
+
+    for si in 0..srcs.len() {
+        let src = srcs[si]
+        let ast = quarz_rust_parser.parse(src)
+
+        // Track spans of ItemTrait, ItemExternBlock, and ItemImpl for context.
+        let trait_starts: Vec<u64> = []
+        let trait_ends: Vec<u64> = []
+        let impl_starts: Vec<u64> = []
+        let impl_ends: Vec<u64> = []
+        let impl_names: Vec<str> = []
+
+        for ni in 0..ast.nodes.len() {
+            let nd = ast.nodes[ni]
+            if nd.kind == .ItemTrait || nd.kind == .ItemExternBlock {
+                trait_starts.push(nd.start)
+                trait_ends.push(nd.end)
+            } else if nd.kind == .ItemImpl {
+                impl_starts.push(nd.start)
+                impl_ends.push(nd.end)
+                impl_names.push(pmcl_extract_impl_type_name(src, nd.start, nd.end))
+            }
+        }
+
+        for ni in 0..ast.nodes.len() {
+            let fn_node = ast.nodes[ni]
+            if fn_node.kind != .ItemFn {
+                continue
+            }
+            res.total_fns += 1
+
+            let in_trait_or_extern = for ti in 0..trait_starts.len() {
+                if fn_node.start >= trait_starts[ti] && fn_node.end <= trait_ends[ti] {
+                    break true
+                }
+            } else {
+                false
+            }
+            if in_trait_or_extern || (fn_node.aux & quarz_rust_parser.FLAG_SEMI) != 0 {
+                res.skipped_fns += 1
+                res.skip_trait_or_extern += 1
+                pmcl_record_blocker(mut res, "trait/extern/bodyless declaration")
+                continue
+            }
+
+            if (fn_node.aux & quarz_rust_parser.FLAG_ASYNC) != 0 || (fn_node.aux & quarz_rust_parser.FLAG_UNSAFE) != 0 {
+                res.skipped_fns += 1
+                res.skip_async_or_unsafe += 1
+                pmcl_record_blocker(mut res, "async or unsafe fn")
+                continue
+            }
+
+            let has_generics = false
+            let has_where = false
+            let block_id: Option<u64> = .None
+            let ret_type_id: Option<u64> = .None
+            let params: Vec<RlibParam> = []
+            let sig_ok = true
+            let sig_reason = ""
+
+            for ci in 0..fn_node.child_len {
+                let cid = ast.children[fn_node.child_start + ci]
+                let ch = ast.nodes[cid]
+                match ch.kind {
+                    .GenericParams => { has_generics = true }
+                    .WhereClause => { has_where = true }
+                    .Block => { block_id = .Some(cid) }
+                    .TypeRef => { ret_type_id = .Some(cid) }
+                    .Param => {
+                        if ch.aux != 0 || ch.child_len != 2 {
+                            sig_ok = false
+                            sig_reason = "self or variadic param"
+                        } else {
+                            let pat_id = ast.children[ch.child_start]
+                            let ty_id = ast.children[ch.child_start + 1]
+                            let pname = pmcl_trim_ws(pmcl_slice(src, ast.nodes[pat_id].start, ast.nodes[pat_id].end))
+                            let ty_raw = pmcl_slice(src, ast.nodes[ty_id].start, ast.nodes[ty_id].end)
+                            if pname.is_empty() || !pmcl_is_id_start(pname.byte(0)) {
+                                sig_ok = false
+                                sig_reason = "non-ident pattern param"
+                            } else {
+                                match pmcl_map_scalar_type(ty_raw) {
+                                    .Some(st) => {
+                                        if st.is_void {
+                                            sig_ok = false
+                                            sig_reason = "unit param"
+                                        } else {
+                                            params.push(RlibParam { name: pname, ty: st })
+                                        }
+                                    }
+                                    .None => {
+                                        sig_ok = false
+                                        sig_reason = "non-scalar param type: ${pmcl_trim_ws(ty_raw)}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if has_generics || has_where {
+                res.skipped_fns += 1
+                res.skip_generic += 1
+                pmcl_record_blocker(mut res, "generic or where-clause fn")
+                continue
+            }
+
+            let ret_ty = match ret_type_id {
+                .Some(tid) => {
+                    let raw = pmcl_slice(src, ast.nodes[tid].start, ast.nodes[tid].end)
+                    match pmcl_map_scalar_type(raw) {
+                        .Some(st) => st
+                        .None => {
+                            res.skipped_fns += 1
+                            res.skip_complex_sig += 1
+                            pmcl_record_blocker(mut res, "non-scalar return type: ${pmcl_trim_ws(raw)}")
+                            continue
+                        }
+                    }
+                }
+                .None => ScalarType { llvm_ty: "void", bits: 0, is_signed: false, is_void: true }
+            }
+
+            if !sig_ok {
+                res.skipped_fns += 1
+                res.skip_complex_sig += 1
+                pmcl_record_blocker(mut res, sig_reason)
+                continue
+            }
+
+            let .Some(bid) = block_id else {
+                res.skipped_fns += 1
+                res.skip_trait_or_extern += 1
+                continue
+            }
+
+            let fn_name = pmcl_extract_fn_name_from_slice(pmcl_slice(src, fn_node.start, fn_node.end))
+            if fn_name.is_empty() {
+                res.skipped_fns += 1
+                res.skip_other += 1
+                continue
+            }
+
+            let impl_prefix = ""
+            for ii in 0..impl_starts.len() {
+                if fn_node.start >= impl_starts[ii] && fn_node.end <= impl_ends[ii] {
+                    impl_prefix = "${impl_names[ii]}__"
+                    break
+                }
+            }
+            let sym = "${safe_prefix}__${impl_prefix}${pmso_sanitize_token(fn_name)}"
+            if pmcl_contains_sym(emitted_syms.view_of(), sym) {
+                res.skipped_fns += 1
+                res.skip_duplicate += 1
+                continue
+            }
+
+            let ctx = RlibIrCtx {
+                ir: "",
+                next_reg: 0,
+                params: params,
+                locals: [],
+            }
+            match pmcl_lower_block(ast, src, bid, ret_ty, mut ctx) {
+                .Ok(_) => {
+                    let sig = "define ${ret_ty.llvm_ty} @${sym}("
+                    for pi in 0..ctx.params.len() {
+                        if pi > 0 { sig.push(", ") }
+                        let p = ctx.params[pi]
+                        sig.push("${p.ty.llvm_ty} %arg_${pmso_sanitize_token(p.name)}")
+                    }
+                    sig.push(") {\nentry:\n")
+                    res.ir.push(sig)
+                    res.ir.push(ctx.ir)
+                    res.ir.push("}\n\n")
+                    emitted_syms.push(sym)
+                    res.lowered_fns += 1
+                }
+                .Err(reason) => {
+                    res.skipped_fns += 1
+                    res.skip_complex_body += 1
+                    pmcl_record_blocker(mut res, reason)
+                }
+            }
+        }
+    }
+
+    // Always emit a metadata anchor so even crates with zero scalar fns compile to a valid .rlib.
+    res.ir.push("define i32 @${safe_prefix}__quarz_rlib_lowered_count() {\n")
+    res.ir.push("  ret i32 ${pmso_u64_to_str(res.lowered_fns)}\n")
+    res.ir.push("}\n")
+    res
+}
