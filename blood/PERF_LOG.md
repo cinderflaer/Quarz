@@ -5,6 +5,25 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ---
 
+## Wave 34: Hybrid LLVM IR + `lld` Backend (`--backend llvm`), 102-Symbol `quarz_std_llvm`, Compiled `.so` Proc-Macros, Rust 1.101.0 & 2,492 Native Tests (`feat/w34-unified`, Blood `v0.0.23`)
+
+- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,492/2,492 passed (0 failed)** · `quarz e2e-test run` **918/918 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs** (`754 ms`).
+- **Binaries:** `quarz` (`15 MB`, `--release --opt 3`) + `quarz_bevy_probe` (`680 KB`), **151** Pure Blood packages (`853` `.blood` files).
+- **Key Wave 34 breakthroughs:** Hybrid Pure Blood Rust 1.101.0 frontend + LLVM IR / `lld` backend (`quarz_llvm_backend` `17/17` live `-O0`/`-O3` tests, `quarz_std_llvm` 102-symbol cached `-O3` runtime `5/5`, `quarz_workspace_builder` live 3-crate diamond + compiled `build.rs` -> `llvm_diamond_total=58` at `6,264 B` `-O3`, `quarz_llvm_crates` `13/13` harnesses with `5/5` exact `-O0`/`-O3`/`rustc -O` parity), real compiled external `.so` proc-macros via `dlopen`/`dlsym` (`quarz_proc_macro_host` `74/74`), Rust 1.101.0 (`!`, `#[optimize]`, `algebraic_*`, C-ABI variadics, `let_underscore_drop_guard` rule **301**), and Bevy Waves 0-10 (`29/29` check, **`25/29`** `mode=stub-meta` `.rlib` build incl. **`6/7`** Wave 10 `Alagaësia: World` members).
+
+| Metric | Wave 33 (`1d76fd1109`) | Wave 34 (`feat/w34-unified`) | Delta / Milestone |
+|---|---:|---:|---|
+| **LLVM IR + `lld` & Proc-Macro `.so` Stack** | Native MIR only | **`17/17` LLVM `-O0`/`-O3`, `102`-sym `quarz_std_llvm`, `llvm_diamond_total=58`, `74/74` `.so` proc-macros** | **Hybrid LLVM + `lld` backend + Rust 1.101.0 live!** |
+| **Bevy 0.19 + `Alagaësia` Waves 0-10 (`quarz_bevy_probe`)** | `29/29` check, `23/29` `stub-meta` | **`29/29` check · `25/29` `stub-meta` `.rlib` (`11/11` W0-3, `8/11` W4-9, `6/7` W10)** | **`+2` Wave 10 `Alagaësia: World` crates (`alagaesia_world` + `alagaesia_character`)!** |
+| **Canonical 12-Crate `NATIVE_BUILD` / `RUN_PARITY`** | `6/12` / `6/12` (`15.43x`) | **`6/12` / `6/12`** (`15.22x` speedup, `80.00x` smaller) | 6/6 full-green preserved |
+| **Extended 18-Crate Scoreboard (`--extended`)** | `7/18` BUILD, `7/18` PARITY | **`18/18` CHECK · `18/18` LINT · `0 FMT_MISMATCH` · `7/18` BUILD · `7/18` PARITY · `18/18` ORACLE** | 7/7 full-green preserved |
+| **`quarz fmt bench 1024`** / 488 RO `--check` | `344.83 MB/s` | **`331.85 MB/s`** (`30 ms`) · **`0/488` RO diffs** (`754 ms`) | `0/488` RO diffs + `0` `FMT_MISMATCH` on 18 crates |
+| **`quarz lint --bench 500`** (`301` rules) | `117.6 MB/s` (`300` rules) | **`118.1 MB/s`** (`99 ms`, `301` rules, `18/18` crates.io `PASS`) | +Rust 1.101.0 `let_underscore_drop_guard` rule |
+| Master E2E suite (`quarz e2e-test run`) | `918/918` | **`918/918`** | 100% live E2E pass |
+| Native workspace test suite (`--all-reaching --engine native`) | `2,443/2,443` | **`2,492/2,492`** | **+49 native tests (0 failed, 0 lint)** |
+
+---
+
 ## Wave 33: Live 4-Crate `mir-elf64` Diamond Executable (`exit_code=58`), `17/17` Live `quarz_mir_codegen`, `29/29` Bevy Waves 0-10 `check` (`23/29` `stub-meta` `.rlib`) & 2,443 Native Tests (`feat/w33-unified`, Blood `v0.0.23`)
 
 - **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,443/2,443 passed (0 failed)** · `quarz e2e-test run` **918/918 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs** (`768 ms`).
