@@ -526,6 +526,7 @@ priv struct FuncCtx {
     local_ptrs: Map<u32, str>
     local_sizes: Map<u32, u64>
     local_ty_ids: Map<u32, u32>
+    ref_target_sizes: Map<u32, u64>
 }
 
 priv fn get_local_ptr(mut f: LlvmFnBuilder, mut ctx: FuncCtx, id: u32) -> str {
@@ -659,13 +660,42 @@ priv fn lower_func(
         local_ptrs: Map.new(),
         local_sizes: Map.new(),
         local_ty_ids: Map.new(),
+        ref_target_sizes: Map.new(),
+    }
+
+    // Pre-scan for aggregate-returning core intrinsic calls so destination slots
+    // are sized large enough to hold the returned aggregate without stack OOB reads.
+    let min_local_sizes: Map<u32, u64> = Map.new()
+    for bi in 0..func.blocks.len() {
+        let blk = func.blocks[bi]
+        for ii in 0..blk.insts.len() {
+            match (blk.insts[ii]) {
+                .CallDirect { dst, symbol, args } => {
+                    if (!fn_ret_sizes.contains(symbol)) {
+                        let m_name = decode_mangled_leaf_name(symbol)
+                        let asz = il_method_agg_size(m_name, args.len())
+                        // Keep 16-byte split_at tuple slots as { &s1, &s2 } rather than widening to 32B.
+                        let skip_split = (m_name == "split_at" || m_name == "split_at_mut")
+                        if (asz > 0 && !skip_split) {
+                            let prev = min_local_sizes.lookup(dst) ?? 0
+                            if (asz > prev) {
+                                min_local_sizes.insert(dst, asz)
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     // Emit all local slots as zero-initialized entry-block allocas to avoid -O0 stack garbage.
     for i in 0..func.locals.len() {
         let slot = func.locals[i]
-        let alloc_sz = align_up_8(slot.size)
-        let reg = if (is_128_ty_id(slot.ty_id) && slot.size >= 16) {
+        let min_sz = min_local_sizes.lookup(slot.id) ?? 0
+        let eff_sz = if (min_sz > slot.size) { min_sz } else { slot.size }
+        let alloc_sz = align_up_8(eff_sz)
+        let reg = if (is_128_ty_id(slot.ty_id) && eff_sz >= 16) {
             let r = emit_alloca_i128(mut f)
             emit_store_i128(mut f, "0", r)
             r
@@ -679,7 +709,7 @@ priv fn lower_func(
             r
         }
         ctx.local_ptrs.insert(slot.id, reg)
-        ctx.local_sizes.insert(slot.id, slot.size)
+        ctx.local_sizes.insert(slot.id, eff_sz)
         ctx.local_ty_ids.insert(slot.id, slot.ty_id)
     }
 
@@ -1614,6 +1644,8 @@ priv fn il_method_takes_ptr_arg0(method: str) -> bool {
         || method == "unwrap_or"
         || method == "unwrap_or_default"
         || method == "expect"
+        || method == "from_utf8"
+        || method == "from_utf8_unchecked"
         || method.starts_with("read_u")
         || method.starts_with("read_i")
         || method.starts_with("write_u")
@@ -1651,6 +1683,29 @@ priv fn il_method_returns_ptr(method: str) -> bool {
         || method == "offset"
         || method == "wrapping_offset"
         || method == "try_into"
+}
+
+priv fn il_method_agg_size(method: str, arg_count: u64) -> u64 {
+    if (method == "split_at" || method == "split_at_mut") {
+        32
+    } else if (method == "chunks_exact" || method == "chunks_exact_mut") {
+        40
+    } else if (method == "next" || method == "from_utf8") {
+        24
+    } else if (
+        method == "remainder"
+        || method == "try_into"
+        || method == "start_bound"
+        || method == "end_bound"
+        || method == "to_string"
+        || method == "zip"
+        || method == "from_utf8_unchecked"
+        || (arg_count == 1 && (method == "encode" || method == "encode_upper" || method == "decode"))
+    ) {
+        16
+    } else {
+        0
+    }
 }
 
 priv fn try_lower_core_intrinsic_call(
@@ -1706,6 +1761,69 @@ priv fn try_lower_core_intrinsic_call(
         arg_vals[1] = emit_cast(mut f, "trunc", .I64, arg_vals[1], .I32)
     }
 
+    // When copy_from_slice receives a thin pointer to raw bytes (e.g. &[u8; N] from
+    // to_be_bytes / to_le_bytes where pointee size < 16), copy directly from arg1
+    // instead of dereferencing arg1 as a slice fat pointer { ptr, len }.
+    if (method == "copy_from_slice" && arg_count == 2) {
+        let src_tsz = ctx.ref_target_sizes.lookup(args[1]) ?? 16
+        if (src_tsz < 16) {
+            let dst_p = emit_load_aligned(mut f, .Ptr, arg_vals[0], 8)
+            let len_p = emit_gep_byte_offset(mut f, arg_vals[0], "8")
+            let len_v = emit_load_aligned(mut f, .I64, len_p, 8)
+            emit_memcpy(mut m, mut f, dst_p, arg_vals[1], len_v, false)
+            return true
+        }
+    }
+
+    // When try_into converts a slice fat pointer &[u8] (pointee size >= 16) into
+    // Result<[u8; N], _>, load the 1/2/4/8 raw bytes by value into the Ok payload
+    // instead of storing the pointer to the slice header.
+    if (method == "try_into" && arg_count == 1) {
+        let src_tsz = ctx.ref_target_sizes.lookup(args[0]) ?? 0
+        if (src_tsz >= 16) {
+            let sl_p = emit_cast(mut f, "inttoptr", .I64, arg_vals[0], .Ptr)
+            let data_p = emit_load_aligned(mut f, .Ptr, sl_p, 8)
+            let len_p = emit_gep_byte_offset(mut f, sl_p, "8")
+            let len_v = emit_load_aligned(mut f, .I64, len_p, 8)
+            let dst_ptr = get_local_ptr(mut f, mut ctx, dst)
+            let val_slot = emit_alloca_aligned(mut f, .I64, 8)
+            emit_store_aligned(mut f, .I64, "0", val_slot, 8)
+            let lbl = f.next_reg
+            f.next_reg += 1
+            let b1 = "ti_b1_$lbl"
+            let b2 = "ti_b2_$lbl"
+            let b4 = "ti_b4_$lbl"
+            let b8 = "ti_b8_$lbl"
+            let bdone = "ti_done_$lbl"
+            f.body.push_str("  switch i64 $len_v, label %$b8 [ i64 1, label %$b1 i64 2, label %$b2 i64 4, label %$b4 ]\n")
+            f.body.push_str("$b1:\n")
+            let v1 = emit_load_aligned(mut f, .I8, data_p, 1)
+            let z1 = emit_cast(mut f, "zext", .I8, v1, .I64)
+            emit_store_aligned(mut f, .I64, z1, val_slot, 8)
+            f.body.push_str("  br label %$bdone\n")
+            f.body.push_str("$b2:\n")
+            let v2 = emit_load_aligned(mut f, .I16, data_p, 1)
+            let z2 = emit_cast(mut f, "zext", .I16, v2, .I64)
+            emit_store_aligned(mut f, .I64, z2, val_slot, 8)
+            f.body.push_str("  br label %$bdone\n")
+            f.body.push_str("$b4:\n")
+            let v4 = emit_load_aligned(mut f, .I32, data_p, 1)
+            let z4 = emit_cast(mut f, "zext", .I32, v4, .I64)
+            emit_store_aligned(mut f, .I64, z4, val_slot, 8)
+            f.body.push_str("  br label %$bdone\n")
+            f.body.push_str("$b8:\n")
+            let v8 = emit_load_aligned(mut f, .I64, data_p, 1)
+            emit_store_aligned(mut f, .I64, v8, val_slot, 8)
+            f.body.push_str("  br label %$bdone\n")
+            f.body.push_str("$bdone:\n")
+            let final_v = emit_load_aligned(mut f, .I64, val_slot, 8)
+            emit_store_aligned(mut f, .I64, "0", dst_ptr, 8)
+            let pay_p = emit_gep_byte_offset(mut f, dst_ptr, "8")
+            emit_store_aligned(mut f, .I64, final_v, pay_p, 8)
+            return true
+        }
+    }
+
     let dst_reg = fresh_reg(mut f)
     let il_ir = ""
     let il_tmp = f.next_reg
@@ -1719,27 +1837,21 @@ priv fn try_lower_core_intrinsic_call(
 
     let dst_ptr = get_local_ptr(mut f, mut ctx, dst)
     let dst_sz = get_local_size(ctx, dst)
-    let agg_sz: u64 = if (method == "split_at" || method == "split_at_mut") {
-        32
-    } else if (method == "chunks_exact" || method == "chunks_exact_mut") {
-        40
-    } else if (method == "next") {
-        24
-    } else if (
-        method == "remainder"
-        || method == "try_into"
-        || method == "start_bound"
-        || method == "end_bound"
-        || method == "to_string"
-        || method == "zip"
-        || (arg_count == 1 && (method == "encode" || method == "encode_upper" || method == "decode"))
-    ) {
-        16
-    } else {
-        0
-    }
+    let agg_sz = il_method_agg_size(method, arg_count)
     if (!is_void) {
-        if (agg_sz > 0 && dst_sz >= 16) {
+        if ((method == "split_at" || method == "split_at_mut") && dst_sz == 16) {
+            let src_ptr = if (is_ptr_ret) {
+                dst_reg
+            } else {
+                emit_cast(mut f, "inttoptr", .I64, dst_reg, .Ptr)
+            }
+            let s1_i64 = emit_cast(mut f, "ptrtoint", .Ptr, src_ptr, .I64)
+            let s2_ptr = emit_gep_byte_offset(mut f, src_ptr, "16")
+            let s2_i64 = emit_cast(mut f, "ptrtoint", .Ptr, s2_ptr, .I64)
+            emit_store_aligned(mut f, .I64, s1_i64, dst_ptr, 8)
+            let dst_p8 = emit_gep_byte_offset(mut f, dst_ptr, "8")
+            emit_store_aligned(mut f, .I64, s2_i64, dst_p8, 8)
+        } else if (agg_sz > 0 && dst_sz >= 16) {
             let copy_sz = if (dst_sz < agg_sz) { dst_sz } else { agg_sz }
             let src_ptr = if (is_ptr_ret) {
                 dst_reg
@@ -1808,6 +1920,10 @@ priv fn lower_inst(
             if (dst == src) {
                 return
             }
+            match (ctx.ref_target_sizes.lookup(src)) {
+                .Some(tsz) => ctx.ref_target_sizes.insert(dst, tsz)
+                .None => {}
+            }
             let dst_sz = get_local_size(ctx, dst)
             let src_sz = get_local_size(ctx, src)
             let dst_ty = get_local_ty_id(ctx, dst)
@@ -1834,6 +1950,7 @@ priv fn lower_inst(
             }
         }
         .AddrOf { dst, local } => {
+            ctx.ref_target_sizes.insert(dst, get_local_size(ctx, local))
             let lp = get_local_ptr(mut f, mut ctx, local)
             let addr = emit_cast(mut f, "ptrtoint", .Ptr, lp, .I64)
             store_local_i64(mut f, mut ctx, dst, addr)
