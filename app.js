@@ -34,7 +34,7 @@
 
   var BENCH_DATA = {
     build: {
-      summary: "unmodified crates.io build time vs rustc 1.95.0: canonical 6/12 green (15.45x mean, 106 vs 1,414 ms), extended 7/18 green (14.09x mean, 126 vs 1,306 ms), plus Wave 37 real LLVM -O3 crates.",
+      summary: "unmodified crates.io build time vs rustc 1.95.0: canonical 6/12 green (15.45x mean, 106 vs 1,414 ms), extended 7/18 green (14.09x mean, 126 vs 1,306 ms), plus Wave 38 real LLVM -O3 crates (15.8 s full 18-crate run).",
       rows: [
         { name: "cfg-if 1.0.0", sub: "native | RUN_PARITY PASS", gain: "21.6x faster", q: "7 ms", ref: "151 ms", ratio: 7 / 151 },
         { name: "fnv 1.0.7", sub: "native | RUN_PARITY PASS", gain: "18.8x faster", q: "9 ms", ref: "169 ms", ratio: 9 / 169 },
@@ -43,9 +43,9 @@
         { name: "adler2 2.0.0", sub: "native | RUN_PARITY PASS", gain: "13.1x faster", q: "16 ms", ref: "210 ms", ratio: 16 / 210 },
         { name: "unicode-ident 1.0.18", sub: "native | RUN_PARITY PASS", gain: "5.5x faster", q: "32 ms", ref: "175 ms", ratio: 32 / 175 },
         { name: "byteorder 1.5.0", sub: "native | RUN_PARITY PASS", gain: "4.6x faster", q: "48 ms", ref: "221 ms", ratio: 48 / 221 },
-        { name: "cfg-if LLVM -O3", sub: "W37 real LLVM | 6,240 B", gain: "2.5x faster", q: "61 ms", ref: "151 ms", ratio: 61 / 151 },
-        { name: "fnv LLVM -O3", sub: "W37 real LLVM | 6,160 B", gain: "2.5x faster", q: "67 ms", ref: "169 ms", ratio: 67 / 169 },
-        { name: "unicode-ident -O3", sub: "W37 real LLVM | 6,512 B", gain: "2.4x faster", q: "74 ms", ref: "175 ms", ratio: 74 / 175 }
+        { name: "cfg-if LLVM -O3", sub: "W38 real LLVM | 6,376 B", gain: "2.5x faster", q: "60 ms", ref: "151 ms", ratio: 60 / 151 },
+        { name: "fnv LLVM -O3", sub: "W38 real LLVM | 6,888 B", gain: "2.5x faster", q: "68 ms", ref: "169 ms", ratio: 68 / 169 },
+        { name: "unicode-ident -O3", sub: "W38 real LLVM | 6,768 B", gain: "2.2x faster", q: "78 ms", ref: "175 ms", ratio: 78 / 175 }
       ]
     },
     format: {
@@ -75,35 +75,37 @@
       ]
     },
     bevy: {
-      summary: "Wave 37 RO Bevy 0.19 Wave 0-3 LLVM -O3 probe: 1,105 real compiled functions (up from 15), 40,139 B .text, 1,116 global STT_FUNC symbols. 29/29 isolated .rlib check pass across Waves 0-10.",
+      summary: "Wave 38 RO Bevy 0.19 Wave 0-3 + Alagaesia: World Wave 10 LLVM -O3 probe: 7,595 real compiled functions (7,470 Bevy + 125 Alagaesia), 208,805 B .text, 7,613 global syms across 11 crates (7 zero-fn metadata crates emit 6 B anchor objects).",
       rows: [
-        { name: "glam", sub: "Wave 0-3 real LLVM -O3", gain: "978 fns", q: "978 fns", ref: "1,105 tot", ratio: 978 / 1105 },
-        { name: "bevy_math", sub: "Wave 0-3 real LLVM -O3", gain: "100 fns", q: "100 fns", ref: "1,105 tot", ratio: 100 / 1105 },
-        { name: "bevy_ecs", sub: "Wave 0-3 real LLVM -O3", gain: "18 fns", q: "18 fns", ref: "1,105 tot", ratio: 18 / 1105 },
-        { name: "hashbrown", sub: "Wave 0-3 real LLVM -O3", gain: "8 fns", q: "8 fns", ref: "1,105 tot", ratio: 8 / 1105 },
-        { name: "foldhash", sub: "Wave 0-3 real LLVM -O3", gain: "1 fn", q: "1 fn", ref: "1,105 tot", ratio: 1 / 1105 },
+        { name: "glam", sub: "Bevy Wave 0-3 LLVM -O3", gain: "7,297 fns", q: "7,297 fns", ref: "7,595 tot", ratio: 7297 / 7595 },
+        { name: "bevy_math", sub: "Bevy Wave 0-3 LLVM -O3", gain: "134 fns", q: "134 fns", ref: "7,595 tot", ratio: 134 / 7595 },
+        { name: "alagaesia_world", sub: "Alagaesia W10 LLVM -O3", gain: "68 fns", q: "68 fns", ref: "7,595 tot", ratio: 68 / 7595 },
+        { name: "alagaesia_core_types", sub: "Alagaesia W10 LLVM -O3", gain: "38 fns", q: "38 fns", ref: "7,595 tot", ratio: 38 / 7595 },
+        { name: "bevy_ecs", sub: "Bevy Wave 0-3 LLVM -O3", gain: "25 fns", q: "25 fns", ref: "7,595 tot", ratio: 25 / 7595 },
+        { name: "alagaesia_character", sub: "Alagaesia W10 LLVM -O3", gain: "18 fns", q: "18 fns", ref: "7,595 tot", ratio: 18 / 7595 },
+        { name: "hashbrown + 4 crates", sub: "8 + platform 4 + bitset/fold/data 1", gain: "15 fns", q: "15 fns", ref: "7,595 tot", ratio: 15 / 7595 },
         { name: "isolated .rlib", sub: "stub-meta check, Waves 0-10", gain: "29/29 pass", q: "29 pass", ref: "29 crates", ratio: 1 }
       ]
     },
     binary: {
-      summary: "single 16 MB Pure Blood v0.0.23 executable (155 packages, 885 .blood files, 0 non-Blood sources) vs >800 MB rustup toolchain. standalone ELF64 outputs stay 11.6x to 118.1x smaller.",
+      summary: "single 17 MB Pure Blood v0.0.23 executable (155 packages, 887 .blood files, 0 non-Blood sources) vs >800 MB rustup toolchain. standalone ELF64 outputs stay 11.6x to 118.1x smaller.",
       rows: [
         { name: "cfg-if ELF64", sub: "4,616 B vs 545,200 B", gain: "118.1x smaller", q: "4.6 KB", ref: "545 KB", ratio: 4616 / 545200 },
         { name: "fnv ELF64", sub: "5,160 B vs 545,880 B", gain: "105.8x smaller", q: "5.2 KB", ref: "546 KB", ratio: 5160 / 545880 },
         { name: "once_cell ELF64", sub: "5,600 B vs 552,336 B", gain: "98.6x smaller", q: "5.6 KB", ref: "552 KB", ratio: 5600 / 552336 },
         { name: "bitflags ELF64", sub: "7,200 B vs 546,264 B", gain: "75.9x smaller", q: "7.2 KB", ref: "546 KB", ratio: 7200 / 546264 },
         { name: "adler2 ELF64", sub: "9,152 B vs 557,008 B", gain: "60.9x smaller", q: "9.2 KB", ref: "557 KB", ratio: 9152 / 557008 },
-        { name: "quarz driver", sub: "155 pkgs, 885 .blood files", gain: ">50x smaller", q: "16 MB", ref: ">800 MB", ratio: 16 / 800 }
+        { name: "quarz driver", sub: "155 pkgs, 887 .blood files", gain: ">47x smaller", q: "17 MB", ref: ">800 MB", ratio: 17 / 800 }
       ]
     }
   };
 
   var PIPELINE_STAGES = {
     parse: "parse: Rust 1.101.0 lexer and parser in Pure Blood. 18/18 unmodified crates.io crates parse with oracle parity.",
-    typeck: "typeck: quarz_rust_typeck (39/39 tests). Wave 37 unified scoreboard reaches 13/18 unmodified crates.io crates (up from 3/18).",
-    mir: "mir: quarz_hir_mir (mono_lower.blood) performs generic monomorphization, #[cfg] pruning, const &[u8]/[u8; N], and cross-module trait defaults (13/18 crates).",
-    llvm: "llvm: lowers typed MIR into real LLVM 21 IR (-O0/-O3/-flto=thin, --trim-paths, -Cembed-metadata). 12/12 canonical harness parity and 1,105 real Bevy -O3 functions.",
-    lld: "lld: links object files with SHA-256 cached libquarz_std.a (129 symbols) and libquarz_game_rt.a (21 symbols) via lld with zero gcc dependency."
+    typeck: "typeck: quarz_rust_typeck (44/44 tests). Wave 38 unified scoreboard reaches 18/18 (100%) unmodified crates.io crates.",
+    mir: "mir: quarz_hir_mir (mono_lower.blood) performs generic monomorphization, #[cfg] pruning, const &[u8]/[u8; N], and cross-module trait defaults (18/18 crates, 100%).",
+    llvm: "llvm: lowers typed MIR into real LLVM 21 IR (-O0/-O3/-flto=thin, --trim-paths, -Cembed-metadata). 12/12 canonical harness parity, 3/18 crates.io parity, and 7,595 real Bevy + Alagaesia -O3 functions.",
+    lld: "lld: links object files with SHA-256 cached libquarz_std.a (161 symbols) and libquarz_game_rt.a (21 symbols) via lld with zero gcc dependency."
   };
 
   var LLVM_DATA = {
@@ -124,11 +126,11 @@
       ]
     },
     runtime: {
-      note: "quarz build --backend llvm links both SHA-256 cached LLVM -O3 static archives via lld. 129/129 quarz_std_llvm C-ABI lowering tests pass.",
+      note: "quarz build --backend llvm links both SHA-256 cached LLVM -O3 static archives via lld. libquarz_std.a caches 161 LLVM 21 symbols (Cow, weak Arc, UTF-8/slice/hex/endian/FNV/SipHash).",
       tokens: [
-        ["c", "// libquarz_std.a (129 symbols, LLVM -O3, SHA-256 cached)\n"],
-        ["f", "std_rt_lower"], ["p", ": "], ["n", "129"], ["p", "/"], ["n", "129"], ["", " C-ABI symbols lowered\n"],
-        ["", "  mem, alloc, fmt, panic, io, fs, process, time, hash, sync\n\n"],
+        ["c", "// libquarz_std.a (161 symbols, LLVM 21 -O3, SHA-256 cached)\n"],
+        ["f", "std_rt_lower"], ["p", ": "], ["n", "161"], ["", " cached C-ABI symbols\n"],
+        ["", "  Cow, weak Arc, UTF-8/slice/hex/endian/FNV/SipHash\n\n"],
         ["c", "// libquarz_game_rt.a (21 symbols, LLVM -O3, SHA-256 cached)\n"],
         ["k", "pub fn "], ["f", "runtime_primitives"], ["p", "() {\n"],
         ["", "    async_pool::"], ["m", "pthread_4thread"], ["p", "();     "], ["c", "// 4-thread async pool\n"],
@@ -139,7 +141,7 @@
       ]
     },
     procmacro: {
-      note: "Proc-macro crates compile to cached LLVM -shared -fPIC .so artifacts and execute through live dlopen/dlsym calls.",
+      note: "Proc-macro crates compile to cached LLVM -shared -fPIC .so artifacts and execute through live dlopen/dlsym inside workspace LLVM -O3 builds.",
       tokens: [
         ["c", "// Proc-macro compilation & execution (75/75 tests passing)\n"],
         ["k", "quarz build"], ["", " --backend llvm "], ["m", "-shared -fPIC"], ["", " my_macros.rs -o target/libmy_macros.so\n\n"],
@@ -151,16 +153,19 @@
       ]
     },
     bevy: {
-      note: "Wave 37 RO Wave 0-3 Bevy 0.19 LLVM -O3 probe totals 40,139 B .text and 1,116 global STT_FUNC symbols (plus 6 B anchor objects on 6 remaining crates).",
+      note: "Wave 38 RO Wave 0-3 Bevy 0.19 + Wave 10 Alagaesia LLVM -O3 probe totals 208,805 B .text and 7,613 global syms (7 zero-fn metadata crates emit 6 B anchor objects).",
       tokens: [
-        ["c", "// quarz_bevy_llvm (5/5 tests) - Wave 0-3 RO probe\n"],
-        ["t", "glam"], ["", "        "], ["m", "978"], ["", " fns   "], ["c", "// real compiled LLVM -O3\n"],
-        ["t", "bevy_math"], ["", "   "], ["m", "100"], ["", " fns   "], ["c", "// real compiled LLVM -O3\n"],
-        ["t", "bevy_ecs"], ["", "     "], ["m", "18"], ["", " fns   "], ["c", "// real compiled LLVM -O3\n"],
-        ["t", "hashbrown"], ["", "     "], ["m", "8"], ["", " fns   "], ["c", "// real compiled LLVM -O3\n"],
-        ["t", "foldhash"], ["", "      "], ["m", "1"], ["", " fn    "], ["c", "// real compiled LLVM -O3\n"],
-        ["p", "--------------------------------------------------\n"],
-        ["k", "total"], ["", "     "], ["n", "1,105"], ["", " fns   "], ["n", "40,139"], ["", " B .text   "], ["n", "1,116"], ["", " STT_FUNC\n"],
+        ["c", "// quarz_bevy_llvm (7/7 tests) - Wave 0-3 Bevy + Wave 10 Alagaesia\n"],
+        ["t", "glam"], ["", "                  "], ["m", "7,297"], ["", " fns   "], ["c", "// Bevy Wave 0-3\n"],
+        ["t", "bevy_math"], ["", "               "], ["m", "134"], ["", " fns   "], ["c", "// Bevy Wave 0-3\n"],
+        ["t", "alagaesia_world"], ["", "          "], ["m", "68"], ["", " fns   "], ["c", "// Alagaesia W10\n"],
+        ["t", "alagaesia_core_types"], ["", "     "], ["m", "38"], ["", " fns   "], ["c", "// Alagaesia W10\n"],
+        ["t", "bevy_ecs"], ["", "                 "], ["m", "25"], ["", " fns   "], ["c", "// Bevy Wave 0-3\n"],
+        ["t", "alagaesia_character"], ["", "      "], ["m", "18"], ["", " fns   "], ["c", "// Alagaesia W10\n"],
+        ["t", "hashbrown / platform"], ["", "   "], ["m", "8 / 4"], ["", " fns   "], ["c", "// Bevy Wave 0-3\n"],
+        ["t", "bitset/fold/data_loader"], ["", "  "], ["m", "1"], ["", " fn ea "], ["c", "// 7 zero-fn anchors\n"],
+        ["p", "----------------------------------------------------------\n"],
+        ["k", "total"], ["", "     "], ["n", "7,595"], ["", " fns   "], ["n", "208,805"], ["", " B .text   "], ["n", "7,613"], ["", " global syms\n"],
         ["k", "harness"], ["", "   "], ["n", "12/12"], ["", " canonical LLVM -O0/-O3 == rustc -O"]
       ]
     }
@@ -286,14 +291,14 @@
       ]
     },
     verify: {
-      note: "Exact Wave 37 test totals recorded on commit 97a7f2a8d3 (Pure Blood v0.0.23, 155 packages, 885 .blood files).",
+      note: "Exact Wave 38 test totals recorded on commit a1c23df426 (Pure Blood v0.0.23, 155 packages, 887 .blood files).",
       tokens: [
         ["k", "$ "], ["f", "blood test --all-reaching"], ["\n", ""],
-        ["n", "2,581/2,581"], ["", " native tests passing\n"],
+        ["n", "2,604/2,604"], ["", " native tests passing\n"],
         ["n", "918/918"], ["", "     live E2E scenarios passing\n"],
-        ["n", "39/39"], ["", "       quarz_rust_typeck tests passing\n"],
-        ["n", "11/11"], ["", "       quarz_real_crates_llvm tests passing\n"],
-        ["n", "5/5"], ["", "         quarz_bevy_llvm tests passing\n"],
+        ["n", "44/44"], ["", "       quarz_rust_typeck tests passing\n"],
+        ["n", "12/12"], ["", "       quarz_real_crates_llvm tests passing\n"],
+        ["n", "7/7"], ["", "         quarz_bevy_llvm tests passing\n"],
         ["n", "75/75"], ["", "       proc-macro LLVM tests passing\n"],
         ["n", "0"], ["", "           lint findings"]
       ]
