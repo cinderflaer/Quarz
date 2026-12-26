@@ -9,15 +9,15 @@
 [![Backends: LLVM + lld | Native](https://img.shields.io/badge/Backends-LLVM%20%2B%20lld%20%7C%20Native-2f855a)](#architecture)
 [![Rust 1.101.0](https://img.shields.io/badge/Rust-1.101.0-4a5568)](/docs/ARCHITECTURE.md)
 
-Quarz is an experimental Rust 1.101.0 compiler, formatter, linter, LSP server, and unified toolchain written in **100% Pure Blood (`v0.0.23`)**. A Pure Blood frontend pairs with an **LLVM IR + `lld` backend (`--backend llvm`, `-O0`/`-O3`/`-flto=thin`, `-Cembed-metadata`, `--trim-paths`)** for optimization and linking, alongside an optional **native dev backend (`--backend native`)**. The repository holds only `.blood` source files (`155` packages, `895` files).
+Quarz is an experimental Rust 1.101.0 compiler, formatter, linter, LSP server, and unified toolchain written in **100% Pure Blood (`v0.0.23`)**. A Pure Blood frontend pairs with an **LLVM IR + `lld` backend (`--backend llvm`, `-O0`/`-O3`/`-flto=thin`, `-Cembed-metadata`, `--trim-paths`)** for optimization and linking, alongside an optional **native dev backend (`--backend native`)**. The repository holds only `.blood` source files (`155` packages, `896` files).
 
 > **Status:** Quarz runs as an active engineering build. Standalone tools (`fmt`, `lint`, `check`, `lsp`, `loc`, `doc`, `audit`, `sbom`, `daemon`) work on real corpora today, while multi-crate dependency graphs, proc-macros, and complex generics remain in progress.
 
-## Verified Benchmarks (Wave 43)
+## Verified Benchmarks (Wave 44)
 
 Interactive charts and scoreboard: **[quarz.xenoo.dev](https://quarz.xenoo.dev)**. Full breakdown: [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md). Raw tables: [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) and [`/blood/BENCHMARKS.md`](/blood/BENCHMARKS.md).
 
-Host: Linux 7.3.10 x86-64 (AMD Ryzen 5 7600, 12 logical CPUs). Binary: `quarz 0.1.0 (pure blood v0.0.23)` (`18 MB`, `--release --opt 3`, **2,724/2,724** native tests, **918/918** live E2E including `rustc`-free `PATH`, **0** lint findings, **155** Pure Blood packages), measured against `rustc 1.95.0` and `rustfmt 1.9.0`.
+Host: Linux 7.3.10 x86-64 (AMD Ryzen 5 7600, 12 logical CPUs). Binary: `quarz 0.1.0 (pure blood v0.0.23)` (`18 MB`, `--release --opt 3`, **2,732/2,732** native tests, **918/918** live E2E including `rustc`-free `PATH`, **0** lint findings, **155** Pure Blood packages), measured against `rustc 1.95.0` and `rustfmt 1.9.0`.
 
 | Task | Quarz | Upstream Tool | Result |
 | :--- | :--- | :--- | :--- |
@@ -44,12 +44,12 @@ Unmodified crates.io scoreboard results:
 - **Canonical (12 crates):** `FETCH/CHECK/LINT/ORACLE 12/12`, `FMT 10/12` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 6/12`**, **`RUN_PARITY 6/12`** (**`15.45x`** mean speedup, **`80.00x`** smaller, `106 vs 1,414 ms`).
 - **Extended (18 crates):** `CHECK/LINT/ORACLE 18/18`, `FMT 16/18` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 7/18`**, **`RUN_PARITY 7/18`** (**`14.09x`** mean speedup, **`70.22x`** smaller, `126 vs 1,306 ms`).
 
-Wave 43 LLVM + `lld` milestones:
+Wave 44 LLVM + `lld` milestones:
 
-- **`29/29` (`100%`) non-zero Bevy 0.19 + `Alagaësia: World` LLVM `-O3` crates (`quarz_bevy_llvm` `16/16`):** lowers **`12,459` real compiled LLVM `-O3` functions** (`+2,221` over Wave 42, `394,211 B` `.text`, `12,488` global symbols across all `29/29` crates, including `201` functions across all `7/7` `Alagaësia: World` crates).
-- **Proc-macro LLVM `.rlib` `99.05%` lowering (`quarz_proc_macro_host` `85/85`):** holds `114/114` (`100.00%`) parse/typeck clean and lowers **`3,850/3,887` (`99.05%`)** concrete LLVM `-O3` functions (`1,612,520 B` `.rlib`s across `5/5` crates: `proc-macro2` `436/445`, `quote` `96/104`, `syn` `2,998/3,018`, `serde_derive` `286/286` = `100%`, and `bevy_ecs_macros` `34/34` = `100%`).
-- **`99.34%` 41-crate real-corpora NLL borrowck (`quarz_rust_typeck` `26/26`):** holds `1,028/1,028` (`100.00%`) Bevy+Alagaësia typeck and passes **`904/910` (`99.34%`)** files clean under NLL borrowck across `41` crates (`42,024` checked functions, `10` total diagnostics, `0` ConflictingBorrow, `0` DanglingRef, `Alagaësia: World` `146/146` = `100%`).
-- **Live 18-crate crates.io LLVM & 576-pkg `Cargo.lock` DAG (`quarz_real_crates_llvm` `21/21`, `quarz_workspace_builder` `23/23`):** hits `parse 18/18`, `typeck 18/18`, `mir 18/18`, **`O0 11/18`**, **`O3 12/18`**, `oracle 18/18`, **`parity 4/18`** (`cfg-if`, `fnv`, `unicode-ident`, `hex`), and schedules all `576` packages of `Alagaësia: World` into `32` acyclic waves (max width `154`).
+- **50% (`9/18`) byte-exact pure-LLVM crates.io `RUN_PARITY` (`quarz_real_crates_llvm` `21/21`):** hits `parse 18/18`, `typeck 18/18`, `mir 18/18`, `O0 10/18`, **`O3 13/18`**, `oracle 18/18`, and **`parity 9/18`** (`+5` new full-green crates: `bitflags`, `byteorder`, `subtle`, `fastrand`, `log` joining `cfg-if`, `fnv`, `unicode-ident`, `hex`, plus `adler2` `-O3` pass).
+- **`100.00%` (`1,289/1,289`) 52-crate real-corpora NLL borrowck (`quarz_rust_typeck` `27/27`):** `0` diagnostics across `46,751` checked functions spanning `Alagaësia: World` (`146/146`), `Bevy-W0-3` (`503/503`), `Bevy-W4-9` (`379/379`), `ProcMacro` (`114/114`), and `Crates18` (`147/147`), alongside `1,028/1,028` (`100.00%`) Bevy+Alagaësia typeck.
+- **`29/29` Bevy+Alagaësia LLVM `-O3` (`12,892` fns) & `47/47` multi-wave `Alagaësia: World` DAG build:** `quarz_bevy_llvm` (`17/17`) lowers **`12,892`** real LLVM `-O3` functions (`403,299 B` `.text`, `12,921` global symbols, `279` in `Alagaësia: World`); `quarz_workspace_builder` (`25/25`) builds `47/47` crates (`40` Wave-0 registry + `7` workspace members, `5,036` concrete LLVM functions, `2.87 MB` `.rlib`s, `689 KB` `.qmeta` sidecars, `0` errors).
+- **Proc-macro LLVM `.rlib` `99.18%` lowering (`quarz_proc_macro_host` `86/86`):** lowers **`3,855/3,887` (`99.18%`)** concrete LLVM `-O3` functions (`1,613,540 B` `.rlib`s across `5/5` crates, `0` generic/async/unsafe/body blockers; `proc-macro2` `439/445`, `quote` `96/104`, `syn` `3,000/3,018`, `serde_derive` `286/286`, `bevy_ecs_macros` `34/34`).
 
 ### Live Unmodified Crates.io Head-to-Head (`6/12` Canonical / `7/18` Extended Full `RUN_PARITY`)
 
