@@ -1,14 +1,14 @@
 # Getting Started
 
-This guide walks through building Quarz from source, running your first project, configuring the LSP server, and verifying crates.io parity.
+Build Quarz from source, run your first project, configure the LSP server, and verify crates.io parity.
 
 ## Prerequisites
 
-- **Blood `v0.0.23`** (required to compile Quarz from source), or **Nix** with flakes enabled.
-- **`git`** (used by `quarz rules` and workspace/repository commands).
-- On Linux with Nix, **`nix-ld`** providing `/lib64/ld-linux-x86-64.so.2` (or `/lib/ld-linux-aarch64.so.1`). Blood `v0.0.23` verifies its `std-store` K2 sysroot manifest against `/proc/self/exe`, so the official binary must run directly rather than through a patched loader.
+- **Blood `v0.0.23`** (to compile Quarz from source), or **Nix** with flakes enabled.
+- **`git`** (for `quarz rules` and workspace/repository commands).
+- On Linux with Nix, **`nix-ld`** providing `/lib64/ld-linux-x86-64.so.2` (or `/lib/ld-linux-aarch64.so.1`). Blood `v0.0.23` verifies its `std-store` K2 sysroot manifest against `/proc/self/exe`, so run the official binary through the host loader.
 
-Quarz itself ships as a single native binary (~13 MB in Wave 28) with zero `rustc`, `gcc`, `ld`, or LLVM runtime dependencies.
+Quarz ships as a single self-contained native binary (~13 MB in Wave 28).
 
 ## Build & Install
 
@@ -32,7 +32,7 @@ blood --db /tmp/quarz-blood-db build quarz_blood_driver.main --release --opt 3 -
 rm -rf /tmp/quarz-blood-db
 ```
 
-Make sure `$HOME/.local/bin` is on your `PATH`, then verify the install:
+Add `$HOME/.local/bin` to your `PATH`, then verify the install:
 
 ```sh
 quarz --version
@@ -79,7 +79,7 @@ quarz sbom --out sbom.json
 
 ### Cross-Target Builds
 
-Quarz includes four native emitters with no external linker required for standalone programs:
+Quarz includes four native emitters that link standalone programs internally:
 
 ```sh
 quarz build src/main.rs --emit elf64   -o hello           # x86-64 Linux ELF64 (default)
@@ -143,7 +143,7 @@ Configure a generic stdio LSP client extension to launch `quarz` with args `["ls
 | `BLOOD_STD_STORE not set` when running `build-quarz-blood` | Invoked outside the Nix devShell | Run `nix develop -c build-quarz-blood "$HOME/.local/bin/quarz" ./blood` |
 | K2 sysroot verification failure on Linux Nix | `blood` launched via `ld-linux-*.so.*` without `nix-ld`, changing `/proc/self/exe` | Enable `programs.nix-ld.enable = true` (or use a host with `/lib64/ld-linux-x86-64.so.2`) |
 | `quarz check` ignores or fails to reach daemon | No `QRZD` daemon listening on the socket | Pass `--no-daemon` to check in-process, or start one with `quarz daemon start` |
-| `quarz build --link-mode multi-obj` rejects target | Multi-object linking is scoped to ELF64 | Pass `--emit elf64` (the default) or omit `--link-mode multi-obj` |
+| `quarz build --link-mode multi-obj` rejects target | Multi-object linking supports ELF64 only | Pass `--emit elf64` (the default) or omit `--link-mode multi-obj` |
 
 ## Next Steps
 

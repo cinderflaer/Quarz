@@ -1,6 +1,6 @@
 # CLI Reference (`quarz-blood`)
 
-`quarz-blood` (also reported as `quarz 0.1.0 (pure blood v0.0.23)`) is built from [`/blood/quarz_blood_driver/`](/blood/quarz_blood_driver/). Every command, flag, and default below is verified against `blood/quarz_blood_driver/lib.blood`, `w22_cmds.blood`, `w21_cmds.blood`, `w20_cmds.blood`, `w19_cmds.blood`, `cli_cmds.blood`, `w16_cmds.blood`, `daemon_check.blood`, and the delegated tool entrypoints on base commit `f52d0ad18d`.
+`quarz-blood` (also reported as `quarz 0.1.0 (pure blood v0.0.23)`) builds from [`/blood/quarz_blood_driver/`](/blood/quarz_blood_driver/). Every command, flag, and default below matches `blood/quarz_blood_driver/lib.blood`, `w22_cmds.blood`, `w21_cmds.blood`, `w20_cmds.blood`, `w19_cmds.blood`, `cli_cmds.blood`, `w16_cmds.blood`, `daemon_check.blood`, and the delegated tool entrypoints on base commit `f52d0ad18d`.
 
 ```sh
 quarz-blood <command> [args...]
@@ -13,14 +13,14 @@ quarz-blood <command> [args...]
 | `run` | `quarz-blood run [--release\|-O0..-O3] <file.rs\|dir\|Cargo.toml>` - expands `mod` declarations, supports virtual Cargo workspaces, compiles to ELF64 in a temp path (`--release` sets `-O3`), executes, and forwards stdout/stderr/exit code. |
 | `build` | `quarz-blood build <file.rs\|dir\|Cargo.toml> [-o <out>] [--release\|-O0..-O3] [--emit elf64\|wasm\|aarch64\|pe64\|mir\|ssa\|ast] [--target TRIPLE] [--link-mode single\|multi-obj]` - defaults to `--emit elf64`, `-O0`, and `--link-mode single` (`--release` sets `-O3` for ELF64 optimizing codegen). Auto-detects virtual Cargo workspaces for `--emit elf64` (`build_cargo_workspace_multi_obj`). `--emit pe64` / `--target x86_64-pc-windows-msvc` emits a validated standalone Windows x86-64 PE32+ executable (`quarz_pe64`). `--link-mode=multi-obj` only supports `--emit elf64`. |
 | `test` | `quarz-blood test [--doc\|--no-skip\|--all] <file.rs\|dir\|Cargo.toml>` - extracts `#[test] fn` items, uses `quarz_test_runner` transitive BLAKE3 skip cache (bypass with `--no-skip` or `--all`), compiles to ELF64, and reports `passed` / `failed` / `skipped`. `--doc` executes fenced Rust doctests via `quarz_doc_gen`. |
-| `check` | `quarz-blood check [path] [--no-daemon] [--socket PATH]` - defaults to `.`. Attempts the resident `QRZD` daemon unless `--no-daemon` is set; otherwise runs the compiler frontend/borrow check and `quarz_lint_cli` across up to 10,000 `.rs` files (max depth 32, skipping `.git`, `target`, `.blood`, `.quarz`). |
+| `check` | `quarz-blood check [path] [--no-daemon] [--socket PATH]` - defaults to `.`. Attempts the resident `QRZD` daemon unless you pass `--no-daemon`; otherwise runs the compiler frontend/borrow check and `quarz_lint_cli` across up to 10,000 `.rs` files (max depth 32, skipping `.git`, `target`, `.blood`, `.quarz`). |
 | `compile` | `quarz-blood compile <file.rs> [--emit ast\|mir\|ssa\|elf64\|wasm\|aarch64\|pe64] [--target TRIPLE] [-o out]` - defaults to `--emit ast`. Binary targets (`elf64`, `wasm`, `aarch64`, `pe64`) require `-o <output-path>`. |
 
 ## LSP, Daemon & File Watcher
 
 | Command | Usage & Flags |
 |---|---|
-| `lsp` | `quarz-blood lsp [serve\|bench <DIR> [--threads N]\|self-test]` - defaults to `serve` when called with no arguments (**58** routed LSP 3.17 methods). See [`/docs/LSP.md`](/docs/LSP.md). |
+| `lsp` | `quarz-blood lsp [serve\|bench <DIR> [--threads N]\|self-test]` - defaults to `serve` with no arguments (**58** routed LSP 3.17 methods). See [`/docs/LSP.md`](/docs/LSP.md). |
 | `daemon` | `quarz-blood daemon <start\|stop\|status\|stats\|__serve\|ping\|bench\|bench-pipe> [--socket PATH] [--persist-dir DIR] [--idle-secs N] [--json]` - `ping` delegates to `quarz_daemon_client`; all other verbs delegate to `quarz_daemon_server` (`--persist-dir` LZ4+BLAKE3 warm cache, `bench-pipe 2000 16`: **`1.6 µs` p50**). |
 | `watch` | `quarz-blood watch <DIR> [--cmd check\|lint\|fmt\|test] [--debounce-ms N] [--once] [--json]` - Linux `inotify` watcher (`quarz_watch`, daemon-connected via `run_watch_cmd_cli_with_daemon`). Default debounce is `50` ms. |
 
@@ -28,7 +28,7 @@ quarz-blood <command> [args...]
 
 | Command | Usage & Flags |
 |---|---|
-| `fmt` | `quarz-blood fmt [--check] [--diff] [--stdin] [--emit stdout\|files] [--json] [--jobs N\|-j N] [--config FILE] [--edition 2021\|2024] [--tab-spaces N] [--max-width N] [bench [KB] \| FILE\|DIR...]` - `--diff` forwards to `quarz_cargo_ops fmt-diff`. Passing a single `.rs` file formats directly to stdout. |
+| `fmt` | `quarz-blood fmt [--check] [--diff] [--stdin] [--emit stdout\|files] [--json] [--jobs N\|-j N] [--config FILE] [--edition 2021\|2024] [--tab-spaces N] [--max-width N] [bench [KB] \| FILE\|DIR...]` - `--diff` forwards to `quarz_cargo_ops fmt-diff`. Passing a single `.rs` file writes formatted output to stdout. |
 | `lint`, `clippy` | `quarz-blood lint [--list\|--rules] [--bench [ITERS]] [--fix] [--dry-run] [--deny-warnings] [--allow\|--warn\|--deny\|--forbid NAME] [--json] <file.rs\|dir...>` - runs all **280** rules in `quarz_lint_core` (`RULE_COUNT = 280`) with `clippy.toml` support. Defaults target to `.` and `--bench` iterations to `12`. Exits `1` if any `Deny` or `Forbid` finding occurs. |
 | `doc` | `quarz-blood doc <file.rs\|dir> [--format html\|md] [--out DIR] [--name NAME]` - extracts `//!`/`///` doc comments via `quarz_doc_gen`. Passing a directory or `--out DIR` generates a multi-file HTML site (`index.html`, inline CSS, `search-index.json`, default `target/doc`). |
 | `e2e-test` | `quarz-blood e2e-test run <quarz-bin> [--json] [--filter <subcmd>]` - executes `quarz_e2e_suite` against a compiled `quarz` binary inside isolated `TempDir` directories (**501/501** passing in W22; expanding to **570+** in W23). |
@@ -39,9 +39,9 @@ quarz-blood <command> [args...]
 | Command | Delegated Package | Notes |
 |---|---|---|
 | `fetch`, `update`, `vendor`, `search`, `remove`, `tree`, `extern-crates` | `quarz_registry` | RFC 2789 crates.io sparse registry client, SHA-256 + gzip/tar safe unpacker, `--manifest-path P` on `fetch`/`update`, `--backtrack` on `update`, offline `vendor [DIR]`, `remove`, `tree`, and `extern-crates`. |
-| `add` | `quarz_registry` / `quarz_cargo_ops` | Auto-resolves latest version via `quarz_registry` by default; forwards to `quarz_cargo_ops` when `--path`, `--git`, `--version`, or `@` is present. |
+| `add` | `quarz_registry` / `quarz_cargo_ops` | Auto-resolves latest version via `quarz_registry` by default; forwards to `quarz_cargo_ops` when `--path`, `--git`, `--version`, or `@` appears. |
 | `expand` | `quarz_expand` | Wave 19 `run_expand_cli` (18 built-in macros + 22 derives). |
-| `audit`, `bloat` | `quarz_cargo_ops` | Forwarded directly with remaining arguments. |
+| `audit`, `bloat` | `quarz_cargo_ops` | Forwards remaining arguments to `quarz_cargo_ops`. |
 | `miri` | `quarz_miri` | Wave 19 UB / interpreter checks (`run_miri_cli`). |
 | `udeps`, `machete` | `quarz_udeps` | Wave 19 unused-dependency analyzer (`run_udeps_cli`). |
 | `nextest` | `quarz_nextest` | Wave 19 nextest-style test runner (`run_nextest_cli`). |
@@ -79,7 +79,7 @@ quarz-blood <command> [args...]
 
 ## Wave 20-22 Ecosystem Commands (Landed)
 
-Wired in `blood/quarz_blood_driver/w20_cmds.blood`, `w21_cmds.blood`, and `w22_cmds.blood` on `f52d0ad18d`:
+`blood/quarz_blood_driver/w20_cmds.blood`, `w21_cmds.blood`, and `w22_cmds.blood` wire these commands on `f52d0ad18d`:
 
 | Command | Delegated Package | Notes |
 |---|---|---|
@@ -106,5 +106,5 @@ See [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md) for t
 | Variable | Effect |
 |---|---|
 | `QUARZ_STORE_DIR` | Default store root for `doctor` and `gc` (fallback: `.quarz/store`). |
-| `QUARZ_BIN` | Optional path to `quarz` binary used by Wave 18 `quarz_doc_gen` doctest execution (default: `$HOME/.local/bin/quarz`). |
-| `BLOOD_TOOLCHAIN`, `BLOOD_CC`, `BLOOD_WASM_LD`, `BLOOD_STD_STORE` | Blood `v0.0.23` build environment exported by [`/nix/blood.nix`](/nix/blood.nix). |
+| `QUARZ_BIN` | Optional path to `quarz` binary for Wave 18 `quarz_doc_gen` doctest execution (default: `$HOME/.local/bin/quarz`). |
+| `BLOOD_TOOLCHAIN`, `BLOOD_CC`, `BLOOD_WASM_LD`, `BLOOD_STD_STORE` | Blood `v0.0.23` build environment from [`/nix/blood.nix`](/nix/blood.nix). |

@@ -1,12 +1,12 @@
 # CLI Reference
 
-Concise, categorized reference for `quarz` (binary built from [`/blood/quarz_blood_driver/`](/blood/quarz_blood_driver/), version `quarz 0.1.0 (pure blood v0.0.23)`). Every verb below is verified directly against `blood/quarz_blood_driver/lib.blood` and its command modules (`cli_cmds.blood`, `w16_cmds.blood`, `w19_cmds.blood`-`w24_cmds.blood`).
+Categorized reference for `quarz` (`quarz 0.1.0 (pure blood v0.0.23)`), built from [`/blood/quarz_blood_driver/`](/blood/quarz_blood_driver/). Every verb below matches `blood/quarz_blood_driver/lib.blood` and its command modules (`cli_cmds.blood`, `w16_cmds.blood`, `w19_cmds.blood`-`w24_cmds.blood`).
 
 ```sh
 quarz <command> [args...]
 ```
 
-For the older Wave-by-Wave historical flag notes, see [`/docs/CLI.md`](/docs/CLI.md).
+Older wave-by-wave flag notes live in [`/docs/CLI.md`](/docs/CLI.md).
 
 ## Core Compiler & Cargo Commands
 
@@ -98,5 +98,5 @@ For the older Wave-by-Wave historical flag notes, see [`/docs/CLI.md`](/docs/CLI
 | Variable | Effect |
 |---|---|
 | `QUARZ_STORE_DIR` | Default store root for `doctor` and `gc` (fallback: `.quarz/store`). |
-| `QUARZ_BIN` | Optional path to `quarz` binary used by `quarz_doc_gen` doctest execution (default: `$HOME/.local/bin/quarz`). |
-| `BLOOD_TOOLCHAIN`, `BLOOD_CC`, `BLOOD_WASM_LD`, `BLOOD_STD_STORE` | Blood `v0.0.23` build environment exported by [`/nix/blood.nix`](/nix/blood.nix). |
+| `QUARZ_BIN` | Optional path to `quarz` binary for `quarz_doc_gen` doctest execution (default: `$HOME/.local/bin/quarz`). |
+| `BLOOD_TOOLCHAIN`, `BLOOD_CC`, `BLOOD_WASM_LD`, `BLOOD_STD_STORE` | Blood `v0.0.23` build environment from [`/nix/blood.nix`](/nix/blood.nix). |
