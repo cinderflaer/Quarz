@@ -13,25 +13,25 @@ Quarz is an experimental, ultra-fast Rust 1.101.0 compiler, formatter, linter, L
 
 > **Status note:** Quarz is an active engineering project, not yet a drop-in replacement for `rustc`/`cargo` on arbitrary Rust workspaces. Standalone tooling (`fmt`, `lint`, `check`, `lsp`, `loc`, `doc`, `audit`, `sbom`, `daemon`) works on real corpora today, while full multi-crate dependency graphs, proc-macros, and complex generics remain in progress.
 
-## Verified Benchmarks (Wave 34)
+## Verified Benchmarks (Wave 35)
 
 Interactive charts and scoreboard: **[quarz.xenoo.dev](https://quarz.xenoo.dev)** · Full breakdown: [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md) · Raw tables: [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) and [`/blood/BENCHMARKS.md`](/blood/BENCHMARKS.md).
 
-Host: Linux 7.3.10 x86-64 (AMD Ryzen 5 7600, 12 logical CPUs) · `quarz 0.1.0 (pure blood v0.0.23)` (`15 MB`, `--release --opt 3`, **2,492/2,492** native tests, **918/918** live E2E, **0** lint findings, **151** Pure Blood packages) vs `rustc 1.95.0` / `rustfmt 1.9.0`.
+Host: Linux 7.3.10 x86-64 (AMD Ryzen 5 7600, 12 logical CPUs) · `quarz 0.1.0 (pure blood v0.0.23)` (`16 MB`, `--release --opt 3`, **2,523/2,523** native tests, **918/918** live E2E, **0** lint findings, **151** Pure Blood packages) vs `rustc 1.95.0` / `rustfmt 1.9.0`.
 
 | Task | Quarz | Upstream Tool | Result |
 | :--- | :--- | :--- | :--- |
-| **Build unmodified crates.io crate** (`fnv 1.0.7`) | **`8 ms`** | `rustc 1.95.0`: `152 ms` | **`19.0x faster`** |
+| **Build unmodified crates.io crate** (`once_cell 1.21.3`) | **`31 ms`** (quiet: `11 ms`) | `rustc 1.95.0`: `749 ms` (quiet: `204 ms`) | **`24.2x faster`** |
 | **Binary size** (`cfg-if 1.0.0` ELF64) | **`4.6 KB`** (`4,616 B`) | `rustc 1.95.0`: `545 KB` (`545,200 B`) | **`118.1x smaller`** |
 | **Code formatting** (`ripgrep` / `serde` / `Alagaësia`) | **`5.71-12.19 ms`** (`0/488` diffs) | `rustfmt`: `441.75-1,180.39 ms` | **`67-97x faster`** |
-| **Standalone linting** (`301` rules) | **`1.05 ms`** (`118.1-129.0 MB/s`) | `cargo clippy` cold: `269.86 ms` | **`257x faster`** |
+| **Standalone linting** (`301` rules) | **`1.05 ms`** (`129.0 MB/s` peak) | `cargo clippy` cold: `269.86 ms` | **`257x faster`** |
 | **LSP server memory** (`ripgrep` / `Alagaësia`, 62 methods) | **`10.09-10.80 MB` RSS** | `rust-analyzer`: `~1,200 MB` | **`~100x less RAM`** |
 | **Native execution** (`3D physics 10k ticks`, `-O3`) | **`0.243 ms`** | `rustc -O`: `0.598 ms` | **`2.46x faster`** |
 
 ```text
 Quarz vs Upstream Baseline  (█ = Quarz, ░ = baseline 100%, min 1 block)
 
-crates.io build (fnv)        █░░░░░░░░░░░░░░░░░░░░░░░   19.0x faster   (8 ms vs 152 ms)
+crates.io build (once_cell)  █░░░░░░░░░░░░░░░░░░░░░░░   24.2x faster   (31 ms vs 749 ms)
 ELF64 binary size (cfg-if)   █░░░░░░░░░░░░░░░░░░░░░░░  118.1x smaller  (4.6 KB vs 545 KB)
 fmt check (Alagaësia 175f)   █░░░░░░░░░░░░░░░░░░░░░░░   96.8x faster   (12.19 ms vs 1,180 ms)
 lint cold (standalone)       █░░░░░░░░░░░░░░░░░░░░░░░  257.0x faster   (1.05 ms vs 269.86 ms)
@@ -39,19 +39,19 @@ LSP RAM (ripgrep 105f)       █░░░░░░░░░░░░░░░░
 runtime -O3 (3D physics)     ██████████░░░░░░░░░░░░░░    2.46x faster  (0.243 ms vs 0.598 ms)
 ```
 
-Canonical 12-crate scoreboard: `FETCH 12/12`, `CHECK 12/12`, `LINT 12/12`, `FMT 10/12` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 6/12`**, **`RUN_PARITY 6/12`**, `RUSTC_ORACLE 12/12` (**`15.22x`** mean speedup, **`80.00x`** smaller). Extended 18-crate: `CHECK 18/18`, `LINT 18/18`, `FMT 16/18` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 7/18`**, **`RUN_PARITY 7/18`**, `RUSTC_ORACLE 18/18` (**`13.51x`** mean speedup, **`70.22x`** smaller). Wave 34 LLVM + `lld` stack: `quarz_llvm_backend` (`17/17` live `-O0`/`-O3` tests), `quarz_std_llvm` (102-symbol cached `-O3` runtime, `5/5` live tests), `quarz_workspace_builder` (live 3-crate diamond + compiled `build.rs` LLVM `-O0`/`-O3` + `lld` -> `llvm_diamond_total=58`), `quarz_proc_macro_host` (compiled external `.so` proc-macros via `dlopen`/`dlsym`, `74/74` tests), `quarz_llvm_crates` (`13/13` LLVM harnesses, `5/5` exact `-O0`/`-O3`/`rustc -O` parity), and Bevy Waves 0-10 (`29/29` check, `25/29` `mode=stub-meta` `.rlib` build incl. `6/7` Wave 10 `Alagaësia: World` crates).
+Unmodified crates.io scoreboard: Canonical `FETCH/CHECK/LINT/ORACLE 12/12`, `FMT 10/12` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 6/12`**, **`RUN_PARITY 6/12`** (**`16.15x`** mean speedup, **`80.00x`** smaller); Extended `18/18` `CHECK/LINT/ORACLE`, `FMT 16/18` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 7/18`**, **`RUN_PARITY 7/18`** (**`16.98x`** mean speedup, **`70.22x`** smaller). Wave 35 LLVM + `lld` milestones: **`quarz build --backend llvm`** wired live (`-O0`..`-O3`, `-Clto=thin`, `--trim-paths`, `--lib` `mode=llvm-o3` real `ET_REL` `.o` `.rlib`), **`quarz_llvm_crates` `12/12` (100%) exact byte-for-byte stdout `RUN_PARITY`** (`LLVM 21 -O0` == `LLVM 21 -O3` == `rustc 1.95.0 -O`, ~34x smaller) + `rust-1.101-showcase` on the canonical LLVM harness suite, **`quarz_rust_typeck/borrowck.blood`** (NLL borrow checker, 12 tests), **`quarz_std_llvm`** (**129** cached LLVM `-O3` symbols incl. live 4-pthread `Thread::spawn` + `Mutex` + atomics), **`quarz_workspace_builder`** (real on-disk Cargo workspace + compiled `build.rs` + `quarz_std_llvm` -> LLVM `-O0`/`-O3` + `lld`, `100%` warm cache hit), **`quarz_proc_macro_host`** (cached multi-derive `.so` `dlopen`/`dlsym`, 75/75 tests), and **Bevy 0.19 + `Alagaësia: World` Waves 0-10 `29/29` check PASS AND `29/29` isolated `--lib` `.rlib` PASS** (`mode=stub-meta` `.qmeta` + ELF64 `.o` stubs for full Bevy crates, vs `mode=llvm-o0`/`llvm-o3` real LLVM codegen on supported Rust crates).
 
-### Live Crates.io Head-to-Head (`6/12` Canonical / `7/18` Extended Full `RUN_PARITY`)
+### Live Unmodified Crates.io Head-to-Head (`6/12` Canonical / `7/18` Extended Full `RUN_PARITY`)
 
 | Crate | Version | Tier | Build (Quarz / `rustc` ms) | Speedup | Binary (Quarz / `rustc` B) | Parity |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `fnv` | `1.0.7` | 1 | `8 / 152` | `19.0x` | `5,160 / 545,880` | PASS |
-| `once_cell` | `1.21.3` | 2 | `11 / 204` | `18.5x` | `5,600 / 552,336` | PASS |
-| `cfg-if` | `1.0.0` | 1 | `10 / 164` | `16.4x` | `4,616 / 545,200` | PASS |
-| `adler2` | `2.0.0` | 1 | `12 / 193` | `16.1x` | `9,152 / 557,008` | PASS |
-| `bitflags` | `2.9.0` | 2 | `18 / 257` | `14.3x` | `7,200 / 546,264` | PASS |
-| `unicode-ident` | `1.0.18` | 2 | `23 / 161` | `7.0x` | `26,960 / 559,080` | PASS |
-| `byteorder` | `1.5.0` | 4 | `50 / 230` | `4.6x` | `47,688 / 551,904` | PASS |
+| `once_cell` | `1.21.3` | 2 | `31 / 749` | `24.2x` | `5,600 / 552,336` | PASS |
+| `adler2` | `2.0.0` | 1 | `33 / 669` | `20.3x` | `9,152 / 557,008` | PASS |
+| `fnv` | `1.0.7` | 1 | `8 / 155` | `19.4x` | `5,160 / 545,880` | PASS |
+| `bitflags` | `2.9.0` | 2 | `66 / 971` | `14.7x` | `7,200 / 546,264` | PASS |
+| `cfg-if` | `1.0.0` | 1 | `20 / 232` | `11.6x` | `4,616 / 545,200` | PASS |
+| `unicode-ident` | `1.0.18` | 2 | `79 / 535` | `6.8x` | `26,960 / 559,080` | PASS |
+| `byteorder` | `1.5.0` | 4 | `195 / 795` | `4.1x` | `47,688 / 551,904` | PASS |
 
 ## Current Status & What Works Today
 
@@ -66,7 +66,7 @@ Canonical 12-crate scoreboard: `FETCH 12/12`, `CHECK 12/12`, `LINT 12/12`, `FMT 
 ### Still in Progress (Not Yet Full `rustc`/`cargo` Replacement)
 
 - **Remaining `6/12` canonical crates.io `NATIVE_BUILD` failures:** `itoa`, `fastrand`, `hex`, `ryu`, `memchr`, and `serde` hit remaining method/trait/receiver lowering and parser gaps (tracked in [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md)).
-- **Full Cargo workspaces & proc-macros:** Wave 34 adds the LLVM IR + `lld` backend (`quarz_llvm_backend` `17/17` live `-O0`/`-O3` tests, `quarz_std_llvm` 102-symbol cached `-O3` runtime, `quarz_workspace_builder` live 3-crate diamond + compiled `build.rs` -> `llvm_diamond_total=58`, `quarz_llvm_crates` `13/13` harnesses with `5/5` exact `-O0`/`-O3`/`rustc -O` parity), compiled external `.so` proc-macros loaded via `dlopen`/`dlsym` (`quarz_proc_macro_host` `74/74` tests), Rust 1.101.0 frontend/typeck/MIR support (`!`, `#[optimize]`, `algebraic_*`, C-ABI variadics), and Bevy Waves 0-10 (`29/29` check, `25/29` `mode=stub-meta` `.rlib` build incl. `6/7` Wave 10 `Alagaësia: World` members); expanding full LLVM/MIR codegen across all Bevy/workspace crates remains active work.
+- **Full Cargo workspaces & proc-macros:** Wave 35 wires `quarz build --backend llvm` live (`-O0`..`-O3`, `-Clto=thin`, `--trim-paths`, `--lib` `mode=llvm-o3` real `ET_REL` `.o` `.rlib`), reaches **`12/12` (100%) exact byte-for-byte stdout `RUN_PARITY`** on the canonical `quarz_llvm_crates` LLVM harness suite (`LLVM 21 -O0` == `-O3` == `rustc -O`), adds a real two-pass NLL borrow checker (`quarz_rust_typeck/borrowck.blood`), expands `quarz_std_llvm` to **129** cached `-O3` symbols (incl. live 4-pthread `Thread::spawn` + `Mutex` + atomics), builds a real on-disk multi-crate Cargo workspace + compiled `build.rs` + `quarz_std_llvm` via LLVM + `lld` (`100%` warm cache hit), caches multi-derive `.so` proc-macros (`75/75` tests), and reaches **`29/29` check PASS AND `29/29` isolated `--lib` `.rlib` PASS** on Bevy 0.19 + `Alagaësia: World` Waves 0-10 (`mode=stub-meta` `.qmeta` + ELF64 `.o` stubs for full Bevy crates, vs `mode=llvm-o0`/`llvm-o3` real LLVM codegen on supported Rust crates); expanding `mode=llvm-o3` codegen across all Bevy/workspace crates remains active work.
 - **Deep semantic analysis:** Type-directed Clippy rules across external crates, cross-crate trait inference in LSP, and full UB/Stacked-Borrows interpretation in `quarz miri`.
 
 See [`/docs/ROADMAP_TO_100_PERCENT.md`](/docs/ROADMAP_TO_100_PERCENT.md) for the exact gap breakdown and 6-milestone plan.

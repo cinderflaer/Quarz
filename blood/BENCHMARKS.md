@@ -424,6 +424,18 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 | **`fmt bench 1024`** & **`lint --bench 500`** (`301` rules) | **`331.85 MB/s`** (`0/488` RO diffs, `754 ms`) · **`118.1 MB/s`** (`99 ms`, `301` rules incl. `let_underscore_drop_guard`) | `344.83 MB/s` · `117.6 MB/s` (`300` rules) | `0/488` RO diffs + Rust 1.101.0 lint rule 301 |
 | **Test & E2E Suites** | **`2,492/2,492` native tests** · **`918/918` live E2E** · **`0` lint findings** | `2,443/2,443` native · `918/918` E2E | **+49 native tests across 151 Pure Blood packages!** |
 
+## Wave 35: `2,523/2,523` Native Tests (2,500+ Milestone), `12/12` LLVM Harness `RUN_PARITY`, Live `--backend llvm` CLI, NLL Borrowck, `129`-Symbol `quarz_std_llvm` & `29/29` Bevy Waves 0-10
+
+Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 logical CPUs), **Blood `0.0.23`**, unified `--release --opt 3` binary (`16 MB`, **2,523/2,523 native tests passing, 0 lint findings, 918/918 master E2E suite passing**, **151** Pure Blood packages).
+
+| Benchmark | `quarz` (Wave 35) | `rustc 1.95.0` / Wave 34 | Delta / Milestone |
+|---|---|---|---|
+| **`quarz_llvm_crates` Canonical LLVM Harness Suite** | **`12/12` (100%) exact byte-for-byte stdout `RUN_PARITY`** (`LLVM 21 -O0` == `LLVM 21 -O3` == `rustc 1.95.0 -O`, `16.0-16.2 KB` vs `540-545 KB`) + `rust-1.101-showcase` | W34: `5/5` parity | **100% `12/12` LLVM harness parity (~34x smaller)!** |
+| **Live `--backend llvm` CLI + On-Disk Cargo Workspace + `quarz_std_llvm`** | **Live `--backend llvm`** (`-O0`..`-O3`, `-Clto=thin`, `--lib` `mode=llvm-o3`), **129-symbol `quarz_std_llvm`** (4-pthread `Thread::spawn`+`Mutex`+atomics), **on-disk Cargo workspace + `build.rs` -> `21,648 B` `-O3` (`100%` warm cache hit)**, **NLL `borrowck.blood` (12 tests)**, **cached `.so` proc-macros (`75/75`)** | W34: 102 symbols, synthetic workspace | **Full live LLVM CLI + NLL borrowck + real Cargo workspace!** |
+| **Bevy 0.19 + `Alagaësia: World` Waves 0-10 Probe** (`--waves-4-10`, isolated `--lib`) | **`29/29` `check` PASS (100%) AND `29/29` isolated `--lib` `.rlib` `build` PASS** (`11/11` W0-3, `11/11` W4-9, `7/7` W10; `mode=stub-meta` `.qmeta` + ELF64 `.o` stubs) | W34: `29/29` check, `25/29` build | **`100%` (`29/29`, 0 blockers) across all Bevy + Alagaësia Waves 0-10!** |
+| **Unmodified Crates.io Scoreboards** | Canonical **`6/12`** (`16.15x` speedup, `80.00x` smaller, `237 vs 3,311 ms`); Extended **`7/18`** (`16.98x`, `70.22x`, `443 vs 4,772 ms`, `18/18` oracle, `0 FMT_MISMATCH`) | W34: `6/12` / `7/18` | **7/7 full-green preserved (`0/488` RO fmt diffs)** |
+| **Test & E2E Suites** | **`2,523/2,523` native tests** · **`918/918` live E2E** · **`0` lint findings** | `2,492/2,492` native · `918/918` E2E | **2,500+ native test milestone (+31 native tests)!** |
+
 ## Reproducing a Benchmark
 
 In `/nix/blood.nix`, `build-quarz-blood [OUT] [BLOOD_DIR]` builds `quarz_blood_driver` cleanly inside `nix develop` using an isolated temp `--db` and `--release --opt 3` (pure Nix build sandboxes without `nix-ld` cannot invoke `blood` through `ld-linux-x86-64.so.2`, because `/proc/self/exe` points to the loader and fails Blood's `std-store` K2 sysroot check).

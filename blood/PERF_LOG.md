@@ -5,6 +5,23 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ---
 
+## Wave 35: `2,523/2,523` Native Tests (2,500+ Milestone), `12/12` LLVM Harness `RUN_PARITY`, Live `--backend llvm` CLI, NLL Borrowck, `129`-Symbol `quarz_std_llvm` & `29/29` Bevy Waves 0-10 (`feat/w35-unified`, Blood `v0.0.23`)
+
+- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,523/2,523 passed (0 failed)** · `quarz e2e-test run` **918/918 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs**.
+- **Binaries:** `quarz` (`16 MB`, `--release --opt 3`) + `quarz_bevy_probe` (`680 KB`), **151** Pure Blood packages (`855` `.blood` files).
+- **Key Wave 35 breakthroughs:** **2,500+ native test milestone** (`2,523/2,523`), live `quarz build --backend llvm` wired to `quarz_llvm_backend` + `quarz_std_llvm` + `lld` (`-O0`..`-O3`, `-Clto=thin`, `--trim-paths`, `--lib` `mode=llvm-o3`), **`12/12` (100%) exact byte-for-byte stdout `RUN_PARITY`** on `quarz_llvm_crates` (`LLVM 21 -O0` == `LLVM 21 -O3` == `rustc 1.95.0 -O`, ~34x smaller), two-pass NLL borrow checker (`quarz_rust_typeck/borrowck.blood`, 12 tests), **129**-symbol cached `quarz_std_llvm` (incl. live 4-pthread `Thread::spawn` + `Mutex` + atomics), real on-disk Cargo workspace + compiled `build.rs` LLVM `-O0`/`-O3` + `lld` (`100%` warm cache hit), cached multi-derive `.so` proc-macros (`75/75`), and **`29/29` Bevy 0.19 + `Alagaësia: World` Waves 0-10 `check` PASS AND `29/29` isolated `--lib` `.rlib` PASS** (`mode=stub-meta` `.qmeta` + ELF64 `.o` stubs for full Bevy crates).
+
+| Metric | Wave 34 (`9d1fea613b`) | Wave 35 (`feat/w35-unified`) | Delta / Milestone |
+|---|---:|---:|---|
+| **`quarz_llvm_crates` Harness `RUN_PARITY`** | `5/5` parity (`13/13` built) | **`12/12` (100%) exact `-O0`/`-O3`/`rustc -O` parity + `rust-1.101-showcase`** | **100% LLVM harness parity (~34x smaller)!** |
+| **Bevy 0.19 + `Alagaësia` Waves 0-10 (`quarz_bevy_probe`)** | `29/29` check, `25/29` `stub-meta` | **`29/29` check · `29/29` isolated `--lib` `stub-meta` `.rlib` (0 blockers!)** | **100% (`11/11` W0-3, `11/11` W4-9, `7/7` W10)!** |
+| **LLVM Runtime, Borrowck & Workspace Builder** | `102`-sym `quarz_std_llvm`, synthetic ws | **`129`-sym `quarz_std_llvm` (4-pthread) + NLL `borrowck` + real on-disk Cargo ws + live `--backend llvm` CLI** | **Full end-to-end LLVM Cargo workspace build live!** |
+| **Unmodified Crates.io `NATIVE_BUILD` / `RUN_PARITY`** | `6/12` (`15.22x`) / `7/18` (`13.51x`) | **`6/12` (`16.15x`) / `7/18` (`16.98x`)** (`18/18` oracle, `0 FMT_MISMATCH`) | 7/7 full-green preserved (`0/488` RO fmt diffs) |
+| Master E2E suite (`quarz e2e-test run`) | `918/918` | **`918/918`** | 100% live E2E pass |
+| Native workspace test suite (`--all-reaching --engine native`) | `2,492/2,492` | **`2,523/2,523`** | **2,500+ native test milestone (+31 tests)!** |
+
+---
+
 ## Wave 34: Hybrid LLVM IR + `lld` Backend (`--backend llvm`), 102-Symbol `quarz_std_llvm`, Compiled `.so` Proc-Macros, Rust 1.101.0 & 2,492 Native Tests (`feat/w34-unified`, Blood `v0.0.23`)
 
 - **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,492/2,492 passed (0 failed)** · `quarz e2e-test run` **918/918 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs** (`754 ms`).
