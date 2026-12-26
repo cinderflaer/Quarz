@@ -94,9 +94,33 @@ priv fn lw_clamp_opt(opt_level: i64) -> i64 {
     opt_level
 }
 
+priv fn lw_opt_level_enum(opt_level: i64) -> quarz_llvm_backend.LlvmOptLevel {
+    match lw_clamp_opt(opt_level) {
+        0 => .O0,
+        1 => .O1,
+        2 => .O2,
+        _ => .O3,
+    }
+}
+
 priv fn lw_codegen_mode(opt_level: i64) -> str {
     let o = lw_clamp_opt(opt_level)
     "llvm-o${o}"
+}
+
+/// Ensures the content-addressed `libquarz_std.a` LLVM runtime archive is built
+/// in `cache_dir` and returns its archive path.
+pub fn ensure_cached_std_llvm_archive(
+    cache_dir: str,
+) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if cache_dir.is_empty() {
+        return .Err("ensure_cached_std_llvm_archive: cache_dir must not be empty")
+    }
+    let rt = quarz_std_llvm.ensure_std_llvm_runtime(cache_dir)?
+    if rt.archive_path.is_empty() {
+        return .Err("ensure_cached_std_llvm_archive: runtime archive path is empty")
+    }
+    .Ok(rt.archive_path)
 }
 
 priv fn lw_path_exists(path: str) -> bool needs { std.sys.Fs } {
@@ -376,9 +400,98 @@ pub fn build_llvm_rlib(
 // Multi-crate .rlib + binary linking via clang/lld
 // ---------------------------------------------------------------------------
 
+/// Input specification for compiling a Rust crate via `quarz_llvm_backend`
+/// with fallback to `lower_rust_crate_to_llvm_ir`.
+pub struct LlvmCrateCompileInput {
+    pub crate_name: str,
+    pub src: str,
+    pub dep_crate_names: Vec<str>,
+    pub is_bin: bool,
+    pub opt_level: i64,
+    pub lto_thin: bool,
+    pub trim_paths: str,
+    pub work_dir: str,
+}
+
+/// Compiles a Rust crate to a native relocatable object file (`.o`) via the
+/// real `quarz_llvm_backend` pipeline when compiling a self-contained library,
+/// and falls back cleanly to `lower_rust_crate_to_llvm_ir` + `compile_llvm_ir_to_obj`
+/// for binaries, cross-crate `dep::fn(...)` calls, or `extern "C"` symbols.
+pub fn compile_crate_via_llvm_backend(
+    inp: LlvmCrateCompileInput,
+) -> Result<LlvmObjResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if inp.crate_name.is_empty() {
+        return .Err("compile_crate_via_llvm_backend: crate_name must not be empty")
+    }
+    let clamped_opt = lw_clamp_opt(inp.opt_level)
+    let mode = lw_codegen_mode(clamped_opt)
+    lw_ensure_dir(inp.work_dir)?
+    let obj_path = std.path.join(inp.work_dir, "${inp.crate_name}.o")
+    let use_thin_lto = inp.lto_thin && clamped_opt >= 2
+
+    if !inp.is_bin
+        && !lw_has_cross_crate_call(inp.src, inp.dep_crate_names.view_of())
+        && !lw_has_extern_c_block(inp.src)
+    {
+        let llvm_opts = quarz_llvm_backend.default_compile_options(obj_path)
+        llvm_opts.opt_level = lw_opt_level_enum(clamped_opt)
+        llvm_opts.thin_lto = use_thin_lto
+        llvm_opts.shared_pic = false
+        llvm_opts.emit_obj_only = true
+        llvm_opts.trim_paths = inp.trim_paths.clone()
+
+        let backend_res =
+            quarz_llvm_backend.compile_rust_lib_via_llvm(inp.src, inp.crate_name, llvm_opts)
+        if backend_res is .Ok(out) {
+            if out.compile_result.ok {
+                let obj_bytes_opt: Option<Vec<u8>> = try {
+                    .Some(std.sys.Fs.read(obj_path)?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                if obj_bytes_opt is .Some(obj_bytes) {
+                    if !obj_bytes.is_empty()
+                        && (use_thin_lto || lw_is_elf_magic(obj_bytes.view_of()))
+                    {
+                        return .Ok(LlvmObjResult {
+                            crate_name: inp.crate_name.clone(),
+                            obj_path: obj_path,
+                            obj_bytes: obj_bytes,
+                            codegen_mode: mode,
+                            opt_level: clamped_opt,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    let ir_text =
+        lower_rust_crate_to_llvm_ir(inp.crate_name, inp.src, inp.dep_crate_names, inp.is_bin)?
+    compile_llvm_ir_to_obj(LlvmCompileSpec {
+        crate_name: inp.crate_name.clone(),
+        llvm_ir: ir_text,
+        opt_level: clamped_opt,
+        lto_thin: inp.lto_thin,
+        embed_metadata: false,
+        trim_paths: inp.trim_paths.clone(),
+        target_triple: "",
+        work_dir: inp.work_dir.clone(),
+    })
+}
+
 /// Extracts `lib<crate>.o` from each `.rlib` and links all objects into a runnable executable.
 pub fn link_llvm_rlibs_and_bin(
     inp: LlvmLinkInput,
+) -> Result<LlvmLinkResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    link_llvm_rlibs_and_bin_with_std(inp, "")
+}
+
+/// Extracts `lib<crate>.o` from each `.rlib` and links all objects, plus an optional
+/// cached `libquarz_std.a` runtime archive (with `-lpthread` and `-lm`), via `clang`/`lld`.
+pub fn link_llvm_rlibs_and_bin_with_std(
+    inp: LlvmLinkInput,
+    std_archive_path: str,
 ) -> Result<LlvmLinkResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if inp.rlib_paths.len() != inp.rlib_crate_names.len() {
         return .Err("link_llvm_rlibs_and_bin: rlib_paths and rlib_crate_names length mismatch")
@@ -437,6 +550,10 @@ pub fn link_llvm_rlibs_and_bin(
     for i in 0..extracted_objs.len() {
         cmd.args.push(extracted_objs[i].clone())
     }
+    let has_std = !std_archive_path.is_empty()
+    if has_std {
+        cmd.args.push(std_archive_path.clone())
+    }
     for i in 0..inp.link_search.len() {
         let search_dir = lw_strip_link_prefix(inp.link_search[i])
         if !search_dir.is_empty() {
@@ -448,6 +565,10 @@ pub fn link_llvm_rlibs_and_bin(
         if !lib_name.is_empty() {
             cmd.args.push("-l${lib_name}")
         }
+    }
+    if has_std {
+        cmd.args.push("-lpthread")
+        cmd.args.push("-lm")
     }
     cmd.args.push("-o")
     cmd.args.push(inp.out_bin_path.clone())
@@ -874,7 +995,13 @@ pub fn compile_and_run_rust_build_script_llvm(
 
 priv struct LwExternDecl {
     symbol: str,
-    arity: u64,
+    param_tys: Vec<str>,
+    ret_ty: str,
+}
+
+priv struct LwExternCSig {
+    param_tys: Vec<str>,
+    ret_ty: str,
 }
 
 priv struct LwEmitCtx {
@@ -888,6 +1015,7 @@ priv struct LwEmitCtx {
     locals: Map<str, str>,
     dep_set: Set<str>,
     local_fns: Set<str>,
+    extern_c_fns: Map<str, LwExternCSig>,
 }
 
 priv fn lw_new_emit_ctx(crate_name: str, deps: Vec<str>) -> LwEmitCtx {
@@ -906,7 +1034,109 @@ priv fn lw_new_emit_ctx(crate_name: str, deps: Vec<str>) -> LwEmitCtx {
         locals: Map.new(),
         dep_set: dep_set,
         local_fns: Set.new(),
+        extern_c_fns: Map.new(),
     }
+}
+
+priv fn lw_has_cross_crate_call(src: str, dep_crate_names: [str]) -> bool {
+    if dep_crate_names.is_empty() {
+        return false
+    }
+    let cleaned = lw_strip_comments_rust(src)
+    for i in 0..dep_crate_names.len() {
+        let dep = dep_crate_names[i].trim()
+        if !dep.is_empty() && cleaned.contains("${dep}::") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lw_has_extern_c_block(src: str) -> bool {
+    let cleaned = lw_strip_comments_rust(src)
+    cleaned.contains("extern \"C\"")
+}
+
+priv fn lw_map_extern_c_type(raw_ty: str) -> str {
+    let t = raw_ty.trim()
+    if t.is_empty() || t == "()" {
+        return "void"
+    }
+    if t.starts_with("*") || t.starts_with("&") || t == "ptr" {
+        return "ptr"
+    }
+    if t == "i32" || t == "u32" {
+        return "i32"
+    }
+    if t == "i8" || t == "u8" || t == "bool" {
+        return "i8"
+    }
+    "i64"
+}
+
+priv fn lw_parse_extern_c_fns(src: str) -> Map<str, LwExternCSig> {
+    let out: Map<str, LwExternCSig> = Map.new()
+    let cleaned = lw_strip_comments_rust(src)
+    let n = cleaned.len()
+    let i: u64 = 0
+    while i < n {
+        if !cleaned[i..n].starts_with("extern \"C\"") {
+            i += lw_utf8_step(cleaned, i)
+            continue
+        }
+        let brace_pos = lw_skip_ws(cleaned, i + 10)
+        if brace_pos >= n || cleaned.byte(brace_pos) != '{' {
+            i += 10
+            continue
+        }
+        let .Some(b_close) = lw_find_matching_brace(cleaned, brace_pos) else {
+            break
+        }
+        let block = cleaned[(brace_pos + 1)..b_close]
+        let stmts = lw_split_statements(block)
+        for s_idx in 0..stmts.len() {
+            let s = stmts[s_idx].trim()
+            if s.starts_with("pub ") {
+                s = s[4..s.len()].trim()
+            }
+            if !s.starts_with("fn ") {
+                continue
+            }
+            let (fn_name, after_name) = lw_read_ident(s, lw_skip_ws(s, 3))
+            let p_open = lw_skip_ws(s, after_name)
+            if fn_name.is_empty() || p_open >= s.len() || s.byte(p_open) != '(' {
+                continue
+            }
+            let .Some(p_close) = lw_find_matching_paren(s, p_open) else {
+                continue
+            }
+            let param_parts = lw_split_top_level_comma(s[(p_open + 1)..p_close])
+            let param_tys: Vec<str> = []
+            for p_idx in 0..param_parts.len() {
+                let p = param_parts[p_idx].trim()
+                if p.is_empty() {
+                    continue
+                }
+                let colon_pos = p.find(":") catch {
+                    NotFound => { continue }
+                }
+                let ty_slice = p[(colon_pos + 1)..p.len()].trim()
+                param_tys.push(lw_map_extern_c_type(ty_slice))
+            }
+            let tail = s[(p_close + 1)..s.len()].trim()
+            let ret_ty = if tail.starts_with("->") {
+                lw_map_extern_c_type(tail[2..tail.len()])
+            } else {
+                "void"
+            }
+            out.insert(fn_name, LwExternCSig {
+                param_tys: param_tys,
+                ret_ty: ret_ty,
+            })
+        }
+        i = b_close + 1
+    }
+    out
 }
 
 priv fn lw_fresh_tmp(mut ctx: LwEmitCtx) -> str {
@@ -931,12 +1161,29 @@ priv fn lw_add_global_str(mut ctx: LwEmitCtx, text: str) -> str {
 }
 
 priv fn lw_register_extern(mut ctx: LwEmitCtx, sym: str, arity: u64) {
+    let tys: Vec<str> = []
+    for _ in 0..arity {
+        tys.push("i64")
+    }
+    lw_register_extern_sig(mut ctx, sym, tys, "i64")
+}
+
+priv fn lw_register_extern_sig(
+    mut ctx: LwEmitCtx,
+    sym: str,
+    param_tys: Vec<str>,
+    ret_ty: str,
+) {
     for i in 0..ctx.externs.len() {
         if ctx.externs[i].symbol == sym {
             return
         }
     }
-    ctx.externs.push(LwExternDecl { symbol: sym.clone(), arity: arity })
+    ctx.externs.push(LwExternDecl {
+        symbol: sym.clone(),
+        param_tys: param_tys.clone(),
+        ret_ty: ret_ty.clone(),
+    })
 }
 
 priv fn lw_strip_comments_rust(src: str) -> str {
@@ -1078,6 +1325,9 @@ priv fn lw_emit_call_expr(
 
     let sym = ""
     let is_extern = false
+    let is_extern_c = false
+    let c_param_tys: Vec<str> = []
+    let c_ret_ty = "i64"
     if callee.contains("::") {
         let sep = callee.find("::") catch {
             NotFound => { return .Err("invalid path callee '$callee'") }
@@ -1086,6 +1336,14 @@ priv fn lw_emit_call_expr(
         let fn_name = callee[(sep + 2)..callee.len()].trim()
         sym = "${dep}__${fn_name}"
         is_extern = true
+    } else if ctx.extern_c_fns.get_view(callee) is .Some(csig) {
+        sym = callee.clone()
+        is_extern = true
+        is_extern_c = true
+        for i in 0..csig.param_tys.len() {
+            c_param_tys.push(csig.param_tys[i].clone())
+        }
+        c_ret_ty = csig.ret_ty.clone()
     } else {
         sym = "${ctx.crate_name}__${callee}"
         if !ctx.local_fns.contains(callee) {
@@ -1093,15 +1351,48 @@ priv fn lw_emit_call_expr(
         }
     }
     if is_extern {
-        lw_register_extern(mut ctx, sym, arg_vals.len())
+        if is_extern_c {
+            lw_register_extern_sig(mut ctx, sym, c_param_tys, c_ret_ty)
+        } else {
+            lw_register_extern(mut ctx, sym, arg_vals.len())
+        }
     }
 
     let arg_list: Vec<str> = []
     for i in 0..arg_vals.len() {
-        arg_list.push("i64 ${arg_vals[i]}")
+        let target_ty = if is_extern_c && i < c_param_tys.len() {
+            c_param_tys[i].clone()
+        } else {
+            "i64"
+        }
+        if target_ty == "ptr" {
+            let ptmp = lw_fresh_tmp(mut ctx)
+            ctx.lines.push("  $ptmp = inttoptr i64 ${arg_vals[i]} to ptr")
+            arg_list.push("ptr $ptmp")
+        } else if target_ty == "i32" || target_ty == "i8" {
+            let ttmp = lw_fresh_tmp(mut ctx)
+            ctx.lines.push("  $ttmp = trunc i64 ${arg_vals[i]} to $target_ty")
+            arg_list.push("$target_ty $ttmp")
+        } else {
+            arg_list.push("i64 ${arg_vals[i]}")
+        }
+    }
+    if is_extern_c && c_ret_ty == "void" {
+        ctx.lines.push("  call void @$sym(${std.text.join(arg_list, ", ")})")
+        return .Ok("0")
     }
     let tmp = lw_fresh_tmp(mut ctx)
-    ctx.lines.push("  $tmp = call i64 @$sym(${std.text.join(arg_list, ", ")})")
+    ctx.lines.push("  $tmp = call $c_ret_ty @$sym(${std.text.join(arg_list, ", ")})")
+    if is_extern_c && c_ret_ty == "ptr" {
+        let as_i64 = lw_fresh_tmp(mut ctx)
+        ctx.lines.push("  $as_i64 = ptrtoint ptr $tmp to i64")
+        return .Ok(as_i64)
+    }
+    if is_extern_c && (c_ret_ty == "i32" || c_ret_ty == "i8") {
+        let as_i64 = lw_fresh_tmp(mut ctx)
+        ctx.lines.push("  $as_i64 = zext $c_ret_ty $tmp to i64")
+        return .Ok(as_i64)
+    }
     .Ok(tmp)
 }
 
@@ -1382,6 +1673,15 @@ priv fn lw_parse_rust_fns(src: str) -> Vec<LwParsedFn> {
     let n = cleaned.len()
     let i: u64 = 0
     while i < n {
+        if cleaned[i..n].starts_with("extern \"C\"") {
+            let ext_brace = lw_skip_ws(cleaned, i + 10)
+            if ext_brace < n && cleaned.byte(ext_brace) == '{' {
+                if lw_find_matching_brace(cleaned, ext_brace) is .Some(ext_close) {
+                    i = ext_close + 1
+                    continue
+                }
+            }
+        }
         let is_fn_kw = cleaned[i..n].starts_with("fn ")
             && (i == 0 || !lw_is_ident_byte(cleaned.byte(i - 1)))
         if !is_fn_kw {
@@ -1401,11 +1701,15 @@ priv fn lw_parse_rust_fns(src: str) -> Vec<LwParsedFn> {
         let params = lw_parse_fn_params(cleaned[(p_open + 1)..p_close])
         let sig_tail_start = p_close + 1
         let brace_pos = sig_tail_start
-        while brace_pos < n && cleaned.byte(brace_pos) != '{' {
+        while brace_pos < n && cleaned.byte(brace_pos) != '{' && cleaned.byte(brace_pos) != ';' {
             brace_pos += 1
         }
         if brace_pos >= n {
             break
+        }
+        if cleaned.byte(brace_pos) == ';' {
+            i = brace_pos + 1
+            continue
         }
         let ret_slice = cleaned[sig_tail_start..brace_pos].trim()
         let has_i64_ret = ret_slice.contains("->")
@@ -1542,6 +1846,7 @@ pub fn lower_rust_crate_to_llvm_ir(
         return .Err("lower_rust_crate_to_llvm_ir: crate_name must not be empty")
     }
     let ctx = lw_new_emit_ctx(crate_name, dep_crate_names)
+    ctx.extern_c_fns = lw_parse_extern_c_fns(src)
     let fns = lw_parse_rust_fns(src)
     for i in 0..fns.len() {
         ctx.local_fns.insert(fns[i].name.clone())
@@ -1556,11 +1861,7 @@ pub fn lower_rust_crate_to_llvm_ir(
     out.push("declare i32 @printf(ptr, ...)")
     for i in 0..ctx.externs.len() {
         let ext = ctx.externs[i]
-        let tys: Vec<str> = []
-        for _ in 0..ext.arity {
-            tys.push("i64")
-        }
-        out.push("declare i64 @${ext.symbol}(${std.text.join(tys, ", ")})")
+        out.push("declare ${ext.ret_ty} @${ext.symbol}(${std.text.join(ext.param_tys, ", ")})")
     }
     out.push("")
     for i in 0..ctx.globals.len() {
