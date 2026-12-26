@@ -17,6 +17,14 @@ pub struct MacroExpandOutcome {
     pub expanded_names: Vec<str>
 }
 
+pub struct ProcMacroSoBuildOutcome {
+    pub crate_name: str
+    pub so_path: str
+    pub cache_hit: bool
+    pub exported_derives: Vec<str>
+    pub so_bytes: u64
+}
+
 priv struct MebAttrEntry {
     pub raw_inner: str
     pub head: str
@@ -697,5 +705,528 @@ pub fn expand_crate_proc_macros(req: MacroExpandRequest) -> Result<MacroExpandOu
         derives_expanded: st.derives_expanded,
         custom_macros_expanded: st.custom_macros_expanded,
         expanded_names: st.expanded_names,
+    })
+}
+
+priv fn meb_collect_derive_names(src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = src.byte(i)
+        if ch == '#' && i + 1 < n && src.byte(i + 1) == '[' {
+            let .Some(close_pos) = meb_find_matching_bracket(src, i + 1) else {
+                i += 1
+                continue
+            }
+            let inner = meb_slice(src, i + 2, close_pos)
+            let parsed_attr = meb_parse_attr_inner(inner)
+            if parsed_attr.is_derive {
+                let names = meb_split_derive_names(parsed_attr.args)
+                for k in 0..names.len() {
+                    let short = meb_short_name(names[k])
+                    if !short.is_empty() && seen.insert(short.clone()) {
+                        out.push(short)
+                    }
+                }
+            }
+            i = close_pos + 1
+        } else {
+            let next_i = meb_skip_token_atom(src, i)
+            i = if next_i > i { next_i } else { i + 1 }
+        }
+    }
+    out
+}
+
+priv fn meb_has_matching_derive(src: str, exported_derives: [str]) -> bool {
+    if exported_derives.is_empty() || !src.contains("derive") {
+        return false
+    }
+    let used = meb_collect_derive_names(src)
+    for i in 0..used.len() {
+        for j in 0..exported_derives.len() {
+            if used[i] == exported_derives[j] {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Compiles a workspace `proc-macro = true` crate to a cached Linux `.so` shared library
+/// via `quarz_proc_macro_host.compile_or_get_cached_proc_macro_so`.
+pub fn compile_workspace_proc_macro_so(
+    crate_name: str,
+    crate_src: str,
+    cache_dir: str,
+) -> Result<ProcMacroSoBuildOutcome, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if crate_name.trim().is_empty() {
+        return .Err("proc-macro crate_name must not be empty")
+    }
+    if cache_dir.trim().is_empty() {
+        return .Err("proc-macro cache_dir must not be empty")
+    }
+    let cached = quarz_proc_macro_host.compile_or_get_cached_proc_macro_so(crate_name, crate_src, cache_dir)?
+    let exported_derives: Vec<str> = []
+    for i in 0..cached.compiled.entries.len() {
+        let entry = cached.compiled.entries[i]
+        if entry.kind == .Derive {
+            let name = if !entry.derive_trait.is_empty() {
+                entry.derive_trait.clone()
+            } else {
+                entry.name.clone()
+            }
+            if !name.is_empty() {
+                exported_derives.push(name)
+            }
+        }
+    }
+    let so_raw = std.sys.Fs.read(cached.compiled.so_path) catch {
+        std.sys.IoError { .. } => [],
+    }
+    .Ok(ProcMacroSoBuildOutcome {
+        crate_name: crate_name.clone(),
+        so_path: cached.compiled.so_path,
+        cache_hit: cached.cache_hit,
+        exported_derives: exported_derives,
+        so_bytes: so_raw.len(),
+    })
+}
+
+priv fn meb_sanitize_token(raw: str) -> str {
+    let out = ""
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if meb_is_ident_cont(b) {
+            let buf = std.bytes.Bytes.with_capacity(1)
+            buf.push_byte(b)
+            let s = buf.to_str() catch { std.Malformed => "_" }
+            out.push(s)
+        } else {
+            out.push("_")
+        }
+    }
+    if out.is_empty() { "pm" } else { out }
+}
+
+priv fn meb_rm_quiet(path: str) needs { std.sys.Fs } {
+    if path.is_empty() {
+        return
+    }
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return
+    }
+    let removed = true
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { .. } => { removed = false },
+    }
+    let _ = removed
+}
+
+priv fn meb_find_in_path_env(tool: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path_env = std.sys.Env.var_non_empty("PATH") ?? ""
+    if path_env.is_empty() {
+        return .None
+    }
+    let n = path_env.len()
+    let start: u64 = 0
+    while start <= n {
+        let sep = start
+        while sep < n && path_env.byte(sep) != ':' {
+            sep += 1
+        }
+        let dir = meb_slice(path_env, start, sep)
+        if !dir.is_empty() {
+            let cand = "${dir}/${tool}"
+            let ok = std.sys.Fs.exists(cand) catch {
+                std.sys.IoError { .. } => false,
+            }
+            if ok {
+                return .Some(cand)
+            }
+        }
+        if sep >= n {
+            break
+        }
+        start = sep + 1
+    }
+    .None
+}
+
+priv fn meb_discover_clang() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let blood_cc = std.sys.Env.var_non_empty("BLOOD_CC") ?? ""
+    if !blood_cc.is_empty() {
+        let ok = std.sys.Fs.exists(blood_cc) catch { std.sys.IoError { .. } => false }
+        if ok {
+            return .Ok(blood_cc)
+        }
+    }
+    let cc = std.sys.Env.var_non_empty("CC") ?? ""
+    if !cc.is_empty() {
+        let ok = std.sys.Fs.exists(cc) catch { std.sys.IoError { .. } => false }
+        if ok {
+            return .Ok(cc)
+        }
+    }
+    match meb_find_in_path_env("clang") {
+        .Some(p) => return .Ok(p),
+        .None => {},
+    }
+    let sys_clang = "/run/current-system/sw/bin/clang"
+    let sys_ok = std.sys.Fs.exists(sys_clang) catch { std.sys.IoError { .. } => false }
+    if sys_ok {
+        return .Ok(sys_clang)
+    }
+    let usr_clang = "/usr/bin/clang"
+    let usr_ok = std.sys.Fs.exists(usr_clang) catch { std.sys.IoError { .. } => false }
+    if usr_ok {
+        return .Ok(usr_clang)
+    }
+    .Err("clang not found via BLOOD_CC, CC, PATH, or system locations")
+}
+
+priv fn meb_generate_so_invoker_ll() -> str {
+    let ir = "; Generated by quarz_workspace_builder proc-macro .so invoker\n"
+    ir.push("@mode_rb = private unnamed_addr constant [3 x i8] c\"rb\\00\"\n")
+    ir.push("@mode_wb = private unnamed_addr constant [3 x i8] c\"wb\\00\"\n")
+    ir.push("declare ptr @dlopen(ptr, i32)\n")
+    ir.push("declare ptr @dlsym(ptr, ptr)\n")
+    ir.push("declare i32 @dlclose(ptr)\n")
+    ir.push("declare ptr @fopen(ptr, ptr)\n")
+    ir.push("declare i64 @fread(ptr, i64, i64, ptr)\n")
+    ir.push("declare i64 @fwrite(ptr, i64, i64, ptr)\n")
+    ir.push("declare i32 @fclose(ptr)\n")
+    ir.push("declare i32 @fseek(ptr, i64, i32)\n")
+    ir.push("declare i64 @ftell(ptr)\n")
+    ir.push("declare ptr @malloc(i64)\n")
+    ir.push("declare void @free(ptr)\n\n")
+    ir.push("define i32 @main(i32 %argc, ptr %argv) {\n")
+    ir.push("  %ok_argc = icmp eq i32 %argc, 5\n")
+    ir.push("  br i1 %ok_argc, label %args, label %fail_argc\n")
+    ir.push("fail_argc:\n")
+    ir.push("  ret i32 2\n")
+    ir.push("args:\n")
+    ir.push("  %a1p = getelementptr ptr, ptr %argv, i64 1\n")
+    ir.push("  %a2p = getelementptr ptr, ptr %argv, i64 2\n")
+    ir.push("  %a3p = getelementptr ptr, ptr %argv, i64 3\n")
+    ir.push("  %a4p = getelementptr ptr, ptr %argv, i64 4\n")
+    ir.push("  %so_path = load ptr, ptr %a1p\n")
+    ir.push("  %sym = load ptr, ptr %a2p\n")
+    ir.push("  %in_path = load ptr, ptr %a3p\n")
+    ir.push("  %out_path = load ptr, ptr %a4p\n")
+    ir.push("  %handle = call ptr @dlopen(ptr %so_path, i32 2)\n")
+    ir.push("  %h_null = icmp eq ptr %handle, null\n")
+    ir.push("  br i1 %h_null, label %fail_dlopen, label %sym_load\n")
+    ir.push("fail_dlopen:\n")
+    ir.push("  ret i32 3\n")
+    ir.push("sym_load:\n")
+    ir.push("  %fn = call ptr @dlsym(ptr %handle, ptr %sym)\n")
+    ir.push("  %f_null = icmp eq ptr %fn, null\n")
+    ir.push("  br i1 %f_null, label %fail_sym, label %open_in\n")
+    ir.push("fail_sym:\n")
+    ir.push("  %c0 = call i32 @dlclose(ptr %handle)\n")
+    ir.push("  ret i32 4\n")
+    ir.push("open_in:\n")
+    ir.push("  %fin = call ptr @fopen(ptr %in_path, ptr @mode_rb)\n")
+    ir.push("  %fin_null = icmp eq ptr %fin, null\n")
+    ir.push("  br i1 %fin_null, label %fail_in, label %read_in\n")
+    ir.push("fail_in:\n")
+    ir.push("  %c1 = call i32 @dlclose(ptr %handle)\n")
+    ir.push("  ret i32 5\n")
+    ir.push("read_in:\n")
+    ir.push("  %sk1 = call i32 @fseek(ptr %fin, i64 0, i32 2)\n")
+    ir.push("  %sz = call i64 @ftell(ptr %fin)\n")
+    ir.push("  %sk2 = call i32 @fseek(ptr %fin, i64 0, i32 0)\n")
+    ir.push("  %sz_neg = icmp slt i64 %sz, 0\n")
+    ir.push("  %in_len = select i1 %sz_neg, i64 0, i64 %sz\n")
+    ir.push("  %alloc_sz = add i64 %in_len, 1\n")
+    ir.push("  %in_buf = call ptr @malloc(i64 %alloc_sz)\n")
+    ir.push("  %ib_null = icmp eq ptr %in_buf, null\n")
+    ir.push("  br i1 %ib_null, label %fail_oom_in, label %do_read\n")
+    ir.push("fail_oom_in:\n")
+    ir.push("  %cl0 = call i32 @fclose(ptr %fin)\n")
+    ir.push("  %c2 = call i32 @dlclose(ptr %handle)\n")
+    ir.push("  ret i32 6\n")
+    ir.push("do_read:\n")
+    ir.push("  %has_in = icmp ugt i64 %in_len, 0\n")
+    ir.push("  br i1 %has_in, label %fread_blk, label %alloc_out\n")
+    ir.push("fread_blk:\n")
+    ir.push("  %nrd = call i64 @fread(ptr %in_buf, i64 1, i64 %in_len, ptr %fin)\n")
+    ir.push("  br label %alloc_out\n")
+    ir.push("alloc_out:\n")
+    ir.push("  %actual_in = phi i64 [ 0, %do_read ], [ %nrd, %fread_blk ]\n")
+    ir.push("  %cl1 = call i32 @fclose(ptr %fin)\n")
+    ir.push("  %out_cap = add i64 0, 1048576\n")
+    ir.push("  %out_buf = call ptr @malloc(i64 %out_cap)\n")
+    ir.push("  %ob_null = icmp eq ptr %out_buf, null\n")
+    ir.push("  br i1 %ob_null, label %fail_oom_out, label %invoke\n")
+    ir.push("fail_oom_out:\n")
+    ir.push("  call void @free(ptr %in_buf)\n")
+    ir.push("  %c3 = call i32 @dlclose(ptr %handle)\n")
+    ir.push("  ret i32 7\n")
+    ir.push("invoke:\n")
+    ir.push("  %written = call i64 %fn(ptr %in_buf, i64 %actual_in, ptr %out_buf, i64 %out_cap)\n")
+    ir.push("  %w_neg = icmp slt i64 %written, 0\n")
+    ir.push("  br i1 %w_neg, label %fail_call, label %write_out\n")
+    ir.push("fail_call:\n")
+    ir.push("  call void @free(ptr %out_buf)\n")
+    ir.push("  call void @free(ptr %in_buf)\n")
+    ir.push("  %c4 = call i32 @dlclose(ptr %handle)\n")
+    ir.push("  ret i32 8\n")
+    ir.push("write_out:\n")
+    ir.push("  %fout = call ptr @fopen(ptr %out_path, ptr @mode_wb)\n")
+    ir.push("  %fout_null = icmp eq ptr %fout, null\n")
+    ir.push("  br i1 %fout_null, label %fail_out, label %do_write\n")
+    ir.push("fail_out:\n")
+    ir.push("  call void @free(ptr %out_buf)\n")
+    ir.push("  call void @free(ptr %in_buf)\n")
+    ir.push("  %c5 = call i32 @dlclose(ptr %handle)\n")
+    ir.push("  ret i32 9\n")
+    ir.push("do_write:\n")
+    ir.push("  %has_out = icmp ugt i64 %written, 0\n")
+    ir.push("  br i1 %has_out, label %fwrite_blk, label %cleanup_ok\n")
+    ir.push("fwrite_blk:\n")
+    ir.push("  %nwr = call i64 @fwrite(ptr %out_buf, i64 1, i64 %written, ptr %fout)\n")
+    ir.push("  br label %cleanup_ok\n")
+    ir.push("cleanup_ok:\n")
+    ir.push("  %cl2 = call i32 @fclose(ptr %fout)\n")
+    ir.push("  call void @free(ptr %out_buf)\n")
+    ir.push("  call void @free(ptr %in_buf)\n")
+    ir.push("  %c6 = call i32 @dlclose(ptr %handle)\n")
+    ir.push("  ret i32 0\n")
+    ir.push("}\n")
+    ir
+}
+
+priv fn meb_invoke_so_symbol(
+    so_path: str,
+    symbol: str,
+    input_tokens: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let exists = std.sys.Fs.exists(so_path) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return .Err("shared library does not exist: ${so_path}")
+    }
+    let clang = meb_discover_clang()?
+    let pid_buf = std.bytes.Bytes.new()
+    pid_buf.push_u64(std.sys.Process.pid().to_u64())
+    let pid_s = pid_buf.to_str() catch { std.Malformed => "0" }
+    let safe_sym = meb_sanitize_token(symbol)
+    let base = "/tmp/quarz_wb_pm_inv_${pid_s}_${safe_sym}"
+    let inv_ll = "${base}.ll"
+    let inv_bin = "${base}.bin"
+    let in_file = "${base}.in"
+    let out_file = "${base}.out"
+
+    let inv_ir = meb_generate_so_invoker_ll()
+    std.sys.Fs.write(inv_ll, std.bytes.of_str(inv_ir)) catch {
+        std.sys.IoError { .. } => return .Err("failed to write invoker LLVM IR: ${inv_ll}"),
+    }
+    std.sys.Fs.write(in_file, std.bytes.of_str(input_tokens)) catch {
+        std.sys.IoError { .. } => {
+            meb_rm_quiet(inv_ll)
+            return .Err("failed to write input token file: ${in_file}")
+        },
+    }
+
+    let build_cmd = std.sys.command(clang)
+    std.sys.arg(mut build_cmd, "-O2")
+    std.sys.arg(mut build_cmd, "-ldl")
+    std.sys.arg(mut build_cmd, "-o")
+    std.sys.arg(mut build_cmd, inv_bin)
+    std.sys.arg(mut build_cmd, inv_ll)
+    let build_res = try std.sys.Process.run_status(build_cmd)
+    match build_res {
+        .Ok(res) => {
+            let code: i32 = match res.status {
+                .Code { code } => code.to_i32(),
+                .Signal { number } => 0i32 - number.to_i32(),
+                .Unknown => -1,
+            }
+            if code != 0 {
+                meb_rm_quiet(inv_ll)
+                meb_rm_quiet(in_file)
+                meb_rm_quiet(inv_bin)
+                return .Err("failed to build proc-macro invoker")
+            }
+        },
+        .Err(_) => {
+            meb_rm_quiet(inv_ll)
+            meb_rm_quiet(in_file)
+            meb_rm_quiet(inv_bin)
+            return .Err("failed to spawn clang for proc-macro invoker")
+        },
+    }
+
+    let run_cmd = std.sys.command(inv_bin)
+    std.sys.arg(mut run_cmd, so_path)
+    std.sys.arg(mut run_cmd, symbol)
+    std.sys.arg(mut run_cmd, in_file)
+    std.sys.arg(mut run_cmd, out_file)
+    let run_res = try std.sys.Process.run_status(run_cmd)
+    let out_res: Result<str, str> = match run_res {
+        .Ok(res) => {
+            let code: i32 = match res.status {
+                .Code { code } => code.to_i32(),
+                .Signal { number } => 0i32 - number.to_i32(),
+                .Unknown => -1,
+            }
+            if code == 0 {
+                let read_err = ""
+                let raw = std.sys.Fs.read_text(out_file) catch {
+                    std.sys.IoError { .. } => {
+                        read_err = "failed to read proc-macro output file: ${out_file}"
+                        ""
+                    },
+                    std.Malformed => {
+                        read_err = "proc-macro returned invalid UTF-8 bytes"
+                        ""
+                    },
+                }
+                if !read_err.is_empty() {
+                    .Err(read_err)
+                } else {
+                    .Ok(raw)
+                }
+            } else if code == 3 {
+                .Err("dlopen failed for: ${so_path}")
+            } else if code == 4 {
+                .Err("dlsym failed: symbol not found: ${symbol}")
+            } else {
+                .Err("proc-macro execution failed with exit code ${code}")
+            }
+        },
+        .Err(_) => .Err("failed to spawn proc-macro invoker"),
+    }
+
+    meb_rm_quiet(inv_ll)
+    meb_rm_quiet(inv_bin)
+    meb_rm_quiet(in_file)
+    meb_rm_quiet(out_file)
+    out_res
+}
+
+/// Scans `downstream_src` for `#[derive(...)]` items and expands them live via
+/// a compiled proc-macro `.so` (`dlopen`/`dlsym`/`dlclose` matching `quarz_proc_macro_host` ABI).
+pub fn expand_crate_via_compiled_procmacro_so(
+    so_path: str,
+    downstream_src: str,
+) -> Result<MacroExpandOutcome, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if so_path.trim().is_empty() {
+        return .Err("so_path must not be empty")
+    }
+    let n = downstream_src.len()
+    let i: u64 = 0
+    let generated = ""
+    let derives_expanded: i64 = 0
+    let custom_macros_expanded: i64 = 0
+    let expanded_names: Vec<str> = []
+    let seen_names: Set<str> = Set.new()
+
+    while i < n {
+        let ch = downstream_src.byte(i)
+        if ch == '#' && i + 1 < n && downstream_src.byte(i + 1) == '[' {
+            let stack_start = i
+            let cursor = i
+            let derives: Vec<str> = []
+            let valid_stack = true
+
+            while cursor < n && downstream_src.byte(cursor) == '#' && cursor + 1 < n && downstream_src.byte(cursor + 1) == '[' {
+                let .Some(close_pos) = meb_find_matching_bracket(downstream_src, cursor + 1) else {
+                    valid_stack = false
+                    break
+                }
+                let inner = meb_slice(downstream_src, cursor + 2, close_pos)
+                let parsed_attr = meb_parse_attr_inner(inner)
+                if parsed_attr.is_derive {
+                    let names = meb_split_derive_names(parsed_attr.args)
+                    for k in 0..names.len() {
+                        derives.push(names[k].clone())
+                    }
+                }
+                cursor = meb_skip_ws_and_comments(downstream_src, close_pos + 1)
+            }
+
+            if !valid_stack {
+                i += 1
+                continue
+            }
+
+            if derives.is_empty() {
+                i = if cursor > stack_start { cursor } else { i + 1 }
+                continue
+            }
+
+            let item_end = meb_find_item_end(downstream_src, cursor)
+            let item_src = meb_slice(downstream_src, stack_start, item_end)
+
+            for d in 0..derives.len() {
+                let short = meb_short_name(derives[d])
+                if short.is_empty() {
+                    continue
+                }
+                let sym = if meb_slice(short, 0, 9) == "quarz_pm_" {
+                    short.clone()
+                } else {
+                    "quarz_pm_${short}"
+                }
+                match meb_invoke_so_symbol(so_path, sym, item_src) {
+                    .Ok(code) => {
+                        if !code.trim().is_empty() {
+                            meb_append_block(mut generated, code)
+                            derives_expanded += 1
+                            custom_macros_expanded += 1
+                            if seen_names.insert(short.clone()) {
+                                expanded_names.push(short)
+                            }
+                        }
+                    },
+                    .Err(msg) => {
+                        if !msg.contains("dlsym failed") {
+                            return .Err(msg)
+                        }
+                    },
+                }
+            }
+
+            i = if item_end > stack_start { item_end } else { cursor + 1 }
+        } else {
+            let next_i = meb_skip_token_atom(downstream_src, i)
+            i = if next_i > i { next_i } else { i + 1 }
+        }
+    }
+
+    let out_content = if generated.is_empty() {
+        downstream_src.clone()
+    } else {
+        let out = downstream_src.clone()
+        if !out.is_empty() && !out.ends_with("\n") {
+            out.push("\n")
+        }
+        out.push("\n// --- quarz compiled proc-macro .so expansions ---\n")
+        out.push(generated)
+        if !out.ends_with("\n") {
+            out.push("\n")
+        }
+        out
+    }
+
+    .Ok(MacroExpandOutcome {
+        expanded_sources: [
+            quarz_crate_cache.SourceFileEntry {
+                rel_path: "src/lib.rs",
+                content: out_content,
+            },
+        ],
+        derives_expanded: derives_expanded,
+        custom_macros_expanded: custom_macros_expanded,
+        expanded_names: expanded_names,
     })
 }
