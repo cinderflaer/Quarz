@@ -1,303 +1,304 @@
 (function () {
   "use strict";
 
-  var MIN_BAR_PCT = 2;
-  var MAX_BAR_PCT = 100;
+  var MIN_SCALE = 0.025;
+  var MAX_SCALE = 1;
   var COPY_RESET_MS = 1800;
 
-  var BENCH_DATA = {
-    crates: {
-      summary: "Unmodified crates.io compilation time: Quarz vs rustc 1.95.0 (7 green builds, mean 14.09x faster, 126 vs 1,306 ms; canonical 12-crate 6 green, mean 15.45x faster, 106 vs 1,414 ms).",
-      legend: "Crimson bar: Quarz build time (% of rustc). Striped track: rustc 1.95.0 baseline (100%). Visual floor: 2%.",
-      rows: [
-        {
-          name: "cfg-if 1.0.0",
-          sub: "Tier 1 | RUN_PARITY: PASS",
-          quarz: "7 ms",
-          ref: "151 ms",
-          gain: "21.6x faster",
-          pct: (7 / 151) * 100
-        },
-        {
-          name: "fnv 1.0.7",
-          sub: "Tier 1 | RUN_PARITY: PASS",
-          quarz: "9 ms",
-          ref: "169 ms",
-          gain: "18.8x faster",
-          pct: (9 / 169) * 100
-        },
-        {
-          name: "bitflags 2.9.0",
-          sub: "Tier 2 | RUN_PARITY: PASS",
-          quarz: "21 ms",
-          ref: "361 ms",
-          gain: "17.2x faster",
-          pct: (21 / 361) * 100
-        },
-        {
-          name: "once_cell 1.21.3",
-          sub: "Tier 2 | RUN_PARITY: PASS",
-          quarz: "21 ms",
-          ref: "348 ms",
-          gain: "16.6x faster",
-          pct: (21 / 348) * 100
-        },
-        {
-          name: "adler2 2.0.0",
-          sub: "Tier 1 | RUN_PARITY: PASS",
-          quarz: "16 ms",
-          ref: "210 ms",
-          gain: "13.1x faster",
-          pct: (16 / 210) * 100
-        },
-        {
-          name: "unicode-ident 1.0.18",
-          sub: "Tier 2 | RUN_PARITY: PASS",
-          quarz: "32 ms",
-          ref: "175 ms",
-          gain: "5.5x faster",
-          pct: (32 / 175) * 100
-        },
-        {
-          name: "byteorder 1.5.0",
-          sub: "Tier 4 | RUN_PARITY: PASS",
-          quarz: "48 ms",
-          ref: "221 ms",
-          gain: "4.6x faster",
-          pct: (48 / 221) * 100
-        }
+  var INSTALL_DATA = {
+    agent: {
+      plain: "Set up Quarz from https://github.com/cinderflaer/Quarz and read skills/quarz/SKILL.md.",
+      tokens: [
+        ["", "Set up Quarz from "],
+        ["hl", "https://github.com/cinderflaer/Quarz"],
+        ["", " and read skills/quarz/SKILL.md."]
       ]
     },
-    size: {
-      summary: "Standalone ELF64 binary size: Quarz optional native dev backend (hybrid LLVM, lld, and native) vs rustc 1.95.0 (mean 70.22x smaller across 7 extended crates; 80.00x across canonical 6).",
-      legend: "Crimson bar: Quarz ELF64 bytes (% of rustc). Striped track: rustc 1.95.0 baseline (100%). Visual floor: 2%.",
-      rows: [
-        {
-          name: "cfg-if 1.0.0",
-          sub: "4,616 B vs 545,200 B",
-          quarz: "4.6 KB",
-          ref: "545 KB",
-          gain: "118.1x smaller",
-          pct: (4616 / 545200) * 100
-        },
-        {
-          name: "fnv 1.0.7",
-          sub: "5,160 B vs 545,880 B",
-          quarz: "5.2 KB",
-          ref: "546 KB",
-          gain: "105.8x smaller",
-          pct: (5160 / 545880) * 100
-        },
-        {
-          name: "once_cell 1.21.3",
-          sub: "5,600 B vs 552,336 B",
-          quarz: "5.6 KB",
-          ref: "552 KB",
-          gain: "98.6x smaller",
-          pct: (5600 / 552336) * 100
-        },
-        {
-          name: "bitflags 2.9.0",
-          sub: "7,200 B vs 546,264 B",
-          quarz: "7.2 KB",
-          ref: "546 KB",
-          gain: "75.9x smaller",
-          pct: (7200 / 546264) * 100
-        },
-        {
-          name: "dynamic libm.so.6",
-          sub: "8,464 B vs 571,900 B (W24, 0 gcc/ld)",
-          quarz: "8.3 KB",
-          ref: "558.5 KB",
-          gain: "67.6x smaller",
-          pct: (8464 / 571900) * 100
-        },
-        {
-          name: "adler2 2.0.0",
-          sub: "9,152 B vs 557,008 B",
-          quarz: "9.2 KB",
-          ref: "557 KB",
-          gain: "60.9x smaller",
-          pct: (9152 / 557008) * 100
-        },
-        {
-          name: "unicode-ident 1.0.18",
-          sub: "26,960 B vs 559,080 B",
-          quarz: "27.0 KB",
-          ref: "559 KB",
-          gain: "20.7x smaller",
-          pct: (26960 / 559080) * 100
-        },
-        {
-          name: "byteorder 1.5.0",
-          sub: "47,688 B vs 551,904 B",
-          quarz: "47.7 KB",
-          ref: "552 KB",
-          gain: "11.6x smaller",
-          pct: (47688 / 551904) * 100
-        }
+    nix: {
+      plain: "git clone https://github.com/cinderflaer/Quarz && cd Quarz && nix develop -c build-quarz-blood \"$HOME/.local/bin/quarz\" ./blood",
+      tokens: [
+        ["", "git clone "],
+        ["hl", "https://github.com/cinderflaer/Quarz"],
+        ["", " && cd Quarz && nix develop -c build-quarz-blood \"$HOME/.local/bin/quarz\" ./blood"]
       ]
     },
-    runtime: {
-      summary: "Native x86-64 execution speed: Quarz -O3 vs rustc -O on Linux 7.3.10 (AMD Ryzen 5 7600, 6-Core / 12 logical CPUs).",
-      legend: "Crimson bar = Quarz -O3 runtime (% of rustc -O). Muted track = rustc -O baseline (100%).",
-      rows: [
-        {
-          name: "3D physics (10k ticks)",
-          sub: "Compute loop",
-          quarz: "0.243 ms",
-          ref: "0.598 ms",
-          gain: "2.46x faster",
-          pct: (0.243 / 0.598) * 100
-        },
-        {
-          name: "INI 3-mod crate",
-          sub: "Multi-module parsing",
-          quarz: "0.360 ms",
-          ref: "0.594 ms",
-          gain: "1.65x faster",
-          pct: (0.360 / 0.594) * 100
-        },
-        {
-          name: "sieve(100k)",
-          sub: "Prime sieve",
-          quarz: "0.728 ms",
-          ref: "1.192 ms",
-          gain: "1.64x faster",
-          pct: (0.728 / 1.192) * 100
-        },
-        {
-          name: "vec_sum(1M)",
-          sub: "AVX2 reduction",
-          quarz: "4.048 ms",
-          ref: "5.059 ms",
-          gain: "1.25x faster",
-          pct: (4.048 / 5.059) * 100
-        },
-        {
-          name: "libm.so.6 (10k calls)",
-          sub: "Dynamic libm dispatch",
-          quarz: "0.836 ms",
-          ref: "0.936 ms",
-          gain: "1.12x faster",
-          pct: (0.836 / 0.936) * 100
-        },
-        {
-          name: "fib(35)",
-          sub: "TCO/TRE recursion",
-          quarz: "17.92 ms",
-          ref: "18.89 ms",
-          gain: "1.05x faster",
-          pct: (17.92 / 18.89) * 100
-        }
-      ]
-    },
-    tools: {
-      summary: "Daily toolchain latency vs rustfmt 1.9.0 and cargo clippy. Formatting hits 0/488 diffs across ripgrep, serde, and Alagaesia.",
-      legend: "Crimson bar: Quarz time (% of baseline). Striped track: upstream tool baseline (100%). Visual floor: 2%.",
-      rows: [
-        {
-          name: "fmt Alagaesia",
-          sub: "175 files, 2.21 MB | 0/175 diffs",
-          quarz: "12.19 ms",
-          ref: "1,180.39 ms",
-          gain: "96.8x faster",
-          pct: (12.19 / 1180.39) * 100
-        },
-        {
-          name: "fmt throughput (bench 1024)",
-          sub: "quiet-host peak | 0/488 RO diffs",
-          quarz: "369.2 MB/s",
-          ref: "~4.1 MB/s",
-          gain: "~90x faster",
-          pct: (4.1 / 369.2) * 100
-        },
-        {
-          name: "fmt serde",
-          sub: "208 files, 1.24 MB | 0/208 diffs",
-          quarz: "5.71 ms",
-          ref: "441.75 ms",
-          gain: "77.4x faster",
-          pct: (5.71 / 441.75) * 100
-        },
-        {
-          name: "fmt ripgrep",
-          sub: "105 files, 1.99 MB | 0/105 diffs",
-          quarz: "7.15 ms",
-          ref: "480.09 ms",
-          gain: "67.2x faster",
-          pct: (7.15 / 480.09) * 100
-        },
-        {
-          name: "lint (301 rules, standalone)",
-          sub: "129.0 MB/s quiet-host peak vs cargo clippy cold",
-          quarz: "1.05 ms",
-          ref: "269.86 ms",
-          gain: "257x faster",
-          pct: (1.05 / 269.86) * 100
-        },
-        {
-          name: "audit (576 pkgs RustSec)",
-          sub: "6.47 MB RSS",
-          quarz: "4.35 ms",
-          ref: "cold audit",
-          gain: "sub-5 ms",
-          pct: MIN_BAR_PCT
-        }
-      ]
-    },
-    lsp: {
-      summary: "LSP memory and cold indexing vs rust-analyzer. 62 routed LSP 3.17 methods + rust-analyzer/ssr; daemon RPC (QRZD v1 pipe) 1.6 us p50 / 1.9 us p99.",
-      legend: "Crimson bar: Quarz RSS or latency (% of rust-analyzer). Striped track: rust-analyzer baseline (100%). Visual floor: 2%.",
-      rows: [
-        {
-          name: "LSP RAM (ripgrep)",
-          sub: "105 files, 5,201 symbols (RSS)",
-          quarz: "10.09 MB",
-          ref: "~1,200 MB",
-          gain: "~119x less RAM",
-          pct: (10.09 / 1200) * 100
-        },
-        {
-          name: "LSP RAM (Alagaesia)",
-          sub: "175 files, 4,335 symbols (RSS)",
-          quarz: "10.80 MB",
-          ref: "~1,200 MB",
-          gain: "~111x less RAM",
-          pct: (10.80 / 1200) * 100
-        },
-        {
-          name: "LSP cold index (ripgrep, 12T)",
-          sub: "completion 21.18 us | definition 820 ns",
-          quarz: "13.6 ms",
-          ref: "~1,500 ms",
-          gain: "~110x faster",
-          pct: (13.6 / 1500) * 100
-        }
+    source: {
+      plain: "git clone https://github.com/cinderflaer/Quarz && cd Quarz/blood && blood --db /tmp/quarz-blood-db build quarz_blood_driver.main --release --opt 3 -o \"$HOME/.local/bin/quarz\"",
+      tokens: [
+        ["", "git clone "],
+        ["hl", "https://github.com/cinderflaer/Quarz"],
+        ["", " && cd Quarz/blood && blood --db /tmp/quarz-blood-db build quarz_blood_driver.main --release --opt 3 -o \"$HOME/.local/bin/quarz\""]
       ]
     }
   };
 
-  var SCOREBOARD_ROWS = [
-    { crate: "cfg-if", version: "1.0.0", tier: "Tier 1", tierKey: "tier1", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "PASS", parity: "PASS", build: "7 / 151 ms (21.6x)", bin: "4.6 / 545 KB" },
-    { crate: "fnv", version: "1.0.7", tier: "Tier 1", tierKey: "tier1", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "UPSTREAM_UNFMT", native: "PASS", parity: "PASS", build: "9 / 169 ms (18.8x)", bin: "5.2 / 546 KB" },
-    { crate: "itoa", version: "1.0.15", tier: "Tier 1", tierKey: "tier1", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 245 ms", bin: "- / 556 KB" },
-    { crate: "fastrand", version: "2.3.0", tier: "Tier 1", tierKey: "tier1", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 283 ms", bin: "- / 558 KB" },
-    { crate: "adler2", version: "2.0.0", tier: "Tier 1", tierKey: "tier1", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "PASS", parity: "PASS", build: "16 / 210 ms (13.1x)", bin: "9.2 / 557 KB" },
-    { crate: "hex", version: "0.4.3", tier: "Tier 1", tierKey: "tier1", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 369 ms", bin: "- / 580 KB" },
-    { crate: "bitflags", version: "2.9.0", tier: "Tier 2", tierKey: "tier2", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "PASS", parity: "PASS", build: "21 / 361 ms (17.2x)", bin: "7.2 / 546 KB" },
-    { crate: "ryu", version: "1.0.20", tier: "Tier 2", tierKey: "tier2", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 254 ms", bin: "- / 593 KB" },
-    { crate: "unicode-ident", version: "1.0.18", tier: "Tier 2", tierKey: "tier2", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "UPSTREAM_UNFMT", native: "PASS", parity: "PASS", build: "32 / 175 ms (5.5x)", bin: "27.0 / 559 KB" },
-    { crate: "once_cell", version: "1.21.3", tier: "Tier 2", tierKey: "tier2", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "PASS", parity: "PASS", build: "21 / 348 ms (16.6x)", bin: "5.6 / 552 KB" },
-    { crate: "memchr", version: "2.7.4", tier: "Tier 3", tierKey: "tier3", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 762 ms", bin: "- / 650 KB" },
-    { crate: "serde", version: "1.0.219", tier: "Tier 3", tierKey: "tier3", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 1,941 ms", bin: "- / 561 KB" },
-    { crate: "byteorder", version: "1.5.0", tier: "Tier 4", tierKey: "tier4", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "PASS", parity: "PASS", build: "48 / 221 ms (4.6x)", bin: "47.7 / 552 KB" },
-    { crate: "smallvec", version: "1.13.2", tier: "Tier 4", tierKey: "tier4", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 253 ms", bin: "- / 572 KB" },
-    { crate: "log", version: "0.4.22", tier: "Tier 4", tierKey: "tier4", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 238 ms", bin: "- / 551 KB" },
-    { crate: "semver", version: "1.0.23", tier: "Tier 4", tierKey: "tier4", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 301 ms", bin: "- / 631 KB" },
-    { crate: "base64", version: "0.22.1", tier: "Tier 4", tierKey: "tier4", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 331 ms", bin: "- / 617 KB" },
-    { crate: "subtle", version: "2.6.1", tier: "Tier 4", tierKey: "tier4", fetch: "PASS", check: "PASS", lint: "PASS", fmt: "PASS", native: "FAIL", parity: "SKIP", build: "- / 204 ms", bin: "- / 551 KB" }
-  ];
+  var BENCH_DATA = {
+    build: {
+      summary: "unmodified crates.io build time vs rustc 1.95.0: canonical 6/12 green (15.45x mean, 106 vs 1,414 ms), extended 7/18 green (14.09x mean, 126 vs 1,306 ms), plus Wave 37 real LLVM -O3 crates.",
+      rows: [
+        { name: "cfg-if 1.0.0", sub: "native | RUN_PARITY PASS", gain: "21.6x faster", q: "7 ms", ref: "151 ms", ratio: 7 / 151 },
+        { name: "fnv 1.0.7", sub: "native | RUN_PARITY PASS", gain: "18.8x faster", q: "9 ms", ref: "169 ms", ratio: 9 / 169 },
+        { name: "bitflags 2.9.0", sub: "native | RUN_PARITY PASS", gain: "17.2x faster", q: "21 ms", ref: "361 ms", ratio: 21 / 361 },
+        { name: "once_cell 1.21.3", sub: "native | RUN_PARITY PASS", gain: "16.6x faster", q: "21 ms", ref: "348 ms", ratio: 21 / 348 },
+        { name: "adler2 2.0.0", sub: "native | RUN_PARITY PASS", gain: "13.1x faster", q: "16 ms", ref: "210 ms", ratio: 16 / 210 },
+        { name: "unicode-ident 1.0.18", sub: "native | RUN_PARITY PASS", gain: "5.5x faster", q: "32 ms", ref: "175 ms", ratio: 32 / 175 },
+        { name: "byteorder 1.5.0", sub: "native | RUN_PARITY PASS", gain: "4.6x faster", q: "48 ms", ref: "221 ms", ratio: 48 / 221 },
+        { name: "cfg-if LLVM -O3", sub: "W37 real LLVM | 6,240 B", gain: "2.5x faster", q: "61 ms", ref: "151 ms", ratio: 61 / 151 },
+        { name: "fnv LLVM -O3", sub: "W37 real LLVM | 6,160 B", gain: "2.5x faster", q: "67 ms", ref: "169 ms", ratio: 67 / 169 },
+        { name: "unicode-ident -O3", sub: "W37 real LLVM | 6,512 B", gain: "2.4x faster", q: "74 ms", ref: "175 ms", ratio: 74 / 175 }
+      ]
+    },
+    format: {
+      summary: "quarz fmt --check vs rustfmt 1.9.0 across read-only corpora: 0/488 diffs on ripgrep, serde, and Alagaesia, 369.2 MB/s quiet-host peak (331.8 MB/s sustained bench 1024).",
+      rows: [
+        { name: "fmt Alagaesia", sub: "175 files, 2.21 MB | 0 diffs", gain: "96.8x faster", q: "12.19 ms", ref: "1,180 ms", ratio: 12.19 / 1180.39 },
+        { name: "fmt serde", sub: "208 files, 1.24 MB | 0 diffs", gain: "77.4x faster", q: "5.71 ms", ref: "441.75 ms", ratio: 5.71 / 441.75 },
+        { name: "fmt ripgrep", sub: "105 files, 1.99 MB | 0 diffs", gain: "67.2x faster", q: "7.15 ms", ref: "480.09 ms", ratio: 7.15 / 480.09 },
+        { name: "fmt peak (1024)", sub: "0/488 RO corpus diffs", gain: "~90x faster", q: "369.2 MB/s", ref: "~4.1 MB/s", ratio: 4.1 / 369.2 }
+      ]
+    },
+    lint: {
+      summary: "quarz lint runs 301 built-in AST and token rules including Rust 1.101.0 let_underscore_drop_guard with autofix. 0 workspace findings on Quarz itself.",
+      rows: [
+        { name: "lint standalone", sub: "301 rules vs clippy cold", gain: "257x faster", q: "1.05 ms", ref: "269.86 ms", ratio: 1.05 / 269.86 },
+        { name: "lint throughput", sub: "118.1 to 129.0 MB/s peak", gain: "129.0 MB/s", q: "129 MB/s", ref: "clippy cold", ratio: 0.08 },
+        { name: "audit (RustSec)", sub: "576 packages | 6.47 MB RSS", gain: "sub-5 ms", q: "4.35 ms", ref: "cold audit", ratio: 0.04 }
+      ]
+    },
+    lsp: {
+      summary: "quarz lsp serve routes 62 LSP 3.17 methods plus rust-analyzer/ssr in ~10 MB RSS. resident daemon RPC (QRZD v1 pipe) runs at 1.6 us p50 / 1.9 us p99.",
+      rows: [
+        { name: "LSP RAM (ripgrep)", sub: "105 files, 5,201 symbols", gain: "~119x less", q: "10.09 MB", ref: "~1,200 MB", ratio: 10.09 / 1200 },
+        { name: "LSP RAM (Alagaesia)", sub: "175 files, 4,335 symbols", gain: "~111x less", q: "10.80 MB", ref: "~1,200 MB", ratio: 10.80 / 1200 },
+        { name: "cold index (12T)", sub: "comp 21.18 us | def 820 ns", gain: "~110x faster", q: "13.6 ms", ref: "~1,500 ms", ratio: 13.6 / 1500 },
+        { name: "daemon RPC p50", sub: "QRZD v1 pipe | p99 1.9 us", gain: "sub-2 us", q: "1.6 us", ref: "1.9 us p99", ratio: 1.6 / 1.9 }
+      ]
+    },
+    bevy: {
+      summary: "Wave 37 RO Bevy 0.19 Wave 0-3 LLVM -O3 probe: 1,105 real compiled functions (up from 15), 40,139 B .text, 1,116 global STT_FUNC symbols. 29/29 isolated .rlib check pass across Waves 0-10.",
+      rows: [
+        { name: "glam", sub: "Wave 0-3 real LLVM -O3", gain: "978 fns", q: "978 fns", ref: "1,105 tot", ratio: 978 / 1105 },
+        { name: "bevy_math", sub: "Wave 0-3 real LLVM -O3", gain: "100 fns", q: "100 fns", ref: "1,105 tot", ratio: 100 / 1105 },
+        { name: "bevy_ecs", sub: "Wave 0-3 real LLVM -O3", gain: "18 fns", q: "18 fns", ref: "1,105 tot", ratio: 18 / 1105 },
+        { name: "hashbrown", sub: "Wave 0-3 real LLVM -O3", gain: "8 fns", q: "8 fns", ref: "1,105 tot", ratio: 8 / 1105 },
+        { name: "foldhash", sub: "Wave 0-3 real LLVM -O3", gain: "1 fn", q: "1 fn", ref: "1,105 tot", ratio: 1 / 1105 },
+        { name: "isolated .rlib", sub: "stub-meta check, Waves 0-10", gain: "29/29 pass", q: "29 pass", ref: "29 crates", ratio: 1 }
+      ]
+    },
+    binary: {
+      summary: "single 16 MB Pure Blood v0.0.23 executable (155 packages, 885 .blood files, 0 non-Blood sources) vs >800 MB rustup toolchain. standalone ELF64 outputs stay 11.6x to 118.1x smaller.",
+      rows: [
+        { name: "cfg-if ELF64", sub: "4,616 B vs 545,200 B", gain: "118.1x smaller", q: "4.6 KB", ref: "545 KB", ratio: 4616 / 545200 },
+        { name: "fnv ELF64", sub: "5,160 B vs 545,880 B", gain: "105.8x smaller", q: "5.2 KB", ref: "546 KB", ratio: 5160 / 545880 },
+        { name: "once_cell ELF64", sub: "5,600 B vs 552,336 B", gain: "98.6x smaller", q: "5.6 KB", ref: "552 KB", ratio: 5600 / 552336 },
+        { name: "bitflags ELF64", sub: "7,200 B vs 546,264 B", gain: "75.9x smaller", q: "7.2 KB", ref: "546 KB", ratio: 7200 / 546264 },
+        { name: "adler2 ELF64", sub: "9,152 B vs 557,008 B", gain: "60.9x smaller", q: "9.2 KB", ref: "557 KB", ratio: 9152 / 557008 },
+        { name: "quarz driver", sub: "155 pkgs, 885 .blood files", gain: ">50x smaller", q: "16 MB", ref: ">800 MB", ratio: 16 / 800 }
+      ]
+    }
+  };
+
+  var PIPELINE_STAGES = {
+    parse: "parse: Rust 1.101.0 lexer and parser in Pure Blood. 18/18 unmodified crates.io crates parse with oracle parity.",
+    typeck: "typeck: quarz_rust_typeck (39/39 tests). Wave 37 unified scoreboard reaches 13/18 unmodified crates.io crates (up from 3/18).",
+    mir: "mir: quarz_hir_mir (mono_lower.blood) performs generic monomorphization, #[cfg] pruning, const &[u8]/[u8; N], and cross-module trait defaults (13/18 crates).",
+    llvm: "llvm: lowers typed MIR into real LLVM 21 IR (-O0/-O3/-flto=thin, --trim-paths, -Cembed-metadata). 12/12 canonical harness parity and 1,105 real Bevy -O3 functions.",
+    lld: "lld: links object files with SHA-256 cached libquarz_std.a (129 symbols) and libquarz_game_rt.a (21 symbols) via lld with zero gcc dependency."
+  };
+
+  var LLVM_DATA = {
+    rust101: {
+      note: "Real Rust 1.101.0 frontend lowering to LLVM 21 IR. All 12/12 canonical harness crates pass byte-for-byte stdout parity against rustc 1.95.0 -O.",
+      tokens: [
+        ["c", "// rust-1.101-showcase: PASS at LLVM -O0 and -O3\n"],
+        ["m", "#[optimize(speed)]"], ["\n", ""],
+        ["k", "pub fn "], ["f", "scale_fast"], ["p", "("], ["", "x"], ["p", ": "], ["t", "f32"], ["p", ", "], ["", "k"], ["p", ": "], ["t", "f32"], ["p", ") -> "], ["t", "f32"], ["p", " {\n"],
+        ["", "    x."], ["m", "algebraic_mul"], ["p", "(k)  "], ["c", "// emits LLVM fmul fast\n"],
+        ["p", "}\n\n"],
+        ["k", "pub extern "], ["s", "\"C\""], ["k", " fn "], ["f", "log_err"], ["p", "("], ["", "code"], ["p", ": "], ["t", "i32"], ["p", ", "], ["m", "..."], ["p", ") -> "], ["m", "!"], ["p", " {\n"],
+        ["", "    std::mem::"], ["t", "DropGuard"], ["p", "::new(code, |c| abort_with(c));\n"],
+        ["", "    "], ["m", "assert_matches!"], ["p", "(code, "], ["n", "1"], ["p", "..="], ["n", "255"], ["p", ");\n"],
+        ["", "    unreachable_abort()\n"],
+        ["p", "}"],
+        ["c", "\n// Flags: -O0 / -O3 / -flto=thin  --trim-paths  -Cembed-metadata\n"]
+      ]
+    },
+    runtime: {
+      note: "quarz build --backend llvm links both SHA-256 cached LLVM -O3 static archives via lld. 129/129 quarz_std_llvm C-ABI lowering tests pass.",
+      tokens: [
+        ["c", "// libquarz_std.a (129 symbols, LLVM -O3, SHA-256 cached)\n"],
+        ["f", "std_rt_lower"], ["p", ": "], ["n", "129"], ["p", "/"], ["n", "129"], ["", " C-ABI symbols lowered\n"],
+        ["", "  mem, alloc, fmt, panic, io, fs, process, time, hash, sync\n\n"],
+        ["c", "// libquarz_game_rt.a (21 symbols, LLVM -O3, SHA-256 cached)\n"],
+        ["k", "pub fn "], ["f", "runtime_primitives"], ["p", "() {\n"],
+        ["", "    async_pool::"], ["m", "pthread_4thread"], ["p", "();     "], ["c", "// 4-thread async pool\n"],
+        ["", "    simd::"], ["m", "<4 x float>"], ["p", " vec4_mat4();   "], ["c", "// Vec4 / Mat4 SIMD\n"],
+        ["", "    simd::"], ["m", "<16 x i8>"], ["p", " pcmpeqb_memchr();  "], ["c", "// SSE2 memchr\n"],
+        ["", "    gfx::"], ["m", "dlopen"], ["p", "("], ["s", "\"libvulkan.so.1\""], ["p", ");   "], ["c", "// live Vulkan/Wayland\n"],
+        ["p", "}\n"]
+      ]
+    },
+    procmacro: {
+      note: "Proc-macro crates compile to cached LLVM -shared -fPIC .so artifacts and execute through live dlopen/dlsym calls.",
+      tokens: [
+        ["c", "// Proc-macro compilation & execution (75/75 tests passing)\n"],
+        ["k", "quarz build"], ["", " --backend llvm "], ["m", "-shared -fPIC"], ["", " my_macros.rs -o target/libmy_macros.so\n\n"],
+        ["c", "// Driver invocation via live POSIX dlopen / dlsym\n"],
+        ["k", "let "], ["", "handle = "], ["f", "dlopen"], ["p", "("], ["s", "\"target/libmy_macros.so\""], ["p", ", "], ["t", "RTLD_NOW"], ["p", ");\n"],
+        ["k", "let "], ["", "expand = "], ["f", "dlsym"], ["p", "(handle, "], ["s", "\"__quarz_pm_derive_debug\""], ["p", ");\n"],
+        ["k", "let "], ["", "tokens = "], ["m", "expand"], ["p", "(input_stream);\n\n"],
+        ["c", "// Arbitrary syn/quote crates remain in progress (Band 5)."]
+      ]
+    },
+    bevy: {
+      note: "Wave 37 RO Wave 0-3 Bevy 0.19 LLVM -O3 probe totals 40,139 B .text and 1,116 global STT_FUNC symbols (plus 6 B anchor objects on 6 remaining crates).",
+      tokens: [
+        ["c", "// quarz_bevy_llvm (5/5 tests) - Wave 0-3 RO probe\n"],
+        ["t", "glam"], ["", "        "], ["m", "978"], ["", " fns   "], ["c", "// real compiled LLVM -O3\n"],
+        ["t", "bevy_math"], ["", "   "], ["m", "100"], ["", " fns   "], ["c", "// real compiled LLVM -O3\n"],
+        ["t", "bevy_ecs"], ["", "     "], ["m", "18"], ["", " fns   "], ["c", "// real compiled LLVM -O3\n"],
+        ["t", "hashbrown"], ["", "     "], ["m", "8"], ["", " fns   "], ["c", "// real compiled LLVM -O3\n"],
+        ["t", "foldhash"], ["", "      "], ["m", "1"], ["", " fn    "], ["c", "// real compiled LLVM -O3\n"],
+        ["p", "--------------------------------------------------\n"],
+        ["k", "total"], ["", "     "], ["n", "1,105"], ["", " fns   "], ["n", "40,139"], ["", " B .text   "], ["n", "1,116"], ["", " STT_FUNC\n"],
+        ["k", "harness"], ["", "   "], ["n", "12/12"], ["", " canonical LLVM -O0/-O3 == rustc -O"]
+      ]
+    }
+  };
+
+  var QRS_DATA = {
+    defer: {
+      note: ".rs files compile as strict Rust 1.101.0. quarz emit-rust <file.qrs> desugars defer into a standard RAII Drop guard.",
+      left: [
+        ["k", "fn "], ["f", "load_config"], ["p", "("], ["", "path"], ["p", ": &"], ["t", "str"], ["p", ") {\n"],
+        ["", "    "], ["k", "let "], ["", "fd = "], ["f", "open_file"], ["p", "(path);\n"],
+        ["", "    "], ["m", "defer"], ["", " "], ["f", "close_file"], ["p", "(fd);\n"],
+        ["", "    "], ["f", "parse_bytes"], ["p", "(fd);\n"],
+        ["p", "}"]
+      ],
+      right: [
+        ["k", "fn "], ["f", "load_config"], ["p", "("], ["", "path"], ["p", ": &"], ["t", "str"], ["p", ") {\n"],
+        ["", "    "], ["k", "let "], ["", "fd = "], ["f", "open_file"], ["p", "(path);\n"],
+        ["", "    "], ["k", "struct "], ["t", "__Defer0"], ["p", "<"], ["t", "F"], ["p", ": "], ["t", "FnOnce"], ["p", "()>("], ["t", "Option"], ["p", "<"], ["t", "F"], ["p", ">);\n"],
+        ["", "    "], ["k", "impl"], ["p", "<"], ["t", "F"], ["p", ": "], ["t", "FnOnce"], ["p", "()> "], ["t", "Drop"], ["k", " for "], ["t", "__Defer0"], ["p", "<"], ["t", "F"], ["p", "> {\n"],
+        ["", "        "], ["k", "fn "], ["f", "drop"], ["p", "(&"], ["k", "mut self"], ["p", ") {\n"],
+        ["", "            "], ["k", "if let "], ["t", "Some"], ["p", "(f) = "], ["k", "self"], ["p", ".0.take() { f(); }\n"],
+        ["", "        }\n    }\n"],
+        ["", "    "], ["k", "let "], ["", "_defer_0 = "], ["t", "__Defer0"], ["p", "("], ["t", "Some"], ["p", "(|| "], ["f", "close_file"], ["p", "(fd)));\n"],
+        ["", "    "], ["f", "parse_bytes"], ["p", "(fd);\n"],
+        ["p", "}"]
+      ]
+    },
+    fstrings: {
+      note: "f\"...\" interpolation exists only in .qrs files and lowers to standard Rust format!() calls with identical borrow rules.",
+      left: [
+        ["k", "fn "], ["f", "report"], ["p", "("], ["", "crate_name"], ["p", ": &"], ["t", "str"], ["p", ", "], ["", "ms"], ["p", ": "], ["t", "u32"], ["p", ") -> "], ["t", "String"], ["p", " {\n"],
+        ["", "    "], ["m", "f\"{crate_name}: {ms} ms\""], ["\n", ""],
+        ["p", "}"]
+      ],
+      right: [
+        ["k", "fn "], ["f", "report"], ["p", "("], ["", "crate_name"], ["p", ": &"], ["t", "str"], ["p", ", "], ["", "ms"], ["p", ": "], ["t", "u32"], ["p", ") -> "], ["t", "String"], ["p", " {\n"],
+        ["", "    "], ["f", "format!"], ["p", "("], ["s", "\"{}: {} ms\""], ["p", ", crate_name, ms)\n"],
+        ["p", "}"]
+      ]
+    },
+    defaults: {
+      note: "Default parameter values in .qrs desugar to explicit arguments at every call site while keeping generated .rs signatures standard.",
+      left: [
+        ["k", "fn "], ["f", "build_crate"], ["p", "("], ["", "name"], ["p", ": &"], ["t", "str"], ["p", ", "], ["m", "opt: u8 = 3"], ["p", ") {\n"],
+        ["", "    "], ["f", "compile"], ["p", "(name, opt);\n"],
+        ["p", "}\n\n"],
+        ["k", "fn "], ["f", "main"], ["p", "() {\n"],
+        ["", "    "], ["f", "build_crate"], ["p", "("], ["s", "\"cfg-if\""], ["p", ");\n"],
+        ["p", "}"]
+      ],
+      right: [
+        ["k", "fn "], ["f", "build_crate"], ["p", "("], ["", "name"], ["p", ": &"], ["t", "str"], ["p", ", "], ["", "opt"], ["p", ": "], ["t", "u8"], ["p", ") {\n"],
+        ["", "    "], ["f", "compile"], ["p", "(name, opt);\n"],
+        ["p", "}\n\n"],
+        ["k", "fn "], ["f", "main"], ["p", "() {\n"],
+        ["", "    "], ["f", "build_crate"], ["p", "("], ["s", "\"cfg-if\""], ["p", ", "], ["n", "3"], ["p", ");\n"],
+        ["p", "}"]
+      ]
+    },
+    hotreload: {
+      note: "quarz emit-rust emits clean standard Rust 1.101.0 for every .qrs module, keeping cargo and rustc compatibility intact.",
+      left: [
+        ["c", "// module.qrs\n"],
+        ["m", "#[hot_reload]"], ["\n", ""],
+        ["k", "pub fn "], ["f", "tick"], ["p", "("], ["", "dt"], ["p", ": "], ["t", "f32"], ["p", ") {\n"],
+        ["", "    "], ["f", "step_physics"], ["p", "(dt);\n"],
+        ["p", "}"]
+      ],
+      right: [
+        ["c", "// emitted standard Rust 1.101.0 (quarz emit-rust)\n"],
+        ["k", "#[no_mangle]"], ["\n", ""],
+        ["k", "pub extern "], ["s", "\"C\""], ["k", " fn "], ["f", "tick"], ["p", "("], ["", "dt"], ["p", ": "], ["t", "f32"], ["p", ") {\n"],
+        ["", "    "], ["f", "step_physics"], ["p", "(dt);\n"],
+        ["p", "}"]
+      ]
+    }
+  };
+
+  var TOOL_DATA = {
+    fmt: {
+      note: "Respects rustfmt.toml and reorder_imports. Verified read-only against rustfmt 1.9.0 across ripgrep, serde, and Alagaesia.",
+      tokens: [
+        ["k", "$ "], ["f", "quarz fmt --check"], ["", " path/to/crate\n"],
+        ["c", "# ripgrep (105 files, 1.99 MB):    7.15 ms   0/105 diffs\n"],
+        ["c", "# serde   (208 files, 1.24 MB):    5.71 ms   0/208 diffs\n"],
+        ["c", "# Alagaesia (175 files, 2.21 MB): 12.19 ms   0/175 diffs\n"],
+        ["c", "# bench 1024 throughput:         331.8 MB/s  (369.2 MB/s peak)\n"],
+        ["n", "0/488"], ["", " false diffs vs rustfmt 1.9.0"]
+      ]
+    },
+    lint: {
+      note: "301 built-in AST and token rules with clippy.toml support and --fix / --dry-run autofix. Runs in 1.05 ms standalone.",
+      tokens: [
+        ["k", "$ "], ["f", "quarz lint --json"], ["", " path/to/crate\n"],
+        ["c", "# 301 rules incl. correctness::let_underscore_drop_guard (Rust 1.101.0)\n"],
+        ["c", "# standalone cold latency: 1.05 ms vs cargo clippy 269.86 ms (257x)\n"],
+        ["c", "# peak throughput: 129.0 MB/s\n"],
+        ["n", "0"], ["", " findings across the Quarz workspace"]
+      ]
+    },
+    lsp: {
+      note: "62 routed LSP 3.17 methods plus rust-analyzer/ssr. Daemon RPC (QRZD v1 pipe) answers in 1.6 us p50 / 1.9 us p99.",
+      tokens: [
+        ["k", "$ "], ["f", "quarz lsp serve"], ["\n", ""],
+        ["c", "# ripgrep   (105 files, 5,201 sym): 10.09 MB RSS   13.6 ms cold index\n"],
+        ["c", "# Alagaesia (175 files, 4,335 sym): 10.80 MB RSS\n"],
+        ["c", "# hover / completion: 21.18 us    go-to-definition: 820 ns\n"],
+        ["c", "# resident daemon RPC (QRZD v1):  1.6 us p50 / 1.9 us p99"]
+      ]
+    },
+    cargo: {
+      note: "Unified driver covers dependency, audit, docs, benchmarking, expansion, and sparse crates.io registry operations.",
+      tokens: [
+        ["k", "$ "], ["f", "quarz add"], ["", " serde@1.0.219\n"],
+        ["k", "$ "], ["f", "quarz tree"], ["", " --depth 2\n"],
+        ["k", "$ "], ["f", "quarz audit"], ["", "       "], ["c", "# 576 pkgs RustSec in 4.35 ms (6.47 MB RSS)\n"],
+        ["k", "$ "], ["f", "quarz doc"], ["", "         "], ["c", "# static HTML docs\n"],
+        ["k", "$ "], ["f", "quarz bench"], ["", "       "], ["c", "# comparative microbenchmarks\n"],
+        ["k", "$ "], ["f", "quarz miri"], ["", "        "], ["c", "# interpreter (UB/SB in progress)\n"],
+        ["k", "$ "], ["f", "quarz expand"], ["", "      "], ["c", "# macro expansion preview\n"],
+        ["k", "$ "], ["f", "quarz emit-rust"], ["", " module.qrs -o module.rs"]
+      ]
+    },
+    verify: {
+      note: "Exact Wave 37 test totals recorded on commit 97a7f2a8d3 (Pure Blood v0.0.23, 155 packages, 885 .blood files).",
+      tokens: [
+        ["k", "$ "], ["f", "blood test --all-reaching"], ["\n", ""],
+        ["n", "2,581/2,581"], ["", " native tests passing\n"],
+        ["n", "918/918"], ["", "     live E2E scenarios passing\n"],
+        ["n", "39/39"], ["", "       quarz_rust_typeck tests passing\n"],
+        ["n", "11/11"], ["", "       quarz_real_crates_llvm tests passing\n"],
+        ["n", "5/5"], ["", "         quarz_bevy_llvm tests passing\n"],
+        ["n", "75/75"], ["", "       proc-macro LLVM tests passing\n"],
+        ["n", "0"], ["", "           lint findings"]
+      ]
+    }
+  };
 
   var reducedMotionQuery = window.matchMedia
     ? window.matchMedia("(prefers-reduced-motion: reduce)")
@@ -307,9 +308,12 @@
     return Boolean(reducedMotionQuery && reducedMotionQuery.matches);
   }
 
-  function clampPct(rawPct) {
-    var clamped = Math.max(MIN_BAR_PCT, Math.min(MAX_BAR_PCT, rawPct));
-    return Number(clamped.toFixed(2));
+  function clampScale(rawRatio) {
+    if (!isFinite(rawRatio) || rawRatio <= 0) {
+      return MIN_SCALE;
+    }
+    var clamped = Math.max(MIN_SCALE, Math.min(MAX_SCALE, rawRatio));
+    return Number(clamped.toFixed(4));
   }
 
   function el(tag, className, text) {
@@ -323,228 +327,23 @@
     return node;
   }
 
-  function renderBenchTab(tabKey) {
-    var data = BENCH_DATA[tabKey];
-    if (!data) {
-      return;
-    }
-
-    var panel = document.getElementById("bench-panel");
-    var summary = document.getElementById("bench-summary");
-    var legend = document.getElementById("bench-legend");
-    var container = document.getElementById("bench-rows");
-
-    if (panel) {
-      panel.setAttribute("aria-labelledby", "tab-" + tabKey);
-    }
-    if (summary) {
-      summary.textContent = data.summary;
-    }
-    if (legend) {
-      legend.textContent = data.legend;
-    }
-    if (!container) {
-      return;
-    }
-
-    var immediate = prefersReducedMotion();
-    var bars = [];
+  function appendTokens(container, tokens) {
     var frag = document.createDocumentFragment();
-
-    data.rows.forEach(function (row) {
-      var pct = clampPct(row.pct);
-      var rowEl = el("div", "bench-row");
-
-      var labelEl = el("div", "bench-label");
-      labelEl.appendChild(el("span", "bench-name", row.name));
-      labelEl.appendChild(el("span", "bench-sub", row.sub));
-
-      var trackEl = el("div", "bench-track");
-      var baselineEl = el("div", "bench-baseline");
-      var barEl = el("div", "bench-bar");
-      var scale = Number((pct / 100).toFixed(4));
-      barEl.setAttribute("data-width", String(pct));
-      barEl.style.transform = immediate ? "scaleX(" + scale + ")" : "scaleX(0)";
-      baselineEl.appendChild(barEl);
-      trackEl.appendChild(baselineEl);
-
-      rowEl.appendChild(labelEl);
-      rowEl.appendChild(trackEl);
-      rowEl.appendChild(el("div", "bench-gain", row.gain));
-      rowEl.appendChild(el("div", "bench-quarz", row.quarz));
-      rowEl.appendChild(el("div", "bench-ref", row.ref));
-
-      frag.appendChild(rowEl);
-      bars.push({ node: barEl, scale: scale });
+    tokens.forEach(function (pair) {
+      var kind = pair[0];
+      var text = pair[1];
+      if (!kind || kind === "\n") {
+        frag.appendChild(document.createTextNode(text === "" ? "\n" : text));
+      } else if (kind === "m") {
+        var mark = document.createElement("mark");
+        mark.className = "bs-mark";
+        mark.textContent = text;
+        frag.appendChild(mark);
+      } else {
+        frag.appendChild(el("span", "tk-" + kind, text));
+      }
     });
-
     container.replaceChildren(frag);
-
-    if (!immediate) {
-      window.requestAnimationFrame(function () {
-        window.requestAnimationFrame(function () {
-          bars.forEach(function (item) {
-            item.node.style.transform = "scaleX(" + item.scale + ")";
-          });
-        });
-      });
-    }
-  }
-
-  function initBenchTabs() {
-    var tablist = document.getElementById("bench-tablist");
-    if (!tablist) {
-      return;
-    }
-
-    var tabs = Array.prototype.slice.call(
-      tablist.querySelectorAll('.bench-tab[role="tab"]')
-    );
-    if (tabs.length === 0) {
-      return;
-    }
-
-    function activateTab(tab, moveFocus) {
-      var key = tab.getAttribute("data-tab");
-      tabs.forEach(function (btn) {
-        var selected = btn === tab;
-        btn.setAttribute("aria-selected", selected ? "true" : "false");
-        btn.setAttribute("tabindex", selected ? "0" : "-1");
-      });
-      if (moveFocus) {
-        tab.focus();
-      }
-      renderBenchTab(key);
-    }
-
-    tabs.forEach(function (tab, index) {
-      tab.addEventListener("click", function () {
-        activateTab(tab, false);
-      });
-
-      tab.addEventListener("keydown", function (event) {
-        var nextIndex = -1;
-        if (event.key === "ArrowRight") {
-          nextIndex = (index + 1) % tabs.length;
-        } else if (event.key === "ArrowLeft") {
-          nextIndex = (index - 1 + tabs.length) % tabs.length;
-        } else if (event.key === "Home") {
-          nextIndex = 0;
-        } else if (event.key === "End") {
-          nextIndex = tabs.length - 1;
-        }
-
-        if (nextIndex !== -1) {
-          event.preventDefault();
-          activateTab(tabs[nextIndex], true);
-        }
-      });
-    });
-
-    var initial = tabs.find(function (btn) {
-      return btn.getAttribute("aria-selected") === "true";
-    }) || tabs[0];
-    activateTab(initial, false);
-  }
-
-  function pillClass(status) {
-    if (status === "PASS") {
-      return "pill pill-pass";
-    }
-    if (status === "UPSTREAM_UNFMT" || status === "MISMATCH") {
-      return "pill pill-warn";
-    }
-    if (status === "FAIL") {
-      return "pill pill-fail";
-    }
-    return "pill pill-skip";
-  }
-
-  function statusCell(status) {
-    var td = document.createElement("td");
-    td.appendChild(el("span", pillClass(status), status));
-    return td;
-  }
-
-  function renderScoreboard(filterKey) {
-    var body = document.getElementById("scoreboard-body");
-    var countEl = document.getElementById("scoreboard-count");
-    if (!body) {
-      return;
-    }
-
-    var filtered = SCOREBOARD_ROWS.filter(function (row) {
-      if (filterKey === "all") {
-        return true;
-      }
-      if (filterKey === "native") {
-        return row.native === "PASS";
-      }
-      return row.tierKey === filterKey;
-    });
-
-    var frag = document.createDocumentFragment();
-    filtered.forEach(function (row) {
-      var tr = document.createElement("tr");
-
-      var crateTd = document.createElement("td");
-      crateTd.appendChild(el("code", "", row.crate));
-      crateTd.appendChild(document.createTextNode(" " + row.version));
-      tr.appendChild(crateTd);
-
-      tr.appendChild(el("td", "", row.tier));
-      tr.appendChild(statusCell(row.fetch));
-      tr.appendChild(statusCell(row.check));
-      tr.appendChild(statusCell(row.lint));
-      tr.appendChild(statusCell(row.fmt));
-      tr.appendChild(statusCell(row.native));
-      tr.appendChild(statusCell(row.parity));
-      tr.appendChild(el("td", "num", row.build));
-      tr.appendChild(el("td", "num", row.bin));
-
-      frag.appendChild(tr);
-    });
-
-    body.replaceChildren(frag);
-
-    if (countEl) {
-      countEl.textContent = filtered.length + " of " + SCOREBOARD_ROWS.length + " crates";
-    }
-  }
-
-  function initScoreboard() {
-    var filterBar = document.getElementById("scoreboard-filters");
-    if (!filterBar) {
-      return;
-    }
-
-    var buttons = Array.prototype.slice.call(
-      filterBar.querySelectorAll(".filter-btn[data-filter]")
-    );
-
-    function applyFilter(activeBtn) {
-      var filterKey = activeBtn.getAttribute("data-filter") || "all";
-      buttons.forEach(function (btn) {
-        btn.setAttribute("aria-pressed", btn === activeBtn ? "true" : "false");
-      });
-      renderScoreboard(filterKey);
-    }
-
-    buttons.forEach(function (btn) {
-      btn.addEventListener("click", function () {
-        applyFilter(btn);
-      });
-    });
-
-    var initial = buttons.find(function (btn) {
-      return btn.getAttribute("aria-pressed") === "true";
-    }) || buttons[0];
-
-    if (initial) {
-      applyFilter(initial);
-    } else {
-      renderScoreboard("all");
-    }
   }
 
   function fallbackCopy(text) {
@@ -553,8 +352,7 @@
       area.value = text;
       area.setAttribute("readonly", "");
       area.style.position = "fixed";
-      area.style.top = "-9999px";
-      area.style.left = "-9999px";
+      area.style.transform = "translate(-9999px, -9999px)";
       document.body.appendChild(area);
       area.select();
       try {
@@ -581,44 +379,351 @@
     return fallbackCopy(text);
   }
 
-  function initCopyButtons() {
-    var buttons = Array.prototype.slice.call(
-      document.querySelectorAll(".copy-btn[data-copy-target]")
-    );
+  function bindTablist(tablistId, selector, attrName, onSelect) {
+    var tablist = document.getElementById(tablistId);
+    if (!tablist) {
+      return;
+    }
+    var tabs = Array.prototype.slice.call(tablist.querySelectorAll(selector));
+    if (tabs.length === 0) {
+      return;
+    }
 
-    buttons.forEach(function (btn) {
-      var resetTimer = null;
-      var defaultLabel = btn.textContent || "Copy";
-
-      btn.addEventListener("click", function () {
-        var targetId = btn.getAttribute("data-copy-target");
-        var target = targetId ? document.getElementById(targetId) : null;
-        if (!target) {
-          return;
-        }
-
-        copyText(target.textContent || "").then(function () {
-          if (resetTimer !== null) {
-            window.clearTimeout(resetTimer);
-          }
-          btn.classList.add("is-copied");
-          btn.textContent = "Copied";
-          resetTimer = window.setTimeout(function () {
-            btn.classList.remove("is-copied");
-            btn.textContent = defaultLabel;
-            resetTimer = null;
-          }, COPY_RESET_MS);
-        }).catch(function () {
-          // Leave button state unchanged if clipboard access fails.
-        });
+    function activate(tab, moveFocus) {
+      var key = tab.getAttribute(attrName);
+      tabs.forEach(function (btn) {
+        var selected = btn === tab;
+        btn.setAttribute("aria-selected", selected ? "true" : "false");
+        btn.setAttribute("tabindex", selected ? "0" : "-1");
       });
+      if (moveFocus) {
+        tab.focus();
+      }
+      if (key) {
+        onSelect(key);
+      }
+    }
+
+    tabs.forEach(function (tab, index) {
+      tab.addEventListener("click", function () {
+        activate(tab, false);
+      });
+
+      tab.addEventListener("keydown", function (event) {
+        var nextIndex = -1;
+        if (event.key === "ArrowRight") {
+          nextIndex = (index + 1) % tabs.length;
+        } else if (event.key === "ArrowLeft") {
+          nextIndex = (index - 1 + tabs.length) % tabs.length;
+        } else if (event.key === "Home") {
+          nextIndex = 0;
+        } else if (event.key === "End") {
+          nextIndex = tabs.length - 1;
+        }
+        if (nextIndex !== -1) {
+          event.preventDefault();
+          activate(tabs[nextIndex], true);
+        }
+      });
+    });
+
+    var initial = tabs.find(function (btn) {
+      return btn.getAttribute("aria-selected") === "true";
+    }) || tabs[0];
+    activate(initial, false);
+  }
+
+  function initToolsMenu() {
+    var toggle = document.getElementById("tools-toggle");
+    var panel = document.getElementById("tools-panel");
+    if (!toggle || !panel) {
+      return;
+    }
+
+    function setOpen(open) {
+      panel.hidden = !open;
+      toggle.setAttribute("aria-expanded", open ? "true" : "false");
+    }
+
+    toggle.addEventListener("click", function (event) {
+      event.stopPropagation();
+      setOpen(panel.hidden);
+    });
+
+    panel.addEventListener("click", function (event) {
+      var target = event.target;
+      if (target && target.closest && target.closest(".bs-tool-tile")) {
+        setOpen(false);
+      }
+    });
+
+    document.addEventListener("click", function (event) {
+      if (panel.hidden) {
+        return;
+      }
+      var target = event.target;
+      if (!panel.contains(target) && !toggle.contains(target)) {
+        setOpen(false);
+      }
+    });
+
+    document.addEventListener("keydown", function (event) {
+      if (event.key === "Escape" && !panel.hidden) {
+        setOpen(false);
+        toggle.focus();
+      }
     });
   }
 
+  function initInstallSwitcher() {
+    var codeEl = document.getElementById("install-cmd-code");
+    var copyBtn = document.getElementById("install-cmd-btn");
+    var statusEl = document.getElementById("install-copy-status");
+    var activeKey = "agent";
+    var resetTimer = null;
+
+    function resetCopyLabel() {
+      if (resetTimer !== null) {
+        window.clearTimeout(resetTimer);
+        resetTimer = null;
+      }
+      if (statusEl) {
+        statusEl.textContent = "copy";
+      }
+      if (copyBtn) {
+        copyBtn.classList.remove("is-copied");
+      }
+    }
+
+    function renderInstall(key) {
+      var entry = INSTALL_DATA[key];
+      if (!entry) {
+        return;
+      }
+      activeKey = key;
+      if (codeEl) {
+        appendTokens(codeEl, entry.tokens);
+      }
+      resetCopyLabel();
+    }
+
+    bindTablist("install-tablist", '.bs-tab[role="tab"]', "data-install", renderInstall);
+
+    if (copyBtn) {
+      copyBtn.addEventListener("click", function () {
+        var entry = INSTALL_DATA[activeKey];
+        if (!entry) {
+          return;
+        }
+        copyText(entry.plain).then(function () {
+          if (resetTimer !== null) {
+            window.clearTimeout(resetTimer);
+          }
+          copyBtn.classList.add("is-copied");
+          if (statusEl) {
+            statusEl.textContent = "copied";
+          }
+          resetTimer = window.setTimeout(function () {
+            copyBtn.classList.remove("is-copied");
+            if (statusEl) {
+              statusEl.textContent = "copy";
+            }
+            resetTimer = null;
+          }, COPY_RESET_MS);
+        }).catch(function () {
+          // Leave status unchanged if clipboard access is denied.
+        });
+      });
+    }
+  }
+
+  function renderBenchTab(key) {
+    var data = BENCH_DATA[key];
+    if (!data) {
+      return;
+    }
+
+    var panel = document.getElementById("bench-panel");
+    var summary = document.getElementById("bench-summary");
+    var container = document.getElementById("bench-rows");
+
+    if (panel) {
+      panel.setAttribute("aria-labelledby", "bench-tab-" + key);
+    }
+    if (summary) {
+      summary.textContent = data.summary;
+    }
+    if (!container) {
+      return;
+    }
+
+    var immediate = prefersReducedMotion();
+    var bars = [];
+    var frag = document.createDocumentFragment();
+
+    data.rows.forEach(function (row) {
+      var scale = clampScale(row.ratio);
+      var rowEl = el("div", "bs-bar-row");
+
+      var nameEl = el("div", "bs-bar-name");
+      nameEl.appendChild(document.createTextNode(row.name));
+      nameEl.appendChild(el("span", "bs-bar-sub", row.sub));
+
+      var trackEl = el("div", "bs-bar-track");
+      var fillEl = el("div", "bs-bar-fill");
+      fillEl.style.transform = immediate ? "scaleX(" + scale + ")" : "scaleX(0)";
+      trackEl.appendChild(fillEl);
+
+      rowEl.appendChild(nameEl);
+      rowEl.appendChild(trackEl);
+      rowEl.appendChild(el("div", "bs-bar-gain", row.gain));
+      rowEl.appendChild(el("div", "bs-bar-q", row.q));
+      rowEl.appendChild(el("div", "bs-bar-ref", row.ref));
+
+      frag.appendChild(rowEl);
+      bars.push({ node: fillEl, scale: scale });
+    });
+
+    container.replaceChildren(frag);
+
+    if (!immediate) {
+      window.requestAnimationFrame(function () {
+        window.requestAnimationFrame(function () {
+          bars.forEach(function (item) {
+            item.node.style.transform = "scaleX(" + item.scale + ")";
+          });
+        });
+      });
+    }
+  }
+
+  function initBench() {
+    bindTablist("bench-tablist", '.bs-tab[role="tab"]', "data-bench", renderBenchTab);
+  }
+
+  function initPipeline() {
+    var group = document.getElementById("pipeline-steps");
+    var detail = document.getElementById("pipeline-detail");
+    if (!group || !detail) {
+      return;
+    }
+
+    var nodes = Array.prototype.slice.call(group.querySelectorAll(".bs-pipe-node[data-stage]"));
+    if (nodes.length === 0) {
+      return;
+    }
+
+    function selectStage(node, moveFocus) {
+      var stage = node.getAttribute("data-stage");
+      nodes.forEach(function (btn) {
+        btn.setAttribute("aria-pressed", btn === node ? "true" : "false");
+      });
+      if (moveFocus) {
+        node.focus();
+      }
+      if (stage && PIPELINE_STAGES[stage]) {
+        detail.textContent = PIPELINE_STAGES[stage];
+      }
+    }
+
+    nodes.forEach(function (node, index) {
+      node.addEventListener("click", function () {
+        selectStage(node, false);
+      });
+
+      node.addEventListener("keydown", function (event) {
+        var nextIndex = -1;
+        if (event.key === "ArrowRight") {
+          nextIndex = (index + 1) % nodes.length;
+        } else if (event.key === "ArrowLeft") {
+          nextIndex = (index - 1 + nodes.length) % nodes.length;
+        } else if (event.key === "Home") {
+          nextIndex = 0;
+        } else if (event.key === "End") {
+          nextIndex = nodes.length - 1;
+        }
+        if (nextIndex !== -1) {
+          event.preventDefault();
+          selectStage(nodes[nextIndex], true);
+        }
+      });
+    });
+
+    var initial = nodes.find(function (btn) {
+      return btn.getAttribute("aria-pressed") === "true";
+    }) || nodes[0];
+    selectStage(initial, false);
+  }
+
+  function renderLlvm(key) {
+    var data = LLVM_DATA[key];
+    if (!data) {
+      return;
+    }
+    var panel = document.getElementById("llvm-panel");
+    var codeEl = document.getElementById("llvm-code");
+    var noteEl = document.getElementById("llvm-note");
+    if (panel) {
+      panel.setAttribute("aria-labelledby", "llvm-tab-" + key);
+    }
+    if (codeEl) {
+      appendTokens(codeEl, data.tokens);
+    }
+    if (noteEl) {
+      noteEl.textContent = data.note;
+    }
+  }
+
+  function renderQrs(key) {
+    var data = QRS_DATA[key];
+    if (!data) {
+      return;
+    }
+    var panel = document.getElementById("qrs-panel");
+    var leftEl = document.getElementById("qrs-left-code");
+    var rightEl = document.getElementById("qrs-right-code");
+    var noteEl = document.getElementById("qrs-note");
+    if (panel) {
+      panel.setAttribute("aria-labelledby", "qrs-tab-" + key);
+    }
+    if (leftEl) {
+      appendTokens(leftEl, data.left);
+    }
+    if (rightEl) {
+      appendTokens(rightEl, data.right);
+    }
+    if (noteEl) {
+      noteEl.textContent = data.note;
+    }
+  }
+
+  function renderTool(key) {
+    var data = TOOL_DATA[key];
+    if (!data) {
+      return;
+    }
+    var panel = document.getElementById("tool-panel");
+    var codeEl = document.getElementById("tool-code");
+    var noteEl = document.getElementById("tool-note");
+    if (panel) {
+      panel.setAttribute("aria-labelledby", "tool-tab-" + key);
+    }
+    if (codeEl) {
+      appendTokens(codeEl, data.tokens);
+    }
+    if (noteEl) {
+      noteEl.textContent = data.note;
+    }
+  }
+
   function init() {
-    initBenchTabs();
-    initScoreboard();
-    initCopyButtons();
+    initToolsMenu();
+    initInstallSwitcher();
+    initBench();
+    initPipeline();
+    bindTablist("llvm-tablist", '.bs-tab[role="tab"]', "data-llvm", renderLlvm);
+    bindTablist("qrs-tablist", '.bs-tab[role="tab"]', "data-qrs", renderQrs);
+    bindTablist("tool-tablist", '.bs-tab[role="tab"]', "data-tool", renderTool);
   }
 
   if (document.readyState === "loading") {
