@@ -5,7 +5,23 @@ All measurements use `--release --opt 3` pure-Blood binaries built from Blood so
 
 ---
 
-## Wave 41: `2,691/2,691` Native Tests, `O0 11/18 | O3 12/18` Crates.io LLVM, `10,128` Bevy+Alagaësia `-O3` Fns (All 7/7 Alagaësia), `114/114` (`100%`) Proc-Macro Typeck & `rustc`-Free `918/918` E2E (`feat/w41-unified`, Blood `v0.0.23`)
+## Wave 42: `2,707/2,707` Native Tests (2,700+ Milestone), `parity 4/18` (`+hex`), `2,423` Proc-Macro LLVM `-O3` Fns, `10,238` Bevy+Alagaësia Fns & `877/910` 41-Crate NLL Borrowck (`feat/w42-unified`, Blood `v0.0.23`)
+
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,707/2,707 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)** on both standard `PATH` and `rustc`-free `PATH`; RO corpus `quarz fmt --check` **0/488 diffs**.
+- **Binary:** `quarz` (`18 MB`, `--release --opt 3`), **155** Pure Blood packages (`895` `.blood` files, `0` non-Blood files).
+- **Wave 42 highlights:** `quarz_real_crates_llvm` (`18/18`, Streams 1 + 2 combined) flipped `hex 0.4.3` to byte-exact `RUN_PARITY` (`99 ms`/`108 ms`/`43,400 B` vs `rustc 365 ms`/`550,600 B`, hitting **`parity 4/18`** alongside `cfg-if`, `fnv`, `unicode-ident`, with `O0 10/18`, `O3 10/18`); `quarz_proc_macro_host` (`84/84`) held `114/114` (`100.00%`) parse/typeck clean and jumped from `3` to **`2,423/3,887`** concrete LLVM `-O3` lowered functions (`1,115,028 B` `.rlib`s across `5/5` crates: `proc-macro2` `404/445`, `quote` `84/104`, `syn` `1,621/3,018`, `serde_derive` `280/286`, `bevy_ecs_macros` `34/34` = `100%`); `quarz_bevy_llvm` (`15/15`) lowered **`10,238` real compiled LLVM `-O3` functions** (`+110`, `336,378 B` `.text`, `10,267` global syms, `27/29` crates non-zero, `190` in `Alagaësia: World`); `quarz_rust_typeck` (`25/25` borrowck) passed **`877/910` (`96.37%`)** clean across `41` real crates (`42,024` checked functions, `123` diagnostics); `quarz_workspace_builder` (`22/22`) passed `Alagaësia: World` `Cargo.lock` RO DAG and live lockfile workspace E2E.
+
+| Metric | Wave 41 (`62167f9e1b`) | Wave 42 (`feat/w42-unified`) | Delta / Milestone |
+|---|---:|---:|---|
+| **`quarz_real_crates_llvm` Unified 18-Crate LLVM** | `O0 11/18`, `O3 12/18`, `parity 3/18` | **`parse 18/18`, `typeck 18/18`, `mir 18/18`, `O0 10/18`, `O3 10/18`, `oracle 18/18`, `parity 4/18`** | **`+hex 0.4.3` byte-exact `RUN_PARITY` (`4/18`)** |
+| **`quarz_proc_macro_host` 5-Crate LLVM `.rlib` Probe** | `3` lowered fns | **`2,423/3,887` concrete LLVM `-O3` fns (`1,115,028 B` `.rlib`s, `bevy_ecs_macros` `34/34` = `100%`)** | **`807x` jump across `proc-macro2`/`quote`/`syn`/`serde_derive`/`bevy_ecs_macros`** |
+| **`quarz_bevy_llvm` RO 29-Crate Bevy + `Alagaësia: World` `-O3`** | `10,128` fns (`178` Alagaësia) | **`10,238` real LLVM `-O3` fns (`27/29` non-zero, `336,378 B` `.text`, `190` Alagaësia)** | **`+110` fns (`+12` Alagaësia, `alagaesia_world` `97` fns)** |
+| **`quarz_rust_typeck` 41-Crate Real-Corpora NLL Borrowck** | Unit tests only | **`877/910` (`96.37%`) clean across `41` crates (`42,024` fns, `123` diags)** | **Live real-corpora borrowck scoreboard** |
+| Native workspace test suite (`--all-reaching --engine native`) | `2,691/2,691` | **`2,707/2,707`** | **2,700+ native test milestone (+16 tests, 0 lint)** |
+
+---
+
+## Wave 41: `2,691/2,691` Native Tests, `O0 11/18 | O3 12/18` Crates.io LLVM, `10,128` Bevy+Alagaësia `-O3` Fns (All 7/7 Alagaësia), `114/114` (`100%`) Proc-Macro Typeck & `rustc`-Free `918/918` E2E (`62167f9e1b`, Blood `v0.0.23`)
 
 - **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,691/2,691 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)** on both standard `PATH` and `rustc`-free `PATH`; RO corpus `quarz fmt --check` **0/488 diffs**.
 - **Binary:** `quarz` (`18 MB`, `--release --opt 3`), **155** Pure Blood packages (`895` `.blood` files, `0` non-Blood files).

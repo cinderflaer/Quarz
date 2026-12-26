@@ -13,11 +13,11 @@ Quarz is an experimental Rust 1.101.0 compiler, formatter, linter, LSP server, a
 
 > **Status:** Quarz runs as an active engineering build. Standalone tools (`fmt`, `lint`, `check`, `lsp`, `loc`, `doc`, `audit`, `sbom`, `daemon`) work on real corpora today, while multi-crate dependency graphs, proc-macros, and complex generics remain in progress.
 
-## Verified Benchmarks (Wave 41)
+## Verified Benchmarks (Wave 42)
 
 Interactive charts and scoreboard: **[quarz.xenoo.dev](https://quarz.xenoo.dev)**. Full breakdown: [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md). Raw tables: [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) and [`/blood/BENCHMARKS.md`](/blood/BENCHMARKS.md).
 
-Host: Linux 7.3.10 x86-64 (AMD Ryzen 5 7600, 12 logical CPUs). Binary: `quarz 0.1.0 (pure blood v0.0.23)` (`18 MB`, `--release --opt 3`, **2,691/2,691** native tests, **918/918** live E2E including `rustc`-free `PATH`, **0** lint findings, **155** Pure Blood packages), measured against `rustc 1.95.0` and `rustfmt 1.9.0`.
+Host: Linux 7.3.10 x86-64 (AMD Ryzen 5 7600, 12 logical CPUs). Binary: `quarz 0.1.0 (pure blood v0.0.23)` (`18 MB`, `--release --opt 3`, **2,707/2,707** native tests, **918/918** live E2E including `rustc`-free `PATH`, **0** lint findings, **155** Pure Blood packages), measured against `rustc 1.95.0` and `rustfmt 1.9.0`.
 
 | Task | Quarz | Upstream Tool | Result |
 | :--- | :--- | :--- | :--- |
@@ -44,12 +44,12 @@ Unmodified crates.io scoreboard results:
 - **Canonical (12 crates):** `FETCH/CHECK/LINT/ORACLE 12/12`, `FMT 10/12` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 6/12`**, **`RUN_PARITY 6/12`** (**`15.45x`** mean speedup, **`80.00x`** smaller, `106 vs 1,414 ms`).
 - **Extended (18 crates):** `CHECK/LINT/ORACLE 18/18`, `FMT 16/18` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 7/18`**, **`RUN_PARITY 7/18`** (**`14.09x`** mean speedup, **`70.22x`** smaller, `126 vs 1,306 ms`).
 
-Wave 41 LLVM + `lld` milestones:
+Wave 42 LLVM + `lld` milestones:
 
-- **Live 18-crate unmodified crates.io real-LLVM scoreboard (`quarz_real_crates_llvm` `16/16`):** hits **`parse 18/18`**, **`typeck 18/18`**, **`mir 18/18`**, **`O0 11/18`** (`+4`), **`O3 12/18`** (`+4`), **`oracle 18/18`**, and **`parity 3/18`** (`cfg-if` `59 ms`/`6,376 B`, `fnv` `62 ms`/`6,784 B`, `unicode-ident` `77 ms`/`6,768 B` byte-exact `RUN_PARITY`, plus `bitflags`, `byteorder`, `fastrand`, `hex`, `ryu`, `log`, `memchr`, `serde` at `-O0`/`-O3`, and `itoa` at `-O3`), with native LLVM 21 `i128`/`u128` arithmetic and `dyn Trait` vtable dispatch.
-- **`quarz_bevy_llvm` (`14/14` tests, 10,000+ fns):** RO 29-crate Bevy 0.19 Wave 0-9 + `Alagaësia: World` Wave 10 probe lowers **`10,128` real compiled LLVM `-O3` functions** (`+355` over Wave 40, `327,102 B` `.text`, `10,157` global symbols across `29/29` crates, all `7/7` `Alagaësia: World` crates lowered with `178` functions), plus live 10-crate ALL-7-Alagaësia + `glam` + `bevy_math` + `bevy_ecs` + `libquarz_std.a` ELF64 execution.
-- **100% parse + typeck on 29-crate Bevy+Alagaësia AND 5-crate proc-macro ecosystem:** `quarz_rust_typeck` holds **`1,028/1,028` (`100.00%`)** clean files (`0` errors across `39,744` checked functions) with expanded NLL borrowck lifetimes, while `quarz_proc_macro_host` (`83/83`) reaches **`114/114` (`100.00%`) parse OK and `114/114` (`100.00%`) typeck OK** across `proc-macro2`, `quote`, `syn`, `serde_derive`, and `bevy_ecs_macros` (`3,270` checked fns, plus `5/5` LLVM `.rlib` probe).
-- **`.qmeta` workspace bridge and `rustc`-free distro portability:** `quarz_workspace_builder` (`21/21`) wires `qmeta_bridge.blood` 4-crate E2E alongside the `Alagaësia: World` `Cargo.lock` RO DAG, and `quarz e2e-test` passes **`918/918`** even on a `rustc`-free `PATH` (including `quarz test --doc`).
+- **Live 18-crate unmodified crates.io real-LLVM scoreboard (`quarz_real_crates_llvm` `18/18`):** hits **`parse 18/18`**, **`typeck 18/18`**, **`mir 18/18`**, **`O0 10/18`**, **`O3 10/18`**, **`oracle 18/18`**, and **`parity 4/18`** (`hex 0.4.3` flipped to byte-exact `RUN_PARITY` at `99 ms`/`108 ms`/`43,400 B` vs `rustc 365 ms`/`550,600 B`, joining `cfg-if`, `fnv`, and `unicode-ident`).
+- **Proc-macro LLVM `.rlib` breakthrough (`quarz_proc_macro_host` `84/84`):** holds **`114/114` (`100.00%`)** parse and typeck clean and jumps from `3` to **`2,423/3,887`** concrete LLVM `-O3` lowered functions (`1,115,028 B` `.rlib`s across `5/5` crates: `proc-macro2` `404/445`, `quote` `84/104`, `syn` `1,621/3,018`, `serde_derive` `280/286`, and `bevy_ecs_macros` `34/34` = `100%`).
+- **`quarz_bevy_llvm` (`15/15` tests):** RO 29-crate Bevy 0.19 Wave 0-9 + `Alagaësia: World` Wave 10 probe lowers **`10,238` real compiled LLVM `-O3` functions** (`+110` over Wave 41, `336,378 B` `.text`, `10,267` global symbols, `27/29` crates non-zero, all `7/7` `Alagaësia: World` crates lowered with `190` functions).
+- **41-crate real-corpora NLL borrowck and live lockfile workspaces:** `quarz_rust_typeck` holds `1,028/1,028` (`100.00%`) Bevy+Alagaësia typeck and passes **`877/910` (`96.37%`)** files clean under NLL borrowck across `41` crates (`42,024` checked functions, `123` diagnostics); `quarz_workspace_builder` (`22/22`) passes `Alagaësia: World` `Cargo.lock` RO DAG and live lockfile workspace E2E.
 
 ### Live Unmodified Crates.io Head-to-Head (`6/12` Canonical / `7/18` Extended Full `RUN_PARITY`)
 
