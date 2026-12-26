@@ -1,0 +1,588 @@
+namespace quarz_qrs_desugar
+
+// Lowers Python-style Rust f-strings `f"..."` into `format!("...", ...)` and
+// folds direct `println!(f"...")` / `print!(f"...")` arguments into the macro
+// call so they lower directly through `quarz_llvm_backend`.
+
+struct FsLowered {
+    ok: bool
+    fmt: str
+    args: Vec<str>
+    end_idx: u64
+}
+
+struct FsFold {
+    ok: bool
+    callee: str
+    lowered: FsLowered
+    end_idx: u64
+}
+
+priv fn fs_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn fs_is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn fs_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn fs_is_ident_cont(b: u8) -> bool {
+    fs_is_alpha(b) || fs_is_digit(b)
+}
+
+priv fn fs_utf8_char_len(b: u8) -> u64 {
+    if b < 0x80u8 { 1 }
+    else if (b & 0xE0u8) == 0xC0u8 { 2 }
+    else if (b & 0xF0u8) == 0xE0u8 { 3 }
+    else if (b & 0xF8u8) == 0xF0u8 { 4 }
+    else { 1 }
+}
+
+priv fn fs_clamp_utf8_end(s: str, from: u64, to: u64) -> u64 {
+    let n = s.len()
+    let hi = if to > n { n } else { to }
+    let lo = if from > hi { hi } else { from }
+    if hi < n {
+        let b = s.byte(hi)
+        if (b & 0xC0u8) == 0x80u8 {
+            let k = hi
+            while k > lo && (s.byte(k) & 0xC0u8) == 0x80u8 {
+                k -= 1
+            }
+            return k
+        }
+    }
+    hi
+}
+
+priv fn fs_slice_owned(s: str, from: u64, to: u64) -> str {
+    let n = s.len()
+    let lo = if from > n { n } else { from }
+    let hi = fs_clamp_utf8_end(s, lo, to)
+    if lo >= hi {
+        return ""
+    }
+    let v: view str = s[lo..hi]
+    v.clone()
+}
+
+priv fn fs_trim_owned(s: str, from: u64, to: u64) -> str {
+    let n = s.len()
+    let lo = if from > n { n } else { from }
+    let hi = fs_clamp_utf8_end(s, lo, to)
+    while lo < hi && fs_is_ws(s.byte(lo)) {
+        lo += 1
+    }
+    while hi > lo && fs_is_ws(s.byte(hi - 1)) {
+        hi -= 1
+    }
+    fs_slice_owned(s, lo, hi)
+}
+
+priv fn fs_push_slice(mut out: str, s: str, from: u64, to: u64) {
+    let n = s.len()
+    let lo = if from > n { n } else { from }
+    let hi = fs_clamp_utf8_end(s, lo, to)
+    if lo < hi {
+        let v: view str = s[lo..hi]
+        out.push(v.clone())
+    }
+}
+
+priv fn fs_matches_at(s: str, pos: u64, lit: str) -> bool {
+    let m = lit.len()
+    if pos + m > s.len() {
+        return false
+    }
+    for k in 0u64..m {
+        if s.byte(pos + k) != lit.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fs_skip_ws(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let i = pos
+    while i < n && fs_is_ws(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn fs_scan_line_comment(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start + 2
+    while i < n && s.byte(i) != '\n' {
+        i += 1
+    }
+    i
+}
+
+priv fn fs_scan_block_comment(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let depth: u64 = 1
+    let i = start + 2
+    while i < n && depth > 0 {
+        if i + 1 < n && s.byte(i) == '/' && s.byte(i + 1) == '*' {
+            depth += 1
+            i += 2
+        } else if i + 1 < n && s.byte(i) == '*' && s.byte(i + 1) == '/' {
+            depth -= 1
+            i += 2
+        } else {
+            i += fs_utf8_char_len(s.byte(i))
+        }
+    }
+    i
+}
+
+priv fn fs_scan_quoted_string(s: str, quote_pos: u64) -> u64 {
+    let n = s.len()
+    let i = quote_pos + 1
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' {
+            i += 1
+            if i < n {
+                i += fs_utf8_char_len(s.byte(i))
+            }
+            continue
+        }
+        if b == '"' {
+            return i + 1
+        }
+        i += fs_utf8_char_len(b)
+    }
+    n
+}
+
+// Scans raw strings (`r"..."`, `r#"..."#`, `br"..."`, `cr#"..."#`).
+// Returns 0 if `hash_start` does not begin a raw string literal.
+priv fn fs_try_scan_raw_string(s: str, hash_start: u64) -> u64 {
+    let n = s.len()
+    let hashes: u64 = 0
+    let i = hash_start
+    while i < n && s.byte(i) == '#' {
+        hashes += 1
+        i += 1
+    }
+    if i >= n || s.byte(i) != '"' {
+        return 0
+    }
+    i += 1
+    while i < n {
+        let b = s.byte(i)
+        if b == '"' {
+            let matched: u64 = 0
+            while matched < hashes && i + 1 + matched < n && s.byte(i + 1 + matched) == '#' {
+                matched += 1
+            }
+            if matched == hashes {
+                return i + 1 + hashes
+            }
+        }
+        i += fs_utf8_char_len(b)
+    }
+    n
+}
+
+// Returns the byte index past a char literal starting at `pos`, or 0 when `'`
+// starts a lifetime token rather than a character literal.
+priv fn fs_try_scan_char_lit(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    if pos + 2 >= n || s.byte(pos) != '\'' {
+        return 0
+    }
+    let b1 = s.byte(pos + 1)
+    if b1 == '\\' {
+        let i = pos + 2
+        if i >= n {
+            return 0
+        }
+        if s.byte(i) == 'u' && i + 1 < n && s.byte(i + 1) == '{' {
+            i += 2
+            while i < n && s.byte(i) != '}' && s.byte(i) != '\'' && s.byte(i) != '\n' {
+                i += 1
+            }
+            if i < n && s.byte(i) == '}' {
+                i += 1
+            }
+            if i < n && s.byte(i) == '\'' {
+                return i + 1
+            }
+            return 0
+        }
+        let step = fs_utf8_char_len(s.byte(i))
+        let j = i + step
+        if j < n && s.byte(j) == '\'' {
+            return j + 1
+        }
+        if s.byte(i) == 'x' && i + 3 < n && s.byte(i + 3) == '\'' {
+            return i + 4
+        }
+        return 0
+    }
+    if b1 == '\'' || b1 == '\n' || b1 == '\r' {
+        return 0
+    }
+    let clen = fs_utf8_char_len(b1)
+    let end = pos + 1 + clen
+    if end < n && s.byte(end) == '\'' {
+        return end + 1
+    }
+    0
+}
+
+priv fn fs_is_fstr_start(s: str, i: u64) -> bool {
+    let n = s.len()
+    if i + 1 >= n {
+        return false
+    }
+    if s.byte(i) != 'f' || s.byte(i + 1) != '"' {
+        return false
+    }
+    if i > 0 && fs_is_ident_cont(s.byte(i - 1)) {
+        return false
+    }
+    true
+}
+
+// Scans `{...}` inside an f-string starting right after the opening `{`.
+// Returns the byte index past the closing `}` (or `n` if unterminated) and
+// writes the optional top-level format specifier split into `colon_out`.
+priv fn fs_scan_fstr_expr(s: str, start: u64) -> (u64, u64) {
+    let n = s.len()
+    let i = start
+    let brace_depth: u64 = 0
+    let paren_depth: u64 = 0
+    let bracket_depth: u64 = 0
+    let top_colon: u64 = 0
+
+    while i < n {
+        let b = s.byte(i)
+        if b == '/' && i + 1 < n && s.byte(i + 1) == '/' {
+            i = fs_scan_line_comment(s, i)
+            continue
+        }
+        if b == '/' && i + 1 < n && s.byte(i + 1) == '*' {
+            i = fs_scan_block_comment(s, i)
+            continue
+        }
+        if b == 'r' || b == 'b' || b == 'c' {
+            let prev_ident = i > start && fs_is_ident_cont(s.byte(i - 1))
+            if !prev_ident {
+                if (b == 'b' || b == 'c') && i + 1 < n && s.byte(i + 1) == 'r' {
+                    let raw_end = fs_try_scan_raw_string(s, i + 2)
+                    if raw_end > 0 {
+                        i = raw_end
+                        continue
+                    }
+                } else if b == 'r' {
+                    let raw_end = fs_try_scan_raw_string(s, i + 1)
+                    if raw_end > 0 {
+                        i = raw_end
+                        continue
+                    }
+                } else if i + 1 < n && s.byte(i + 1) == '"' {
+                    i = fs_scan_quoted_string(s, i + 1)
+                    continue
+                } else if b == 'b' && i + 1 < n && s.byte(i + 1) == '\'' {
+                    let ch_end = fs_try_scan_char_lit(s, i + 1)
+                    if ch_end > 0 {
+                        i = ch_end
+                        continue
+                    }
+                }
+            }
+        }
+        if b == '"' {
+            i = fs_scan_quoted_string(s, i)
+            continue
+        }
+        if b == '\'' {
+            let ch_end = fs_try_scan_char_lit(s, i)
+            if ch_end > 0 {
+                i = ch_end
+                continue
+            }
+            i += 1
+            continue
+        }
+        if b == '(' {
+            paren_depth += 1
+            i += 1
+            continue
+        }
+        if b == ')' {
+            if paren_depth > 0 { paren_depth -= 1 }
+            i += 1
+            continue
+        }
+        if b == '[' {
+            bracket_depth += 1
+            i += 1
+            continue
+        }
+        if b == ']' {
+            if bracket_depth > 0 { bracket_depth -= 1 }
+            i += 1
+            continue
+        }
+        if b == '{' {
+            brace_depth += 1
+            i += 1
+            continue
+        }
+        if b == '}' {
+            if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+                return (i, top_colon)
+            }
+            if brace_depth > 0 { brace_depth -= 1 }
+            i += 1
+            continue
+        }
+        if b == ':' && brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+            if i + 1 < n && s.byte(i + 1) == ':' {
+                i += 2
+                continue
+            }
+            if top_colon == 0 {
+                top_colon = i
+            }
+            i += 1
+            continue
+        }
+        i += fs_utf8_char_len(b)
+    }
+    (n, 0)
+}
+
+priv fn fs_parse_fstr(s: str, f_pos: u64) -> FsLowered {
+    let n = s.len()
+    let fmt: str = ""
+    let args: Vec<str> = []
+    let i = f_pos + 2
+    let seg_start = i
+
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' {
+            i += 1
+            if i < n {
+                i += fs_utf8_char_len(s.byte(i))
+            }
+            continue
+        }
+        if b == '"' {
+            fs_push_slice(mut fmt, s, seg_start, i)
+            return FsLowered { ok: true, fmt: fmt, args: args, end_idx: i + 1 }
+        }
+        if b == '{' {
+            if i + 1 < n && s.byte(i + 1) == '{' {
+                fs_push_slice(mut fmt, s, seg_start, i + 2)
+                i += 2
+                seg_start = i
+                continue
+            }
+            fs_push_slice(mut fmt, s, seg_start, i)
+            let expr_start = i + 1
+            let (close_pos, colon_pos) = fs_scan_fstr_expr(s, expr_start)
+            if close_pos >= n {
+                return FsLowered { ok: false, fmt: "", args: [], end_idx: f_pos }
+            }
+            if colon_pos > 0 {
+                let expr_txt = fs_trim_owned(s, expr_start, colon_pos)
+                let spec_txt = fs_slice_owned(s, colon_pos + 1, close_pos)
+                if expr_txt.len() == 0 {
+                    fmt.push("{:")
+                    fmt.push(spec_txt)
+                    fmt.push("}")
+                } else {
+                    fmt.push("{:")
+                    fmt.push(spec_txt)
+                    fmt.push("}")
+                    args.push(expr_txt)
+                }
+            } else {
+                let expr_txt = fs_trim_owned(s, expr_start, close_pos)
+                if expr_txt.len() == 0 {
+                    fmt.push("{}")
+                } else {
+                    fmt.push("{}")
+                    args.push(expr_txt)
+                }
+            }
+            i = close_pos + 1
+            seg_start = i
+            continue
+        }
+        if b == '}' {
+            if i + 1 < n && s.byte(i + 1) == '}' {
+                fs_push_slice(mut fmt, s, seg_start, i + 2)
+                i += 2
+                seg_start = i
+                continue
+            }
+        }
+        i += fs_utf8_char_len(b)
+    }
+
+    FsLowered { ok: false, fmt: "", args: [], end_idx: f_pos }
+}
+
+priv fn fs_emit_call(mut out: str, callee: str, lowered: FsLowered) {
+    out.push(callee)
+    out.push("(\"")
+    out.push(lowered.fmt)
+    out.push("\"")
+    for k in 0u64..lowered.args.len() {
+        out.push(", ")
+        out.push(lowered.args[k])
+    }
+    out.push(")")
+}
+
+priv fn fs_no_fold() -> FsFold {
+    FsFold {
+        ok: false,
+        callee: "",
+        lowered: FsLowered { ok: false, fmt: "", args: [], end_idx: 0 },
+        end_idx: 0,
+    }
+}
+
+// Tries to fold `println!(f"...")` or `print!(f"...")` directly when the
+// f-string is the sole argument.
+priv fn fs_try_fold_print_macro(s: str, i: u64) -> FsFold {
+    if i > 0 && fs_is_ident_cont(s.byte(i - 1)) {
+        return fs_no_fold()
+    }
+    let name: str = if fs_matches_at(s, i, "println") {
+        "println"
+    } else if fs_matches_at(s, i, "print") {
+        "print"
+    } else {
+        return fs_no_fold()
+    }
+    let j = i + name.len()
+    let after_ws = fs_skip_ws(s, j)
+    if after_ws >= s.len() || s.byte(after_ws) != '!' {
+        return fs_no_fold()
+    }
+    let after_bang = fs_skip_ws(s, after_ws + 1)
+    if after_bang >= s.len() || s.byte(after_bang) != '(' {
+        return fs_no_fold()
+    }
+    let arg_start = fs_skip_ws(s, after_bang + 1)
+    if !fs_is_fstr_start(s, arg_start) {
+        return fs_no_fold()
+    }
+    let lowered = fs_parse_fstr(s, arg_start)
+    if !lowered.ok {
+        return fs_no_fold()
+    }
+    let after_arg = fs_skip_ws(s, lowered.end_idx)
+    if after_arg < s.len() && s.byte(after_arg) == ',' {
+        after_arg = fs_skip_ws(s, after_arg + 1)
+    }
+    if after_arg >= s.len() || s.byte(after_arg) != ')' {
+        return fs_no_fold()
+    }
+    let callee = name.clone()
+    callee.push("!")
+    FsFold { ok: true, callee: callee, lowered: lowered, end_idx: after_arg + 1 }
+}
+
+pub fn lower_qrs_fstrings(src: str) -> str {
+    let n = src.len()
+    let out: str = ""
+    let i: u64 = 0
+    let seg_start: u64 = 0
+
+    while i < n {
+        let b = src.byte(i)
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            i = fs_scan_line_comment(src, i)
+            continue
+        }
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '*' {
+            i = fs_scan_block_comment(src, i)
+            continue
+        }
+        if b == 'p' {
+            let prev_ident = i > 0 && fs_is_ident_cont(src.byte(i - 1))
+            if !prev_ident {
+                let fold = fs_try_fold_print_macro(src, i)
+                if fold.ok {
+                    fs_push_slice(mut out, src, seg_start, i)
+                    fs_emit_call(mut out, fold.callee, fold.lowered)
+                    i = fold.end_idx
+                    seg_start = i
+                    continue
+                }
+            }
+        }
+        if b == 'f' && fs_is_fstr_start(src, i) {
+            let lowered = fs_parse_fstr(src, i)
+            if lowered.ok {
+                fs_push_slice(mut out, src, seg_start, i)
+                fs_emit_call(mut out, "format!", lowered)
+                i = lowered.end_idx
+                seg_start = i
+                continue
+            }
+            i = fs_scan_quoted_string(src, i + 1)
+            continue
+        }
+        if b == 'r' || b == 'b' || b == 'c' {
+            let prev_ident = i > 0 && fs_is_ident_cont(src.byte(i - 1))
+            if !prev_ident {
+                if (b == 'b' || b == 'c') && i + 1 < n && src.byte(i + 1) == 'r' {
+                    let raw_end = fs_try_scan_raw_string(src, i + 2)
+                    if raw_end > 0 {
+                        i = raw_end
+                        continue
+                    }
+                } else if b == 'r' {
+                    let raw_end = fs_try_scan_raw_string(src, i + 1)
+                    if raw_end > 0 {
+                        i = raw_end
+                        continue
+                    }
+                } else if i + 1 < n && src.byte(i + 1) == '"' {
+                    i = fs_scan_quoted_string(src, i + 1)
+                    continue
+                } else if b == 'b' && i + 1 < n && src.byte(i + 1) == '\'' {
+                    let ch_end = fs_try_scan_char_lit(src, i + 1)
+                    if ch_end > 0 {
+                        i = ch_end
+                        continue
+                    }
+                }
+            }
+        }
+        if b == '"' {
+            i = fs_scan_quoted_string(src, i)
+            continue
+        }
+        if b == '\'' {
+            let ch_end = fs_try_scan_char_lit(src, i)
+            if ch_end > 0 {
+                i = ch_end
+                continue
+            }
+            i += 1
+            continue
+        }
+        i += fs_utf8_char_len(b)
+    }
+
+    fs_push_slice(mut out, src, seg_start, n)
+    out
+}

@@ -1,0 +1,554 @@
+namespace quarz_qrs_desugar
+
+// Lexical desugaring for `defer { body }` and `defer expr;` statements.
+// Operates on raw UTF-8 bytes so multi-byte sequences pass through verbatim.
+// Skips line comments, nested block comments, normal/byte/c/raw strings, and
+// char/byte literals, and leaves identifier uses of `defer` untouched.
+
+priv struct DfState {
+    next_id: u64
+    raii_mode: bool
+    decls: std.bytes.Bytes
+}
+
+priv fn df_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn df_is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn df_is_ident_start(b: u8) -> bool {
+    df_is_ascii_alpha(b) || b == 95 || b >= 128
+}
+
+priv fn df_is_ident_cont(b: u8) -> bool {
+    df_is_ident_start(b) || df_is_ascii_digit(b)
+}
+
+priv fn df_is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn df_push_str(mut out: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    for b in raw.view_of() {
+        out.push_byte(b)
+    }
+}
+
+priv fn df_push_range(mut out: std.bytes.Bytes, src: [u8], start: u64, end: u64) {
+    let n = src.len()
+    let s = if (start > n) { n } else { start }
+    let e = if (end > n) { n } else { end }
+    let i = s
+    while (i < e) {
+        out.push_byte(src[i])
+        i += 1
+    }
+}
+
+priv fn df_push_u64(mut out: std.bytes.Bytes, val: u64) {
+    if (val == 0) {
+        out.push_byte(48)
+        return
+    }
+    let digits = std.bytes.Bytes.with_capacity(20)
+    let v = val
+    while (v > 0) {
+        let d = (v % 10).to_u8()
+        digits.push_byte(48 + d)
+        v /= 10
+    }
+    let dv = digits.view_of()
+    let i = dv.len()
+    while (i > 0) {
+        i -= 1
+        out.push_byte(dv[i])
+    }
+}
+
+priv fn df_skip_line_comment(src: [u8], start: u64) -> u64 {
+    let n = src.len()
+    let i = start
+    while (i < n) {
+        if (src[i] == 10) {
+            return i + 1
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn df_skip_block_comment(src: [u8], start: u64) -> u64 {
+    let n = src.len()
+    let i = start
+    let depth: u64 = 1
+    while (i < n && depth > 0) {
+        let b = src[i]
+        if (b == 47 && i + 1 < n && src[i + 1] == 42) {
+            depth += 1
+            i += 2
+        } else if (b == 42 && i + 1 < n && src[i + 1] == 47) {
+            depth -= 1
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    i
+}
+
+priv fn df_skip_ws_and_comments(src: [u8], start: u64) -> u64 {
+    let n = src.len()
+    let i = start
+    while (i < n) {
+        let b = src[i]
+        if (df_is_ws(b)) {
+            i += 1
+        } else if (b == 47 && i + 1 < n && src[i + 1] == 47) {
+            i = df_skip_line_comment(src, i + 2)
+        } else if (b == 47 && i + 1 < n && src[i + 1] == 42) {
+            i = df_skip_block_comment(src, i + 2)
+        } else {
+            return i
+        }
+    }
+    i
+}
+
+priv fn df_scan_quoted_string(src: [u8], start: u64) -> u64 {
+    let n = src.len()
+    let i = start
+    while (i < n) {
+        let b = src[i]
+        if (b == 92) {
+            if (i + 1 < n) {
+                i += 2
+            } else {
+                return n
+            }
+        } else if (b == 34) {
+            return i + 1
+        } else {
+            i += 1
+        }
+    }
+    n
+}
+
+priv fn df_count_hashes(src: [u8], start: u64) -> u64 {
+    let n = src.len()
+    let i = start
+    while (i < n && src[i] == 35) {
+        i += 1
+    }
+    i - start
+}
+
+priv fn df_scan_raw_string(src: [u8], quote_pos: u64, hashes: u64) -> u64 {
+    let n = src.len()
+    let i = quote_pos + 1
+    while (i < n) {
+        if (src[i] == 34) {
+            let h: u64 = 0
+            let matched = true
+            while (h < hashes) {
+                if (i + 1 + h >= n || src[i + 1 + h] != 35) {
+                    matched = false
+                    break
+                }
+                h += 1
+            }
+            if (matched) {
+                return i + 1 + hashes
+            }
+        }
+        i += 1
+    }
+    n
+}
+
+// Returns the end offset if `src[tick_pos]` starts a char/byte literal, or 0 if it starts a lifetime.
+priv fn df_scan_char_literal(src: [u8], tick_pos: u64) -> u64 {
+    let n = src.len()
+    let i = tick_pos + 1
+    if (i >= n) {
+        return 0
+    }
+    if (src[i] == 92) {
+        let k = i + 2
+        while (k < n && k - i <= 14) {
+            if (src[k] == 39) {
+                return k + 1
+            }
+            if (src[k] == 10) {
+                return 0
+            }
+            k += 1
+        }
+        return 0
+    }
+    if (i + 1 < n && src[i + 1] == 39) {
+        return i + 2
+    }
+    // Multi-byte UTF-8 scalar literal such as `'λ'`
+    let b = src[i]
+    if (b >= 128) {
+        let k = i + 1
+        while (k < n && src[k] >= 128 && src[k] < 192) {
+            k += 1
+        }
+        if (k < n && src[k] == 39) {
+            return k + 1
+        }
+    }
+    0
+}
+
+// Scans a comment, string literal, raw string, byte/c literal, or char literal at `pos`.
+// Returns the exclusive end offset if a literal or comment starts at `pos`, else `pos`.
+priv fn df_scan_trivia_or_literal(src: [u8], pos: u64) -> u64 {
+    let n = src.len()
+    if (pos >= n) {
+        return pos
+    }
+    let b = src[pos]
+    // Comments: // and /* ... */
+    if (b == 47 && pos + 1 < n) {
+        let next = src[pos + 1]
+        if (next == 47) {
+            return df_skip_line_comment(src, pos + 2)
+        }
+        if (next == 42) {
+            return df_skip_block_comment(src, pos + 2)
+        }
+    }
+    // Normal string literal: "..."
+    if (b == 34) {
+        return df_scan_quoted_string(src, pos + 1)
+    }
+    // Char literal: 'a', '\n', 'λ' (leaves lifetimes untouched)
+    if (b == 39) {
+        let char_end = df_scan_char_literal(src, pos)
+        if (char_end > 0) {
+            return char_end
+        }
+        return pos
+    }
+    // Raw string: r"...", r#"..."#
+    if (b == 114 && pos + 1 < n) {
+        let next = src[pos + 1]
+        if (next == 34) {
+            return df_scan_raw_string(src, pos + 1, 0)
+        }
+        if (next == 35) {
+            let hashes = df_count_hashes(src, pos + 1)
+            let q = pos + 1 + hashes
+            if (q < n && src[q] == 34) {
+                return df_scan_raw_string(src, q, hashes)
+            }
+        }
+    }
+    // Byte / C string or byte char literal: b"...", br#"..."#, b'a', c"...", cr#"..."#
+    if ((b == 98 || b == 99) && pos + 1 < n) {
+        let next = src[pos + 1]
+        if (next == 34) {
+            return df_scan_quoted_string(src, pos + 2)
+        }
+        if (b == 98 && next == 39) {
+            let char_end = df_scan_char_literal(src, pos + 1)
+            if (char_end > 0) {
+                return char_end
+            }
+        }
+        if (next == 114 && pos + 2 < n) {
+            let p2 = src[pos + 2]
+            if (p2 == 34) {
+                return df_scan_raw_string(src, pos + 2, 0)
+            }
+            if (p2 == 35) {
+                let hashes = df_count_hashes(src, pos + 2)
+                let q = pos + 2 + hashes
+                if (q < n && src[q] == 34) {
+                    return df_scan_raw_string(src, q, hashes)
+                }
+            }
+        }
+    }
+    pos
+}
+
+priv fn df_matches_word_defer(src: [u8], pos: u64) -> bool {
+    let n = src.len()
+    if (pos + 5 > n) {
+        return false
+    }
+    if (src[pos] != 100 || src[pos + 1] != 101 || src[pos + 2] != 102 || src[pos + 3] != 101 || src[pos + 4] != 114) {
+        return false
+    }
+    if (pos + 5 < n && df_is_ident_cont(src[pos + 5])) {
+        return false
+    }
+    true
+}
+
+priv fn df_matches_word_as(src: [u8], pos: u64) -> bool {
+    let n = src.len()
+    if (pos + 2 > n) {
+        return false
+    }
+    if (src[pos] != 97 || src[pos + 1] != 115) {
+        return false
+    }
+    if (pos + 2 < n && df_is_ident_cont(src[pos + 2])) {
+        return false
+    }
+    true
+}
+
+priv fn df_is_defer_expr_start(src: [u8], pos: u64) -> bool {
+    let n = src.len()
+    if (pos >= n) {
+        return false
+    }
+    let b = src[pos]
+    if (b == 123) {
+        return true
+    }
+    // Reject tokens that indicate `defer` is being used as a variable, field,
+    // function call, macro invocation, path segment, or operator operand.
+    if (b == 61 || b == 58 || b == 59 || b == 44 || b == 46 || b == 40 || b == 41 || b == 93 || b == 125 || b == 63 || b == 33 || b == 43 || b == 45 || b == 42 || b == 47 || b == 37 || b == 38 || b == 124 || b == 94 || b == 60 || b == 62 || b == 64) {
+        return false
+    }
+    if (df_matches_word_as(src, pos)) {
+        return false
+    }
+    true
+}
+
+// Finds the index of the matching `}` given `open_brace` pointing at `{`.
+// Returns `src.len() + 1` if no matching brace is found.
+priv fn df_find_matching_brace(src: [u8], open_brace: u64) -> u64 {
+    let n = src.len()
+    let i = open_brace + 1
+    let depth: u64 = 1
+    while (i < n && depth > 0) {
+        let skipped = df_scan_trivia_or_literal(src, i)
+        if (skipped > i) {
+            i = skipped
+        } else {
+            let b = src[i]
+            if (b == 123) {
+                depth += 1
+            } else if (b == 125) {
+                depth -= 1
+                if (depth == 0) {
+                    return i
+                }
+            }
+            i += 1
+        }
+    }
+    n + 1
+}
+
+// Finds the terminating `;` for `defer expr;` at bracket/paren/brace depth 0.
+// Returns `src.len() + 1` if terminated unexpectedly or EOF is reached first.
+priv fn df_find_expr_semi(src: [u8], start: u64) -> u64 {
+    let n = src.len()
+    let i = start
+    let paren: u64 = 0
+    let bracket: u64 = 0
+    let brace: u64 = 0
+    while (i < n) {
+        let skipped = df_scan_trivia_or_literal(src, i)
+        if (skipped > i) {
+            i = skipped
+        } else {
+            let b = src[i]
+            if (b == 40) {
+                paren += 1
+            } else if (b == 41) {
+                if (paren == 0) {
+                    return n + 1
+                }
+                paren -= 1
+            } else if (b == 91) {
+                bracket += 1
+            } else if (b == 93) {
+                if (bracket == 0) {
+                    return n + 1
+                }
+                bracket -= 1
+            } else if (b == 123) {
+                brace += 1
+            } else if (b == 125) {
+                if (brace == 0) {
+                    return n + 1
+                }
+                brace -= 1
+            } else if (b == 59 && paren == 0 && bracket == 0 && brace == 0) {
+                return i
+            }
+            i += 1
+        }
+    }
+    n + 1
+}
+
+priv fn df_emit_lowered(mut out: std.bytes.Bytes, src: [u8], body_start: u64, body_end: u64, is_expr: bool, mut state: DfState) {
+    let id = state.next_id
+    state.next_id += 1
+    if (state.raii_mode) {
+        let decl_buf = std.bytes.Bytes.with_capacity(body_end - body_start + 96)
+        df_push_str(mut decl_buf, "struct __QrsDefer")
+        df_push_u64(mut decl_buf, id)
+        df_push_str(mut decl_buf, " { _d: i64 }\nimpl Drop for __QrsDefer")
+        df_push_u64(mut decl_buf, id)
+        df_push_str(mut decl_buf, " { fn drop(&mut self) { ")
+        df_lower_range(src, body_start, body_end, mut decl_buf, mut state)
+        if (is_expr) {
+            decl_buf.push_byte(59)
+        }
+        df_push_str(mut decl_buf, " } }\n")
+        let decl_view = decl_buf.view_of()
+        df_push_range(mut state.decls, decl_view, 0, decl_view.len())
+
+        df_push_str(mut out, "let __qrs_defer_")
+        df_push_u64(mut out, id)
+        df_push_str(mut out, " = __QrsDefer")
+        df_push_u64(mut out, id)
+        df_push_str(mut out, " { _d: 0 };")
+    } else {
+        df_push_str(mut out, "let __qrs_defer_")
+        df_push_u64(mut out, id)
+        df_push_str(mut out, " = std::mem::DropGuard::new((), |_| {")
+        df_lower_range(src, body_start, body_end, mut out, mut state)
+        if (is_expr) {
+            out.push_byte(59)
+        }
+        df_push_str(mut out, "});")
+    }
+}
+
+priv fn df_lower_range(src: [u8], start: u64, end: u64, mut out: std.bytes.Bytes, mut state: DfState) {
+    let n = if (end > src.len()) { src.len() } else { end }
+    let i = if (start > n) { n } else { start }
+    let at_stmt_boundary = true
+
+    while (i < n) {
+        let skipped = df_scan_trivia_or_literal(src, i)
+        if (skipped > i) {
+            let clamped = if (skipped > n) { n } else { skipped }
+            df_push_range(mut out, src, i, clamped)
+            // Comments keep at_stmt_boundary unchanged; literals clear it.
+            let is_comment = src[i] == 47 && i + 1 < n && (src[i + 1] == 47 || src[i + 1] == 42)
+            if (!is_comment) {
+                at_stmt_boundary = false
+            }
+            i = clamped
+            continue
+        }
+
+        let b = src[i]
+        if (df_is_ws(b)) {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+
+        // Check for a `defer` statement keyword at a statement boundary.
+        if (at_stmt_boundary && b == 100 && df_matches_word_defer(src, i)) {
+            let after_kw = df_skip_ws_and_comments(src, i + 5)
+            if (after_kw < n && df_is_defer_expr_start(src, after_kw)) {
+                if (src[after_kw] == 123) {
+                    let close_brace = df_find_matching_brace(src, after_kw)
+                    if (close_brace < n) {
+                        df_emit_lowered(mut out, src, after_kw + 1, close_brace, false, mut state)
+                        let next_pos = close_brace + 1
+                        let after_block = df_skip_ws_and_comments(src, next_pos)
+                        if (after_block < n && src[after_block] == 59) {
+                            i = after_block + 1
+                        } else {
+                            i = next_pos
+                        }
+                        at_stmt_boundary = true
+                        continue
+                    }
+                } else {
+                    let semi = df_find_expr_semi(src, after_kw)
+                    if (semi < n) {
+                        df_emit_lowered(mut out, src, after_kw, semi, true, mut state)
+                        i = semi + 1
+                        at_stmt_boundary = true
+                        continue
+                    }
+                }
+            }
+        }
+
+        // Consume raw identifiers (`r#ident`, `k#ident`) and normal identifiers as atomic tokens.
+        if ((b == 114 || b == 107) && i + 2 < n && src[i + 1] == 35 && df_is_ident_start(src[i + 2])) {
+            let j = i + 3
+            while (j < n && df_is_ident_cont(src[j])) {
+                j += 1
+            }
+            df_push_range(mut out, src, i, j)
+            at_stmt_boundary = false
+            i = j
+            continue
+        }
+
+        if (df_is_ident_start(b)) {
+            let j = i + 1
+            while (j < n && df_is_ident_cont(src[j])) {
+                j += 1
+            }
+            df_push_range(mut out, src, i, j)
+            at_stmt_boundary = false
+            i = j
+            continue
+        }
+
+        out.push_byte(b)
+        at_stmt_boundary = b == 59 || b == 123 || b == 125
+        i += 1
+    }
+}
+
+priv fn df_run(src: str, raii_mode: bool) -> str {
+    let raw = std.bytes.of_str(src)
+    let view = raw.view_of()
+    let out = std.bytes.Bytes.with_capacity(view.len() + 64)
+    let state = DfState {
+        next_id: 0,
+        raii_mode: raii_mode,
+        decls: std.bytes.Bytes.with_capacity(0),
+    }
+    df_lower_range(view, 0, view.len(), mut out, mut state)
+    let decl_view = state.decls.view_of()
+    if (decl_view.len() > 0) {
+        let out_view = out.view_of()
+        let combined = std.bytes.Bytes.with_capacity(decl_view.len() + out_view.len() + 1)
+        df_push_range(mut combined, decl_view, 0, decl_view.len())
+        df_push_range(mut combined, out_view, 0, out_view.len())
+        return combined.to_str() catch { Malformed => src }
+    }
+    out.to_str() catch { Malformed => src }
+}
+
+/// Lowers `defer { body }` and `defer expr;` statements into Rust 1.100
+/// `let __qrs_defer_N = std::mem::DropGuard::new((), |_| { ... });` bindings,
+/// preserving LIFO reverse drop order and leaving identifier uses intact.
+pub fn lower_qrs_defer(src: str) -> str {
+    df_run(src, false)
+}
+
+/// Lowers `defer { body }` and `defer expr;` statements into self-contained,
+/// zero-std-dep RAII `struct __QrsDeferN; impl Drop for __QrsDeferN { ... }`
+/// bindings so `quarz_llvm_backend` can compile and execute them directly.
+pub fn lower_qrs_defer_raii(src: str) -> str {
+    df_run(src, true)
+}
