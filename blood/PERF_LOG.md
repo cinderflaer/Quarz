@@ -5,7 +5,24 @@ All measurements use `--release --opt 3` pure-Blood binaries built from Blood so
 
 ---
 
-## Wave 39: `2,632/2,632` Native Tests, `O0/O3 6/18` Real-LLVM Crates, `8,935` Bevy+Alagaësia `-O3` Fns, `97.96%` 29-Crate Typeck & `216`-Symbol `quarz_std_llvm` (`feat/w39-unified`, Blood `v0.0.23`)
+## Wave 40: `2,666/2,666` Native Tests, `1,028/1,028` (`100%`) 29-Crate Typeck, `9,773` Bevy+Alagaësia `-O3` Fns, `O0 7/18 | O3 8/18` Crates.io & `113/114` Proc-Macro Probe (`feat/w40-unified`, Blood `v0.0.23`)
+
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,666/2,666 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)**; RO corpus `quarz fmt --check` **0/488 diffs**.
+- **Binary:** `quarz` (`18 MB`, `--release --opt 3`), **155** Pure Blood packages (`893` `.blood` files, `0` non-Blood files).
+- **Wave 40 highlights:** `quarz_rust_typeck` reached **`1,028/1,028` (`100.00%`)** clean files (`0` parse errors, `0` typeck errors across `39,744` checked functions, `2,537` ADTs, `306` traits, `21,493` impls, `14,814` mono instances across all 29 Bevy 0.19 + `Alagaësia: World` crates) plus expanded NLL borrowck (`borrowck.blood`); `quarz_real_crates_llvm` (`16/16`) advanced to **`parse 18/18`**, **`typeck 18/18`**, **`mir 18/18`**, **`O0 7/18`**, **`O3 8/18`**, **`oracle 18/18`**, and **`parity 3/18`** (`+fastrand` at `-O0`/`-O3`, `+subtle` at `-O3`); `quarz_bevy_llvm` (`12/12`) lowered **`9,773` real compiled LLVM `-O3` functions** (`+838` over Wave 39, `317,699 B` `.text`, `9,802` global symbols across `29/29` crates, `141` in `Alagaësia: World`) with data-carrying enums, `match`/`if let`, multi-type generic monomorphization, and cross-crate `.rlib` calls; `quarz_proc_macro_host` (`80/80`) added `TokenTree` ABI (`token_tree_abi.blood`) and probed `proc-macro2`, `quote`, `syn`, `serde_derive`, and `bevy_ecs_macros` at **`113/114` parse OK / `110/114` typeck OK** (`3,270` checked fns); `quarz_workspace_builder` (`20/20`) added `Cargo.lock` DAG resolution (`lockfile_dag.blood`) verified on `Alagaësia: World` and 6-crate virtual workspace LLVM `-O3` E2E; `quarz_std_llvm` added `core_src_compile.blood`; `quarz_hir_mir` added `qmeta_mir.blood`.
+
+| Metric | Wave 39 (`731a18c9de`) | Wave 40 (`feat/w40-unified`) | Delta / Milestone |
+|---|---:|---:|---|
+| **`quarz_rust_typeck` 29-Crate Typeck Scoreboard** | `1,007/1,028` (`97.96%`, `70` errs) | **`1,028/1,028` (`100.00%`, `0` parse errs, `0` typeck errs across `39,744` fns)** | **100% 29-crate Bevy + `Alagaësia: World` typeck clean** |
+| **`quarz_real_crates_llvm` Unified 18-Crate LLVM** | `O0 6/18`, `O3 6/18`, `parity 3/18` | **`parse 18/18`, `typeck 18/18`, `mir 18/18`, `O0 7/18`, `O3 8/18`, `oracle 18/18`, `parity 3/18`** | **`+fastrand` (`O0`/`O3`), `+subtle` (`O3`)** |
+| **`quarz_bevy_llvm` RO 29-Crate Bevy + `Alagaësia: World` `-O3`** | `8,935` fns (`277,363 B` `.text`) | **`9,773` real LLVM `-O3` fns (`29/29` crates, `317,699 B` `.text`, `9,802` global syms)** | **`+838` fns (`+16` in `Alagaësia: World` -> `141`)** |
+| **`quarz_proc_macro_host` + `quarz_workspace_builder`** | `75` tests, 4-crate ws | **`80/80` tests (`113/114` parse, `110/114` typeck proc-macro probe) + `Cargo.lock` DAG + 6-crate ws `-O3`** | **`TokenTree` ABI + `Alagaësia: World` `Cargo.lock` DAG** |
+| Master E2E suite (`quarz e2e-test run`) | `918/918` | **`918/918`** | 100% live E2E pass (`0/488` RO fmt diffs) |
+| Native workspace test suite (`--all-reaching --engine native`) | `2,632/2,632` | **`2,666/2,666`** | **+34 native tests (`0` failed, `0` lint)** |
+
+---
+
+## Wave 39: `2,632/2,632` Native Tests, `O0/O3 6/18` Real-LLVM Crates, `8,935` Bevy+Alagaësia `-O3` Fns, `97.96%` 29-Crate Typeck & `216`-Symbol `quarz_std_llvm` (`731a18c9de`, Blood `v0.0.23`)
 
 - **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,632/2,632 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)**; RO corpus `quarz fmt --check` **0/488 diffs**.
 - **Binary:** `quarz` (`18 MB`, `--release --opt 3`), **155** Pure Blood packages (`888` `.blood` files, `0` non-Blood files).
