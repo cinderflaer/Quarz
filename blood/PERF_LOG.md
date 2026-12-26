@@ -5,6 +5,22 @@ All measurements use `--release --opt 3` pure-Blood binaries built from Blood so
 
 ---
 
+## Wave 49: `2,801/2,801` Native Tests, `16,010` Bevy+Alagaësia Fns (`796` Alagaësia), Real-Body 7-Crate `lld-strict` ELF64 (`164,296 B`), 818-Crate `99.97%`/`99.76%`/`99.96%` & `100`-Mod `core` (`feat/w49-unified`, Blood `v0.0.23`)
+
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,801/2,801 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)** on both standard `PATH` and `rustc`-free `PATH`; RO corpus `quarz fmt --check` **0/488 diffs**.
+- **Binary:** `quarz` (`19 MB`, `--release --opt 3`), **155** Pure Blood packages (`897` `.blood` files, `0` non-Blood files).
+- **Wave 49 highlights:** `quarz_bevy_llvm` (`22/22`) crossed 16k real-body compiled LLVM `-O3` functions (**`16,010`**, `+678`, `464,871 B` `.text`, `16,039` global syms, **`796`** in `Alagaësia: World`, `+92`); `quarz_workspace_builder` (`29/29`) switched its 7-crate Wave 29->30->31 link probe to real-body `quarz_bevy_llvm` `-O3` `.rlib`s (`146` `.rs` files, **`796`** real-body fns, `462,296 B` `.rlib`s, `5,562 B` `.qmeta`) linked with `libquarz_core_src.a` (`139,864 B`), `libquarz_std.a` (`50,864 B`), and `libquarz_game_rt.a` (`6,820 B`) via `lld-strict` into a **`164,296 B`** ELF64 binary (live exit `0`), while its 32-wave DAG probe (`pm_extract_and_emit_crate_rlib_ir`) held **`572/572` (`0` err)** (`458,791/552,551` fns, `130.88 MB` `.rlib`s, `5.15 MB` `.qmeta`); `quarz_real_crates_llvm` (`27/27`) held **`18/18` clean `lld` link**, **`O0 15/18`**, **`O3 15/18`**, and **`parity 13/18` (`72.2%`)** (`ryu 1.0.20` now passes both `O0` and `O3`); `quarz_rust_typeck` (`88/88`) held `1,289/1,289` (`100.00%`, `0` diags) 52-crate NLL borrowck and lifted the `818`-crate / `20,226`-file corpus to **`20,220/20,226` (`99.97%`, `6` errs) parse**, **`20,178/20,226` (`99.76%`, `59` errs, `-49.6%`) typeck**, and **`20,218/20,226` (`99.96%`, `16` diags, `-72.4%`, `0` `DanglingRef`) borrowck**; `quarz_proc_macro_host` (`93/93`) held `1,065/1,065` (`100.0%`) derives (`312/312` parse OK); `quarz_std_llvm` reached `100` modules / `665+` fns in `libquarz_core_src.a`.
+
+| Metric | Wave 48 (`96db378758`) | Wave 49 (`feat/w49-unified`) | Delta / Milestone |
+|---|---:|---:|---|
+| **`quarz_bevy_llvm` RO 29-Crate Real-Body `-O3`** | `15,332` fns (`704` Alagaesia) | **`16,010` real-body LLVM `-O3` fns (`29/29`, `464,871 B` `.text`, `796` Alagaesia)** | **`+678` fns (`+92` / `+13.1%` Alagaesia, crossed 16k)** |
+| **Real-Body 7-Crate Alagaesia `lld-strict` Link** | `pm_extract` probe (`47,304 B`) | **`quarz_bevy_llvm` real-body `.rlib`s (`796` fns, `462,296 B` `.rlib`s, `164,296 B` ELF64, exit `0`)** | **True real-body 7-crate `lld-strict` ELF64 exec** |
+| **`quarz_rust_typeck` 818-Crate Registry Corpus** | `99.97%` parse, `99.67%` typeck, `99.86%` borrowck | **`99.97%` parse (`6` errs), `99.76%` typeck (`59` errs, `-49.6%`), `99.96%` borrowck (`16` diags, `0` `DanglingRef`)** | **99.96% borrowck & 99.76% typeck across 20,226 files** |
+| **`quarz_std_llvm` & `quarz_real_crates_llvm`** | `90`-mod `core`, `O0/O3 15/18`, `parity 13/18` | **`100`-mod `core` (`665+` fns), `18/18` link, `O0/O3 15/18` (`ryu` `O0`+`O3` pass), `parity 13/18` (`72.2%`)** | **100-module `libquarz_core_src.a` milestone** |
+| Native workspace test suite (`--all-reaching --engine native`) | `2,792/2,792` | **`2,801/2,801`** | **+9 native tests (crossed 2,800; `0` failed, `0` lint)** |
+
+---
+
 ## Wave 48: `2,792/2,792` Native Tests, `18/18` Link & `parity 13/18` (`+itoa`), `15,332` Bevy+Alagaësia Fns (`704` Alagaësia), 818-Crate `99.97%`/`99.67%`/`99.86%`, 7-Crate `lld-strict` Link & `90`-Mod `core` (`feat/w48-unified`, Blood `v0.0.23`)
 
 - **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,792/2,792 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)** on both standard `PATH` and `rustc`-free `PATH`; RO corpus `quarz fmt --check` **0/488 diffs**.
