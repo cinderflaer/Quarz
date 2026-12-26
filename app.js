@@ -571,7 +571,7 @@
 
       var trackEl = el("div", "bs-bar-track");
       var fillEl = el("div", "bs-bar-fill");
-      fillEl.style.transform = immediate ? "scaleX(" + scale + ")" : "scaleX(0)";
+      fillEl.style.setProperty("--ratio", immediate ? String(scale) : "0");
       trackEl.appendChild(fillEl);
 
       rowEl.appendChild(nameEl);
@@ -590,7 +590,7 @@
       window.requestAnimationFrame(function () {
         window.requestAnimationFrame(function () {
           bars.forEach(function (item) {
-            item.node.style.transform = "scaleX(" + item.scale + ")";
+            item.node.style.setProperty("--ratio", String(item.scale));
           });
         });
       });
