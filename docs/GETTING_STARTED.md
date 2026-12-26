@@ -7,6 +7,7 @@ Build Quarz from source, run your first project, configure the LSP server, and v
 - **Blood `v0.0.23`** (to compile Quarz from source), or **Nix** with flakes enabled.
 - **`git`** (for `quarz rules` and workspace/repository commands).
 - On Linux with Nix, **`nix-ld`** providing `/lib64/ld-linux-x86-64.so.2` (or `/lib/ld-linux-aarch64.so.1`). Blood `v0.0.23` verifies its `std-store` K2 sysroot manifest against `/proc/self/exe`, so run the official binary through the host loader.
+- On Debian 12 (`bookworm`), the default `clang` (14) is too old because Blood requires Clang 16+. Install a newer LLVM toolchain from `apt.llvm.org` (for example, `clang-19` and `lld-19`) and set `BLOOD_CC=/usr/bin/clang-19`.
 
 Quarz ships as a single self-contained native binary (~13 MB in Wave 28).
 
