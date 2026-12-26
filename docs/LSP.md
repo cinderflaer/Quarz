@@ -1,11 +1,11 @@
 # LSP Server (`quarz-lsp`)
 
-`quarz_lsp_server` ([`/blood/tools/quarz_lsp_server/`](/blood/tools/quarz_lsp_server/)) is a pure-Blood LSP 3.17 server communicating over stdio with `Content-Length` JSON-RPC 2.0 framing. It is embedded in `quarz-blood` and invoked via `quarz-blood lsp`.
+`quarz_lsp_server` ([`/blood/tools/quarz_lsp_server/`](/blood/tools/quarz_lsp_server/)) is a pure-Blood LSP 3.17 server communicating over stdio with `Content-Length` JSON-RPC 2.0 framing. `quarz-blood` embeds it under `quarz-blood lsp`.
 
 ## Subcommands
 
 ```sh
-quarz-blood lsp serve                       # stdio LSP 3.17 loop (default when no subcommand is given)
+quarz-blood lsp serve                       # stdio LSP 3.17 loop (default)
 quarz-blood lsp bench <DIR> [--threads N]   # cold index + query latency benchmark
 quarz-blood lsp self-test                   # built-in initialize -> didOpen -> find -> shutdown -> exit check
 ```
@@ -20,7 +20,7 @@ quarz-blood lsp self-test                   # built-in initialize -> didOpen -> 
 
 ## Supported LSP Methods (58 Routed)
 
-Verified directly against `route_message` in `/blood/tools/quarz_lsp_server/main.blood` on base commit `f52d0ad18d`:
+This table matches `route_message` in `/blood/tools/quarz_lsp_server/main.blood` on base commit `f52d0ad18d`:
 
 | Category | Method | Server Capability / Notes |
 |---|---|---|
@@ -88,7 +88,7 @@ Semantic token modifiers: `declaration`, `definition`, `readonly`, `static`, `de
 
 ## Verified Latency & Memory (`--release --opt 3`)
 
-Measured on Linux 7.3.10 x86_64 (AMD Ryzen 5 7600, 12T) via `quarz lsp bench`:
+Host: Linux 7.3.10 x86_64 (AMD Ryzen 5 7600, 12T). Command: `quarz lsp bench`.
 
 ### Wave 22 Quiet-Host `lsp bench` (12T, 58 Routed Methods)
 
@@ -141,7 +141,7 @@ Measured on Linux 7.3.10 x86_64 (AMD Ryzen 5 7600, 12T) via `quarz lsp bench`:
 
 ## Editor Configurations
 
-Ensure `quarz-blood` is on your `$PATH` (or replace `"quarz-blood"` with the full binary path).
+Put `quarz-blood` on `$PATH`, or replace `"quarz-blood"` with the full binary path.
 
 ### Neovim / LazyVim (`nvim-lspconfig`)
 
@@ -165,7 +165,7 @@ lspconfig.quarz_lsp.setup({})
 
 ### VS Code (Generic LSP Client / `settings.json`)
 
-Using a generic stdio LSP client extension (or custom `LanguageClient`):
+Configure a generic stdio LSP client extension or custom `LanguageClient`:
 
 ```json
 {

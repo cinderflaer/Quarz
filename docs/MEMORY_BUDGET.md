@@ -41,7 +41,7 @@
 
 ## 2. Peak RSS (`VmHWM`) Across 15 Core Subcommands
 
-Measured via `/run/current-system/sw/bin/time -f '%M'` against a minimal single-file Rust crate (`audit_pkg`) in `/tmp/q-audit-w21`.
+Command: `/run/current-system/sw/bin/time -f '%M'` against a minimal single-file Rust crate (`audit_pkg`) in `/tmp/q-audit-w21`.
 
 | Subcommand | Invocation | Exit | Peak RSS (KB) | Peak RSS (MiB) | Notes |
 |---|---|---:|---:|---:|---|
@@ -63,7 +63,7 @@ Measured via `/run/current-system/sw/bin/time -f '%M'` against a minimal single-
 
 ### Read-Only Large Corpus Spot-Checks (`Alagaësia: World`)
 
-Strictly read-only invocations on `<workspace>` (`Alagaësia: World` benchmark repo):
+Read-only invocations on `<workspace>` (`Alagaësia: World` benchmark repo):
 
 | Subcommand | Exit | Peak RSS (KB) | Peak RSS (MiB) |
 |---|---:|---:|---:|
@@ -80,7 +80,7 @@ Target ceiling for `quarz_codedb` import and `stats --json` on read-only `<works
 
 | Operation | Before (KB) | After (KB) | Budget (KB) | Notes |
 |---|---:|---:|---:|---|
-| `db import` | 4,264 | 4,040-4,356 | 4,608 | 3 consecutive runs (`4,356`, `4,040`, `4,144 KB`, ~`4.0-4.25 MiB`); unique call edges deduped via `edge_seen: Set<DigestKey>` and streamed through a temp `.edges` file (zero in-RAM `Vec<CallEdge>`); `16 KiB` chunks / `12 KiB` flush |
+| `db import` | 4,264 | 4,040-4,356 | 4,608 | 3 consecutive runs (`4,356`, `4,040`, `4,144 KB`, ~`4.0-4.25 MiB`); unique call edges deduped via `edge_seen: Set<DigestKey>` and streamed through a temp `.edges` file on disk; `16 KiB` chunks / `12 KiB` flush |
 | `stats --json` | n/a (new) | 2,860-2,952 | 4,608 | 3 consecutive runs (`2,860`, `2,940`, `2,952 KB`, ~`2.8-2.9 MiB`); streaming LZ4 decoder + `PayloadScanner` state machine (`~161 KB` heap); verifies FNV-1a + BLAKE3 without loading `CodeDb` into RAM |
 | `db grep` (W22) | - | 5,018 (`4.90 MB`) | - | Wave 22 streaming grep on `Alagaësia: World`: `21.28 ms`, 331 hits |
 | `db log` (W23 target) | - | *(in progress)* | 4,096 | Target `< 4.0 MiB` (`< 4,096 KB`) Peak RSS without decompressing item blobs |
@@ -96,7 +96,7 @@ Sample `stats --json` output on read-only `<workspace>` (`Alagaësia: World`):
 - **Import (`blood/libs/quarz_codedb/store.blood`):**
   - Reusable `toks: Vec<SemTok>`, `src_buf`, and `buf` across all `.rs` files.
   - Flushes serialized chunks at `12,288 B` (12 KiB) to a temp payload file (`16 KiB` initial buffer), then compresses with a bounded LZ4 sliding window (`16 KiB` read chunk + `64 KiB` history, `16 KiB` hash table).
-  - Deduplicates call edges via `edge_seen: Set<DigestKey>` and streams unique edges through a temporary `.edges` file removed on exit (zero in-RAM `Vec<CallEdge>`).
+  - Deduplicates call edges via `edge_seen: Set<DigestKey>` and streams unique edges through a temporary `.edges` file removed on exit, keeping edge storage off the heap.
   - Hex-encodes item BLAKE3 digests only for unique (non-duplicate) items.
 - **Stats (`blood/libs/quarz_codedb/stats.blood`):**
   - `STATS_READ_CHUNK = 32 KiB`, `STATS_RING_HISTORY = 64 KiB`, `STATS_WIN_CAP = 128 KiB`.

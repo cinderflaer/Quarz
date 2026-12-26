@@ -1,6 +1,6 @@
 # Pure Blood `v0.0.23` Development Guide
 
-This guide covers building, testing, and adding packages inside Quarz's Pure Blood `v0.0.23` workspace.
+Build, test, and add packages inside Quarz's Pure Blood `v0.0.23` workspace.
 
 ## 1. Environment Setup (Nix)
 
@@ -16,7 +16,7 @@ The devShell configures:
 - `BLOOD_WASM_LD` - `llvmPackages_21.lld` `wasm-ld`.
 - `BLOOD_STD_STORE` - writable cache unpacked into `${XDG_CACHE_HOME:-$HOME/.cache}/blood/std-store-0.0.23` to preserve archive mtimes.
 
-> **Why `nix develop`?** Blood `v0.0.23` verifies its prebuilt `std-store` K2 sysroot manifest against `/proc/self/exe`. The official binary is kept byte-identical (`dontFixup = true`, `dontStrip = true`), so invoke `blood` directly via `nix develop` / `build-quarz-blood` rather than inside pure Nix build sandboxes without `nix-ld`.
+> **Why `nix develop`?** Blood `v0.0.23` verifies its prebuilt `std-store` K2 sysroot manifest against `/proc/self/exe`. Nix keeps the official binary byte-identical (`dontFixup = true`, `dontStrip = true`). Invoke `blood` through `nix develop` or `build-quarz-blood` on hosts with `nix-ld`.
 
 ## 2. Workspace Layout & Rules
 
@@ -44,9 +44,9 @@ Workspace {
 Mandatory conventions:
 1. **Line 1 namespace:** Every `.blood` file must declare `namespace <pkg_name>` on line 1.
 2. **Binary entrypoint:** Every executable `package.blood` must set `entry: "<pkg_name>.main"`.
-3. **Pure Blood only:** Zero `.zig`, `.py`, `.js`, `.c`, `.rs`, `.sh`, or `#!` files in the repository. CI enforces this gate in [`/.github/workflows/ci.yml`](/.github/workflows/ci.yml).
-4. **Markdown links:** Never use `..` segments in Markdown links. Always use repo-root paths starting with `/` (e.g., `/blood/workspace.blood`).
-5. **No wall-clock assertions in tests:** Assert exact functional equivalence in `*_tests.blood`; put timing in `bench` subcommands.
+3. **Pure Blood only:** Keep all repository source files in Blood. CI rejects `.zig`, `.py`, `.js`, `.c`, `.rs`, `.sh`, and `#!` files in [`/.github/workflows/ci.yml`](/.github/workflows/ci.yml).
+4. **Markdown links:** Use repo-root paths starting with `/` (for example, `/blood/workspace.blood`); omit `..` segments.
+5. **Functional assertions in tests:** Assert exact functional equivalence in `*_tests.blood`, and put timing measurements in `bench` subcommands.
 6. **Current workspace baseline (`f52d0ad18d`, Wave 22):** **134** packages, **649** `.blood` files, **1,759/1,759** native tests passing, **0** lint findings, **501/501** master E2E suite passing.
 
 ## 3. Daily Commands
@@ -55,7 +55,7 @@ Inside `blood/`:
 
 ```sh
 blood check                # typecheck & capability check all workspace packages
-blood lint                 # must stay at 0 findings
+blood lint                 # keep at 0 findings
 blood test --all-reaching  # run all reachable unit/integration tests
 ```
 
@@ -71,7 +71,7 @@ For isolated single-package checks while sibling packages are in flux, pass a fr
 blood --db /tmp/bs-my_pkg check
 ```
 
-Run the master end-to-end suite against a compiled `quarz-blood` binary inside isolated `TempDir` directories (no hardcoded paths or wall-clock assertions):
+Run the master end-to-end suite against a compiled `quarz-blood` binary inside isolated `TempDir` directories:
 
 ```sh
 ./quarz-blood e2e-test run ./quarz-blood
@@ -81,7 +81,7 @@ Run the master end-to-end suite against a compiled `quarz-blood` binary inside i
 
 ## 4. Adding a New Package
 
-Because [`/blood/workspace.blood`](/blood/workspace.blood) uses glob patterns (`pkg/*`, `utils/*`, `tools_extra/*`, `compiler/*`, `tools/*`, `libs/*`), placing a new directory under any of those folders auto-discovers it without editing `workspace.blood`.
+[`/blood/workspace.blood`](/blood/workspace.blood) uses glob patterns (`pkg/*`, `utils/*`, `tools_extra/*`, `compiler/*`, `tools/*`, `libs/*`), so Blood discovers any new package directory placed under those folders.
 
 Minimal `package.blood`:
 
@@ -126,4 +126,4 @@ Two workspace packages demonstrate C-ABI static library generation:
 - **`quarz_ffi`:** `blood build quarz_ffi.version --emit staticlib --emit-header quarz_ffi.h -o libquarz_ffi.a` (`644 KiB`, 3 `@export` symbols).
 - **`quarz_staticlib_bundle`:** `libquarz_blood.a` (`863 KB`, 15 `@export("quarz_blood_*")` symbols).
 
-Both link cleanly from Clang 21 and Zig `0.17.1` (`-lc`).
+Both link from Clang 21 and Zig `0.17.1` (`-lc`).
