@@ -5,7 +5,23 @@ All measurements use `--release --opt 3` pure-Blood binaries built from Blood so
 
 ---
 
-## Wave 42: `2,707/2,707` Native Tests (2,700+ Milestone), `parity 4/18` (`+hex`), `2,423` Proc-Macro LLVM `-O3` Fns, `10,238` Bevy+Alagaësia Fns & `877/910` 41-Crate NLL Borrowck (`feat/w42-unified`, Blood `v0.0.23`)
+## Wave 43: `2,724/2,724` Native Tests, `29/29` (`100%`) Non-Zero Bevy+Alagaësia (`12,459` Fns), `3,850/3,887` (`99.05%`) Proc-Macro LLVM Fns & `904/910` (`99.34%`) 41-Crate NLL Borrowck (`feat/w43-unified`, Blood `v0.0.23`)
+
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,724/2,724 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)** on both standard `PATH` and `rustc`-free `PATH`; RO corpus `quarz fmt --check` **0/488 diffs**.
+- **Binary:** `quarz` (`18 MB`, `--release --opt 3`), **155** Pure Blood packages (`895` `.blood` files, `0` non-Blood files).
+- **Wave 43 highlights:** `quarz_bevy_llvm` (`16/16`) achieved **`29/29` (`100%`) non-zero crates** (`thiserror` `0->1`, `bevy_utils` `0->1`) and lowered **`12,459` real compiled LLVM `-O3` functions** (`+2,221` / `+21.7%` over Wave 42, `394,211 B` `.text`, `12,488` global syms, `201` across all `7/7` `Alagaësia: World` crates); `quarz_proc_macro_host` (`85/85`) held `114/114` (`100.00%`) parse/typeck clean and lowered **`3,850/3,887` (`99.05%`)** concrete LLVM `-O3` functions (`1,612,520 B` `.rlib`s across `5/5` crates: `proc-macro2` `436/445`, `quote` `96/104`, `syn` `2,998/3,018`, `serde_derive` `286/286` = `100%`, `bevy_ecs_macros` `34/34` = `100%`); `quarz_rust_typeck` (`26/26` borrowck) reached **`904/910` (`99.34%`)** clean across `41` real crates (`42,024` fns, `10` total diags, `0` ConflictingBorrow, `0` DanglingRef, `Alagaësia: World` `146/146` = `100%`); `quarz_real_crates_llvm` (`21/21`, Streams 1 + 2 combined) hit `parse 18/18`, `typeck 18/18`, `mir 18/18`, **`O0 11/18`**, **`O3 12/18`**, `oracle 18/18`, **`parity 4/18`** (`cfg-if`, `fnv`, `unicode-ident`, `hex`); `quarz_workspace_builder` (`23/23`) scheduled all `576` `Alagaësia: World` `Cargo.lock` v4 packages into `32` acyclic waves (max width `154`).
+
+| Metric | Wave 42 (`d27b730267`) | Wave 43 (`feat/w43-unified`) | Delta / Milestone |
+|---|---:|---:|---|
+| **`quarz_bevy_llvm` RO 29-Crate Bevy + `Alagaësia: World` `-O3`** | `10,238` fns (`27/29`, `190` Alagaesia) | **`12,459` real LLVM `-O3` fns (`29/29` `100%` non-zero, `394,211 B` `.text`, `201` Alagaesia)** | **`+2,221` fns (`+21.7%`), `29/29` non-zero milestone** |
+| **`quarz_proc_macro_host` 5-Crate LLVM `.rlib` Probe** | `2,423/3,887` (`62.3%`) | **`3,850/3,887` (`99.05%`) concrete LLVM `-O3` fns (`1,612,520 B` `.rlib`s, `serde_derive` & `bevy_ecs_macros` `100%`)** | **`+1,427` fns (`syn` `2,998/3,018` = `99.3%`)** |
+| **`quarz_rust_typeck` 41-Crate Real-Corpora NLL Borrowck** | `877/910` (`96.37%`, `123` diags) | **`904/910` (`99.34%`, `10` diags, `0` conflict/dangle, `Alagaësia: World` `146/146` = `100%`)** | **`-91.9%` diagnostics across `42,024` fns** |
+| **`quarz_real_crates_llvm` Unified 18-Crate LLVM** | `O0 10/18`, `O3 10/18`, `parity 4/18` | **`parse 18/18`, `typeck 18/18`, `mir 18/18`, `O0 11/18`, `O3 12/18`, `oracle 18/18`, `parity 4/18`** | **`+ryu` O0/O3, `+itoa` O3 (`576`-pkg DAG `32` waves)** |
+| Native workspace test suite (`--all-reaching --engine native`) | `2,707/2,707` | **`2,724/2,724`** | **+17 native tests (`0` failed, `0` lint)** |
+
+---
+
+## Wave 42: `2,707/2,707` Native Tests (2,700+ Milestone), `parity 4/18` (`+hex`), `2,423` Proc-Macro LLVM `-O3` Fns, `10,238` Bevy+Alagaësia Fns & `877/910` 41-Crate NLL Borrowck (`d27b730267`, Blood `v0.0.23`)
 
 - **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,707/2,707 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)** on both standard `PATH` and `rustc`-free `PATH`; RO corpus `quarz fmt --check` **0/488 diffs**.
 - **Binary:** `quarz` (`18 MB`, `--release --opt 3`), **155** Pure Blood packages (`895` `.blood` files, `0` non-Blood files).
