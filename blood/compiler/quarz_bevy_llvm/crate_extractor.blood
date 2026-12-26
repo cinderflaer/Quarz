@@ -71,6 +71,11 @@ priv struct PendingFn {
     bounds_src: str
 }
 
+priv struct TypeAliasDef {
+    params: Vec<str>
+    target: str
+}
+
 priv struct ExtractState {
     crate_sym: str
     raw_funcs: Vec<PendingFn>
@@ -79,6 +84,8 @@ priv struct ExtractState {
     structs: Vec<ExtractedStruct>
     consts: Vec<ExtractedConst>
     known_enums: Set<str>
+    known_imported_types: Set<str>
+    type_aliases: Map<str, TypeAliasDef>
     seen_syms: Set<str>
     seen_structs: Set<str>
     seen_consts: Set<str>
@@ -632,6 +639,10 @@ priv fn ce_normalize_ty_depth(
     }
     if ce_strip_generic_wrapper(trimmed, "Result<") is .Some(inner) {
         let parts = ce_split_top_level(inner, ',')
+        if parts.len() == 1 {
+            let ok_ty = ce_normalize_ty_depth(parts[0], owner_type, type_map, depth + 1)
+            return if ok_ty.is_empty() { "" } else { "Result<${ok_ty}>" }
+        }
         if parts.len() != 2 { return "" }
         let ok_ty = ce_normalize_ty_depth(parts[0], owner_type, type_map, depth + 1)
         let err_ty = ce_normalize_ty_depth(parts[1], owner_type, type_map, depth + 1)
@@ -738,6 +749,380 @@ priv fn ce_is_pascal_case_ident(s: str) -> bool {
     ce_is_simple_ident(s)
 }
 
+priv fn ce_is_imported_type_name(s: str) -> bool {
+    if s == "Self" || !ce_is_pascal_case_ident(s) { return false }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ce_find_kw_pos(src: str, kw: str) -> u64 {
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        i = ce_skip_ws_and_comments(src, i, n)
+        if i >= n { break }
+        let b = src.byte(i)
+        if ce_is_ident_start(b) {
+            let (word, next) = ce_read_ident(src, i, n)
+            if word == kw { return i }
+            i = next
+        } else if b == '(' {
+            let depth: u64 = 1
+            i += 1
+            while i < n && depth > 0 {
+                let cb = src.byte(i)
+                if cb == '(' { depth += 1 }
+                else if cb == ')' { depth -= 1 }
+                i += 1
+            }
+        } else if b == '"' {
+            i += 1
+            while i < n {
+                if src.byte(i) == '\\' {
+                    i += 2
+                } else if src.byte(i) == '"' {
+                    i += 1
+                    break
+                } else {
+                    i += 1
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+    n
+}
+
+priv fn ce_split_use_items(src: str, start: u64, end: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let seg_start = start
+    let brace: i64 = 0
+    let i = start
+    while i < end {
+        let b = src.byte(i)
+        if b == '{' {
+            brace += 1
+        } else if b == '}' && brace > 0 {
+            brace -= 1
+        } else if b == ',' && brace == 0 {
+            let seg = ce_slice(src, seg_start, i).trim()
+            if !seg.is_empty() { out.push(seg) }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    let tail = ce_slice(src, seg_start, end).trim()
+    if !tail.is_empty() { out.push(tail) }
+    out
+}
+
+priv fn ce_find_matching_brace(src: str, open_idx: u64, end: u64) -> u64 {
+    let depth: i64 = 0
+    let i = open_idx
+    while i < end {
+        let b = src.byte(i)
+        if b == '{' {
+            depth += 1
+        } else if b == '}' {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+        i += 1
+    }
+    end
+}
+
+priv fn ce_register_use_leaf(item: str, mut out: Set<str>) {
+    let n = item.len()
+    let last_start: u64 = 0
+    let i: u64 = 0
+    while i + 1 < n {
+        if item.byte(i) == ':' && item.byte(i + 1) == ':' {
+            last_start = i + 2
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    let (first, next) = ce_read_ident(item, last_start, n)
+    if first.is_empty() { return }
+    let (kw, next2) = ce_read_ident(item, next, n)
+    let chosen = if kw == "as" {
+        let (alias, _) = ce_read_ident(item, next2, n)
+        alias
+    } else {
+        first
+    }
+    if ce_is_imported_type_name(chosen) {
+        let _ = out.insert(chosen)
+    }
+}
+
+priv fn ce_register_use_tree(src: str, start: u64, end: u64, depth: i64, mut out: Set<str>) {
+    if depth > 16 || start >= end { return }
+    let items = ce_split_use_items(src, start, end)
+    for item in items {
+        let open_pos = item.find("{") catch { NotFound => item.len() }
+        if open_pos < item.len() {
+            let close_pos = ce_find_matching_brace(item, open_pos, item.len())
+            if close_pos > open_pos + 1 && close_pos < item.len() {
+                ce_register_use_tree(item, open_pos + 1, close_pos, depth + 1, mut out)
+            }
+        } else {
+            ce_register_use_leaf(item, mut out)
+        }
+    }
+}
+
+priv fn ce_extract_use(
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    node_id: u64,
+    mut state: ExtractState,
+) {
+    let node = ast.nodes[node_id]
+    if ce_has_cfg_test(ast, src, node) { return }
+    let header_start = ce_last_attr_end(ast, node)
+    let raw = ce_slice(src, header_start, node.end)
+    let use_pos = ce_find_kw_pos(raw, "use")
+    if use_pos >= raw.len() { return }
+    let body = ce_slice(raw, use_pos + 3, raw.len()).trim()
+    if body.ends_with(";") {
+        body = ce_slice(body, 0, body.len() - 1).trim()
+    }
+    if body.is_empty() { return }
+    ce_register_use_tree(body, 0, body.len(), 0, mut state.known_imported_types)
+}
+
+priv fn ce_strip_path_head(s: str) -> str {
+    let segs = s.split("::")
+    if segs.is_empty() { return s.trim() }
+    segs[segs.len() - 1].trim()
+}
+
+priv fn ce_normalize_alias_target(raw: str, depth: i64) -> str {
+    if depth > CE_MAX_TY_DEPTH { return "" }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    let (is_ref, is_mut_ref, after_ref) = ce_parse_ref_prefix(trimmed)
+    if is_ref {
+        let inner = ce_normalize_alias_target(after_ref, depth + 1)
+        if inner.is_empty() { return "" }
+        return if is_mut_ref { "&mut ${inner}" } else { "&${inner}" }
+    }
+    let (is_ptr, is_mut_ptr, after_ptr) = ce_parse_ptr_prefix(trimmed)
+    if is_ptr {
+        let inner = ce_normalize_alias_target(after_ptr, depth + 1)
+        if inner.is_empty() { return "" }
+        return if is_mut_ptr { "*mut ${inner}" } else { "*const ${inner}" }
+    }
+    if ce_strip_wrapped(trimmed, 0, '[', ']') is .Some(inner) {
+        let parts = ce_split_top_level(inner, ';')
+        if parts.len() == 2 {
+            let elem = ce_normalize_alias_target(parts[0], depth + 1)
+            let len_s = parts[1].trim()
+            return if elem.is_empty() || len_s.is_empty() { "" } else { "[${elem}; ${len_s}]" }
+        }
+        let elem = ce_normalize_alias_target(inner, depth + 1)
+        return if elem.is_empty() { "" } else { "[${elem}]" }
+    }
+    if ce_strip_wrapped(trimmed, 0, '(', ')') is .Some(inner) {
+        if inner.is_empty() { return "()" }
+        let parts = ce_split_top_level(inner, ',')
+        let out = "("
+        for i in 0..parts.len() {
+            let elem = ce_normalize_alias_target(parts[i], depth + 1)
+            if elem.is_empty() { return "" }
+            if i > 0 { out.push(", ") }
+            out.push(elem)
+        }
+        out.push(")")
+        return out
+    }
+    let lt = trimmed.find("<") catch { NotFound => trimmed.len() }
+    if lt < trimmed.len() {
+        let raw_head = ce_slice(trimmed, 0, lt).trim()
+        let head = ce_strip_path_head(raw_head)
+        if !ce_is_simple_ident(head) { return "" }
+        if ce_strip_wrapped(trimmed, lt, '<', '>') is .Some(inner) {
+            let parts = ce_split_top_level(inner, ',')
+            let out = "${head}<"
+            let first = true
+            for part in parts {
+                let p = part.trim()
+                if p.is_empty() || p.starts_with("'") { continue }
+                let norm = ce_normalize_alias_target(p, depth + 1)
+                if norm.is_empty() { return "" }
+                if !first { out.push(", ") }
+                first = false
+                out.push(norm)
+            }
+            out.push(">")
+            return if first { head } else { out }
+        }
+        return ""
+    }
+    ce_strip_path_head(trimmed)
+}
+
+priv fn ce_find_top_level_eq(src: str, start: u64, end: u64) -> u64 {
+    let angle: i64 = 0
+    let paren: i64 = 0
+    let bracket: i64 = 0
+    let i = start
+    while i < end {
+        let b = src.byte(i)
+        if b == '=' && angle == 0 && paren == 0 && bracket == 0 {
+            return i
+        } else if b == '<' {
+            angle += 1
+        } else if b == '>' && angle > 0 && !(i > 0 && src.byte(i - 1) == '-') {
+            angle -= 1
+        } else if b == '(' {
+            paren += 1
+        } else if b == ')' && paren > 0 {
+            paren -= 1
+        } else if b == '[' {
+            bracket += 1
+        } else if b == ']' && bracket > 0 {
+            bracket -= 1
+        }
+        i += 1
+    }
+    end
+}
+
+priv fn ce_extract_type_alias(
+    ast: quarz_rust_parser.Ast,
+    src: str,
+    node_id: u64,
+    mut state: ExtractState,
+) {
+    let node = ast.nodes[node_id]
+    if ce_has_cfg_test(ast, src, node) { return }
+    let header_start = ce_last_attr_end(ast, node)
+    let name = ce_find_ident_after_kw(src, header_start, node.end, "type")
+    if !ce_is_simple_ident(name) { return }
+    let existing = state.type_aliases.get(name) catch { NotFound => TypeAliasDef { params: [], target: "" } }
+    if !existing.target.is_empty() { return }
+
+    let alias_params: Vec<str> = []
+    for i in 0..node.child_len {
+        let ch = ast.nodes[ast.children[node.child_start + i]]
+        if ch.kind == .GenericParams {
+            let gsrc = ce_slice(src, ch.start, ch.end)
+            let (parsed, ok) = ce_parse_generic_type_params(gsrc)
+            if !ok { return }
+            alias_params = parsed
+            break
+        }
+    }
+    let raw = ce_slice(src, header_start, node.end)
+    let eq_pos = ce_find_top_level_eq(raw, 0, raw.len())
+    if eq_pos >= raw.len() { return }
+    let rhs = ce_slice(raw, eq_pos + 1, raw.len()).trim()
+    if rhs.ends_with(";") {
+        rhs = ce_slice(rhs, 0, rhs.len() - 1).trim()
+    }
+    let where_pos = ce_find_kw_pos(rhs, "where")
+    if where_pos < rhs.len() {
+        rhs = ce_slice(rhs, 0, where_pos).trim()
+    }
+    let target = ce_normalize_alias_target(rhs, 0)
+    if target.is_empty() || target == name { return }
+    state.type_aliases.insert(name, TypeAliasDef {
+        params: alias_params,
+        target: target,
+    })
+}
+
+priv fn ce_resolve_type_aliases(
+    raw: str,
+    aliases: Map<str, TypeAliasDef>,
+    owner_type: str,
+    depth: i64,
+) -> str {
+    if depth > CE_MAX_TY_DEPTH || aliases.is_empty() { return raw.trim() }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    let (is_ref, is_mut_ref, after_ref) = ce_parse_ref_prefix(trimmed)
+    if is_ref {
+        let inner = ce_resolve_type_aliases(after_ref, aliases, owner_type, depth + 1)
+        if inner.is_empty() { return "" }
+        return if is_mut_ref { "&mut ${inner}" } else { "&${inner}" }
+    }
+    let (is_ptr, is_mut_ptr, after_ptr) = ce_parse_ptr_prefix(trimmed)
+    if is_ptr {
+        let inner = ce_resolve_type_aliases(after_ptr, aliases, owner_type, depth + 1)
+        if inner.is_empty() { return "" }
+        return if is_mut_ptr { "*mut ${inner}" } else { "*const ${inner}" }
+    }
+    if ce_strip_wrapped(trimmed, 0, '[', ']') is .Some(inner) {
+        let parts = ce_split_top_level(inner, ';')
+        if parts.len() == 2 {
+            let elem = ce_resolve_type_aliases(parts[0], aliases, owner_type, depth + 1)
+            let len_s = parts[1].trim()
+            return if elem.is_empty() || len_s.is_empty() { "" } else { "[${elem}; ${len_s}]" }
+        }
+        let elem = ce_resolve_type_aliases(inner, aliases, owner_type, depth + 1)
+        return if elem.is_empty() { "" } else { "[${elem}]" }
+    }
+    if ce_strip_wrapped(trimmed, 0, '(', ')') is .Some(inner) {
+        if inner.is_empty() { return "()" }
+        let parts = ce_split_top_level(inner, ',')
+        let out = "("
+        for i in 0..parts.len() {
+            let elem = ce_resolve_type_aliases(parts[i], aliases, owner_type, depth + 1)
+            if elem.is_empty() { return "" }
+            if i > 0 { out.push(", ") }
+            out.push(elem)
+        }
+        out.push(")")
+        return out
+    }
+    if ce_split_generic_head(trimmed) is .Some((head, inner)) {
+        let parts = ce_split_top_level(inner, ',')
+        let args: Vec<str> = []
+        for part in parts {
+            let p = part.trim()
+            if p.is_empty() || p.starts_with("'") { continue }
+            let resolved_arg = ce_resolve_type_aliases(p, aliases, owner_type, depth + 1)
+            if resolved_arg.is_empty() { return "" }
+            args.push(resolved_arg)
+        }
+        let def = aliases.get(head) catch { NotFound => TypeAliasDef { params: [], target: "" } }
+        if !def.target.is_empty() && def.params.len() == args.len() && !args.is_empty() {
+            let subst: Map<str, str> = Map.new()
+            for i in 0..def.params.len() {
+                subst.insert(def.params[i].clone(), args[i].clone())
+            }
+            let expanded = ce_normalize_ty_with_map(def.target, owner_type, subst)
+            if !expanded.is_empty() && expanded != trimmed {
+                return ce_resolve_type_aliases(expanded, aliases, owner_type, depth + 1)
+            }
+        }
+        if args.is_empty() { return head }
+        let out = "${head}<"
+        for i in 0..args.len() {
+            if i > 0 { out.push(", ") }
+            out.push(args[i])
+        }
+        out.push(">")
+        return out
+    }
+    let def = aliases.get(trimmed) catch { NotFound => TypeAliasDef { params: [], target: "" } }
+    if !def.target.is_empty() && def.params.is_empty() && def.target != trimmed {
+        return ce_resolve_type_aliases(def.target, aliases, owner_type, depth + 1)
+    }
+    trimmed
+}
+
 priv fn ce_is_supported_ty_depth(
     ty: str,
     known_structs: Set<str>,
@@ -766,6 +1151,9 @@ priv fn ce_is_supported_ty_depth(
     }
     if ce_strip_generic_wrapper(s, "Result<") is .Some(inner) {
         let parts = ce_split_top_level(inner, ',')
+        if parts.len() == 1 && !use_known {
+            return ce_is_supported_ty_depth(parts[0], known_structs, use_known, true, false, true, depth + 1)
+        }
         if parts.len() != 2 { return false }
         return ce_is_supported_ty_depth(parts[0], known_structs, use_known, true, false, true, depth + 1)
             && ce_is_supported_ty_depth(parts[1], known_structs, use_known, true, false, true, depth + 1)
@@ -1171,7 +1559,12 @@ priv fn ce_extract_struct(
     let has_generics = for i in 0..node.child_len {
         let ch = ast.nodes[ast.children[node.child_start + i]]
         match ch.kind {
-            .GenericParams | .WhereClause => break true,
+            .GenericParams => {
+                let gsrc = ce_slice(src, ch.start, ch.end)
+                let (parsed, ok) = ce_parse_generic_type_params(gsrc)
+                if !ok || !parsed.is_empty() { break true }
+            },
+            .WhereClause => break true,
             _ => (),
         }
     } else {
@@ -1275,7 +1668,12 @@ priv fn ce_extract_enum_def(
     for i in 0..node.child_len {
         let ch = ast.nodes[ast.children[node.child_start + i]]
         match ch.kind {
-            .GenericParams | .WhereClause => return .None,
+            .GenericParams => {
+                let gsrc = ce_slice(src, ch.start, ch.end)
+                let (parsed, ok) = ce_parse_generic_type_params(gsrc)
+                if !ok || !parsed.is_empty() { return .None }
+            },
+            .WhereClause => return .None,
             .Variant => {
                 let vstart = ce_last_attr_end(ast, ch)
                 let (vname, _) = ce_read_ident(src, vstart, ch.end)
@@ -1533,6 +1931,8 @@ priv fn ce_walk_items(
             .ItemStruct => ce_extract_struct(ast, src, ch_id, mut state),
             .ItemEnum => ce_extract_enum(ast, src, ch_id, mut state),
             .ItemConst => ce_extract_const(ast, src, ch_id, mut state),
+            .ItemUse => ce_extract_use(ast, src, ch_id, mut state),
+            .ItemType => ce_extract_type_alias(ast, src, ch_id, mut state),
             .ItemImpl => ce_extract_impl(ast, src, ch_id, mut state),
             .ItemTrait => ce_extract_trait(ast, src, ch_id, mut state),
             .ItemMod => {
@@ -1604,29 +2004,33 @@ priv fn ce_finalize(mut state: ExtractState) {
         })
     }
 
+    for imp_name in state.known_imported_types.items_view() {
+        let _ = known.insert(imp_name.clone())
+    }
+
     for f in raw_funcs {
         if !f.is_generic {
-            let ok = ce_is_supported_ret_ty(f.ret_ty, known)
+            let resolved_ret = ce_resolve_type_aliases(f.ret_ty, state.type_aliases, f.self_type, 0)
+            let ok = ce_is_supported_ret_ty(resolved_ret, known)
+            let params: Vec<ExtractedParam> = Vec.with_capacity(f.params.len())
             if ok {
                 for p in f.params {
-                    if !ce_is_supported_param_ty(p.ty, known) {
+                    let resolved_pty = ce_resolve_type_aliases(p.ty, state.type_aliases, f.self_type, 0)
+                    if !ce_is_supported_param_ty(resolved_pty, known) {
                         ok = false
                         break
                     }
+                    params.push(ExtractedParam { name: p.name.clone(), ty: resolved_pty })
                 }
             }
             if !ok { continue }
             let sym = ce_make_fn_sym(mut state, f.owner_type, f.name, "")
-            let params: Vec<ExtractedParam> = Vec.with_capacity(f.params.len())
-            for p in f.params {
-                params.push(ExtractedParam { name: p.name.clone(), ty: p.ty.clone() })
-            }
             state.funcs.push(ExtractedFn {
                 name: f.name.clone(),
                 owner_type: f.owner_type.clone(),
                 symbol_name: sym,
                 params: move params,
-                ret_ty: f.ret_ty.clone(),
+                ret_ty: resolved_ret,
                 body_src: f.body_src.clone(),
                 is_const: f.is_const,
             })
@@ -1637,13 +2041,15 @@ priv fn ce_finalize(mut state: ExtractState) {
         let seen_sigs: Set<str> = Set.new()
         for target in mono_targets {
             let tmap = ce_build_type_param_map(f.type_params, target)
-            let sub_ret = ce_normalize_ty_with_map(f.ret_ty, f.self_type, tmap)
+            let raw_sub_ret = ce_normalize_ty_with_map(f.ret_ty, f.self_type, tmap)
+            let sub_ret = ce_resolve_type_aliases(raw_sub_ret, state.type_aliases, f.self_type, 0)
             if sub_ret.is_empty() || !ce_is_supported_ret_ty(sub_ret, known) {
                 continue
             }
             let sub_params: Vec<ExtractedParam> = Vec.with_capacity(f.params.len())
             let ok = for p in f.params {
-                let sub_pty = ce_normalize_ty_with_map(p.ty, f.self_type, tmap)
+                let raw_sub_pty = ce_normalize_ty_with_map(p.ty, f.self_type, tmap)
+                let sub_pty = ce_resolve_type_aliases(raw_sub_pty, state.type_aliases, f.self_type, 0)
                 if sub_pty.is_empty() || !ce_is_supported_param_ty(sub_pty, known) {
                     break false
                 }
@@ -1704,6 +2110,8 @@ pub fn extract_crate_from_sources(crate_name: str, crate_version: str, sources: 
         structs: [],
         consts: [],
         known_enums: Set.new(),
+        known_imported_types: Set.new(),
+        type_aliases: Map.new(),
         seen_syms: Set.new(),
         seen_structs: Set.new(),
         seen_consts: Set.new(),
