@@ -1,0 +1,570 @@
+namespace quarz_bevy_llvm
+
+// Compiles extracted Bevy and ecosystem Rust crates into real non-stub LLVM .rlib archives.
+
+pub struct BevyRlibCompileRequest {
+    pub crate_name: str
+    pub crate_version: str
+    pub crate_dir: str
+    pub inline_sources: Vec<str>
+    pub opt_level: i64
+    pub out_rlib_path: str
+    pub work_dir: str
+}
+
+pub struct BevyRlibCompileResult {
+    pub crate_name: str
+    pub crate_version: str
+    pub rs_files: i64
+    pub parsed_files: i64
+    pub total_loc: i64
+    pub extracted_fns: i64
+    pub lowered_fns: i64
+    pub text_bytes: u64
+    pub rodata_bytes: u64
+    pub global_symbols: Vec<str>
+    pub rlib_path: str
+    pub rlib_bytes: i64
+    pub codegen_mode: str
+}
+
+pub struct BevyLinkRequest {
+    pub bin_name: str
+    pub bin_llvm_ir: str
+    pub rlib_paths: Vec<str>
+    pub rlib_crate_names: Vec<str>
+    pub work_dir: str
+    pub out_bin_path: str
+}
+
+pub struct BevyLinkResult {
+    pub bin_path: str
+    pub bin_bytes: i64
+    pub rlibs_linked: i64
+}
+
+priv fn rc_opt_flag(level: i64) -> str {
+    if level <= 0 {
+        "-O0"
+    } else if level == 1 {
+        "-O1"
+    } else if level == 2 {
+        "-O2"
+    } else {
+        "-O3"
+    }
+}
+
+priv fn rc_codegen_mode(level: i64) -> str {
+    if level <= 0 {
+        "llvm-o0"
+    } else if level == 1 {
+        "llvm-o1"
+    } else if level == 2 {
+        "llvm-o2"
+    } else {
+        "llvm-o3"
+    }
+}
+
+priv fn rc_env_nonempty(key: str) -> str needs { std.sys.Env } {
+    (std.sys.Env.var(key) ?? "").trim()
+}
+
+priv fn rc_discover_clang() -> str needs { std.sys.Env, std.sys.Fs } {
+    let keys = ["QUARZ_CC", "QUARZ_CLANG", "CC", "BLOOD_CC"]
+    for k in keys {
+        let v = rc_env_nonempty(k)
+        if !v.is_empty() {
+            return v
+        }
+    }
+    quarz_llvm_backend.discover_llvm_toolchain().clang
+}
+
+priv fn rc_discover_lld() -> str needs { std.sys.Env, std.sys.Fs } {
+    let v = rc_env_nonempty("QUARZ_LLD")
+    if !v.is_empty() {
+        return v
+    }
+    quarz_llvm_backend.discover_llvm_toolchain().lld
+}
+
+priv fn rc_exit_code(status: std.sys.Exit) -> i32 {
+    match status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 128 + number.to_i32()
+        .Unknown => -1
+    }
+}
+
+priv fn rc_ensure_dir(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    if path.is_empty() {
+        return .Ok(())
+    }
+    std.sys.Fs.make_dir_all(path) catch { e =>
+        return .Err("failed to create directory $path: ${e.kind.message()}")
+    }
+    .Ok(())
+}
+
+priv fn rc_ensure_parent_dir(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let parent = std.path.parent(path) catch {
+        NotFound => return .Ok(()),
+    }
+    if parent.is_empty() || parent == "." {
+        return .Ok(())
+    }
+    rc_ensure_dir(parent)
+}
+
+priv fn rc_remove_quiet(path: str) needs { std.sys.Fs } {
+    let _cleanup_err = try {
+        std.sys.Fs.remove(path)?
+        ""
+    } catch { std.sys.IoError { kind, path: _ } =>
+        if kind == .NotFound { "" } else { kind.message() }
+    }
+}
+
+priv fn rc_model_to_ir_spec(model: ExtractedCrateModel) -> LlvmCrateIrSpec {
+    let funcs: Vec<IrFnSpec> = Vec.with_capacity(model.funcs.len())
+    for f in model.funcs {
+        let params: Vec<IrParamSpec> = Vec.with_capacity(f.params.len())
+        for p in f.params {
+            params.push(IrParamSpec { name: p.name.clone(), ty: p.ty.clone() })
+        }
+        funcs.push(IrFnSpec {
+            symbol_name: f.symbol_name.clone(),
+            params: move params,
+            ret_ty: f.ret_ty.clone(),
+            body_src: f.body_src.clone(),
+        })
+    }
+
+    let structs: Vec<IrStructSpec> = Vec.with_capacity(model.structs.len())
+    for st in model.structs {
+        let field_tys: Vec<str> = Vec.with_capacity(st.fields.len())
+        for fld in st.fields {
+            field_tys.push(fld.ty.clone())
+        }
+        structs.push(IrStructSpec {
+            name: st.name.clone(),
+            field_tys: move field_tys,
+        })
+    }
+
+    let consts: Vec<IrConstSpec> = Vec.with_capacity(model.consts.len())
+    for c in model.consts {
+        consts.push(IrConstSpec {
+            name: c.name.clone(),
+            ty: c.ty.clone(),
+            value_src: c.value_src.clone(),
+        })
+    }
+
+    LlvmCrateIrSpec {
+        crate_name: model.crate_name.clone(),
+        crate_version: model.crate_version.clone(),
+        funcs: move funcs,
+        structs: move structs,
+        consts: move consts,
+    }
+}
+
+priv fn rc_build_qmeta(
+    model: ExtractedCrateModel,
+    ir: EmittedLlvmIr,
+) -> Vec<u8> {
+    let meta = quarz_crate_cache.empty_crate_meta(model.crate_name, model.crate_version)
+    meta.crate_hash = quarz_crate_cache.sha256_str(ir.ir_text)
+
+    let sym_set: Set<str> = Set.new()
+    for sym in ir.emitted_symbols {
+        sym_set.insert(sym.clone())
+    }
+
+    for f in model.funcs {
+        let param_tys: Vec<str> = Vec.with_capacity(f.params.len())
+        for p in f.params {
+            param_tys.push(p.ty.clone())
+        }
+        meta.fns.push(quarz_crate_cache.ExportFn {
+            name: f.name.clone(),
+            symbol: f.symbol_name.clone(),
+            params: move param_tys,
+            ret_ty: f.ret_ty.clone(),
+        })
+    }
+
+    for st in model.structs {
+        let fields: Vec<quarz_crate_cache.ExportField> = Vec.with_capacity(st.fields.len())
+        for fld in st.fields {
+            fields.push(quarz_crate_cache.ExportField {
+                name: fld.name.clone(),
+                ty: fld.ty.clone(),
+                offset: 0,
+            })
+        }
+        meta.structs.push(quarz_crate_cache.ExportStruct {
+            name: st.name.clone(),
+            size: 0,
+            align: 0,
+            fields: move fields,
+        })
+    }
+
+    for c in model.consts {
+        meta.consts.push(quarz_crate_cache.ExportConst {
+            name: c.name.clone(),
+            ty: c.ty.clone(),
+            value: c.value_src.clone(),
+        })
+    }
+
+    // Include emitted ABI symbols that do not originate from extracted Rust functions.
+    for sym in ir.emitted_symbols {
+        if sym.ends_with("__quarz_abi_version") && !sym_set.is_empty() {
+            meta.fns.push(quarz_crate_cache.ExportFn {
+                name: "quarz_abi_version",
+                symbol: sym.clone(),
+                params: [],
+                ret_ty: "i64",
+            })
+        }
+    }
+
+    quarz_crate_cache.encode_qmeta(meta)
+}
+
+priv struct RcObjCompileArgs {
+    clang: str
+    ll_path: str
+    obj_path: str
+    opt_flag: str
+}
+
+priv fn rc_compile_ll_to_obj(spec: RcObjCompileArgs) -> Result<(), str> needs { std.sys.Process } {
+    let cmd = std.sys.command(spec.clang)
+    std.sys.arg(mut cmd, "-x")
+    std.sys.arg(mut cmd, "ir")
+    std.sys.arg(mut cmd, spec.opt_flag)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "-fPIC")
+    std.sys.arg(mut cmd, spec.ll_path)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, spec.obj_path)
+    let out = std.sys.Process.run_status(cmd) catch { e =>
+        return .Err("failed to execute ${spec.clang}: ${e.kind.message()}")
+    }
+    let code = rc_exit_code(out.status)
+    if code != 0 {
+        return .Err("clang exited with code $code: ${out.stderr}")
+    }
+    .Ok(())
+}
+
+pub fn compile_bevy_crate_to_llvm_rlib(
+    req: BevyRlibCompileRequest,
+) -> Result<BevyRlibCompileResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if req.crate_name.is_empty() {
+        return .Err("crate_name must not be empty")
+    }
+    if req.out_rlib_path.is_empty() {
+        return .Err("out_rlib_path must not be empty")
+    }
+    let clang = rc_discover_clang()
+    if clang.is_empty() {
+        return .Err("clang not found in QUARZ_CC, QUARZ_CLANG, CC, BLOOD_CC, or PATH")
+    }
+
+    let model = if !req.crate_dir.is_empty() {
+        extract_crate_from_dir(req.crate_name, req.crate_version, req.crate_dir)?
+    } else {
+        extract_crate_from_sources(req.crate_name, req.crate_version, req.inline_sources)
+    }
+
+    let extracted_fns = model.funcs.len().to_i64()
+    let ir_spec = rc_model_to_ir_spec(model)
+    let emitted = emit_bevy_crate_llvm_ir(ir_spec)
+    let qmeta_bytes = rc_build_qmeta(model, emitted)
+
+    let work_dir = if req.work_dir.is_empty() {
+        std.path.parent(req.out_rlib_path) catch { NotFound => "." }
+    } else {
+        req.work_dir.clone()
+    }
+    rc_ensure_dir(work_dir)?
+    rc_ensure_parent_dir(req.out_rlib_path)?
+
+    let pid = std.sys.Process.pid()
+    let ll_path = std.path.join(work_dir, "${req.crate_name}.$pid.ll")
+    let obj_path = std.path.join(work_dir, "${req.crate_name}.$pid.o")
+
+    std.sys.Fs.write(ll_path, std.bytes.of_str(emitted.ir_text)) catch { e =>
+        return .Err("failed to write LLVM IR $ll_path: ${e.kind.message()}")
+    }
+
+    let compile_res = rc_compile_ll_to_obj(RcObjCompileArgs {
+        clang: clang,
+        ll_path: ll_path.clone(),
+        obj_path: obj_path.clone(),
+        opt_flag: rc_opt_flag(req.opt_level),
+    })
+    match compile_res {
+        .Ok(()) => (),
+        .Err(msg) => {
+            rc_remove_quiet(ll_path)
+            rc_remove_quiet(obj_path)
+            return .Err(msg)
+        },
+    }
+
+    let obj_bytes = std.sys.Fs.read(obj_path) catch { e => {
+        rc_remove_quiet(ll_path)
+        rc_remove_quiet(obj_path)
+        return .Err("failed to read object $obj_path: ${e.kind.message()}")
+    } }
+    rc_remove_quiet(ll_path)
+    rc_remove_quiet(obj_path)
+
+    let obj_metrics = inspect_elf64_rel_object(obj_bytes.view_of())?
+    if obj_metrics.text_bytes == 0 || obj_metrics.global_func_symbols.len() == 0 {
+        return .Err("compiled object for ${req.crate_name} is empty or exports no global functions")
+    }
+
+    let rlib_bytes = quarz_crate_cache.build_rlib_bytes(req.crate_name, obj_bytes, qmeta_bytes)?
+    let verified = inspect_rlib_non_stub(rlib_bytes.view_of(), req.crate_name)?
+    let rlib_len = rlib_bytes.len().to_i64()
+
+    std.sys.Fs.write(req.out_rlib_path, rlib_bytes) catch { e =>
+        return .Err("failed to write rlib ${req.out_rlib_path}: ${e.kind.message()}")
+    }
+
+    .Ok(BevyRlibCompileResult {
+        crate_name: req.crate_name.clone(),
+        crate_version: req.crate_version.clone(),
+        rs_files: model.rs_file_count,
+        parsed_files: model.parsed_files,
+        total_loc: model.total_loc,
+        extracted_fns: extracted_fns,
+        lowered_fns: emitted.lowered_fn_count,
+        text_bytes: verified.text_bytes,
+        rodata_bytes: verified.rodata_bytes,
+        global_symbols: verified.global_func_symbols,
+        rlib_path: req.out_rlib_path.clone(),
+        rlib_bytes: rlib_len,
+        codegen_mode: rc_codegen_mode(req.opt_level),
+    })
+}
+
+pub fn link_binary_against_bevy_rlibs(
+    req: BevyLinkRequest,
+) -> Result<BevyLinkResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if req.bin_name.is_empty() {
+        return .Err("bin_name must not be empty")
+    }
+    if req.out_bin_path.is_empty() {
+        return .Err("out_bin_path must not be empty")
+    }
+    if req.rlib_paths.len() != req.rlib_crate_names.len() {
+        return .Err("rlib_paths and rlib_crate_names length mismatch")
+    }
+    let clang = rc_discover_clang()
+    if clang.is_empty() {
+        return .Err("clang not found in QUARZ_CC, QUARZ_CLANG, CC, BLOOD_CC, or PATH")
+    }
+    let lld = rc_discover_lld()
+
+    let work_dir = if req.work_dir.is_empty() {
+        std.path.parent(req.out_bin_path) catch { NotFound => "." }
+    } else {
+        req.work_dir.clone()
+    }
+    rc_ensure_dir(work_dir)?
+    rc_ensure_parent_dir(req.out_bin_path)?
+
+    let pid = std.sys.Process.pid()
+    let extracted_objs: Vec<str> = Vec.with_capacity(req.rlib_paths.len())
+    for i in 0u64..req.rlib_paths.len() {
+        let rlib_path = req.rlib_paths[i]
+        let crate_name = req.rlib_crate_names[i]
+        let rlib_bytes = std.sys.Fs.read(rlib_path) catch { e =>
+            return .Err("failed to read rlib $rlib_path: ${e.kind.message()}")
+        }
+        let obj_bytes = quarz_crate_cache.extract_rlib_object(rlib_bytes.view_of(), crate_name)?
+        let obj_path = std.path.join(work_dir, "lib${crate_name}.$pid.o")
+        std.sys.Fs.write(obj_path, obj_bytes) catch { e =>
+            return .Err("failed to write extracted object $obj_path: ${e.kind.message()}")
+        }
+        extracted_objs.push(obj_path)
+    }
+
+    let bin_ll = std.path.join(work_dir, "${req.bin_name}.$pid.ll")
+    let bin_obj = std.path.join(work_dir, "${req.bin_name}.$pid.o")
+    std.sys.Fs.write(bin_ll, std.bytes.of_str(req.bin_llvm_ir)) catch { e =>
+        return .Err("failed to write binary LLVM IR $bin_ll: ${e.kind.message()}")
+    }
+
+    let compile_res = rc_compile_ll_to_obj(RcObjCompileArgs {
+        clang: clang.clone(),
+        ll_path: bin_ll.clone(),
+        obj_path: bin_obj.clone(),
+        opt_flag: "-O2",
+    })
+    match compile_res {
+        .Ok(()) => (),
+        .Err(msg) => {
+            rc_remove_quiet(bin_ll)
+            rc_remove_quiet(bin_obj)
+            for p in extracted_objs {
+                rc_remove_quiet(p)
+            }
+            return .Err(msg)
+        },
+    }
+
+    let cmd = std.sys.command(clang)
+    if !lld.is_empty() {
+        std.sys.arg(mut cmd, "-fuse-ld=lld")
+    }
+    std.sys.arg(mut cmd, bin_obj)
+    for p in extracted_objs {
+        std.sys.arg(mut cmd, p)
+    }
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, req.out_bin_path)
+    std.sys.arg(mut cmd, "-lm")
+
+    let out = std.sys.Process.run_status(cmd) catch { e => {
+        rc_remove_quiet(bin_ll)
+        rc_remove_quiet(bin_obj)
+        for p in extracted_objs {
+            rc_remove_quiet(p)
+        }
+        return .Err("failed to invoke linker: ${e.kind.message()}")
+    } }
+    rc_remove_quiet(bin_ll)
+    rc_remove_quiet(bin_obj)
+    for p in extracted_objs {
+        rc_remove_quiet(p)
+    }
+
+    let code = rc_exit_code(out.status)
+    if code != 0 {
+        return .Err("link exited with code $code: ${out.stderr}")
+    }
+
+    let bin_bytes = std.sys.Fs.read(req.out_bin_path) catch { e =>
+        return .Err("failed to read linked binary ${req.out_bin_path}: ${e.kind.message()}")
+    }
+
+    .Ok(BevyLinkResult {
+        bin_path: req.out_bin_path.clone(),
+        bin_bytes: bin_bytes.len().to_i64(),
+        rlibs_linked: req.rlib_paths.len().to_i64(),
+    })
+}
+
+priv struct RcCrateMatch {
+    name: str
+    version: str
+    dir: str
+}
+
+priv fn rc_is_crate_entry(entry_name: str, crate_name: str) -> Option<str> {
+    let prefix = "${crate_name}-"
+    if !entry_name.starts_with(prefix) {
+        return .None
+    }
+    let ver = entry_name[prefix.len()..entry_name.len()].clone()
+    if ver.is_empty() {
+        return .None
+    }
+    let first = ver.byte(0)
+    if first < '0' || first > '9' {
+        return .None
+    }
+    .Some(ver)
+}
+
+priv fn rc_find_registry_crates(
+    registry_src_dir: str,
+    target_names: [str],
+) -> Result<Vec<RcCrateMatch>, str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(registry_src_dir) catch { e =>
+        return .Err("failed to list registry dir $registry_src_dir: ${e.kind.message()}")
+    }
+    let found: Vec<RcCrateMatch> = []
+    for target in target_names {
+        let best_ver = ""
+        let best_dir = ""
+        for entry in entries {
+            match entry.kind {
+                .Dir => (),
+                _ => continue,
+            }
+            if rc_is_crate_entry(entry.name, target) is .Some(ver) {
+                if best_ver.is_empty() || ver > best_ver {
+                    best_ver = ver
+                    best_dir = std.path.join(registry_src_dir, entry.name)
+                }
+            }
+        }
+        if !best_dir.is_empty() {
+            found.push(RcCrateMatch {
+                name: target.clone(),
+                version: best_ver,
+                dir: best_dir,
+            })
+        }
+    }
+    .Ok(move found)
+}
+
+pub fn probe_bevy_wave0_3_registry(
+    registry_src_dir: str,
+    out_dir: str,
+) -> Result<Vec<BevyRlibCompileResult>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let targets = [
+        "bytemuck",
+        "fixedbitset",
+        "foldhash",
+        "glam",
+        "thiserror",
+        "hashbrown",
+        "bevy_ptr",
+        "bevy_platform",
+        "bevy_utils",
+        "bevy_math",
+        "bevy_ecs",
+    ]
+    let matched = rc_find_registry_crates(registry_src_dir, targets)?
+    rc_ensure_dir(out_dir)?
+
+    let results: Vec<BevyRlibCompileResult> = Vec.with_capacity(matched.len())
+    for m in matched {
+        let out_rlib = std.path.join(out_dir, "lib${m.name}.rlib")
+        let work_dir = std.path.join(out_dir, "work_${m.name}")
+        let res = compile_bevy_crate_to_llvm_rlib(BevyRlibCompileRequest {
+            crate_name: m.name.clone(),
+            crate_version: m.version.clone(),
+            crate_dir: m.dir.clone(),
+            inline_sources: [],
+            opt_level: 3,
+            out_rlib_path: out_rlib,
+            work_dir: work_dir,
+        })?
+        results.push(res)
+    }
+    .Ok(move results)
+}
+
+pub fn format_bevy_rlib_markdown(results: Vec<BevyRlibCompileResult>) -> str {
+    let out = "| crate | version | rs_files | parsed | loc | extracted_fns | lowered_fns | text_bytes | rodata_bytes | global_syms | rlib_bytes | mode |\n"
+    out.push("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n")
+    for r in results {
+        out.push("| ${r.crate_name} | ${r.crate_version} | ${r.rs_files} | ${r.parsed_files} | ${r.total_loc} | ${r.extracted_fns} | ${r.lowered_fns} | ${r.text_bytes} | ${r.rodata_bytes} | ${r.global_symbols.len()} | ${r.rlib_bytes} | ${r.codegen_mode} |\n")
+    }
+    out
+}
