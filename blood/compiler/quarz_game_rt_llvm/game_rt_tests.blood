@@ -1,0 +1,394 @@
+namespace quarz_game_rt_llvm
+
+priv fn gt_rm_dir(path: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("rm")
+    cmd.args.push("-rf")
+    cmd.args.push(path.clone())
+    let _ = try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.Nonzero { .. } => false
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn gt_work_dir(tag: str) -> str needs { std.sys.Env } {
+    let base = match std.sys.Env.var("TMPDIR") {
+        .Some(v) => {
+            let t = v.trim()
+            if t.is_empty() { "/tmp" } else { t }
+        }
+        .None => "/tmp"
+    }
+    "$base/quarz-game-rt-test-$tag"
+}
+
+priv fn gt_run_bin(bin_path: str) -> Result<(u8, str), str> needs { std.sys.Process } {
+    let cmd = std.sys.command(bin_path)
+    let out = (try std.sys.Process.run_status(cmd))
+    match out {
+        .Err(e) => .Err("failed to run '$bin_path': ${std.text.show(e.kind)}"),
+        .Ok(res) => match res.status {
+            .Code { code } => .Ok((code, res.stdout.trim())),
+            .Signal { number } => .Err("binary killed by signal $number"),
+            .Unknown => .Err("binary exited abnormally"),
+        },
+    }
+}
+
+test "sha256 cache hit and 21-symbol catalog" {
+    provide { std.sys.Host } {
+        let dir = gt_work_dir("cache-catalog")
+        gt_rm_dir(dir)
+
+        let cold = match ensure_game_rt_llvm_runtime(dir) {
+            .Ok(r) => r,
+            .Err(msg) => {
+                gt_rm_dir(dir)
+                std.sys.Stdio.eprintln(msg)
+                assert(false)
+                return
+            }
+        }
+        let warm = match ensure_game_rt_llvm_runtime(dir) {
+            .Ok(r) => r,
+            .Err(msg) => {
+                gt_rm_dir(dir)
+                std.sys.Stdio.eprintln(msg)
+                assert(false)
+                return
+            }
+        }
+
+        let ir = emit_full_game_rt_llvm_ir()
+        let syms = all_game_rt_symbol_names()
+        let archive_exists = try {
+            std.sys.Fs.exists(cold.archive_path)?
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+
+        gt_rm_dir(dir)
+
+        assert(!cold.cache_hit)
+        assert(warm.cache_hit)
+        assert(cold.ir_bytes > 0)
+        assert(cold.obj_bytes > 0)
+        assert(!cold.ir_sha256.is_empty())
+        assert(warm.ir_sha256 == cold.ir_sha256)
+        assert(warm.obj_bytes == cold.obj_bytes)
+        assert(archive_exists)
+
+        assert(syms.len() == 21)
+        for sym in syms {
+            assert(ir.contains("define ") && ir.contains("@$sym("))
+            assert(!ir.contains("declare void @$sym("))
+            assert(!ir.contains("declare float @$sym("))
+            assert(!ir.contains("declare i32 @$sym("))
+            assert(!ir.contains("declare i64 @$sym("))
+        }
+    }
+}
+
+test "live async future block_on and multi-thread task pool" {
+    provide { std.sys.Host } {
+        let dir = gt_work_dir("async-pool")
+        gt_rm_dir(dir)
+        let cache_dir = std.path.join(dir, "cache")
+        let out_bin = std.path.join(dir, "async_pool_bin")
+
+        let caller = ""
+        caller.push("target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\n")
+        caller.push("target triple = \"x86_64-unknown-linux-gnu\"\n\n")
+        caller.push("@.fmt = private unnamed_addr constant [39 x i8] c\"block_on=%lld completed=%lld sum=%lld\\0A\\00\"\n")
+        caller.push("@g_sum = global i64 0, align 8\n\n")
+        caller.push("declare i32 @printf(ptr, ...)\n")
+        caller.push("declare void @quarz_game_waker_init(ptr)\n")
+        caller.push("declare void @quarz_game_waker_wake(ptr)\n")
+        caller.push("declare i64 @quarz_game_block_on(ptr, ptr, ptr)\n")
+        caller.push("declare ptr @quarz_game_pool_new(i64, i64)\n")
+        caller.push("declare i8 @quarz_game_pool_spawn(ptr, ptr, ptr)\n")
+        caller.push("declare i64 @quarz_game_pool_run_and_wait(ptr)\n")
+        caller.push("declare void @quarz_game_pool_free(ptr)\n\n")
+        caller.push("define i8 @test_poll_fn(ptr %state, ptr %waker, ptr %out_val) {\n")
+        caller.push("entry:\n")
+        caller.push("  %c = load i64, ptr %state, align 8\n")
+        caller.push("  %next = add i64 %c, 1\n")
+        caller.push("  store i64 %next, ptr %state, align 8\n")
+        caller.push("  %ready = icmp sge i64 %next, 3\n")
+        caller.push("  br i1 %ready, label %done, label %pending\n")
+        caller.push("done:\n")
+        caller.push("  call void @quarz_game_waker_wake(ptr %waker)\n")
+        caller.push("  store i64 42, ptr %out_val, align 8\n")
+        caller.push("  ret i8 1\n")
+        caller.push("pending:\n")
+        caller.push("  ret i8 0\n")
+        caller.push("}\n\n")
+        caller.push("define void @task_add(ptr %arg) {\n")
+        caller.push("entry:\n")
+        caller.push("  %v = ptrtoint ptr %arg to i64\n")
+        caller.push("  atomicrmw add ptr @g_sum, i64 %v acq_rel, align 8\n")
+        caller.push("  ret void\n")
+        caller.push("}\n\n")
+        caller.push("define i32 @main() {\n")
+        caller.push("entry:\n")
+        caller.push("  %waker = alloca i64, align 8\n")
+        caller.push("  %state = alloca i64, align 8\n")
+        caller.push("  store i64 0, ptr %state, align 8\n")
+        caller.push("  call void @quarz_game_waker_init(ptr %waker)\n")
+        caller.push("  %bval = call i64 @quarz_game_block_on(ptr @test_poll_fn, ptr %state, ptr %waker)\n")
+        caller.push("  %pool = call ptr @quarz_game_pool_new(i64 4, i64 16)\n")
+        caller.push("  br label %loop\n")
+        caller.push("loop:\n")
+        caller.push("  %i = phi i64 [ 1, %entry ], [ %i_next, %loop ]\n")
+        caller.push("  %arg = inttoptr i64 %i to ptr\n")
+        caller.push("  call i8 @quarz_game_pool_spawn(ptr %pool, ptr @task_add, ptr %arg)\n")
+        caller.push("  %i_next = add i64 %i, 1\n")
+        caller.push("  %more = icmp sle i64 %i_next, 16\n")
+        caller.push("  br i1 %more, label %loop, label %run\n")
+        caller.push("run:\n")
+        caller.push("  %completed = call i64 @quarz_game_pool_run_and_wait(ptr %pool)\n")
+        caller.push("  call void @quarz_game_pool_free(ptr %pool)\n")
+        caller.push("  %sum = load atomic i64, ptr @g_sum acquire, align 8\n")
+        caller.push("  call i32 (ptr, ...) @printf(ptr @.fmt, i64 %bval, i64 %completed, i64 %sum)\n")
+        caller.push("  ret i32 0\n")
+        caller.push("}\n")
+
+        match compile_and_link_with_game_rt(caller, cache_dir, out_bin) {
+            .Ok(_) => {},
+            .Err(msg) => {
+                gt_rm_dir(dir)
+                std.sys.Stdio.eprintln(msg)
+                assert(false)
+                return
+            }
+        }
+        let run_res = gt_run_bin(out_bin)
+        gt_rm_dir(dir)
+
+        match run_res {
+            .Err(msg) => {
+                std.sys.Stdio.eprintln(msg)
+                assert(false)
+            }
+            .Ok((code, stdout)) => {
+                assert(code == 0)
+                assert(stdout == "block_on=42 completed=16 sum=136")
+            }
+        }
+    }
+}
+
+test "live simd vec4 mat4 and i8x16 memchr" {
+    provide { std.sys.Host } {
+        let dir = gt_work_dir("simd")
+        gt_rm_dir(dir)
+        let cache_dir = std.path.join(dir, "cache")
+        let out_bin = std.path.join(dir, "simd_bin")
+
+        let caller = ""
+        caller.push("target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\n")
+        caller.push("target triple = \"x86_64-unknown-linux-gnu\"\n\n")
+        caller.push("@.ok = private unnamed_addr constant [9 x i8] c\"simd=ok\\0A\\00\"\n")
+        caller.push("@.chunk = private unnamed_addr constant [16 x i8] c\"abcdefghXijklmno\"\n")
+        caller.push("@.hay = private unnamed_addr constant [37 x i8] c\"0123456789abcdefghjZklmnopqrstuvwxyQ!\"\n")
+        caller.push("@.v1 = constant [4 x float] [float 1.0, float 2.0, float 3.0, float 4.0]\n")
+        caller.push("@.v2 = constant [4 x float] [float 5.0, float 6.0, float 7.0, float 8.0]\n")
+        caller.push("@.cx1 = constant [4 x float] [float 1.0, float 0.0, float 0.0, float 99.0]\n")
+        caller.push("@.cx2 = constant [4 x float] [float 0.0, float 1.0, float 0.0, float -5.0]\n")
+        caller.push("@.vn = constant [4 x float] [float 3.0, float 4.0, float 0.0, float 0.0]\n")
+        caller.push("@.pt = constant [4 x float] [float 1.0, float 2.0, float 3.0, float 1.0]\n")
+        caller.push("@.mat_t = constant [16 x float] [\n")
+        caller.push("  float 1.0, float 0.0, float 0.0, float 0.0,\n")
+        caller.push("  float 0.0, float 1.0, float 0.0, float 0.0,\n")
+        caller.push("  float 0.0, float 0.0, float 1.0, float 0.0,\n")
+        caller.push("  float 10.0, float 20.0, float 30.0, float 1.0\n")
+        caller.push("]\n")
+        caller.push("@.mat_s = constant [16 x float] [\n")
+        caller.push("  float 2.0, float 0.0, float 0.0, float 0.0,\n")
+        caller.push("  float 0.0, float 3.0, float 0.0, float 0.0,\n")
+        caller.push("  float 0.0, float 0.0, float 4.0, float 0.0,\n")
+        caller.push("  float 0.0, float 0.0, float 0.0, float 1.0\n")
+        caller.push("]\n\n")
+        caller.push("declare i32 @printf(ptr, ...)\n")
+        caller.push("declare void @quarz_simd_vec4_add(ptr, ptr, ptr)\n")
+        caller.push("declare float @quarz_simd_vec4_dot(ptr, ptr)\n")
+        caller.push("declare void @quarz_simd_vec4_cross3(ptr, ptr, ptr)\n")
+        caller.push("declare void @quarz_simd_vec4_normalize(ptr, ptr)\n")
+        caller.push("declare void @quarz_simd_mat4_mul_vec4(ptr, ptr, ptr)\n")
+        caller.push("declare void @quarz_simd_mat4_mul_mat4(ptr, ptr, ptr)\n")
+        caller.push("declare i32 @quarz_simd_i8x16_eq_mask(ptr, i8)\n")
+        caller.push("declare i64 @quarz_simd_memchr_u8(ptr, i64, i8)\n\n")
+        caller.push("define i1 @near(float %a, float %b) {\n")
+        caller.push("entry:\n")
+        caller.push("  %d = fsub float %a, %b\n")
+        caller.push("  %lo = fcmp ogt float %d, -0.0009765625\n")
+        caller.push("  %hi = fcmp olt float %d, 0.0009765625\n")
+        caller.push("  %ok = and i1 %lo, %hi\n")
+        caller.push("  ret i1 %ok\n")
+        caller.push("}\n\n")
+        caller.push("define i32 @main() {\n")
+        caller.push("entry:\n")
+        caller.push("  %out_v = alloca [4 x float], align 16\n")
+        caller.push("  %out_m = alloca [16 x float], align 16\n")
+        caller.push("  call void @quarz_simd_vec4_add(ptr @.v1, ptr @.v2, ptr %out_v)\n")
+        caller.push("  %a0 = load float, ptr %out_v, align 4\n")
+        caller.push("  %a3p = getelementptr inbounds float, ptr %out_v, i64 3\n")
+        caller.push("  %a3 = load float, ptr %a3p, align 4\n")
+        caller.push("  %c_add0 = fcmp oeq float %a0, 6.0\n")
+        caller.push("  %c_add3 = fcmp oeq float %a3, 12.0\n")
+        caller.push("  %ok1 = and i1 %c_add0, %c_add3\n")
+        caller.push("  br i1 %ok1, label %t_dot, label %fail\n")
+        caller.push("t_dot:\n")
+        caller.push("  %dot = call float @quarz_simd_vec4_dot(ptr @.v1, ptr @.v2)\n")
+        caller.push("  %ok2 = call i1 @near(float %dot, float 70.0)\n")
+        caller.push("  br i1 %ok2, label %t_cross, label %fail\n")
+        caller.push("t_cross:\n")
+        caller.push("  call void @quarz_simd_vec4_cross3(ptr @.cx1, ptr @.cx2, ptr %out_v)\n")
+        caller.push("  %czp = getelementptr inbounds float, ptr %out_v, i64 2\n")
+        caller.push("  %cwp = getelementptr inbounds float, ptr %out_v, i64 3\n")
+        caller.push("  %cz = load float, ptr %czp, align 4\n")
+        caller.push("  %cw = load float, ptr %cwp, align 4\n")
+        caller.push("  %ok3a = fcmp oeq float %cz, 1.0\n")
+        caller.push("  %ok3b = fcmp oeq float %cw, 0.0\n")
+        caller.push("  %ok3 = and i1 %ok3a, %ok3b\n")
+        caller.push("  br i1 %ok3, label %t_norm, label %fail\n")
+        caller.push("t_norm:\n")
+        caller.push("  call void @quarz_simd_vec4_normalize(ptr @.vn, ptr %out_v)\n")
+        caller.push("  %nx = load float, ptr %out_v, align 4\n")
+        caller.push("  %nyp = getelementptr inbounds float, ptr %out_v, i64 1\n")
+        caller.push("  %ny = load float, ptr %nyp, align 4\n")
+        caller.push("  %exp_nx = fdiv float 3.0, 5.0\n")
+        caller.push("  %exp_ny = fdiv float 4.0, 5.0\n")
+        caller.push("  %ok4a = call i1 @near(float %nx, float %exp_nx)\n")
+        caller.push("  %ok4b = call i1 @near(float %ny, float %exp_ny)\n")
+        caller.push("  %ok4 = and i1 %ok4a, %ok4b\n")
+        caller.push("  br i1 %ok4, label %t_mv, label %fail\n")
+        caller.push("t_mv:\n")
+        caller.push("  call void @quarz_simd_mat4_mul_vec4(ptr @.mat_t, ptr @.pt, ptr %out_v)\n")
+        caller.push("  %mx = load float, ptr %out_v, align 4\n")
+        caller.push("  %myp = getelementptr inbounds float, ptr %out_v, i64 1\n")
+        caller.push("  %my = load float, ptr %myp, align 4\n")
+        caller.push("  %mzp = getelementptr inbounds float, ptr %out_v, i64 2\n")
+        caller.push("  %mz = load float, ptr %mzp, align 4\n")
+        caller.push("  %ok5a = call i1 @near(float %mx, float 11.0)\n")
+        caller.push("  %ok5b = call i1 @near(float %my, float 22.0)\n")
+        caller.push("  %ok5c = call i1 @near(float %mz, float 33.0)\n")
+        caller.push("  %ok5ab = and i1 %ok5a, %ok5b\n")
+        caller.push("  %ok5 = and i1 %ok5ab, %ok5c\n")
+        caller.push("  br i1 %ok5, label %t_mm, label %fail\n")
+        caller.push("t_mm:\n")
+        caller.push("  call void @quarz_simd_mat4_mul_mat4(ptr @.mat_s, ptr @.mat_t, ptr %out_m)\n")
+        caller.push("  %m12p = getelementptr inbounds float, ptr %out_m, i64 12\n")
+        caller.push("  %m13p = getelementptr inbounds float, ptr %out_m, i64 13\n")
+        caller.push("  %m14p = getelementptr inbounds float, ptr %out_m, i64 14\n")
+        caller.push("  %m12 = load float, ptr %m12p, align 4\n")
+        caller.push("  %m13 = load float, ptr %m13p, align 4\n")
+        caller.push("  %m14 = load float, ptr %m14p, align 4\n")
+        caller.push("  %ok6a = call i1 @near(float %m12, float 20.0)\n")
+        caller.push("  %ok6b = call i1 @near(float %m13, float 60.0)\n")
+        caller.push("  %ok6c = call i1 @near(float %m14, float 120.0)\n")
+        caller.push("  %ok6ab = and i1 %ok6a, %ok6b\n")
+        caller.push("  %ok6 = and i1 %ok6ab, %ok6c\n")
+        caller.push("  br i1 %ok6, label %t_scan, label %fail\n")
+        caller.push("t_scan:\n")
+        caller.push("  %mask = call i32 @quarz_simd_i8x16_eq_mask(ptr @.chunk, i8 88)\n")
+        caller.push("  %h_simd = call i64 @quarz_simd_memchr_u8(ptr @.hay, i64 37, i8 90)\n")
+        caller.push("  %h_tail = call i64 @quarz_simd_memchr_u8(ptr @.hay, i64 37, i8 81)\n")
+        caller.push("  %h_miss = call i64 @quarz_simd_memchr_u8(ptr @.hay, i64 37, i8 64)\n")
+        caller.push("  %ok7a = icmp eq i32 %mask, 256\n")
+        caller.push("  %ok7b = icmp eq i64 %h_simd, 19\n")
+        caller.push("  %ok7c = icmp eq i64 %h_tail, 35\n")
+        caller.push("  %ok7d = icmp eq i64 %h_miss, -1\n")
+        caller.push("  %ok7ab = and i1 %ok7a, %ok7b\n")
+        caller.push("  %ok7cd = and i1 %ok7c, %ok7d\n")
+        caller.push("  %ok7 = and i1 %ok7ab, %ok7cd\n")
+        caller.push("  br i1 %ok7, label %pass, label %fail\n")
+        caller.push("pass:\n")
+        caller.push("  call i32 (ptr, ...) @printf(ptr @.ok)\n")
+        caller.push("  ret i32 0\n")
+        caller.push("fail:\n")
+        caller.push("  ret i32 1\n")
+        caller.push("}\n")
+
+        match compile_and_link_with_game_rt(caller, cache_dir, out_bin) {
+            .Ok(_) => {},
+            .Err(msg) => {
+                gt_rm_dir(dir)
+                std.sys.Stdio.eprintln(msg)
+                assert(false)
+                return
+            }
+        }
+        let run_res = gt_run_bin(out_bin)
+        gt_rm_dir(dir)
+
+        match run_res {
+            .Err(msg) => {
+                std.sys.Stdio.eprintln(msg)
+                assert(false)
+            }
+            .Ok((code, stdout)) => {
+                assert(code == 0)
+                assert(stdout == "simd=ok")
+            }
+        }
+    }
+}
+
+test "live dlopen vulkan and wayland probes" {
+    provide { std.sys.Host } {
+        let dir = gt_work_dir("gpu-wl")
+        gt_rm_dir(dir)
+        let cache_dir = std.path.join(dir, "cache")
+        let out_bin = std.path.join(dir, "gpu_wl_bin")
+
+        let caller = ""
+        caller.push("target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\n")
+        caller.push("target triple = \"x86_64-unknown-linux-gnu\"\n\n")
+        caller.push("@.fmt = private unnamed_addr constant [28 x i8] c\"vk_ver=%d vk_proc=%d wl=%d\\0A\\00\"\n")
+        caller.push("declare i32 @printf(ptr, ...)\n")
+        caller.push("declare i32 @quarz_gpu_vk_probe_version(ptr)\n")
+        caller.push("declare i32 @quarz_gpu_vk_has_proc_addr()\n")
+        caller.push("declare i32 @quarz_win_wl_probe_display()\n\n")
+        caller.push("define i32 @main() {\n")
+        caller.push("entry:\n")
+        caller.push("  %ver = alloca i32, align 4\n")
+        caller.push("  store i32 0, ptr %ver, align 4\n")
+        caller.push("  %vk_ver = call i32 @quarz_gpu_vk_probe_version(ptr %ver)\n")
+        caller.push("  %vk_proc = call i32 @quarz_gpu_vk_has_proc_addr()\n")
+        caller.push("  %wl = call i32 @quarz_win_wl_probe_display()\n")
+        caller.push("  call i32 (ptr, ...) @printf(ptr @.fmt, i32 %vk_ver, i32 %vk_proc, i32 %wl)\n")
+        caller.push("  ret i32 0\n")
+        caller.push("}\n")
+
+        match compile_and_link_with_game_rt(caller, cache_dir, out_bin) {
+            .Ok(_) => {},
+            .Err(msg) => {
+                gt_rm_dir(dir)
+                std.sys.Stdio.eprintln(msg)
+                assert(false)
+                return
+            }
+        }
+        let run_res = gt_run_bin(out_bin)
+        gt_rm_dir(dir)
+
+        match run_res {
+            .Err(msg) => {
+                std.sys.Stdio.eprintln(msg)
+                assert(false)
+            }
+            .Ok((code, stdout)) => {
+                assert(code == 0)
+                let ok_vk_ver = stdout.contains("vk_ver=0 ") || stdout.contains("vk_ver=1 ")
+                let ok_vk_proc = stdout.contains("vk_proc=0 ") || stdout.contains("vk_proc=1 ")
+                let ok_wl = stdout.ends_with("wl=0") || stdout.ends_with("wl=1") || stdout.ends_with("wl=2")
+                assert(ok_vk_ver)
+                assert(ok_vk_proc)
+                assert(ok_wl)
+            }
+        }
+    }
+}
