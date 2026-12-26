@@ -1,40 +1,40 @@
 # Quarz Pure-Blood Performance Log (Wave-by-Wave)
 
 Host: **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 logical CPUs).
-All measurements use `--release --opt 3` pure-Blood binaries with zero external C/Rust/Zig runtime code.
+All measurements use `--release --opt 3` pure-Blood binaries built from Blood source.
 
 ---
 
 ## Wave 35: `2,523/2,523` Native Tests (2,500+ Milestone), `12/12` LLVM Harness `RUN_PARITY`, Live `--backend llvm` CLI, NLL Borrowck, `129`-Symbol `quarz_std_llvm` & `29/29` Bevy Waves 0-10 (`feat/w35-unified`, Blood `v0.0.23`)
 
-- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,523/2,523 passed (0 failed)** · `quarz e2e-test run` **918/918 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs**.
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,523/2,523 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)**; RO corpus `quarz fmt --check` **0/488 diffs**.
 - **Binaries:** `quarz` (`16 MB`, `--release --opt 3`) + `quarz_bevy_probe` (`680 KB`), **151** Pure Blood packages (`855` `.blood` files).
-- **Key Wave 35 breakthroughs:** **2,500+ native test milestone** (`2,523/2,523`), live `quarz build --backend llvm` wired to `quarz_llvm_backend` + `quarz_std_llvm` + `lld` (`-O0`..`-O3`, `-Clto=thin`, `--trim-paths`, `--lib` `mode=llvm-o3`), **`12/12` (100%) exact byte-for-byte stdout `RUN_PARITY`** on `quarz_llvm_crates` (`LLVM 21 -O0` == `LLVM 21 -O3` == `rustc 1.95.0 -O`, ~34x smaller), two-pass NLL borrow checker (`quarz_rust_typeck/borrowck.blood`, 12 tests), **129**-symbol cached `quarz_std_llvm` (incl. live 4-pthread `Thread::spawn` + `Mutex` + atomics), real on-disk Cargo workspace + compiled `build.rs` LLVM `-O0`/`-O3` + `lld` (`100%` warm cache hit), cached multi-derive `.so` proc-macros (`75/75`), and **`29/29` Bevy 0.19 + `Alagaësia: World` Waves 0-10 `check` PASS AND `29/29` isolated `--lib` `.rlib` PASS** (`mode=stub-meta` `.qmeta` + ELF64 `.o` stubs for full Bevy crates).
+- **Wave 35 highlights:** **2,500+ native test milestone** (`2,523/2,523`), live `quarz build --backend llvm` wired to `quarz_llvm_backend` + `quarz_std_llvm` + `lld` (`-O0`..`-O3`, `-Clto=thin`, `--trim-paths`, `--lib` `mode=llvm-o3`), **`12/12` (100%) exact byte-for-byte stdout `RUN_PARITY`** on `quarz_llvm_crates` (`LLVM 21 -O0` == `LLVM 21 -O3` == `rustc 1.95.0 -O`, ~34x smaller), two-pass NLL borrow checker (`quarz_rust_typeck/borrowck.blood`, 12 tests), **129**-symbol cached `quarz_std_llvm` (incl. live 4-pthread `Thread::spawn` + `Mutex` + atomics), real on-disk Cargo workspace + compiled `build.rs` LLVM `-O0`/`-O3` + `lld` (`100%` warm cache hit), cached multi-derive `.so` proc-macros (`75/75`), and **`29/29` Bevy 0.19 + `Alagaësia: World` Waves 0-10 `check` PASS AND `29/29` isolated `--lib` `.rlib` PASS** (`mode=stub-meta` `.qmeta` + ELF64 `.o` stubs for full Bevy crates).
 
 | Metric | Wave 34 (`9d1fea613b`) | Wave 35 (`feat/w35-unified`) | Delta / Milestone |
 |---|---:|---:|---|
-| **`quarz_llvm_crates` Harness `RUN_PARITY`** | `5/5` parity (`13/13` built) | **`12/12` (100%) exact `-O0`/`-O3`/`rustc -O` parity + `rust-1.101-showcase`** | **100% LLVM harness parity (~34x smaller)!** |
-| **Bevy 0.19 + `Alagaësia` Waves 0-10 (`quarz_bevy_probe`)** | `29/29` check, `25/29` `stub-meta` | **`29/29` check · `29/29` isolated `--lib` `stub-meta` `.rlib` (0 blockers!)** | **100% (`11/11` W0-3, `11/11` W4-9, `7/7` W10)!** |
-| **LLVM Runtime, Borrowck & Workspace Builder** | `102`-sym `quarz_std_llvm`, synthetic ws | **`129`-sym `quarz_std_llvm` (4-pthread) + NLL `borrowck` + real on-disk Cargo ws + live `--backend llvm` CLI** | **Full end-to-end LLVM Cargo workspace build live!** |
+| **`quarz_llvm_crates` Harness `RUN_PARITY`** | `5/5` parity (`13/13` built) | **`12/12` (100%) exact `-O0`/`-O3`/`rustc -O` parity + `rust-1.101-showcase`** | **100% LLVM harness parity (~34x smaller)** |
+| **Bevy 0.19 + `Alagaësia` Waves 0-10 (`quarz_bevy_probe`)** | `29/29` check, `25/29` `stub-meta` | **`29/29` check; `29/29` isolated `--lib` `stub-meta` `.rlib` (0 blockers)** | **100% (`11/11` W0-3, `11/11` W4-9, `7/7` W10)** |
+| **LLVM Runtime, Borrowck & Workspace Builder** | `102`-sym `quarz_std_llvm`, synthetic ws | **`129`-sym `quarz_std_llvm` (4-pthread) + NLL `borrowck` + real on-disk Cargo ws + live `--backend llvm` CLI** | **Full end-to-end LLVM Cargo workspace build live** |
 | **Unmodified Crates.io `NATIVE_BUILD` / `RUN_PARITY`** | `6/12` (`15.22x`) / `7/18` (`13.51x`) | **`6/12` (`16.15x`) / `7/18` (`16.98x`)** (`18/18` oracle, `0 FMT_MISMATCH`) | 7/7 full-green preserved (`0/488` RO fmt diffs) |
 | Master E2E suite (`quarz e2e-test run`) | `918/918` | **`918/918`** | 100% live E2E pass |
-| Native workspace test suite (`--all-reaching --engine native`) | `2,492/2,492` | **`2,523/2,523`** | **2,500+ native test milestone (+31 tests)!** |
+| Native workspace test suite (`--all-reaching --engine native`) | `2,492/2,492` | **`2,523/2,523`** | **2,500+ native test milestone (+31 tests)** |
 
 ---
 
 ## Wave 34: Hybrid LLVM IR + `lld` Backend (`--backend llvm`), 102-Symbol `quarz_std_llvm`, Compiled `.so` Proc-Macros, Rust 1.101.0 & 2,492 Native Tests (`feat/w34-unified`, Blood `v0.0.23`)
 
-- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,492/2,492 passed (0 failed)** · `quarz e2e-test run` **918/918 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs** (`754 ms`).
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,492/2,492 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)**; RO corpus `quarz fmt --check` **0/488 diffs** (`754 ms`).
 - **Binaries:** `quarz` (`15 MB`, `--release --opt 3`) + `quarz_bevy_probe` (`680 KB`), **151** Pure Blood packages (`853` `.blood` files).
-- **Key Wave 34 breakthroughs:** Hybrid Pure Blood Rust 1.101.0 frontend + LLVM IR / `lld` backend (`quarz_llvm_backend` `17/17` live `-O0`/`-O3` tests, `quarz_std_llvm` 102-symbol cached `-O3` runtime `5/5`, `quarz_workspace_builder` live 3-crate diamond + compiled `build.rs` -> `llvm_diamond_total=58` at `6,264 B` `-O3`, `quarz_llvm_crates` `13/13` harnesses with `5/5` exact `-O0`/`-O3`/`rustc -O` parity), real compiled external `.so` proc-macros via `dlopen`/`dlsym` (`quarz_proc_macro_host` `74/74`), Rust 1.101.0 (`!`, `#[optimize]`, `algebraic_*`, C-ABI variadics, `let_underscore_drop_guard` rule **301**), and Bevy Waves 0-10 (`29/29` check, **`25/29`** `mode=stub-meta` `.rlib` build incl. **`6/7`** Wave 10 `Alagaësia: World` members).
+- **Wave 34 highlights:** Hybrid Pure Blood Rust 1.101.0 frontend + LLVM IR / `lld` backend (`quarz_llvm_backend` `17/17` live `-O0`/`-O3` tests, `quarz_std_llvm` 102-symbol cached `-O3` runtime `5/5`, `quarz_workspace_builder` live 3-crate diamond + compiled `build.rs` -> `llvm_diamond_total=58` at `6,264 B` `-O3`, `quarz_llvm_crates` `13/13` harnesses with `5/5` exact `-O0`/`-O3`/`rustc -O` parity), real compiled external `.so` proc-macros via `dlopen`/`dlsym` (`quarz_proc_macro_host` `74/74`), Rust 1.101.0 (`!`, `#[optimize]`, `algebraic_*`, C-ABI variadics, `let_underscore_drop_guard` rule **301**), and Bevy Waves 0-10 (`29/29` check, **`25/29`** `mode=stub-meta` `.rlib` build incl. **`6/7`** Wave 10 `Alagaësia: World` members).
 
 | Metric | Wave 33 (`1d76fd1109`) | Wave 34 (`feat/w34-unified`) | Delta / Milestone |
 |---|---:|---:|---|
-| **LLVM IR + `lld` & Proc-Macro `.so` Stack** | Native MIR only | **`17/17` LLVM `-O0`/`-O3`, `102`-sym `quarz_std_llvm`, `llvm_diamond_total=58`, `74/74` `.so` proc-macros** | **Hybrid LLVM + `lld` backend + Rust 1.101.0 live!** |
-| **Bevy 0.19 + `Alagaësia` Waves 0-10 (`quarz_bevy_probe`)** | `29/29` check, `23/29` `stub-meta` | **`29/29` check · `25/29` `stub-meta` `.rlib` (`11/11` W0-3, `8/11` W4-9, `6/7` W10)** | **`+2` Wave 10 `Alagaësia: World` crates (`alagaesia_world` + `alagaesia_character`)!** |
+| **LLVM IR + `lld` & Proc-Macro `.so` Stack** | Native MIR only | **`17/17` LLVM `-O0`/`-O3`, `102`-sym `quarz_std_llvm`, `llvm_diamond_total=58`, `74/74` `.so` proc-macros** | **Hybrid LLVM + `lld` backend + Rust 1.101.0 live** |
+| **Bevy 0.19 + `Alagaësia` Waves 0-10 (`quarz_bevy_probe`)** | `29/29` check, `23/29` `stub-meta` | **`29/29` check; `25/29` `stub-meta` `.rlib` (`11/11` W0-3, `8/11` W4-9, `6/7` W10)** | **`+2` Wave 10 `Alagaësia: World` crates (`alagaesia_world` + `alagaesia_character`)** |
 | **Canonical 12-Crate `NATIVE_BUILD` / `RUN_PARITY`** | `6/12` / `6/12` (`15.43x`) | **`6/12` / `6/12`** (`15.22x` speedup, `80.00x` smaller) | 6/6 full-green preserved |
-| **Extended 18-Crate Scoreboard (`--extended`)** | `7/18` BUILD, `7/18` PARITY | **`18/18` CHECK · `18/18` LINT · `0 FMT_MISMATCH` · `7/18` BUILD · `7/18` PARITY · `18/18` ORACLE** | 7/7 full-green preserved |
-| **`quarz fmt bench 1024`** / 488 RO `--check` | `344.83 MB/s` | **`331.85 MB/s`** (`30 ms`) · **`0/488` RO diffs** (`754 ms`) | `0/488` RO diffs + `0` `FMT_MISMATCH` on 18 crates |
+| **Extended 18-Crate Scoreboard (`--extended`)** | `7/18` BUILD, `7/18` PARITY | **`18/18` CHECK; `18/18` LINT; `0 FMT_MISMATCH`; `7/18` BUILD; `7/18` PARITY; `18/18` ORACLE** | 7/7 full-green preserved |
+| **`quarz fmt bench 1024`** / 488 RO `--check` | `344.83 MB/s` | **`331.85 MB/s`** (`30 ms`); **`0/488` RO diffs** (`754 ms`) | `0/488` RO diffs + `0` `FMT_MISMATCH` on 18 crates |
 | **`quarz lint --bench 500`** (`301` rules) | `117.6 MB/s` (`300` rules) | **`118.1 MB/s`** (`99 ms`, `301` rules, `18/18` crates.io `PASS`) | +Rust 1.101.0 `let_underscore_drop_guard` rule |
 | Master E2E suite (`quarz e2e-test run`) | `918/918` | **`918/918`** | 100% live E2E pass |
 | Native workspace test suite (`--all-reaching --engine native`) | `2,443/2,443` | **`2,492/2,492`** | **+49 native tests (0 failed, 0 lint)** |
@@ -43,17 +43,17 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ## Wave 33: Live 4-Crate `mir-elf64` Diamond Executable (`exit_code=58`), `17/17` Live `quarz_mir_codegen`, `29/29` Bevy Waves 0-10 `check` (`23/29` `stub-meta` `.rlib`) & 2,443 Native Tests (`feat/w33-unified`, Blood `v0.0.23`)
 
-- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,443/2,443 passed (0 failed)** · `quarz e2e-test run` **918/918 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs** (`768 ms`).
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,443/2,443 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)**; RO corpus `quarz fmt --check` **0/488 diffs** (`768 ms`).
 - **Binaries:** `quarz` (`15 MB`, `--release --opt 3`) + `quarz_bevy_probe` (`677 KB`).
-- **Key Wave 33 breakthroughs:** First live 4-crate diamond workspace compiled in `mode=mir-elf64` (real `quarz_mir_codegen` `ET_REL` `.o` inside `.rlib`) and linked via `quarz_elf_link` into a runnable Linux x86-64 ELF64 binary (`exit_code=58`), `17/17` LIVE `quarz_mir_codegen` tests (3D `Vec3`/`Mat4` SSE2 + two-crate `ET_REL` `.o` cross-crate linking), **`29/29` Bevy 0.19 + `Alagaësia: World` Waves 0-10 `quarz check` PASS** + **`23/29` `mode=stub-meta` `.rlib` `quarz build` PASS** (`11/11` Wave 0-3 incl. `bevy_ecs` 154/154 raw `.rs` files with `0` parse errors, `8/11` Wave 4-9, `4/7` Wave 10; `.qmeta` + ELF64 `.o` symbol/`ret` stubs), and `2,443/2,443` native tests.
+- **Wave 33 highlights:** First live 4-crate diamond workspace compiled in `mode=mir-elf64` (real `quarz_mir_codegen` `ET_REL` `.o` inside `.rlib`) and linked via `quarz_elf_link` into a runnable Linux x86-64 ELF64 binary (`exit_code=58`), `17/17` LIVE `quarz_mir_codegen` tests (3D `Vec3`/`Mat4` SSE2 + two-crate `ET_REL` `.o` cross-crate linking), **`29/29` Bevy 0.19 + `Alagaësia: World` Waves 0-10 `quarz check` PASS** + **`23/29` `mode=stub-meta` `.rlib` `quarz build` PASS** (`11/11` Wave 0-3 incl. `bevy_ecs` 154/154 raw `.rs` files with `0` parse errors, `8/11` Wave 4-9, `4/7` Wave 10; `.qmeta` + ELF64 `.o` symbol/`ret` stubs), and `2,443/2,443` native tests.
 
 | Metric | Wave 32 (`12338de249`) | Wave 33 (`feat/w33-unified`) | Delta / Milestone |
 |---|---:|---:|---|
-| **Multi-Crate `mir-elf64` & `quarz_mir_codegen`** | `14/14` live MIR, `stub-meta` only | **`17/17` live MIR + 4-crate `mir-elf64` diamond (`exit_code=58`)** | **Real machine-code `.rlib` + cross-crate ELF64 link live!** |
-| **Bevy 0.19 + `Alagaësia` Waves 0-10 (`quarz_bevy_probe`)** | `11/11` check, `10/11` W0-3 `stub-meta` | **`29/29` check · `23/29` `stub-meta` `.rlib` (`11/11` W0-3, `8/11` W4-9, `4/7` W10)** | **`bevy_ecs` 154/154 files 0 parse errors (100% Wave 0-3)!** |
+| **Multi-Crate `mir-elf64` & `quarz_mir_codegen`** | `14/14` live MIR, `stub-meta` only | **`17/17` live MIR + 4-crate `mir-elf64` diamond (`exit_code=58`)** | **Real machine-code `.rlib` + cross-crate ELF64 link live** |
+| **Bevy 0.19 + `Alagaësia` Waves 0-10 (`quarz_bevy_probe`)** | `11/11` check, `10/11` W0-3 `stub-meta` | **`29/29` check; `23/29` `stub-meta` `.rlib` (`11/11` W0-3, `8/11` W4-9, `4/7` W10)** | **`bevy_ecs` 154/154 files 0 parse errors (100% Wave 0-3)** |
 | **Canonical 12-Crate `NATIVE_BUILD` / `RUN_PARITY`** | `6/12` / `6/12` (`16.28x`) | **`6/12` / `6/12`** (`15.43x` speedup, `80.00x` smaller) | 6/6 full-green preserved |
-| **Extended 18-Crate Scoreboard (`--extended`)** | `7/18` BUILD, `7/18` PARITY | **`18/18` CHECK · `18/18` LINT · `0 FMT_MISMATCH` · `7/18` BUILD · `7/18` PARITY · `18/18` ORACLE** | 7/7 full-green preserved + 10 target blockers cleared |
-| **`quarz fmt bench 1024`** / 488 RO `--check` | `358.98 MB/s` | **`344.83 MB/s`** (`29 ms`) · **`0/488` RO diffs** (`768 ms`) | `0/488` RO diffs + `0` `FMT_MISMATCH` on 18 crates |
+| **Extended 18-Crate Scoreboard (`--extended`)** | `7/18` BUILD, `7/18` PARITY | **`18/18` CHECK; `18/18` LINT; `0 FMT_MISMATCH`; `7/18` BUILD; `7/18` PARITY; `18/18` ORACLE** | 7/7 full-green preserved + 10 target blockers cleared |
+| **`quarz fmt bench 1024`** / 488 RO `--check` | `358.98 MB/s` | **`344.83 MB/s`** (`29 ms`); **`0/488` RO diffs** (`768 ms`) | `0/488` RO diffs + `0` `FMT_MISMATCH` on 18 crates |
 | **`quarz lint --bench 500`** (300 Clippy rules) | `118.9 MB/s` | **`117.6 MB/s`** (`99 ms`, `18/18` crates.io `PASS`) | 0 workspace lint findings |
 | Master E2E suite (`quarz e2e-test run`) | `918/918` | **`918/918`** | 100% live E2E pass |
 | Native workspace test suite (`--all-reaching --engine native`) | `2,417/2,417` | **`2,443/2,443`** | **+26 native tests (0 failed, 0 lint)** |
@@ -62,35 +62,35 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ## Wave 32: `11/11` Bevy 0.19 `check` + `10/11` `.rlib` (`.qmeta` + `.o` stub) `build`, `14/14` Live `quarz_mir_codegen` & 2,417 Native Tests (`feat/w32-unified`, Blood `v0.0.23`)
 
-- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,417/2,417 passed (0 failed)** · `quarz e2e-test run` **918/918 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs** (`893 ms`).
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,417/2,417 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)**; RO corpus `quarz fmt --check` **0/488 diffs** (`893 ms`).
 - **Binaries:** `quarz` (`14 MB`, `--release --opt 3`) + `quarz_bevy_probe` (`607 KB`).
-- **Key Wave 32 breakthroughs:** **`11/11` Bevy 0.19 Wave 0-3 `quarz check` PASS** + **`10/11` `.rlib` `quarz build` PASS** (Unix `!<arch>` archives bundling parsed `.qmeta` export metadata + ELF64 `.o` symbol/`ret` stubs across `294,123` LOC parsed for `bytemuck`, `fixedbitset`, `foldhash`, `glam`, `thiserror`, `hashbrown`, `bevy_ptr`, `bevy_platform`, `bevy_utils`, `bevy_math`, not yet full compiled x86-64 function bodies; only `bevy_ecs` remaining with `parse_errors=43`), `quarz check --workspace` live on 570-pkg / 30-wave Bevy workspace, **`14/14` LIVE `quarz_mir_codegen`** ELF64 tests (incl. FNV-1a, Adler32, Bitflags, Byteorder+`?`, `Vec`/`String`, dynamic `libm.so.6` FFI), and **2,400+ native test milestone** (`2,417/2,417`).
+- **Wave 32 highlights:** **`11/11` Bevy 0.19 Wave 0-3 `quarz check` PASS** + **`10/11` `.rlib` `quarz build` PASS** (Unix `!<arch>` archives bundling parsed `.qmeta` export metadata + ELF64 `.o` symbol/`ret` stubs across `294,123` LOC parsed for `bytemuck`, `fixedbitset`, `foldhash`, `glam`, `thiserror`, `hashbrown`, `bevy_ptr`, `bevy_platform`, `bevy_utils`, `bevy_math`, function bodies remain stubbed; only `bevy_ecs` remaining with `parse_errors=43`), `quarz check --workspace` live on 570-pkg / 30-wave Bevy workspace, **`14/14` LIVE `quarz_mir_codegen`** ELF64 tests (incl. FNV-1a, Adler32, Bitflags, Byteorder+`?`, `Vec`/`String`, dynamic `libm.so.6` FFI), and **2,400+ native test milestone** (`2,417/2,417`).
 
 | Metric | Wave 31 (`54d1d56340`) | Wave 32 (`feat/w32-unified`) | Delta / Milestone |
 |---|---:|---:|---|
-| **Bevy 0.19 Wave 0-3 Probe (`quarz_bevy_probe`)** | `10/11` check, `0/11` build | **`11/11` check · `10/11` `.rlib` (`.qmeta` + `.o` stub) build** | **100% Waves 0-2 `.rlib` metadata+stub green + `570`-unit workspace check!** |
-| **`quarz_mir_codegen` Live ELF64 Tests** | `8/8` | **`14/14`** (incl. `libm.so.6` FFI) | **+6 real-crate & dynamic FFI live tests!** |
+| **Bevy 0.19 Wave 0-3 Probe (`quarz_bevy_probe`)** | `10/11` check, `0/11` build | **`11/11` check; `10/11` `.rlib` (`.qmeta` + `.o` stub) build** | **100% Waves 0-2 `.rlib` metadata+stub green + `570`-unit workspace check** |
+| **`quarz_mir_codegen` Live ELF64 Tests** | `8/8` | **`14/14`** (incl. `libm.so.6` FFI) | **+6 real-crate & dynamic FFI live tests** |
 | **Canonical 12-Crate `NATIVE_BUILD` / `RUN_PARITY`** | `6/12` / `6/12` (`16.21x`) | **`6/12` / `6/12`** (`16.28x` speedup, `80.00x` smaller) | 6/6 full-green preserved (`cfg-if` `22.3x`) |
-| **Extended 18-Crate Scoreboard (`--extended`)** | `7/18` BUILD, `7/18` PARITY | **`18/18` CHECK · `18/18` LINT · `0 FMT_MISMATCH` · `7/18` BUILD · `7/18` PARITY · `18/18` ORACLE** | 7/7 full-green preserved + 10 target blockers cleared |
-| **`quarz fmt bench 1024`** / 488 RO `--check` | `359.59 MB/s` | **`358.98 MB/s`** (`27 ms`) · **`0/488` RO diffs** (`893 ms`) | `0/488` RO diffs + `0` `FMT_MISMATCH` on 18 crates |
+| **Extended 18-Crate Scoreboard (`--extended`)** | `7/18` BUILD, `7/18` PARITY | **`18/18` CHECK; `18/18` LINT; `0 FMT_MISMATCH`; `7/18` BUILD; `7/18` PARITY; `18/18` ORACLE** | 7/7 full-green preserved + 10 target blockers cleared |
+| **`quarz fmt bench 1024`** / 488 RO `--check` | `359.59 MB/s` | **`358.98 MB/s`** (`27 ms`); **`0/488` RO diffs** (`893 ms`) | `0/488` RO diffs + `0` `FMT_MISMATCH` on 18 crates |
 | **`quarz lint --bench 500`** (300 Clippy rules) | `129.0 MB/s` | **`118.9 MB/s`** (`98 ms`, `18/18` crates.io `PASS`) | 0 workspace lint findings |
 | Master E2E suite (`quarz e2e-test run`) | `918/918` | **`918/918`** | 100% live E2E pass |
-| Native workspace test suite (`--all-reaching --engine native`) | `2,387/2,387` | **`2,417/2,417`** | **+30 native tests (2,400+ milestone!)** |
+| Native workspace test suite (`--all-reaching --engine native`) | `2,387/2,387` | **`2,417/2,417`** | **+30 native tests (2,400+ milestone)** |
 
 ---
 
 ## Wave 31: `quarz_workspace_builder` + `quarz_mir_codegen` + Distro-Agnostic Dynamic ELF64 + `quarz_bevy_probe`, `129.0 MB/s` Peak Lint & 2,387 Tests (`feat/w31-unified`, Blood `v0.0.23`)
 
-- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,387/2,387 passed (0 failed)** · `quarz e2e-test run` **918/918 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs** (`1,142 ms`).
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,387/2,387 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)**; RO corpus `quarz fmt --check` **0/488 diffs** (`1,142 ms`).
 - **Binary:** `quarz` (`14 MB`, `--release --opt 3`).
-- **Key Wave 31 breakthroughs:** `quarz_workspace_builder` (570-pkg Bevy 0.19 DAG + `build.rs` + proc-macro + `.rlib` cache), `quarz_mir_codegen` (zero-string-rewrite AST -> Typeck -> HIR/MIR -> x86-64 ELF64 with 8/8 live Linux execution tests), distro-agnostic dynamic ELF64 `DT_NEEDED`/PLT/GOT (`libc`/`libm`/`libvulkan`/`libwayland-client`, 18/18 live tests), `quarz_bevy_probe` (`10/11` Bevy 0.19 Wave 0-3 `quarz check` pass), new peak lint **`129.0 MB/s`**, and 7/7 full-green crates preserved (`6/12` canonical `16.21x` / `81.49x`, `7/18` extended `14.53x` / `71.50x`).
+- **Wave 31 highlights:** `quarz_workspace_builder` (570-pkg Bevy 0.19 DAG + `build.rs` + proc-macro + `.rlib` cache), `quarz_mir_codegen` (zero-string-rewrite AST -> Typeck -> HIR/MIR -> x86-64 ELF64 with 8/8 live Linux execution tests), distro-agnostic dynamic ELF64 `DT_NEEDED`/PLT/GOT (`libc`/`libm`/`libvulkan`/`libwayland-client`, 18/18 live tests), `quarz_bevy_probe` (`10/11` Bevy 0.19 Wave 0-3 `quarz check` pass), new peak lint **`129.0 MB/s`**, and 7/7 full-green crates preserved (`6/12` canonical `16.21x` / `81.49x`, `7/18` extended `14.53x` / `71.50x`).
 
 | Metric | Wave 30 (`25be53c2b2`) | Wave 31 (`feat/w31-unified`) | Delta / Milestone |
 |---|---:|---:|---|
 | **Canonical 12-Crate `NATIVE_BUILD` / `RUN_PARITY`** | `6/12` / `6/12` (`17.04x`) | **`6/12` / `6/12`** (`16.21x` speedup, `81.49x` smaller) | 6/6 full-green preserved (`once_cell` `22.4x` peak) |
-| **Extended 18-Crate Scoreboard (`--extended`)** | `7/18` BUILD, `7/18` PARITY | **`18/18` CHECK · `18/18` LINT · `0 FMT_MISMATCH` · `7/18` BUILD · `7/18` PARITY · `18/18` ORACLE** | 7/7 full-green preserved + 6 target crates advanced |
-| **`quarz fmt bench 1024`** / 488 RO `--check` | `348.61 MB/s` | **`359.59 MB/s`** (`27 ms`) · **`0/488` RO diffs** | **+3.1% faster**, `0/488` RO diffs |
-| **`quarz lint --bench 500`** (300 Clippy rules) | `125.6 MB/s` | **`129.0 MB/s`** (`90 ms`, `18/18` crates.io `PASS`) | **New peak `129.0 MB/s` (+2.7%!)** |
+| **Extended 18-Crate Scoreboard (`--extended`)** | `7/18` BUILD, `7/18` PARITY | **`18/18` CHECK; `18/18` LINT; `0 FMT_MISMATCH`; `7/18` BUILD; `7/18` PARITY; `18/18` ORACLE** | 7/7 full-green preserved + 6 target crates advanced |
+| **`quarz fmt bench 1024`** / 488 RO `--check` | `348.61 MB/s` | **`359.59 MB/s`** (`27 ms`); **`0/488` RO diffs** | **+3.1% faster**, `0/488` RO diffs |
+| **`quarz lint --bench 500`** (300 Clippy rules) | `125.6 MB/s` | **`129.0 MB/s`** (`90 ms`, `18/18` crates.io `PASS`) | **New peak `129.0 MB/s` (+2.7%)** |
 | Master E2E suite (`quarz e2e-test run`) | `918/918` | **`918/918`** | 100% live E2E pass |
 | Native workspace test suite (`--all-reaching --engine native`) | `2,352/2,352` | **`2,387/2,387`** | **+35 native tests (0 failed, 0 lint)** |
 
@@ -98,15 +98,15 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ## Wave 30: `6/12` Canonical (`7/18` Extended) Full-Green `RUN_PARITY`, 6 Real-Compiler Engine Packages, 2,352 Tests & 918/918 E2E (`feat/w30-unified`, Blood `v0.0.23`)
 
-- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,352/2,352 passed (0 failed)** · `quarz e2e-test run` **918/918 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs** (`753 ms`).
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,352/2,352 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)**; RO corpus `quarz fmt --check` **0/488 diffs** (`753 ms`).
 - **Binary:** `quarz` (`13 MB`, `--release --opt 3`).
-- **Key Wave 30 breakthroughs:** **`6/12` canonical (`7/18` extended) full-green `NATIVE_BUILD + RUN_PARITY`** (`bitflags 2.9.0` `17/253 ms` `14.9x`, `once_cell 1.21.3` `10/199 ms` `19.9x`, `byteorder 1.5.0` `32/214 ms` `6.7x`; canonical `17.04x` mean speedup / `81.49x` smaller; extended `15.77x` / `71.50x`), 6 new real-compiler engine packages (`quarz_cargo_graph`, `quarz_rust_typeck`, `quarz_proc_macro_host`, `quarz_std_catalog`, `quarz_crate_cache`, `quarz_hir_mir`), and clean pure-vector SVG logo (`docs/assets/quarz-header.svg`).
+- **Wave 30 highlights:** **`6/12` canonical (`7/18` extended) full-green `NATIVE_BUILD + RUN_PARITY`** (`bitflags 2.9.0` `17/253 ms` `14.9x`, `once_cell 1.21.3` `10/199 ms` `19.9x`, `byteorder 1.5.0` `32/214 ms` `6.7x`; canonical `17.04x` mean speedup / `81.49x` smaller; extended `15.77x` / `71.50x`), 6 new real-compiler engine packages (`quarz_cargo_graph`, `quarz_rust_typeck`, `quarz_proc_macro_host`, `quarz_std_catalog`, `quarz_crate_cache`, `quarz_hir_mir`), and clean pure-vector SVG logo (`docs/assets/quarz-header.svg`).
 
 | Metric | Wave 29 (`6ccdb7fd0d`) | Wave 30 (`feat/w30-unified`) | Delta / Milestone |
 |---|---:|---:|---|
-| **Canonical 12-Crate `NATIVE_BUILD` / `RUN_PARITY`** | `5/12` / `4/12` (`18.09x`) | **`6/12` / `6/12`** (`17.04x` speedup, `81.49x` smaller) | **`+2` full-green canonical crates (`bitflags`, `once_cell`)!** |
-| **Extended 18-Crate Scoreboard (`--extended`)** | `6/18` BUILD, `4/18` PARITY | **`18/18` CHECK · `18/18` LINT · `0 FMT_MISMATCH` · `7/18` BUILD · `7/18` PARITY · `18/18` ORACLE** | **`+3` full-green `RUN_PARITY` crates (`+byteorder`)!** |
-| **`quarz fmt bench 1024`** / 488 RO `--check` | `356.60 MB/s` | **`348.61 MB/s`** (`28 ms`) · **`0/488` RO diffs** (`753 ms`) | `0/488` RO diffs + `0` `FMT_MISMATCH` on 18 crates |
+| **Canonical 12-Crate `NATIVE_BUILD` / `RUN_PARITY`** | `5/12` / `4/12` (`18.09x`) | **`6/12` / `6/12`** (`17.04x` speedup, `81.49x` smaller) | **`+2` full-green canonical crates (`bitflags`, `once_cell`)** |
+| **Extended 18-Crate Scoreboard (`--extended`)** | `6/18` BUILD, `4/18` PARITY | **`18/18` CHECK; `18/18` LINT; `0 FMT_MISMATCH`; `7/18` BUILD; `7/18` PARITY; `18/18` ORACLE** | **`+3` full-green `RUN_PARITY` crates (`+byteorder`)** |
+| **`quarz fmt bench 1024`** / 488 RO `--check` | `356.60 MB/s` | **`348.61 MB/s`** (`28 ms`); **`0/488` RO diffs** (`753 ms`) | `0/488` RO diffs + `0` `FMT_MISMATCH` on 18 crates |
 | **`quarz lint --bench 500`** (300 Clippy rules) | `117.5 MB/s` | **`125.6 MB/s`** (`93 ms`, `18/18` crates.io `PASS`) | **+6.9% faster**, 0 workspace lint findings |
 | Master E2E suite (`quarz e2e-test run`) | `918/918` | **`918/918`** | 100% live E2E pass |
 | Native workspace test suite (`--all-reaching --engine native`) | `2,252/2,252` | **`2,352/2,352`** | **+100 native tests (0 failed, 0 lint)** |
@@ -115,51 +115,51 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ## Wave 29: `18/18` `CHECK`, `0 FMT_MISMATCH` Across 18 Crates, `5/12` (`6/18`) Live `NATIVE_BUILD`, 2,252 Tests & 918/918 E2E (`feat/w29-unified`, Blood `v0.0.23`)
 
-- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,252/2,252 passed (0 failed)** · `quarz e2e-test run` **918/918 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs**.
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,252/2,252 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)**; RO corpus `quarz fmt --check` **0/488 diffs**.
 - **Binary:** `quarz` (`13 MB`, `--release --opt 3`).
-- **Key Wave 29 breakthroughs:** **`18/18` `CHECK` (100%)**, **`18/18` `LINT` (100%)**, **`0 FMT_MISMATCH` across all 18 crates** (`16/18` PASS + `2 UPSTREAM_UNFMT`), **`5/12` canonical (`6/18` extended) live `NATIVE_BUILD`** (`once_cell 1.21.3` `10/214 ms` `21.4x`, `byteorder 1.5.0` `30/213 ms` `7.1x`, canonical `mean_build_speedup` **`18.09x`**, `mean_size_ratio` **`82.95x`**), 900+ E2E milestone (**918/918**), `tier4_crates_lower.blood`, and Public Release Package (MIT `LICENSE`, `README.md` w/ header banner, `skills/quarz/`, `docs/{GETTING_STARTED,CLI_REFERENCE}.md`).
+- **Wave 29 highlights:** **`18/18` `CHECK` (100%)**, **`18/18` `LINT` (100%)**, **`0 FMT_MISMATCH` across all 18 crates** (`16/18` PASS + `2 UPSTREAM_UNFMT`), **`5/12` canonical (`6/18` extended) live `NATIVE_BUILD`** (`once_cell 1.21.3` `10/214 ms` `21.4x`, `byteorder 1.5.0` `30/213 ms` `7.1x`, canonical `mean_build_speedup` **`18.09x`**, `mean_size_ratio` **`82.95x`**), 900+ E2E milestone (**918/918**), `tier4_crates_lower.blood`, and Public Release Package (MIT `LICENSE`, `README.md` w/ header banner, `skills/quarz/`, `docs/{GETTING_STARTED,CLI_REFERENCE}.md`).
 
 | Metric | Wave 28 (`794ebe3399`) | Wave 29 (`feat/w29-unified`) | Delta / Milestone |
 |---|---:|---:|---|
-| **Canonical 12-Crate `NATIVE_BUILD` / `RUN_PARITY`** | `4/12` / `4/12` (`17.62x`) | **`5/12` / `4/12`** (`18.09x` speedup, `82.95x` smaller) | **`+1` canonical build (`once_cell 1.21.3`)!** |
-| **Extended 18-Crate Scoreboard (`--extended`)** | `17/18` CHECK, `1` FMT_MISMATCH, `4/18` BUILD | **`18/18` CHECK · `18/18` LINT · `0 FMT_MISMATCH` · `6/18` BUILD · `18/18` ORACLE** | **`+2` extended builds (`once_cell` + `byteorder`)!** |
-| **`quarz fmt bench 1024`** / 488 RO `--check` | `353.33 MB/s` | **`356.60 MB/s`** (`28 ms`) · **`0/488` RO diffs** | `0/488` RO diffs + `0` `FMT_MISMATCH` on 18 crates |
+| **Canonical 12-Crate `NATIVE_BUILD` / `RUN_PARITY`** | `4/12` / `4/12` (`17.62x`) | **`5/12` / `4/12`** (`18.09x` speedup, `82.95x` smaller) | **`+1` canonical build (`once_cell 1.21.3`)** |
+| **Extended 18-Crate Scoreboard (`--extended`)** | `17/18` CHECK, `1` FMT_MISMATCH, `4/18` BUILD | **`18/18` CHECK; `18/18` LINT; `0 FMT_MISMATCH`; `6/18` BUILD; `18/18` ORACLE** | **`+2` extended builds (`once_cell` + `byteorder`)** |
+| **`quarz fmt bench 1024`** / 488 RO `--check` | `353.33 MB/s` | **`356.60 MB/s`** (`28 ms`); **`0/488` RO diffs** | `0/488` RO diffs + `0` `FMT_MISMATCH` on 18 crates |
 | **`quarz lint --bench 500`** (300 Clippy rules) | `125.7 MB/s` | **`117.5 MB/s`** (`99 ms`, `18/18` crates.io `PASS`) | 0 workspace lint findings |
-| Master E2E suite (`quarz e2e-test run`) | `854/854` | **`918/918`** | **+64 live E2E cases (900+ milestone!)** |
+| Master E2E suite (`quarz e2e-test run`) | `854/854` | **`918/918`** | **+64 live E2E cases (900+ milestone)** |
 | Native workspace test suite (`--all-reaching --engine native`) | `2,216/2,216` | **`2,252/2,252`** | **+36 native tests (0 failed, 0 lint)** |
 
 ---
 
 ## Wave 28 - 2,216 Native Tests, 854/854 E2E, `17.62×` Mean Speedup on 4/12 Live Green Crates & 18-Crate `--extended` Scoreboard (`feat/w28-unified`, Blood `v0.0.23`)
 
-- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,216/2,216 passed (0 failed)** · `quarz e2e-test run` **854/854 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs**.
-- **Binary:** `/home/cinder/.local/bin/{quarz,quarz-blood}` (`13 MB`, `--release --opt 3`).
-- **Key Wave 28 breakthroughs:** 2,200+ native test milestone (**2,216/2,216**) + 850+ E2E milestone (**854/854**), **`17.62×` mean speedup** (`42 ms` vs `615 ms` `rustc`, **`76.38×` smaller**) on 4/12 live green unmodified crates (`cfg-if` `23.0×`, `fnv` `20.6×`, `adler2` `18.7×`, `unicode-ident` `8.3×`), new 18-crate `--extended` Tier-4 ecosystem scoreboard (`FETCH 18/18`, `CHECK 17/18`, `LINT 18/18`, `FMT 15/18`, **`RUSTC_ORACLE 18/18`**), `tier3_serde_lower.blood` guard-wired, `match` ranges/OR/guards + `Option`/`Result` methods, and `itoa`/`hex`/`ryu`/`memchr`/`bitflags` cleared all parsing into codegen!
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,216/2,216 passed (0 failed)**; `quarz e2e-test run` **854/854 passed (0 failed)**; RO corpus `quarz fmt --check` **0/488 diffs**.
+- **Binary:** `$HOME/.local/bin/{quarz,quarz-blood}` (`13 MB`, `--release --opt 3`).
+- **Wave 28 highlights:** 2,200+ native test milestone (**2,216/2,216**) + 850+ E2E milestone (**854/854**), **`17.62×` mean speedup** (`42 ms` vs `615 ms` `rustc`, **`76.38×` smaller**) on 4/12 live green unmodified crates (`cfg-if` `23.0×`, `fnv` `20.6×`, `adler2` `18.7×`, `unicode-ident` `8.3×`), new 18-crate `--extended` Tier-4 ecosystem scoreboard (`FETCH 18/18`, `CHECK 17/18`, `LINT 18/18`, `FMT 15/18`, **`RUSTC_ORACLE 18/18`**), `tier3_serde_lower.blood` guard-wired, `match` ranges/OR/guards + `Option`/`Result` methods, and `itoa`/`hex`/`ryu`/`memchr`/`bitflags` cleared all parsing into codegen
 
 | Metric | Wave 27 (`3410a691eb`) | Wave 28 (`feat/w28-unified`) | Delta / Milestone |
 |---|---:|---:|---|
-| **Live Crates.io `NATIVE_BUILD` / `RUN_PARITY`** | `4/12` (`49` vs `603 ms`, `16.30×`) | **`4/12`** (**`42` vs `615 ms`**, **`17.62×` mean speedup**, `76.38×` smaller) | **+8.1% faster compile (`49 -> 42 ms`)!** |
-| **Extended 18-Crate Scoreboard (`--extended`)** | - | **FETCH `18/18` · CHECK `17/18` · LINT `18/18` · FMT `15/18` · ORACLE `18/18`** | 6 new Tier-4 ecosystem crates live |
-| **`quarz fmt bench 1024`** / 488 RO `--check` | `369.16 MB/s` | **`353.33 MB/s`** (`28 ms`) · **`0/488` RO diffs** | `0/488` RO diffs + `0` canonical `FMT_MISMATCH` |
+| **Live Crates.io `NATIVE_BUILD` / `RUN_PARITY`** | `4/12` (`49` vs `603 ms`, `16.30×`) | **`4/12`** (**`42` vs `615 ms`**, **`17.62×` mean speedup**, `76.38×` smaller) | **+8.1% faster compile (`49 -> 42 ms`)** |
+| **Extended 18-Crate Scoreboard (`--extended`)** | - | **FETCH `18/18`; CHECK `17/18`; LINT `18/18`; FMT `15/18`; ORACLE `18/18`** | 6 new Tier-4 ecosystem crates live |
+| **`quarz fmt bench 1024`** / 488 RO `--check` | `369.16 MB/s` | **`353.33 MB/s`** (`28 ms`); **`0/488` RO diffs** | `0/488` RO diffs + `0` canonical `FMT_MISMATCH` |
 | **`quarz lint --bench 500`** (300 Clippy rules) | `128.4 MB/s` | **`125.7 MB/s`** (`93 ms`, `18/18` crates.io `PASS`) | 0 workspace lint findings |
-| Master E2E suite (`quarz e2e-test run`) | `790/790` | **`854/854`** | **+64 live E2E cases (850+ milestone!)** |
-| Native workspace test suite (`--all-reaching --engine native`) | `2,185/2,185` | **`2,216/2,216`** | **+31 native tests (2,200+ milestone!)** |
+| Master E2E suite (`quarz e2e-test run`) | `790/790` | **`854/854`** | **+64 live E2E cases (850+ milestone)** |
+| Native workspace test suite (`--all-reaching --engine native`) | `2,185/2,185` | **`2,216/2,216`** | **+31 native tests (2,200+ milestone)** |
 
 ---
 
 ## Wave 27 - 4/12 Live Unmodified Crates.io `NATIVE_BUILD` + `RUN_PARITY` (`cfg-if`, `fnv`, `adler2`, `unicode-ident` - `16.30×` Mean Speedup / `76.38×` Smaller), 2,185 Tests & 790/790 E2E (`feat/w27-unified`, Blood `v0.0.23`)
 
-- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,185/2,185 passed (0 failed)** · `quarz e2e-test run` **790/790 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs**.
-- **Binary:** `/home/cinder/.local/bin/{quarz,quarz-blood}` (`13 MB`, `--release --opt 3`).
-- **Key Wave 27 breakthroughs:** 4/12 live unmodified crates.io crates hit full `NATIVE_BUILD: PASS` + `RUN_PARITY: PASS` vs `rustc 1.95.0` (`cfg-if 1.0.0` `6/136 ms` `22.7×`, `fnv 1.0.7` `8/147 ms` `18.4×`, `adler2 2.0.0` `9/163 ms` `18.1×`, Tier-2 `unicode-ident 1.0.18` `26/157 ms` `6.0×`; **`49` vs `603 ms` total**, **`16.30×` mean speedup**, **`76.38×` mean smaller binary**), `tier3_memchr_lower.blood`, `FnMeta.returns_bool` + `println!` bool calls, `--only`/`--tier` scoreboard filters + `HeadToHeadSummary`.
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,185/2,185 passed (0 failed)**; `quarz e2e-test run` **790/790 passed (0 failed)**; RO corpus `quarz fmt --check` **0/488 diffs**.
+- **Binary:** `$HOME/.local/bin/{quarz,quarz-blood}` (`13 MB`, `--release --opt 3`).
+- **Wave 27 highlights:** 4/12 live unmodified crates.io crates hit full `NATIVE_BUILD: PASS` + `RUN_PARITY: PASS` vs `rustc 1.95.0` (`cfg-if 1.0.0` `6/136 ms` `22.7×`, `fnv 1.0.7` `8/147 ms` `18.4×`, `adler2 2.0.0` `9/163 ms` `18.1×`, Tier-2 `unicode-ident 1.0.18` `26/157 ms` `6.0×`; **`49` vs `603 ms` total**, **`16.30×` mean speedup**, **`76.38×` mean smaller binary**), `tier3_memchr_lower.blood`, `FnMeta.returns_bool` + `println!` bool calls, `--only`/`--tier` scoreboard filters + `HeadToHeadSummary`.
 
 | Metric | Wave 26 (`57faa14a90`) | Wave 27 (`feat/w27-unified`) | Delta / Milestone |
 |---|---:|---:|---|
-| **Live Crates.io `NATIVE_BUILD` / `RUN_PARITY`** | `1/12` / `1/12` | **`4/12` / `4/12`** (`cfg-if`, `fnv`, `adler2`, `unicode-ident`) | **`+3` live crates (`16.30×` mean speedup, `76.38×` smaller!)** |
+| **Live Crates.io `NATIVE_BUILD` / `RUN_PARITY`** | `1/12` / `1/12` | **`4/12` / `4/12`** (`cfg-if`, `fnv`, `adler2`, `unicode-ident`) | **`+3` live crates (`16.30×` mean speedup, `76.38×` smaller)** |
 | **Crates.io `FMT_MISMATCH` / `RUSTC_ORACLE`** | `0` / `12/12` | **`0`** (`10/12` PASS + `2 UPSTREAM_UNFMT`) / **`12/12`** | 0 mismatches & 100% `rustc` oracle |
 | **Crates.io `FETCH` / `CHECK` / `LINT`** | `12/12` / `12/12` / `12/12` | **`12/12` / `12/12` / `12/12`** | 100% across all 12 crates |
-| **`quarz fmt bench 1024`** / 488 RO `--check` | `362.91 MB/s` | **`369.16 MB/s`** (`27 ms`) · **`0/488` RO diffs** | **+1.7% faster**, `0/488` RO diffs |
-| **`quarz lint --bench 500`** (300 Clippy rules) | `124.6 MB/s` | **`128.4 MB/s`** (`91 ms`, `12/12` crates.io `PASS`) | **New peak `128.4 MB/s` (+3.0%!)** |
+| **`quarz fmt bench 1024`** / 488 RO `--check` | `362.91 MB/s` | **`369.16 MB/s`** (`27 ms`); **`0/488` RO diffs** | **+1.7% faster**, `0/488` RO diffs |
+| **`quarz lint --bench 500`** (300 Clippy rules) | `124.6 MB/s` | **`128.4 MB/s`** (`91 ms`, `12/12` crates.io `PASS`) | **New peak `128.4 MB/s` (+3.0%)** |
 | Master E2E suite (`quarz e2e-test run`) | `734/734` | **`790/790`** | **+56 live E2E cases** |
 | Native workspace test suite (`--all-reaching --engine native`) | `2,148/2,148` | **`2,185/2,185`** | **+37 native tests (0 failed, 0 lint)** |
 
@@ -167,16 +167,16 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ## Wave 26 - First Live Unmodified Crates.io `NATIVE_BUILD` + `RUN_PARITY` (`cfg-if 1.0.0`, `23.2×` Faster / `118.1×` Smaller), `0 FMT_MISMATCH`, `12/12 RUSTC_ORACLE`, 2,148 Tests & 734/734 E2E (`feat/w26-unified`, Blood `v0.0.23`)
 
-- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,148/2,148 passed (0 failed)** · `quarz e2e-test run` **734/734 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs**.
-- **Binary:** `/home/cinder/.local/bin/{quarz,quarz-blood}` (`13 MB`, `--release --opt 3`).
-- **Key Wave 26 breakthroughs:** First live unmodified crates.io `NATIVE_BUILD` + `RUN_PARITY` (`cfg-if 1.0.0`: `6 ms` vs `139 ms` `rustc` = **`23.2×` faster**, `4,616 B` vs `545,200 B` = **`118.1×` smaller**), **`0 FMT_MISMATCH`** across all 12 crates, **`12/12 RUSTC_ORACLE`** timed head-to-head scoreboard, `crate_codegen_prep.blood` + `rodata_const_arrays.blood` + `tier2_*.blood`, UTF-8 char-boundary safety across `stdlib_lower`/`core_int_lower`/`std_sync_path_lower`/`async_format_lower`, and `fnv`/`adler2` tuple-struct/cast/from unlocks.
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,148/2,148 passed (0 failed)**; `quarz e2e-test run` **734/734 passed (0 failed)**; RO corpus `quarz fmt --check` **0/488 diffs**.
+- **Binary:** `$HOME/.local/bin/{quarz,quarz-blood}` (`13 MB`, `--release --opt 3`).
+- **Wave 26 highlights:** First live unmodified crates.io `NATIVE_BUILD` + `RUN_PARITY` (`cfg-if 1.0.0`: `6 ms` vs `139 ms` `rustc` = **`23.2×` faster**, `4,616 B` vs `545,200 B` = **`118.1×` smaller**), **`0 FMT_MISMATCH`** across all 12 crates, **`12/12 RUSTC_ORACLE`** timed head-to-head scoreboard, `crate_codegen_prep.blood` + `rodata_const_arrays.blood` + `tier2_*.blood`, UTF-8 char-boundary safety across `stdlib_lower`/`core_int_lower`/`std_sync_path_lower`/`async_format_lower`, and `fnv`/`adler2` tuple-struct/cast/from unlocks.
 
 | Metric | Wave 25 (`8014fe29d5`) | Wave 26 (`feat/w26-unified`) | Delta / Milestone |
 |---|---:|---:|---|
-| **Live Crates.io `NATIVE_BUILD` / `RUN_PARITY`** | `0/12` / `0/12` | **`1/12` / `1/12`** (`cfg-if 1.0.0`: `6 ms`, `4,616 B`) | **`23.2×` faster & `118.1×` smaller than `rustc 1.95.0`!** |
-| **Crates.io `FMT_MISMATCH` / `RUSTC_ORACLE`** | `1` / `3/12` | **`0`** (`10/12` PASS + `2 UPSTREAM_UNFMT`) / **`12/12`** | **0 mismatches & 100% `rustc` oracle!** |
+| **Live Crates.io `NATIVE_BUILD` / `RUN_PARITY`** | `0/12` / `0/12` | **`1/12` / `1/12`** (`cfg-if 1.0.0`: `6 ms`, `4,616 B`) | **`23.2×` faster & `118.1×` smaller than `rustc 1.95.0`** |
+| **Crates.io `FMT_MISMATCH` / `RUSTC_ORACLE`** | `1` / `3/12` | **`0`** (`10/12` PASS + `2 UPSTREAM_UNFMT`) / **`12/12`** | **0 mismatches & 100% `rustc` oracle** |
 | **Crates.io `FETCH` / `CHECK` / `LINT`** | `12/12` / `12/12` / `12/12` | **`12/12` / `12/12` / `12/12`** | 100% across all 12 crates |
-| **`quarz fmt bench 1024`** / 488 RO `--check` | `379.15 MB/s` | **`362.91 MB/s`** (`27 ms`) · **`0/488` RO diffs** | Zero diffs on 488 RO files |
+| **`quarz fmt bench 1024`** / 488 RO `--check` | `379.15 MB/s` | **`362.91 MB/s`** (`27 ms`); **`0/488` RO diffs** | 0 diffs on 488 RO files |
 | **`quarz lint --bench 500`** (300 Clippy rules) | `121.5 MB/s` | **`124.6 MB/s`** (`94 ms`, `12/12` crates.io `PASS`) | **+2.5% faster** |
 | Master E2E suite (`quarz e2e-test run`) | `678/678` | **`734/734`** | **+56 live E2E cases** |
 | Native workspace test suite (`--all-reaching --engine native`) | `2,074/2,074` | **`2,148/2,148`** | **+74 native tests (0 failed, 0 lint)** |
@@ -185,31 +185,31 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ## Wave 25 - 12/12 Unmodified Crates.io `CHECK`, 10/12 `FMT`, 379 MB/s `fmt`, 2,074 Native Tests & 678/678 E2E (`feat/w25-unified`, Blood `v0.0.23`)
 
-- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **2,074/2,074 passed (0 failed)** · `quarz e2e-test run` **678/678 passed (0 failed)** · RO corpus `quarz fmt --check` **0/488 diffs**.
-- **Binary:** `/home/cinder/.local/bin/{quarz,quarz-blood}` (`12 MB`, `--release --opt 3`).
-- **Key Wave 25 breakthroughs:** 188/188 `.rs` files parsed with `0` errors across all 12 unmodified crates.io crates, `0` borrowck false positives across all 188 files, `quarz check` fixed to parse clean source + use `quarz_lint_core` (300 rules), `#[path = "..."]` module loading + `tier1_lower.blood` + `raw_ptr_lower.blood` + `lowlevel_mem_lower.blood`, and Scoreboard v2 (`--check-rustfmt --verify-rustc`).
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,074/2,074 passed (0 failed)**; `quarz e2e-test run` **678/678 passed (0 failed)**; RO corpus `quarz fmt --check` **0/488 diffs**.
+- **Binary:** `$HOME/.local/bin/{quarz,quarz-blood}` (`12 MB`, `--release --opt 3`).
+- **Wave 25 highlights:** 188/188 `.rs` files parsed with `0` errors across all 12 unmodified crates.io crates, `0` borrowck false positives across all 188 files, `quarz check` fixed to parse clean source + use `quarz_lint_core` (300 rules), `#[path = "..."]` module loading + `tier1_lower.blood` + `raw_ptr_lower.blood` + `lowlevel_mem_lower.blood`, and Scoreboard v2 (`--check-rustfmt --verify-rustc`).
 
 | Metric | Wave 24 (`c2f1877295`) | Wave 25 (`feat/w25-unified`) | Delta / Milestone |
 |---|---:|---:|---|
-| **Crates.io Scoreboard `CHECK`** (12 unmodified crates) | `1/12` (`cfg-if`) | **`12/12`** (ALL 12 crates!) | **`+11` (100% perfect sweep!)** |
+| **Crates.io Scoreboard `CHECK`** (12 unmodified crates) | `1/12` (`cfg-if`) | **`12/12`** (ALL 12 crates) | **`+11` (100%)** |
 | **Crates.io Scoreboard `FMT`** (12 unmodified crates) | `6/12` | **`10/12`** (`+1 UPSTREAM_UNFMT`, `1 FMT_MISMATCH`) | **`+4` (`11/12` rustfmt-agreeing)** |
-| **`quarz fmt bench 1024`** / 488 RO `--check` | `359.37 MB/s` | **`379.15 MB/s`** (`26 ms`) · **`0/488` RO diffs** | **New all-time peak (+5.5%!)** |
+| **`quarz fmt bench 1024`** / 488 RO `--check` | `359.37 MB/s` | **`379.15 MB/s`** (`26 ms`); **`0/488` RO diffs** | **Peak (+5.5%)** |
 | **`quarz lint --bench 500`** (300 Clippy rules) | `124.3 MB/s` | **`121.5 MB/s`** (`96 ms`, `12/12` crates.io `PASS`) | 0 workspace lint findings |
 | Master E2E suite (`quarz e2e-test run`) | `626/626` | **`678/678`** | **+52 live E2E cases** |
-| Native workspace test suite (`--all-reaching --engine native`) | `1,987/1,987` | **`2,074/2,074`** | **2,000+ test milestone (+87 tests!)** |
+| Native workspace test suite (`--all-reaching --engine native`) | `1,987/1,987` | **`2,074/2,074`** | **2,000+ test milestone (+87 tests)** |
 
 ---
 
 ## Wave 24 - Pure-Blood Dynamic ELF64 (`libc`/`libm`), Live `build.rs` + `$OUT_DIR`, `quarz_resolve`, `core`/`std` Completeness & Crates.io Scoreboard (`feat/w24-unified`, Blood `v0.0.23`)
 
-- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **1,987/1,987 passed (0 failed)** · `quarz e2e-test run` **626/626 passed (0 failed)**.
-- **Binary:** `/home/cinder/.local/bin/{quarz,quarz-blood}` (`12 MB`, `--release --opt 3`).
-- **New Pure-Blood compiler & toolchain subsystems:** Pure-Blood dynamic ELF64 linker (`PT_INTERP`/`PT_DYNAMIC`/`.plt`/`.got.plt`/`DT_NEEDED`/`DT_RUNPATH`, live NixOS `libc.so.6` + `libm.so.6` with ZERO `gcc`/`clang`/`ld`), `quarz_build_script` (live `build.rs` -> `$OUT_DIR` + 11 compile-time macros), `quarz_resolve` compiler module resolver, full `core` int methods + `Rc`/`Arc`/`Cell`/`RefCell`/`Mutex`/`Atomic*`/`PathBuf`/`Instant`, 27 built-in derives + proc-macro crate runner, and `quarz scoreboard`.
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **1,987/1,987 passed (0 failed)**; `quarz e2e-test run` **626/626 passed (0 failed)**.
+- **Binary:** `$HOME/.local/bin/{quarz,quarz-blood}` (`12 MB`, `--release --opt 3`).
+- **New Pure-Blood compiler & toolchain subsystems:** Pure-Blood dynamic ELF64 linker (`PT_INTERP`/`PT_DYNAMIC`/`.plt`/`.got.plt`/`DT_NEEDED`/`DT_RUNPATH`, live NixOS `libc.so.6` + `libm.so.6` with a pure-Blood linker), `quarz_build_script` (live `build.rs` -> `$OUT_DIR` + 11 compile-time macros), `quarz_resolve` compiler module resolver, full `core` int methods + `Rc`/`Arc`/`Cell`/`RefCell`/`Mutex`/`Atomic*`/`PathBuf`/`Instant`, 27 built-in derives + proc-macro crate runner, and `quarz scoreboard`.
 
 | Metric | Wave 23 (`bf6a51f7f0`) | Wave 24 (`feat/w24-unified`) | Delta / vs Rust `1.95.0` |
 |---|---:|---:|---|
 | **Dynamic ELF64 `libm.so.6`** (`sin`/`cos`/`pow` × 10k) | - | **`14.86 ms` compile** (`8.3 KB` bin, **`0.836 ms` med run**) | **1.12× faster run**, **8.9× faster compile**, **67.6× smaller** than `rustc -O` |
-| **Crates.io Scoreboard** (12 unmodified crates) | - | **FETCH `12/12` · LINT `12/12` · FMT `6/12` · CHECK `1/12` · BUILD `0/12`** | Exact `first_error` roadmap for Wave 25 |
+| **Crates.io Scoreboard** (12 unmodified crates) | - | **FETCH `12/12`; LINT `12/12`; FMT `6/12`; CHECK `1/12`; BUILD `0/12`** | Exact `first_error` roadmap for Wave 25 |
 | Master E2E suite (`quarz e2e-test run`) | `606/606` | **`626/626`** | **+20 live E2E cases** (dynamic `libc`/`libm`, `build.rs`, `core`/`std`) |
 | Native workspace test suite (`--all-reaching --engine native`) | `1,870/1,870` | **`1,987/1,987`** | **+117 tests** (0 failed, 0 lint) |
 
@@ -217,15 +217,15 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ## Wave 23 - 3-File Multi-Module Crate, 300 Clippy Rules, 359 MB/s `fmt`, 62-Method LSP + SSR, `complexity`/`hack`/`info`/`fuzz_pro`/`db log` (`feat/w23-unified`, Blood `v0.0.23`)
 
-- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **1,870/1,870 passed (0 failed)** · `quarz e2e-test run` **606/606 passed (0 failed)**.
-- **Binary:** `/home/cinder/.local/bin/{quarz,quarz-blood}` (`11 MB`, `--release --opt 3`).
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **1,870/1,870 passed (0 failed)**; `quarz e2e-test run` **606/606 passed (0 failed)**.
+- **Binary:** `$HOME/.local/bin/{quarz,quarz-blood}` (`11 MB`, `--release --opt 3`).
 - **New Pure-Blood features & submodules wired:** Multi-file `mod` (`load_and_inline_crate_mods`), `async fn`/`.await`/`block_on`, multi-arg `format!`, `std::env::var`, `std::io::stdin`, `&mut String`, `f64 as i64`, `PartialEq` field RHS, `quarz_complexity`, `quarz_hack`, `quarz_info`, `quarz db log`, `fuzzer_pro` (`quarz fuzz --target all --runs 5000`), `quarz_aarch64` IEEE-754 `f64` FP + simulator, and `persisted_reloads` daemon telemetry.
 
 | Metric | Wave 22 (`f52d0ad18d`) | Wave 23 (`feat/w23-unified`) | Delta / vs Rust `1.95.0` |
 |---|---:|---:|---|
 | **3-File Rust INI Crate** (`--release`, 1k entries) | - | **`9.70 ms` compile** (`8.20 MB`, `8.1 KB`), **`0.360 ms` run** | **1.65× faster run**, **38.7× cold / 2.18× warm `cargo`**, **67.4× smaller** |
-| **`quarz fmt bench 1024`** / 488 RO `--check` | `319.49 MB/s` | **`359.37 MB/s`** (`27 ms`) · **`0/488` RO diffs** | **+12.5% throughput (359.4 MB/s peak!)** |
-| **`quarz lint` built-in Clippy rules** | `280` (`121.6 MB/s`) | **`300`** (**`124.3 MB/s`** bench 500) | **300-rule milestone & +2.2% faster!** |
+| **`quarz fmt bench 1024`** / 488 RO `--check` | `319.49 MB/s` | **`359.37 MB/s`** (`27 ms`); **`0/488` RO diffs** | **+12.5% throughput (359.4 MB/s peak)** |
+| **`quarz lint` built-in Clippy rules** | `280` (`121.6 MB/s`) | **`300`** (**`124.3 MB/s`** bench 500) | **300-rule milestone & +2.2% faster** |
 | `quarz fuzz --target all --runs 5000` | - | **`63.50 ms`**, **`202` coverage features**, **`0` crashes** | Coverage-guided pure-Blood fuzzer |
 | LSP (**62 methods** + SSR, 12T) | `58` methods | **`62` methods** (`ripgrep` `comp 21.18 µs`, `didChange 116.6 µs`, `10.09 MB` RSS; `Alagaësia` `def 820 ns`) | **+4 LSP methods (`58 -> 62`)** |
 | Parity checks (`ELF64 == WASM VM`) | `270` | **`312`** | **300+ parity milestone (+42)** |
@@ -236,27 +236,27 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ## Wave 22 - Standalone CLI Apps (`mini_wc`/`mini_grep`), 280 Clippy Rules, 58-Method LSP, ARM64 ELF64 & `deadcode`/`sbom`/`ws`/`db grep` (`feat/w22-unified`, Blood `v0.0.23`)
 
-- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **1,759/1,759 passed (0 failed)** · `quarz e2e-test run` **501/501 passed (0 failed)**.
-- **Binary:** `/home/cinder/.local/bin/{quarz,quarz-blood}` (`10 MB`, `--release --opt 3`).
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **1,759/1,759 passed (0 failed)**; `quarz e2e-test run` **501/501 passed (0 failed)**.
+- **Binary:** `$HOME/.local/bin/{quarz,quarz-blood}` (`10 MB`, `--release --opt 3`).
 - **New Pure-Blood features & submodules wired:** Linux syscall CLI stdlib (`std::env::args`, `std::fs::read_to_string`/`write`, `std::process::exit`), `HashSet`, `BTreeMap`, slices, `.lines()`/`.split_whitespace()`, nested `Default` + chained `a.b.c.method()`, `quarz_deadcode`, `quarz_sbom` (CycloneDX 1.5 & SPDX 2.3), `quarz_ws` (`ws`/`workspaces`), `quarz db grep`, `quarz_fmt` `reorder_imports`, `quarz_aarch64` real EM_AARCH64 ELF64 + ARM64 simulator, and `quarz daemon --persist-dir`.
 
 | Metric | Wave 21 (`f5a4c1d9f1`) | Wave 22 (`feat/w22-unified`) | Delta / vs Rust `1.95.0` |
 |---|---:|---:|---|
 | **`mini_wc`** CLI app (`--release`, 10k-line file) | - | **`9.31 ms` compile** (`7.98 MB`, `6.0 KB`), `6.87 ms` run | **36.6× cold `cargo`**, **2.41× warm `cargo`**, **93.5× smaller bin** |
 | **`mini_grep`** CLI app (`--release`, 10k-line file) | - | **`8.88 ms` compile** (`8.16 MB`, `5.9 KB`), `3.30 ms` run | **41.6× cold `cargo`**, **2.60× warm `cargo`**, **95.0× smaller bin** |
-| `quarz fmt bench 1024` / 488 RO `--check` | `312.80 MB/s` | **`319.49 MB/s`** · **`0/488` RO diffs** + `reorder_imports` | **New peak `319.5 MB/s`** |
-| `quarz lint` built-in Clippy rules | `240` (`114.0 MB/s`) | **`280`** (**`121.6 MB/s`** bench 500) | **+40 rules & +6.7% faster!** |
-| LSP `completion` / `didChange` p50 (**58 methods**, 12T) | `42.8/41.8 µs` · `115/200 µs` | **`21.39 / 23.86 µs`** (`<25 µs`!) · **`110.7 / 198.8 µs`** (`ripgrep` **`9.91 MB` RSS**, `Alagaësia` `500 ns` def) | **~2× faster `completion`**, **+5 LSP methods (`53 -> 58`)** |
+| `quarz fmt bench 1024` / 488 RO `--check` | `312.80 MB/s` | **`319.49 MB/s`**; **`0/488` RO diffs** + `reorder_imports` | **New peak `319.5 MB/s`** |
+| `quarz lint` built-in Clippy rules | `240` (`114.0 MB/s`) | **`280`** (**`121.6 MB/s`** bench 500) | **+40 rules & +6.7% faster** |
+| LSP `completion` / `didChange` p50 (**58 methods**, 12T) | `42.8/41.8 µs`; `115/200 µs` | **`21.39 / 23.86 µs`** (`<25 µs`); **`110.7 / 198.8 µs`** (`ripgrep` **`9.91 MB` RSS**, `Alagaësia` `500 ns` def) | **~2× faster `completion`**, **+5 LSP methods (`53 -> 58`)** |
 | `quarz daemon bench-pipe 2000 16` | `1.4 µs` p50 | **`1.6 µs` p50 / `1.9 µs` p99** + `--persist-dir` | Persistent LZ4+BLAKE3 warm cache |
-| Master E2E suite (`quarz e2e-test run`) | `390/390` | **`501/501`** | **+111 E2E cases (500+ milestone!)** |
+| Master E2E suite (`quarz e2e-test run`) | `390/390` | **`501/501`** | **+111 E2E cases (500+ milestone)** |
 | Native workspace test suite (`--all-reaching --engine native`) | `1,642/1,642` | **`1,759/1,759`** | **+117 tests** (0 failed, 0 lint) |
 
 ---
 
-## Wave 21 - Native `f64` SSE2/WASM + Bevy 3D Physics + 4-for-4 Clean Sweep vs `rustc -O` + 240 Clippy Rules + 53-Method LSP (`feat/w21-unified`, Blood `v0.0.23`)
+## Wave 21 - Native `f64` SSE2/WASM + Bevy 3D Physics + 4-for-4 vs `rustc -O` + 240 Clippy Rules + 53-Method LSP (`feat/w21-unified`, Blood `v0.0.23`)
 
-- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **1,642/1,642 passed (0 failed)** · `quarz e2e-test run` **390/390 passed (0 failed)**.
-- **Binary:** `/home/cinder/.local/bin/{quarz,quarz-blood}` (`9.8 MB`, `--release --opt 3`).
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **1,642/1,642 passed (0 failed)**; `quarz e2e-test run` **390/390 passed (0 failed)**.
+- **Binary:** `$HOME/.local/bin/{quarz,quarz-blood}` (`9.8 MB`, `--release --opt 3`).
 - **New Pure-Blood features & submodules wired:** IEEE-754 `f64`/`f32` SSE2 + WASM + `quarz_wasm_vm`, generics + turbofish, `#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]`, Cargo `[features]` + `#[cfg(...)]` + native `#[test]`/`#[should_panic]`/`#[ignore]`, `rustfmt.toml` + `clippy.toml`/`[lints.clippy]`, `quarz_task` (`task`/`xtask`/`just`), `quarz_package` (`package`/`publish`), `audit_pro`, `quarz_codedb` `db stats`, `quarz_pe64` Win64 `.exe`, and `WatchNotify` daemon RPC.
 
 | Metric | Wave 20 (`e81bf5d24a`) | Wave 21 (`feat/w21-unified`) | Delta / vs Rust `1.95.0` |
@@ -265,9 +265,9 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 | `sieve(100_000)` `-O3` native runtime (`bench-cmp` med of 5) | `3.31 ms` | **`0.728 ms`** (`11.04 ms` compile, `1,504 B` bin) | **1.64× faster than `rustc -O` (`1.192 ms`)**, **13.9× compile** |
 | `vec_sum(1_000_000)` `-O3` AVX2 (`bench-cmp` med of 5) | `6.18 ms` | **`4.048 ms`** (`15.03 ms` compile, `1,376 B` bin) | **1.25× faster than `rustc -O` (`5.059 ms`)**, **9.7× compile** |
 | **Bevy 3D `f64` Physics** (10k ticks, `#[derive]`, `#[cfg]`) | - | **`0.243 ms` run**, **`10.40 ms` compile** (`8.23 MB`, `5,680 B`) | **2.46× faster run than `rustc -O`**, **23.8× cold / 2.12× warm `cargo`** |
-| `quarz fmt bench 1024` / 488 RO `--check` | `316.85 MB/s` | **`312.80 MB/s`** · **`0/488` RO diffs** + `rustfmt.toml` | Zero hot-loop regression |
+| `quarz fmt bench 1024` / 488 RO `--check` | `316.85 MB/s` | **`312.80 MB/s`**; **`0/488` RO diffs** + `rustfmt.toml` | Hot-loop throughput held steady |
 | `quarz lint` built-in Clippy rules | `200` | **`240`** (`114.0 MB/s` bench 500) + `clippy.toml` | **+40 rules** (0 lint findings across workspace) |
-| LSP `didChange` p50 (**53 methods**, 12T) | `129.97` / `217.72 µs` | **`115.23 µs`** (`ripgrep`, **`9.73 MB`** RSS) · **`199.56 µs`** (`Alagaësia`, `10.71 MB`, `560 ns` def) | **Sub-10MB RSS** on `ripgrep`, **+8 LSP methods (`45 -> 53`)** |
+| LSP `didChange` p50 (**53 methods**, 12T) | `129.97` / `217.72 µs` | **`115.23 µs`** (`ripgrep`, **`9.73 MB`** RSS); **`199.56 µs`** (`Alagaësia`, `10.71 MB`, `560 ns` def) | **Sub-10MB RSS** on `ripgrep`, **+8 LSP methods (`45 -> 53`)** |
 | `quarz daemon bench-pipe 2000 16` | `1.5 µs` p50 | **`1.4 µs` p50 / `2.2 µs` p99** | Sub-1.5µs pipelined RPC |
 | Master E2E suite (`quarz e2e-test run`) | `294/294` | **`390/390`** | **+96 E2E cases** |
 | Native workspace test suite (`--all-reaching --engine native`) | `1,510/1,510` | **`1,642/1,642`** | **+132 tests** (0 failed, 0 lint) |
@@ -276,18 +276,18 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ## Wave 20 - AVX2 `-O3` Beating `rustc -O` + 200 Clippy Rules + 317 MB/s `fmt` + 45-Method LSP + 7 New Submodules (`feat/w20-unified`, Blood `v0.0.23`)
 
-- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **1,510/1,510 passed (0 failed)** · `quarz e2e-test run` **294/294 passed (0 failed)**.
-- **Binary:** `/home/cinder/.local/bin/{quarz,quarz-blood}` (`9.0 MB`, `--release --opt 3`).
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **1,510/1,510 passed (0 failed)**; `quarz e2e-test run` **294/294 passed (0 failed)**.
+- **Binary:** `$HOME/.local/bin/{quarz,quarz-blood}` (`9.0 MB`, `--release --opt 3`).
 - **7 new pure-Blood submodules wired:** `asm` (x86-64 AVX2 + WASM disassembler), `fix` (multi-pass safe auto-fixer w/ rollback), `semver`/`semver-checks`, `profile`/`flamegraph` (XSS-safe SVG + `/proc` VmHWM), `msrv`, `license`/`licenses`/`about`, `release` (default `--dry-run`), plus upgraded `quarz new`/`init` templates (`--bin`/`--lib`/`--workspace`/`--cli`/`--ecs`/`--wasm`/`--with-deny`) and `quarz daemon stats --json` / `bench-pipe`.
 
 | Metric | Wave 19 (`16e961dc02`) | Wave 20 (`feat/w20-unified`) | Delta / vs Rust `1.95.0` |
 |---|---:|---:|---|
-| `fib(35)` `-O3` native runtime (med of 5) | `31.19 ms` | **`20.37 ms`** (`8.73 ms` compile, `1,072 B` bin) | **1.53× faster vs W19**, **1.05× faster than `rustc -O` (`21.30 ms`)!** |
-| `vec_sum(1_000_000)` `-O3` AVX2 `vpaddq ymm` (med of 5) | `9.11 ms` (W18) | **`6.18 ms`** (`8.78 ms` compile, `1,376 B` bin) | **1.16× faster than `rustc -O` (`7.19 ms`)!**, **17.5× faster compile** |
+| `fib(35)` `-O3` native runtime (med of 5) | `31.19 ms` | **`20.37 ms`** (`8.73 ms` compile, `1,072 B` bin) | **1.53× faster vs W19**, **1.05× faster than `rustc -O` (`21.30 ms`)** |
+| `vec_sum(1_000_000)` `-O3` AVX2 `vpaddq ymm` (med of 5) | `9.11 ms` (W18) | **`6.18 ms`** (`8.78 ms` compile, `1,376 B` bin) | **1.16× faster than `rustc -O` (`7.19 ms`)**, **17.5× faster compile** |
 | `sieve(100_000)` `-O3` (med of 5) | `1.90 ms` | **`3.31 ms`** (`8.90 ms` compile, `1,392 B` bin) | **16.8× faster compile**, **391× smaller bin** |
-| `quarz fmt bench 1024` / 488 RO `--check` | `278.4 MB/s` | **`316.85 MB/s`** · **`0/488` RO diffs** (`8.59-15.91 ms`) | **47.8-83.4× faster than `rustfmt`**, **12.9-21.0× less RAM** |
+| `quarz fmt bench 1024` / 488 RO `--check` | `278.4 MB/s` | **`316.85 MB/s`**; **`0/488` RO diffs** (`8.59-15.91 ms`) | **47.8-83.4× faster than `rustfmt`**, **12.9-21.0× less RAM** |
 | `quarz lint` built-in Clippy rules | `155` | **`200`** (`126.9 MB/s` bench 500) | **+45 rules** (0 lint findings across workspace) |
-| LSP `didChange` p50 (45 methods, 12T) | `561-2,139 µs` | **`129.97 µs`** (`ripgrep`, `10.28 MB` RSS) · **`217.72 µs`** (`Alagaësia`, `10.84 MB` RSS, `550 ns` def) | **4.3-9.8× faster `didChange`**, **+10 LSP methods (`35 -> 45`)** |
+| LSP `didChange` p50 (45 methods, 12T) | `561-2,139 µs` | **`129.97 µs`** (`ripgrep`, `10.28 MB` RSS); **`217.72 µs`** (`Alagaësia`, `10.84 MB` RSS, `550 ns` def) | **4.3-9.8× faster `didChange`**, **+10 LSP methods (`35 -> 45`)** |
 | `quarz daemon bench-pipe 2000 16` | `1.6 µs` p50 | **`1.5 µs` p50 / `1.8 µs` p99** (`cold 0.603 ms`, `stats --json` live) | Sub-2µs pipelined RPC |
 | Master E2E suite (`quarz e2e-test run`) | `217/217` | **`294/294`** | **+77 E2E cases** |
 | Native workspace test suite (`--all-reaching --engine native`) | `1,379/1,379` | **`1,510/1,510`** | **+131 tests** (0 failed, 0 lint) |
@@ -296,14 +296,14 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ## Wave 19 - Fast `-O3` + 10 New Ecosystem Submodules + 5 Real-World Rust Codebases + 217/217 E2E (`feat/w19-unified`, Blood `v0.0.23`)
 
-- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **1,379/1,379 passed (0 failed)** · `quarz e2e-test run` **217/217 passed (0 failed)**.
-- **Binary:** `/home/cinder/.local/bin/{quarz,quarz-blood}` (`7.9 MB`, `--release --opt 3`).
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **1,379/1,379 passed (0 failed)**; `quarz e2e-test run` **217/217 passed (0 failed)**.
+- **Binary:** `$HOME/.local/bin/{quarz,quarz-blood}` (`7.9 MB`, `--release --opt 3`).
 - **10 new pure-Blood submodules wired:** `miri`, `expand`, `udeps`/`machete`, `nextest`, `cov`/`coverage`, `bench-cmp` (`bench --compare`), `deny`, `outdated`, `toolchain`/`rustup`, `loc`/`stats`/`tokei`, plus `bloat_pro` ELF64/PE64/WASM symbol demangling.
 
 | Metric | Wave 18 (`ec7c79add8`) | Wave 19 (`feat/w19-unified`) | Delta / vs Rust `1.95.0` |
 |---|---:|---:|---|
 | `fib(35)` `-O3` native runtime | `49.44 ms` | **`31.19 ms`** (`6.66 ms` compile, `1.0 KB` bin) | **1.59× faster runtime vs W18**, **18.7× faster compile than `rustc -O`** |
-| 5 Real-World Rust Codebases (`--release`) | - | **`6.40-7.49 ms`** (`6.45-6.91 MB`, `1.1-3.1 KB`) | **27-33× faster than cold `cargo`**, **2.6-3.1× faster than warm `cargo`!** |
+| 5 Real-World Rust Codebases (`--release`) | - | **`6.40-7.49 ms`** (`6.45-6.91 MB`, `1.1-3.1 KB`) | **27-33× faster than cold `cargo`**, **2.6-3.1× faster than warm `cargo`** |
 | LSP `VmRSS` / `VmHWM` (`ripgrep`, 105f, 35+ methods) | `10,972 kB` (`7.13 MB` Δ) | **`9,976 kB` (`9.74 MB` total, `6.35 MB` Δ)**, cold **`13 ms`** | **Sub-10MB total process RSS** |
 | LSP `VmRSS` / `VmHWM` (`Alagaësia: World`, 175f RO) | `11,664 kB` (`7.89 MB` Δ) | **`10,944 kB` (`10.69 MB` total, `7.24 MB` Δ)**, cold **`19 ms`** | **-83.8% RAM vs W15**, def **`510 ns`** |
 | `quarz lint` built-in Clippy rules | `130` | **`155`** | **+25 rules** (0 findings across workspace) |
@@ -314,8 +314,8 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ## Wave 18 - Optimizing Codegen (`-O3`), 278 MB/s `fmt`, 130 Clippy Rules, Sub-11MB LSP & Head-to-Head vs Rust (`feat/w18-unified`, Blood `v0.0.23`)
 
-- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **1,219/1,219 passed (0 failed)** · `quarz e2e-test run` **124/124 passed (0 failed)**.
-- **Binary:** `/home/cinder/.local/bin/{quarz,quarz-blood}` (`6.7 MB`, `--release --opt 3`).
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **1,219/1,219 passed (0 failed)**; `quarz e2e-test run` **124/124 passed (0 failed)**.
+- **Binary:** `$HOME/.local/bin/{quarz,quarz-blood}` (`6.7 MB`, `--release --opt 3`).
 - **New unified CLI commands:** `build`/`run --release|-O0..-O3`, `remove`, `tree`, `extern-crates`, `update --backtrack`, daemon-backed `watch --cmd`, `db symbols|blame`, streaming `doc <dir> --out DIR`, and `test --doc`.
 
 | Metric | Wave 17 (`ee2d0eb86b`) | Wave 18 (`feat/w18-unified`) | Delta / vs Rust `1.95.0` |
@@ -333,14 +333,14 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ## Wave 17 - Real Rust Compiler + 0-Diff `fmt` + 105 Clippy Rules + Sub-13MB LSP + Master E2E (`feat/w17-unified`, Blood `v0.0.23`)
 
-- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **1,118/1,118 passed (0 failed)** · `quarz e2e-test run` **50/50 passed (0 failed)**.
-- **Binary:** `/home/cinder/.local/bin/{quarz,quarz-blood}` (`5.8 MB`, `--release --opt 3`).
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **1,118/1,118 passed (0 failed)**; `quarz e2e-test run` **50/50 passed (0 failed)**.
+- **Binary:** `$HOME/.local/bin/{quarz,quarz-blood}` (`5.8 MB`, `--release --opt 3`).
 - **New unified CLI commands:** `vendor` (`quarz_registry`), `add` auto-version resolution, `fetch`/`update --manifest-path`, `watch --cmd check|lint|fmt|test` (`quarz_watch`), `db git-import|git-diff` (`quarz_codedb`), virtual Cargo workspace `build`/`run` (`build_cargo_workspace_multi_obj`), and `e2e-test` (`quarz_e2e_suite`).
 
 | Metric | Wave 16 (`1ff7e752ba`) | Wave 17 (`feat/w17-unified`) | Delta |
 |---|---:|---:|---:|
 | LSP `VmRSS` / `VmHWM` (`Alagaësia: World`, 175f RO) | `19,504 kB` / `19,508 kB` (`16.0 MB` Δ) | **`12,696 kB` / `12,700 kB`** (`9.05 MB` Δ) | **-34.9% RAM (-81.2% vs W15)**, cold **`26 ms`** |
-| `quarz fmt --check` (`Alagaësia: World`, 175f RO) | `4` diffs | **`0` diffs** (`175/175` unchanged) | **100% zero-diff parity** |
+| `quarz fmt --check` (`Alagaësia: World`, 175f RO) | `4` diffs | **`0` diffs** (`175/175` unchanged) | **0-diff parity** |
 | `quarz lint` built-in Clippy rules | `82` | **`105`** | **+23 rules** |
 | Live ELF64 == `quarz_wasm_vm` parity checks | `46` | **`74`** | **+28 checks** (heap, stdlib, traits, closures, workspaces) |
 | `quarz_codedb` Peak RSS (`Alagaësia: World`, 175f RO) | `15,216 kB` (`14.86 MB`) | **`8,044 kB` (`7.86 MB`)** | **-47.1% RAM** |
@@ -350,8 +350,8 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ## Wave 16 - RAM-Efficient LSP/Daemon + Workspaces + Crates.io Registry + CodeDB + PE64 (`feat/w16-unified`, Blood `v0.0.23`)
 
-- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching --engine native` **1,033/1,033 passed (0 failed)**.
-- **Binary:** `/home/cinder/.local/bin/{quarz,quarz-blood}` (`5.3 MB`, `--release --opt 3`).
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **1,033/1,033 passed (0 failed)**.
+- **Binary:** `$HOME/.local/bin/{quarz,quarz-blood}` (`5.3 MB`, `--release --opt 3`).
 - **New unified CLI commands:** `fetch`, `update`, `search` (`quarz_registry`), `db` (`quarz_codedb`), `plan` (`quarz_build_host`), `--emit pe64` / `--target x86_64-pc-windows-msvc` (`quarz_pe64`), `test --no-skip|--all` (`quarz_test_runner` skip cache), `mem-profile` (live `VmRSS`/`VmHWM`), plus 22 built-in Bevy/Serde/Encase/Clap/Thiserror/std derives (`quarz_proc_macro_host`).
 
 | Metric | Wave 15 (`65a6ec937f`) | Wave 16 (`feat/w16-unified`) | Delta |
@@ -365,7 +365,7 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ## Wave 15 - Every Nanosecond Counts + 100% Real Pure-Blood E2E Wiring (`feat/w15-unified`, Blood `v0.0.23`)
 
-- **Unified gate:** `blood check` ok · `blood lint` **0 findings** · `blood test --all-reaching` **930/930 passed (0 failed)**.
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching` **930/930 passed (0 failed)**.
 - **E2E compiler parity:** **46 live x86-64 ELF64 == `quarz_wasm_vm` parity checks** (macros, `#[derive(...)]`, generics, `const`, borrow diagnostics) + live parallel multi-`.o` compilation & pure-Blood `quarz_elf_link` static linking (`quarz build --link-mode=multi-obj`).
 
 ### Wave 14 (`475b57d55a`) → Wave 15 (`feat/w15-unified`) Key Deltas
@@ -394,11 +394,11 @@ All measurements use `--release --opt 3` pure-Blood binaries with zero external 
 
 ### Repro Commands
 ```sh
-/home/cinder/.local/bin/quarz --version
-/home/cinder/.local/bin/quarz doctor
-/home/cinder/.local/bin/quarz fuzz
-/home/cinder/.local/bin/quarz bench-toolchain
-/home/cinder/.local/bin/quarz lsp bench /mnt/bigdrive/blaze-corpus-bench/ripgrep
-/home/cinder/.local/bin/quarz lsp bench "/mnt/bigdrive/Projects/Alagaësia: World"
-/home/cinder/.local/bin/quarz daemon bench 200
+quarz --version
+quarz doctor
+quarz fuzz
+quarz bench-toolchain
+quarz lsp bench <corpus>/ripgrep
+quarz lsp bench "<alagaesia-world>"
+quarz daemon bench 200
 ```
