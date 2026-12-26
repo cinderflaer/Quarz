@@ -9,19 +9,19 @@
 [![Backends: LLVM + lld | Native](https://img.shields.io/badge/Backends-LLVM%20%2B%20lld%20%7C%20Native-2f855a)](#architecture)
 [![Rust 1.101.0](https://img.shields.io/badge/Rust-1.101.0-4a5568)](/docs/ARCHITECTURE.md)
 
-Quarz is an experimental Rust 1.101.0 compiler, formatter, linter, LSP server, and unified toolchain written in **100% Pure Blood (`v0.0.23`)**. A Pure Blood frontend pairs with an **LLVM IR + `lld` backend (`--backend llvm`, `-O0`/`-O3`/`-flto=thin`, `-Cembed-metadata`, `--trim-paths`)** for optimization and linking, alongside an optional **native dev backend (`--backend native`)**. The repository holds only `.blood` source files (`155` packages, `883` files).
+Quarz is an experimental Rust 1.101.0 compiler, formatter, linter, LSP server, and unified toolchain written in **100% Pure Blood (`v0.0.23`)**. A Pure Blood frontend pairs with an **LLVM IR + `lld` backend (`--backend llvm`, `-O0`/`-O3`/`-flto=thin`, `-Cembed-metadata`, `--trim-paths`)** for optimization and linking, alongside an optional **native dev backend (`--backend native`)**. The repository holds only `.blood` source files (`155` packages, `885` files).
 
 > **Status:** Quarz runs as an active engineering build. Standalone tools (`fmt`, `lint`, `check`, `lsp`, `loc`, `doc`, `audit`, `sbom`, `daemon`) work on real corpora today, while multi-crate dependency graphs, proc-macros, and complex generics remain in progress.
 
-## Verified Benchmarks (Wave 36)
+## Verified Benchmarks (Wave 37)
 
 Interactive charts and scoreboard: **[quarz.xenoo.dev](https://quarz.xenoo.dev)**. Full breakdown: [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md). Raw tables: [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) and [`/blood/BENCHMARKS.md`](/blood/BENCHMARKS.md).
 
-Host: Linux 7.3.10 x86-64 (AMD Ryzen 5 7600, 12 logical CPUs). Binary: `quarz 0.1.0 (pure blood v0.0.23)` (`16 MB`, `--release --opt 3`, **2,551/2,551** native tests, **918/918** live E2E, **0** lint findings, **155** Pure Blood packages), measured against `rustc 1.95.0` and `rustfmt 1.9.0`.
+Host: Linux 7.3.10 x86-64 (AMD Ryzen 5 7600, 12 logical CPUs). Binary: `quarz 0.1.0 (pure blood v0.0.23)` (`16 MB`, `--release --opt 3`, **2,581/2,581** native tests, **918/918** live E2E, **0** lint findings, **155** Pure Blood packages), measured against `rustc 1.95.0` and `rustfmt 1.9.0`.
 
 | Task | Quarz | Upstream Tool | Result |
 | :--- | :--- | :--- | :--- |
-| **Build unmodified crates.io crate** (`cfg-if 1.0.0`) | **`6 ms`** | `rustc 1.95.0`: `137 ms` | **`22.8x faster`** |
+| **Build unmodified crates.io crate** (`cfg-if 1.0.0`) | **`7 ms`** | `rustc 1.95.0`: `151 ms` | **`21.6x faster`** |
 | **Binary size** (`cfg-if 1.0.0` ELF64) | **`4.6 KB`** (`4,616 B`) | `rustc 1.95.0`: `545 KB` (`545,200 B`) | **`118.1x smaller`** |
 | **Code formatting** (`ripgrep` / `serde` / `Alagaësia`) | **`5.71-12.19 ms`** (`0/488` diffs) | `rustfmt`: `441.75-1,180.39 ms` | **`67-97x faster`** |
 | **Standalone linting** (`301` rules) | **`1.05 ms`** (`129.0 MB/s` peak) | `cargo clippy` cold: `269.86 ms` | **`257x faster`** |
@@ -31,7 +31,7 @@ Host: Linux 7.3.10 x86-64 (AMD Ryzen 5 7600, 12 logical CPUs). Binary: `quarz 0.
 ```text
 Quarz vs Upstream Baseline  (█ = Quarz, ░ = baseline 100%, min 1 block)
 
-crates.io build (cfg-if)     █░░░░░░░░░░░░░░░░░░░░░░░   22.8x faster   (6 ms vs 137 ms)
+crates.io build (cfg-if)     █░░░░░░░░░░░░░░░░░░░░░░░   21.6x faster   (7 ms vs 151 ms)
 ELF64 binary size (cfg-if)   █░░░░░░░░░░░░░░░░░░░░░░░  118.1x smaller  (4.6 KB vs 545 KB)
 fmt check (Alagaësia 175f)   █░░░░░░░░░░░░░░░░░░░░░░░   96.8x faster   (12.19 ms vs 1,180 ms)
 lint cold (standalone)       █░░░░░░░░░░░░░░░░░░░░░░░  257.0x faster   (1.05 ms vs 269.86 ms)
@@ -41,28 +41,27 @@ runtime -O3 (3D physics)     ██████████░░░░░░░
 
 Unmodified crates.io scoreboard results:
 
-- **Canonical (12 crates):** `FETCH/CHECK/LINT/ORACLE 12/12`, `FMT 10/12` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 6/12`**, **`RUN_PARITY 6/12`** (**`15.82x`** mean speedup, **`80.00x`** smaller, `81 vs 1,105 ms`).
-- **Extended (18 crates):** `CHECK/LINT/ORACLE 18/18`, `FMT 16/18` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 7/18`**, **`RUN_PARITY 7/18`** (**`12.83x`** mean speedup, **`70.22x`** smaller, `151 vs 1,324 ms`).
+- **Canonical (12 crates):** `FETCH/CHECK/LINT/ORACLE 12/12`, `FMT 10/12` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 6/12`**, **`RUN_PARITY 6/12`** (**`15.45x`** mean speedup, **`80.00x`** smaller, `106 vs 1,414 ms`).
+- **Extended (18 crates):** `CHECK/LINT/ORACLE 18/18`, `FMT 16/18` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 7/18`**, **`RUN_PARITY 7/18`** (**`14.09x`** mean speedup, **`70.22x`** smaller, `126 vs 1,306 ms`).
 
-Wave 36 LLVM + `lld` milestones:
+Wave 37 LLVM + `lld` milestones:
 
-- **`quarz_real_crates_llvm` (`7/7` tests):** measures the live 18-crate unmodified crates.io real-LLVM baseline (`parse 17/18`, `typeck 3/18`, `mir 3/18`, `cfg-if` compiled and executed live via LLVM `-O0` and `-O3` at `98 ms` and `6,968 B`).
-- **`quarz_bevy_llvm` (`4/4` tests):** compiles `foldhash`, `fixedbitset`, `glam`, and `bevy_math` into non-stub `-O3` `.rlib` archives linked live via `lld`. On the read-only Wave 0-3 Bevy 0.19 probe (`11/11` crates parsed), it lowered `2` real functions in `glam` (`152 B` `.text`, `3` symbols) and `13` real functions in `bevy_math` (`693 B` `.text`, `14` symbols), and emitted `6 B` anchor objects for the remaining `9` crates.
-- **`quarz_qrs_desugar` (`13/13` tests, including `4` live LLVM `-O0`/`-O3` tests):** adds opt-in `.qrs` lowering for `defer`, `f"..."`, default/named arguments, and `#[hot_reload]`. Standard `.rs` files remain unchanged Rust 1.101.0.
-- **`quarz_game_rt_llvm` (`4/4` tests):** caches a `21`-symbol LLVM `-O3` runtime by SHA-256 covering a 4-thread async task pool, `<4 x float>` SIMD Vec4/Mat4, `<16 x i8>` `memchr`, and dynamic `dlopen` probes for `libvulkan.so.1` and `libwayland-client.so.0`.
-- **Wave 35 foundation retained:** `quarz build --backend llvm` (`-O0`..`-O3`, `-Clto=thin`, `--trim-paths`, `--lib` `mode=llvm-o3`), `12/12` `quarz_llvm_crates` canonical harness parity, two-pass NLL `borrowck.blood`, `129`-symbol `quarz_std_llvm`, cached `.so` proc-macros (`75/75`), and `29/29` Bevy 0.19 + `Alagaësia: World` check and isolated `--lib` `.rlib` pass (`mode=stub-meta`).
+- **`quarz_real_crates_llvm` (`11/11` tests) and `quarz_rust_typeck` (`39/39` tests):** unified live 18-crate unmodified crates.io real-LLVM scoreboard reaches **`parse 18/18`**, **`typeck 13/18`** (up from `3/18`), **`mir 13/18`**, **`O0 1/18`**, **`O3 3/18`** (`cfg-if` `61 ms`/`6,240 B`, `fnv` `67 ms`/`6,160 B`, `unicode-ident` `74 ms`/`6,512 B`), **`oracle 18/18`**, and `parity 0/18`.
+- **`quarz_bevy_llvm` (`5/5` tests):** RO Wave 0-3 Bevy 0.19 probe lowers **`1,105` real compiled LLVM `-O3` functions** (up from `15`), totaling `40,139 B` `.text` and `1,116` global `STT_FUNC` symbols (`glam` `978`, `bevy_math` `100`, `bevy_ecs` `18`, `hashbrown` `8`, `foldhash` `1`, plus `6 B` anchor objects on the remaining `6` crates).
+- **`.qrs` CLI and `libquarz_game_rt.a` linking:** `quarz emit-rust <file.qrs> [-o <out.rs>]` emits standard Rust 1.101.0, `quarz build` desugars `.qrs` inputs while leaving `.rs` files unchanged Rust 1.101.0, and `quarz build --backend llvm` links `libquarz_game_rt.a` alongside `libquarz_std.a` via `lld`.
+- **`quarz_hir_mir` (`mono_lower.blood`) and `quarz_mir_codegen` (`std_rt_lower.blood`):** add generic monomorphization, `#[cfg]` pruning, `const &[u8]`/`[u8; N]`, cross-module trait defaults, and `129/129` `quarz_std_llvm` C-ABI lowering.
 
 ### Live Unmodified Crates.io Head-to-Head (`6/12` Canonical / `7/18` Extended Full `RUN_PARITY`)
 
 | Crate | Version | Tier | Build (Quarz / `rustc` ms) | Speedup | Binary (Quarz / `rustc` B) | Parity |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `cfg-if` | `1.0.0` | 1 | `6 / 137` | `22.8x` | `4,616 / 545,200` | PASS |
-| `once_cell` | `1.21.3` | 2 | `11 / 207` | `18.8x` | `5,600 / 552,336` | PASS |
-| `fnv` | `1.0.7` | 1 | `8 / 146` | `18.2x` | `5,160 / 545,880` | PASS |
-| `adler2` | `2.0.0` | 1 | `12 / 173` | `14.4x` | `9,152 / 557,008` | PASS |
-| `bitflags` | `2.9.0` | 2 | `20 / 264` | `13.2x` | `7,200 / 546,264` | PASS |
-| `unicode-ident` | `1.0.18` | 2 | `24 / 178` | `7.4x` | `26,960 / 559,080` | PASS |
-| `byteorder` | `1.5.0` | 4 | `60 / 222` | `3.7x` | `47,688 / 551,904` | PASS |
+| `cfg-if` | `1.0.0` | 1 | `7 / 151` | `21.6x` | `4,616 / 545,200` | PASS |
+| `fnv` | `1.0.7` | 1 | `9 / 169` | `18.8x` | `5,160 / 545,880` | PASS |
+| `bitflags` | `2.9.0` | 2 | `21 / 361` | `17.2x` | `7,200 / 546,264` | PASS |
+| `once_cell` | `1.21.3` | 2 | `21 / 348` | `16.6x` | `5,600 / 552,336` | PASS |
+| `adler2` | `2.0.0` | 1 | `16 / 210` | `13.1x` | `9,152 / 557,008` | PASS |
+| `unicode-ident` | `1.0.18` | 2 | `32 / 175` | `5.5x` | `26,960 / 559,080` | PASS |
+| `byteorder` | `1.5.0` | 4 | `48 / 221` | `4.6x` | `47,688 / 551,904` | PASS |
 
 ## Current Status and What Works Today
 

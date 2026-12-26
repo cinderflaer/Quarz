@@ -448,6 +448,18 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 | **Unmodified Crates.io Scoreboards** | Canonical **`6/12`** (`15.82x` speedup, `80.00x` smaller, `81 vs 1,105 ms`); Extended **`7/18`** (`12.83x`, `70.22x`, `151 vs 1,324 ms`, `18/18` oracle, `0 FMT_MISMATCH`) | W35: `6/12` / `7/18` | **7/7 full-green preserved (`0/488` RO fmt diffs)** |
 | **Test, E2E & Comment Hygiene** | **`2,551/2,551` native tests**; **`918/918` live E2E**; **`0` lint findings**; `antislop-code` sweep cleaned `124` `.blood` files (`-892` net comment lines, `0` code changes) | `2,523/2,523` native; `918/918` E2E | **+28 native tests across 4 new compiler packages (`155` pkgs)** |
 
+## Wave 37: `2,581/2,581` Native Tests, `quarz_real_crates_llvm` (`18/18` Parse, `13/18` Typeck/MIR, `3/18` O3), `1,105` Real LLVM `-O3` Bevy Functions & `quarz emit-rust`
+
+Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 logical CPUs), **Blood `0.0.23`**, unified `--release --opt 3` binary (`16 MB`, **2,581/2,581 native tests passing, 0 lint findings, 918/918 master E2E suite passing**, **155** Pure Blood packages, `885` `.blood` files).
+
+| Benchmark | `quarz` (Wave 37) | `rustc 1.95.0` / Wave 36 | Delta / Milestone |
+|---|---|---|---|
+| **`quarz_real_crates_llvm` Unified 18-Crate LLVM Scoreboard** | **`11/11` tests**: `parse 18/18`, `typeck 13/18`, `mir 13/18`, `O0 1/18`, `O3 3/18` (`cfg-if` `61 ms`/`6,240 B`, `fnv` `67 ms`/`6,160 B`, `unicode-ident` `74 ms`/`6,512 B`), `oracle 18/18`, `parity 0/18` | W36: `parse 17/18`, `typeck 3/18`, `mir 3/18`, `O3 1/18`, `oracle 6/18` | **`4.3x` jump in `typeck`/`mir`, `100%` parse and oracle, `3/18` live `-O3`** |
+| **`quarz_bevy_llvm` RO Wave 0-3 Bevy 0.19 `-O3` `.rlib`s** | **`5/5` tests**: **`1,105` real compiled LLVM `-O3` functions** (`40,139 B` `.text`, `1,116` global symbols: `glam` `978`, `bevy_math` `100`, `bevy_ecs` `18`, `hashbrown` `8`, `foldhash` `1`, plus `6 B` anchor objects on `6` crates) | W36: `15` lowered fns (`glam` `2`, `bevy_math` `13`) | **`73.7x` jump in real compiled Bevy LLVM `-O3` functions** |
+| **CLI `.qrs` / `emit-rust`, `libquarz_game_rt.a` & `hir_mir`/`mir_codegen`** | `quarz emit-rust <file.qrs>`, `.qrs` auto-desugar in `quarz build` (`.rs` unchanged), `libquarz_game_rt.a` linked via `lld` in `--backend llvm`, `mono_lower.blood` + `129/129` `std_rt_lower.blood` | New in Wave 37 | **Live `.qrs` CLI + game runtime linking + generic monomorphization** |
+| **Unmodified Crates.io Driver Scoreboards** | Canonical **`6/12`** (`15.45x` speedup, `80.00x` smaller, `106 vs 1,414 ms`); Extended **`7/18`** (`14.09x`, `70.22x`, `126 vs 1,306 ms`, `18/18` oracle, `0 FMT_MISMATCH`) | W36: `6/12` / `7/18` | **7/7 full-green preserved (`0/488` RO fmt diffs)** |
+| **Test & E2E Suites** | **`2,581/2,581` native tests**; **`918/918` live E2E**; **`0` lint findings** | `2,551/2,551` native; `918/918` E2E | **+30 native tests (`0` failed, `0` lint)** |
+
 ## Reproducing a Benchmark
 
 In `/nix/blood.nix`, `build-quarz-blood [OUT] [BLOOD_DIR]` builds `quarz_blood_driver` inside `nix develop` using an isolated temp `--db` and `--release --opt 3` (pure Nix build sandboxes without `nix-ld` cannot invoke `blood` through `ld-linux-x86-64.so.2`, because `/proc/self/exe` points to the loader and fails Blood's `std-store` K2 sysroot check).

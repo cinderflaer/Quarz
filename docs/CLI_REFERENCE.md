@@ -14,7 +14,8 @@ Older wave-by-wave flag notes live in [`/docs/CLI.md`](/docs/CLI.md).
 |---|---|---|
 | `new`, `init`, `clean` | `quarz <new\|init\|clean> [path]` | `--bin`, `--lib`, `--workspace`, `--cli`, `--ecs`, `--wasm`, `--with-deny`, `--force` (`quarz_scaffold`, 6 Edition 2024 templates). |
 | `check` | `quarz check [path]` | Defaults to `.`. Uses resident `QRZD` daemon unless `--no-daemon`; accepts `--socket PATH`. Runs frontend/borrow check + lints (up to 10,000 `.rs` files, depth 32). |
-| `build` | `quarz build <file.rs\|dir\|Cargo.toml>` | `-o <out>`, `--release\|-O0..-O3`, `--emit elf64\|wasm\|aarch64\|pe64\|mir\|ssa\|ast`, `--target TRIPLE`, `--link-mode single\|multi-obj`, `--features`, `--all-features`, `--no-default-features`. Auto-detects virtual Cargo workspaces (`--emit elf64`) and `build.rs` crates. |
+| `build` | `quarz build <file.rs\|file.qrs\|dir\|Cargo.toml>` | `--backend llvm\|native`, `-o <out>`, `--release\|-O0..-O3`, `-Clto=thin`, `--trim-paths`, `--lib`, `--emit elf64\|wasm\|aarch64\|pe64\|mir\|ssa\|ast`, `--target TRIPLE`, `--link-mode single\|multi-obj`, `--features`, `--all-features`, `--no-default-features`. Desugars `.qrs` inputs while leaving `.rs` files unchanged Rust 1.101.0; `--backend llvm` links `libquarz_std.a` and `libquarz_game_rt.a` via `lld`. |
+| `emit-rust` | `quarz emit-rust <file.qrs> [-o <out.rs>]` | Desugars opt-in `.qrs` syntax (`defer`, `f"..."`, default/named args, `#[hot_reload]`) to standard Rust 1.101.0; passes `.rs` files through unchanged. |
 | `run` | `quarz run [flags] <file.rs\|dir\|Cargo.toml>` | Compiles to a temp ELF64 binary (`--release` sets `-O3`), executes it, and forwards stdout, stderr, and exit code. |
 | `test` | `quarz test [flags] <file.rs\|dir\|Cargo.toml>` | `--doc` (doctests via `quarz_doc_gen`), `--no-skip` / `--all` (bypass BLAKE3 skip cache), `--features`, `--all-features`, `--no-default-features`. |
 | `compile` | `quarz compile <file.rs>` | `--emit ast\|mir\|ssa\|elf64\|wasm\|aarch64\|pe64` (default `ast`), `--target TRIPLE`, `-o <out>` (required for binary targets). |
@@ -32,7 +33,7 @@ Older wave-by-wave flag notes live in [`/docs/CLI.md`](/docs/CLI.md).
 | Command | Synopsis | Key Flags / Notes |
 |---|---|---|
 | `fmt` | `quarz fmt [flags] [FILE\|DIR...]` | `--check`, `--diff`, `--stdin`, `--emit stdout\|files`, `--json`, `--jobs N\|-j N`, `--config FILE`, `--edition 2021\|2024`, `--tab-spaces N`, `--max-width N`, `bench [KB]`. |
-| `lint`, `clippy` | `quarz lint [flags] [file.rs\|dir...]` | Runs all **300** rules in `quarz_lint_core` (`RULE_COUNT = 300`). Flags: `--list\|--rules`, `--bench [ITERS]` (default `12`), `--fix`, `--dry-run`, `--deny-warnings`, `--allow\|--warn\|--deny\|--forbid NAME`, `--json`. Exits `1` on `Deny`/`Forbid`. |
+| `lint`, `clippy` | `quarz lint [flags] [file.rs\|dir...]` | Runs all **301** rules in `quarz_lint_core` (`RULE_COUNT = 301`, including Rust 1.101.0 `let_underscore_drop_guard`). Flags: `--list\|--rules`, `--bench [ITERS]` (default `12`), `--fix`, `--dry-run`, `--deny-warnings`, `--allow\|--warn\|--deny\|--forbid NAME`, `--json`. Exits `1` on `Deny`/`Forbid`. |
 | `fix` | `quarz fix [args...]` | `--dry-run`, `--diff`, `--edition`, `--rule`, `--json` (`quarz_fix`). |
 | `deadcode` | `quarz deadcode [args...]` | `--include-pub`, `--ignore`, `--json` (`quarz_deadcode`). |
 | `udeps`, `machete` | `quarz udeps [args...]` | Unused dependency scan (`quarz_udeps`). |

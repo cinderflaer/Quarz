@@ -2,7 +2,7 @@
 
 Interactive charts and scoreboard: **[quarz.xenoo.dev](https://quarz.xenoo.dev)**
 
-Verified `--release --opt 3` measurements from `quarz 0.1.0 (pure blood v0.0.23)` (`16 MB` binary, Pure Blood Rust 1.101.0 frontend + LLVM IR / `lld` backend & optional fast native dev backend, **2,551/2,551** native tests, **918/918** live E2E scenarios, **0** lint findings, **155** Pure Blood packages).
+Verified `--release --opt 3` measurements from `quarz 0.1.0 (pure blood v0.0.23)` (`16 MB` binary, Pure Blood Rust 1.101.0 frontend + LLVM IR / `lld` backend & optional fast native dev backend, **2,581/2,581** native tests, **918/918** live E2E scenarios, **0** lint findings, **155** Pure Blood packages).
 
 **Host:** Linux 7.3.10 x86-64, AMD Ryzen 5 7600 (6-Core / 12 logical CPUs). Baseline tools: `rustc 1.95.0`, `cargo 1.95.0`, `rustfmt 1.9.0`.
 **Raw records:** [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md), [`/blood/BENCHMARKS.md`](/blood/BENCHMARKS.md), [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md).
@@ -11,7 +11,7 @@ Verified `--release --opt 3` measurements from `quarz 0.1.0 (pure blood v0.0.23)
 
 | Task | Quarz | Upstream Tool | Result |
 | :--- | :--- | :--- | :--- |
-| **Build unmodified crates.io crate** (`cfg-if 1.0.0`) | **`6 ms`** | `rustc 1.95.0`: `137 ms` | **`22.8x faster`** |
+| **Build unmodified crates.io crate** (`cfg-if 1.0.0`) | **`7 ms`** | `rustc 1.95.0`: `151 ms` | **`21.6x faster`** |
 | **Binary size** (`cfg-if 1.0.0` ELF64) | **`4.6 KB`** (`4,616 B`) | `rustc 1.95.0`: `545 KB` (`545,200 B`) | **`118.1x smaller`** |
 | **Code formatting** (`ripgrep` / `serde` / `Alagaësia`) | **`5.71-12.19 ms`** (`0/488` diffs) | `rustfmt`: `441.75-1,180.39 ms` | **`67-97x faster`** |
 | **Standalone linting** (`301` rules) | **`1.05 ms`** (`129.0 MB/s` peak) | `cargo clippy` cold: `269.86 ms` | **`257x faster`** |
@@ -21,7 +21,7 @@ Verified `--release --opt 3` measurements from `quarz 0.1.0 (pure blood v0.0.23)
 ```text
 Quarz vs Upstream Baseline  (█ = Quarz, ░ = baseline 100%, min 1 block)
 
-crates.io build (cfg-if)     █░░░░░░░░░░░░░░░░░░░░░░░   22.8x faster   (6 ms vs 137 ms)
+crates.io build (cfg-if)     █░░░░░░░░░░░░░░░░░░░░░░░   21.6x faster   (7 ms vs 151 ms)
 ELF64 binary size (cfg-if)   █░░░░░░░░░░░░░░░░░░░░░░░  118.1x smaller  (4.6 KB vs 545 KB)
 fmt check (Alagaësia 175f)   █░░░░░░░░░░░░░░░░░░░░░░░   96.8x faster   (12.19 ms vs 1,180 ms)
 lint cold (standalone)       █░░░░░░░░░░░░░░░░░░░░░░░  257.0x faster   (1.05 ms vs 269.86 ms)
@@ -33,22 +33,22 @@ runtime -O3 (3D physics)     ██████████░░░░░░░
 
 ## 1. Real Unmodified Crates.io Compilation (`Quarz` vs `rustc 1.95.0`)
 
-Across the **canonical 12-crate suite** (unmodified crates.io tarballs): `FETCH 12/12`, `CHECK 12/12`, `LINT 12/12`, `FMT 10/12` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 6/12`**, **`RUN_PARITY 6/12`**, `RUSTC_ORACLE 12/12`. Mean build speedup across the 6 full-green builds is **`15.82x`** (`81 ms` vs `1,105 ms`), and mean binary size ratio is **`80.00x`**.
+Across the **canonical 12-crate suite** (unmodified crates.io tarballs): `FETCH 12/12`, `CHECK 12/12`, `LINT 12/12`, `FMT 10/12` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 6/12`**, **`RUN_PARITY 6/12`**, `RUSTC_ORACLE 12/12`. Mean build speedup across the 6 full-green builds is **`15.45x`** (`106 ms` vs `1,414 ms`), and mean binary size ratio is **`80.00x`**.
 
-Across the **extended 18-crate suite**: `FETCH 18/18`, `CHECK 18/18`, `LINT 18/18`, `FMT 16/18` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 7/18`**, **`RUN_PARITY 7/18`**, `RUSTC_ORACLE 18/18`. Mean build speedup across the 7 full-green builds is **`12.83x`** (`151 ms` vs `1,324 ms`), and mean binary size ratio is **`70.22x`**.
+Across the **extended 18-crate suite**: `FETCH 18/18`, `CHECK 18/18`, `LINT 18/18`, `FMT 16/18` (`0 FMT_MISMATCH`), **`NATIVE_BUILD 7/18`**, **`RUN_PARITY 7/18`**, `RUSTC_ORACLE 18/18`. Mean build speedup across the 7 full-green builds is **`14.09x`** (`126 ms` vs `1,306 ms`), and mean binary size ratio is **`70.22x`**.
 
-Separately, the **`quarz_llvm_crates` LLVM harness suite** achieves **`12/12` (100%) exact byte-for-byte stdout `RUN_PARITY`** (`LLVM 21 -O0` == `LLVM 21 -O3` == `rustc 1.95.0 -O`, ~34x smaller binaries at `16.0-16.2 KB` vs `540-545 KB`) plus `rust-1.101-showcase` PASS at `-O0`/`-O3`. In Wave 36, **`quarz_real_crates_llvm`** (`7/7` tests) adds the live 18-crate unmodified crates.io real-LLVM baseline (`parse 17/18`, `typeck 3/18`, `mir 3/18`, `cfg-if` compiled and executed live via LLVM `-O0`/`-O3` at `98 ms` and `6,968 B`).
+Separately, the **`quarz_llvm_crates` LLVM harness suite** achieves **`12/12` (100%) exact byte-for-byte stdout `RUN_PARITY`** (`LLVM 21 -O0` == `LLVM 21 -O3` == `rustc 1.95.0 -O`, ~34x smaller binaries at `16.0-16.2 KB` vs `540-545 KB`) plus `rust-1.101-showcase` PASS at `-O0`/`-O3`. In Wave 37, **`quarz_real_crates_llvm`** (`11/11` tests) reaches `parse 18/18`, `typeck 13/18`, `mir 13/18`, `O0 1/18`, `O3 3/18` (`cfg-if` `61 ms`/`6,240 B`, `fnv` `67 ms`/`6,160 B`, `unicode-ident` `74 ms`/`6,512 B`), `oracle 18/18`, and `parity 0/18`, while **`quarz_bevy_llvm`** (`5/5` tests) lowers **`1,105` real compiled LLVM `-O3` functions** (`40,139 B` `.text`, `1,116` global symbols) across RO Wave 0-3 Bevy 0.19 crates.
 
-### Build Time (`█` = Quarz, `░` = `rustc 1.95.0`, Wave 36 quiet-host run)
+### Build Time (`█` = Quarz, `░` = `rustc 1.95.0`, Wave 37 run)
 
 ```text
-cfg-if 1.0.0                 █░░░░░░░░░░░░░░░░░░░░░░░   6 ms  vs  137 ms   (22.8x faster)
-once_cell 1.21.3             █░░░░░░░░░░░░░░░░░░░░░░░  11 ms  vs  207 ms   (18.8x faster)
-fnv 1.0.7                    █░░░░░░░░░░░░░░░░░░░░░░░   8 ms  vs  146 ms   (18.2x faster)
-adler2 2.0.0                 ██░░░░░░░░░░░░░░░░░░░░░░  12 ms  vs  173 ms   (14.4x faster)
-bitflags 2.9.0               ██░░░░░░░░░░░░░░░░░░░░░░  20 ms  vs  264 ms   (13.2x faster)
-unicode-ident 1.0.18         ███░░░░░░░░░░░░░░░░░░░░░  24 ms  vs  178 ms   ( 7.4x faster)
-byteorder 1.5.0              ██████░░░░░░░░░░░░░░░░░░  60 ms  vs  222 ms   ( 3.7x faster)
+cfg-if 1.0.0                 █░░░░░░░░░░░░░░░░░░░░░░░   7 ms  vs  151 ms   (21.6x faster)
+fnv 1.0.7                    █░░░░░░░░░░░░░░░░░░░░░░░   9 ms  vs  169 ms   (18.8x faster)
+bitflags 2.9.0               █░░░░░░░░░░░░░░░░░░░░░░░  21 ms  vs  361 ms   (17.2x faster)
+once_cell 1.21.3             █░░░░░░░░░░░░░░░░░░░░░░░  21 ms  vs  348 ms   (16.6x faster)
+adler2 2.0.0                 ██░░░░░░░░░░░░░░░░░░░░░░  16 ms  vs  210 ms   (13.1x faster)
+unicode-ident 1.0.18         ████░░░░░░░░░░░░░░░░░░░░  32 ms  vs  175 ms   ( 5.5x faster)
+byteorder 1.5.0              █████░░░░░░░░░░░░░░░░░░░  48 ms  vs  221 ms   ( 4.6x faster)
 ```
 
 ### Binary Size (`█` = Quarz ELF64, `░` = `rustc 1.95.0`)
@@ -68,13 +68,13 @@ byteorder 1.5.0              ██░░░░░░░░░░░░░░░
 
 | Crate | Version | Tier | Build (Quarz / `rustc`) | Speedup | Binary (Quarz / `rustc`) | Size Ratio | Parity |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `cfg-if` | `1.0.0` | 1 | `6 / 137 ms` | **`22.8x`** | `4,616 / 545,200 B` | **`118.1x`** | `PASS` |
-| `once_cell` | `1.21.3` | 2 | `11 / 207 ms` | **`18.8x`** | `5,600 / 552,336 B` | **`98.6x`** | `PASS` |
-| `fnv` | `1.0.7` | 1 | `8 / 146 ms` | **`18.2x`** | `5,160 / 545,880 B` | **`105.8x`** | `PASS` |
-| `adler2` | `2.0.0` | 1 | `12 / 173 ms` | **`14.4x`** | `9,152 / 557,008 B` | **`60.9x`** | `PASS` |
-| `bitflags` | `2.9.0` | 2 | `20 / 264 ms` | **`13.2x`** | `7,200 / 546,264 B` | **`75.9x`** | `PASS` |
-| `unicode-ident` | `1.0.18` | 2 | `24 / 178 ms` | **`7.4x`** | `26,960 / 559,080 B` | **`20.7x`** | `PASS` |
-| `byteorder` | `1.5.0` | 4 | `60 / 222 ms` | **`3.7x`** | `47,688 / 551,904 B` | **`11.6x`** | `PASS` |
+| `cfg-if` | `1.0.0` | 1 | `7 / 151 ms` | **`21.6x`** | `4,616 / 545,200 B` | **`118.1x`** | `PASS` |
+| `fnv` | `1.0.7` | 1 | `9 / 169 ms` | **`18.8x`** | `5,160 / 545,880 B` | **`105.8x`** | `PASS` |
+| `bitflags` | `2.9.0` | 2 | `21 / 361 ms` | **`17.2x`** | `7,200 / 546,264 B` | **`75.9x`** | `PASS` |
+| `once_cell` | `1.21.3` | 2 | `21 / 348 ms` | **`16.6x`** | `5,600 / 552,336 B` | **`98.6x`** | `PASS` |
+| `adler2` | `2.0.0` | 1 | `16 / 210 ms` | **`13.1x`** | `9,152 / 557,008 B` | **`60.9x`** | `PASS` |
+| `unicode-ident` | `1.0.18` | 2 | `32 / 175 ms` | **`5.5x`** | `26,960 / 559,080 B` | **`20.7x`** | `PASS` |
+| `byteorder` | `1.5.0` | 4 | `48 / 221 ms` | **`4.6x`** | `47,688 / 551,904 B` | **`11.6x`** | `PASS` |
 
 See [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) for all 18 crates (including the 11 crates currently failing `NATIVE_BUILD`).
 

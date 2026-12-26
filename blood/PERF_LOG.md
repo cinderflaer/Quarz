@@ -5,6 +5,23 @@ All measurements use `--release --opt 3` pure-Blood binaries built from Blood so
 
 ---
 
+## Wave 37: `2,581/2,581` Native Tests, `quarz_real_crates_llvm` (`18/18` Parse, `13/18` Typeck/MIR, `3/18` O3), `1,105` Real LLVM `-O3` Bevy Functions & `quarz emit-rust` (`feat/w37-unified`, Blood `v0.0.23`)
+
+- **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,581/2,581 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)**; RO corpus `quarz fmt --check` **0/488 diffs**.
+- **Binary:** `quarz` (`16 MB`, `--release --opt 3`), **155** Pure Blood packages (`885` `.blood` files, `0` non-Blood files).
+- **Wave 37 highlights:** unified `quarz_real_crates_llvm` (`11/11` tests) + `quarz_rust_typeck` (`39/39` tests) jumped to `parse 18/18`, `typeck 13/18` (up from `3/18`), `mir 13/18`, `O0 1/18`, `O3 3/18` (`cfg-if` `61 ms`/`6,240 B`, `fnv` `67 ms`/`6,160 B`, `unicode-ident` `74 ms`/`6,512 B`), `oracle 18/18`, and `parity 0/18`; `quarz_bevy_llvm` (`5/5` tests) lowered **`1,105` real compiled LLVM `-O3` functions** (`73.7x` jump from `15`; `40,139 B` `.text`, `1,116` global symbols: `glam` `978`, `bevy_math` `100`, `bevy_ecs` `18`, `hashbrown` `8`, `foldhash` `1`, plus `6 B` anchor objects on the remaining `6` crates); `quarz_blood_driver` + `quarz_workspace_builder` wired `quarz emit-rust <file.qrs>`, `.qrs` auto-desugar in `quarz build` (leaving `.rs` unchanged Rust 1.101.0), and `libquarz_game_rt.a` linking alongside `libquarz_std.a` via `lld` in `quarz build --backend llvm`; `quarz_hir_mir` (`mono_lower.blood`) + `quarz_mir_codegen` (`std_rt_lower.blood`) added generic monomorphization, `#[cfg]` pruning, `const &[u8]`/`[u8; N]`, cross-module trait defaults, and `129/129` `quarz_std_llvm` C-ABI lowering.
+
+| Metric | Wave 36 (`232f24e4ea`) | Wave 37 (`feat/w37-unified`) | Delta / Milestone |
+|---|---:|---:|---|
+| **`quarz_real_crates_llvm` Unified 18-Crate LLVM** | `parse 17/18`, `typeck 3/18`, `O3 1/18`, `oracle 6/18` | **`parse 18/18`, `typeck 13/18`, `mir 13/18`, `O0 1/18`, `O3 3/18`, `oracle 18/18`, `parity 0/18`** | **`4.3x` `typeck`/`mir`, `100%` parse & oracle, `3/18` `-O3`** |
+| **`quarz_bevy_llvm` RO Wave 0-3 Bevy 0.19 `-O3`** | `15` lowered fns (`glam` `2`, `bevy_math` `13`) | **`1,105` real compiled LLVM `-O3` fns (`40,139 B` `.text`, `1,116` global syms)** | **`73.7x` jump (`glam` `978`, `bevy_math` `100`, `bevy_ecs` `18`)** |
+| **CLI `.qrs`/`emit-rust`, `game_rt` & `hir_mir`/`mir_codegen`** | Packages only | **`quarz emit-rust`, `.qrs` build, `libquarz_game_rt.a` linked, `mono_lower` + `129/129` `std_rt_lower`** | **End-to-end `.qrs` + game runtime + monomorphization** |
+| **Unmodified Crates.io `NATIVE_BUILD` / `RUN_PARITY`** | `6/12` (`15.82x`) / `7/18` (`12.83x`) | **`6/12` (`15.45x`, `106 vs 1,414 ms`) / `7/18` (`14.09x`, `126 vs 1,306 ms`)** (`18/18` oracle, `0 FMT_MISMATCH`) | 7/7 full-green preserved (`0/488` RO fmt diffs) |
+| Master E2E suite (`quarz e2e-test run`) | `918/918` | **`918/918`** | 100% live E2E pass |
+| Native workspace test suite (`--all-reaching --engine native`) | `2,551/2,551` | **`2,581/2,581`** | **+30 native tests (`0` failed, `0` lint)** |
+
+---
+
 ## Wave 36: `2,551/2,551` Native Tests, `155` Packages, `quarz_real_crates_llvm`, `quarz_bevy_llvm` Non-Stub `-O3` `.rlib`s, `.qrs` Desugaring & `quarz_game_rt_llvm` (`feat/w36-unified`, Blood `v0.0.23`)
 
 - **Unified gate:** `blood check` ok; `blood lint` **0 findings**; `blood test --all-reaching --engine native` **2,551/2,551 passed (0 failed)**; `quarz e2e-test run` **918/918 passed (0 failed)**; RO corpus `quarz fmt --check` **0/488 diffs**.
