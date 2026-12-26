@@ -1,6 +1,6 @@
 # Quarz Architecture Reference (Portable Agent Summary)
 
-Quarz is a single-workspace, 100% Pure Blood `v0.0.23` repository rooted at [/blood/workspace.blood](/blood/workspace.blood). It contains 140 packages (`759` `.blood` files on Wave 28 commit `794ebe3399`) and zero `.zig`, `.py`, `.js`, `.c`, `.rs`, or `.sh` source files.
+Quarz is a single-workspace, 100% Pure Blood `v0.0.23` repository rooted at [/blood/workspace.blood](/blood/workspace.blood). It contains 140 packages (`759` `.blood` files on Wave 28 commit `794ebe3399`) with only `.blood` source files.
 
 For full subsystem details, see [/docs/ARCHITECTURE.md](/docs/ARCHITECTURE.md).
 
@@ -33,12 +33,12 @@ flowchart LR
 
 | Target | Package(s) | Notes |
 |---|---|---|
-| `x86-64` Linux ELF64 | `quarz_x86_64`, `quarz_elf64`, `quarz_elf_link` | Default backend. Supports static binaries, `--link-mode multi-obj` for virtual workspaces, and pure-Blood dynamic ELF64 linking against `libc`/`libm` via `-l`/`-L`/`#[link]`/`extern "C"` (no `gcc`/`clang`/`ld`). |
-| `AArch64` Linux ELF64 | `quarz_aarch64` | Selected via `--emit aarch64` or `--target aarch64-unknown-linux-gnu`. |
-| `Win64` PE32+ | `quarz_pe64` | Selected via `--emit pe64` or `--target x86_64-pc-windows-msvc`. |
-| `WASM` 1.0 | `quarz_wasm_emit`, `quarz_wasm_vm` | Selected via `--emit wasm`. Executed in parity checks against the built-in `quarz_wasm_vm`. |
+| `x86-64` Linux ELF64 | `quarz_x86_64`, `quarz_elf64`, `quarz_elf_link` | Default backend. Supports static binaries, `--link-mode multi-obj` for virtual workspaces, and pure-Blood dynamic ELF64 linking against `libc`/`libm` via `-l`/`-L`/`#[link]`/`extern "C"` (without `gcc`, `clang`, or `ld`). |
+| `AArch64` Linux ELF64 | `quarz_aarch64` | Select via `--emit aarch64` or `--target aarch64-unknown-linux-gnu`. |
+| `Win64` PE32+ | `quarz_pe64` | Select via `--emit pe64` or `--target x86_64-pc-windows-msvc`. |
+| `WASM` 1.0 | `quarz_wasm_emit`, `quarz_wasm_vm` | Select via `--emit wasm`. Run parity checks against the built-in `quarz_wasm_vm`. |
 
-`quarz_macho64` is also present under [/blood/compiler/](/blood/compiler/README.md) for Mach-O object emission.
+`quarz_macho64` also lives under [/blood/compiler/](/blood/compiler/README.md) for Mach-O object emission.
 
 ## Workspace Layout
 

@@ -8,8 +8,8 @@ For the full repository-verified reference, see [/docs/CLI.md](/docs/CLI.md).
 
 | Command | Common Flags & Behavior |
 |---|---|
-| `check [path]` | Default `.`. Connects to the resident `QRZD` daemon unless `--no-daemon` is passed (`--socket PATH`). Walks `.rs` files (skipping `.git`, `target`, `.blood`, `.quarz`). |
-| `build <file.rs\|dir\|Cargo.toml>` | `-o <out>`, `--release` / `-O0..-O3`, `--emit elf64\|wasm\|aarch64\|pe64\|mir\|ssa\|ast` (default `elf64`), `--target TRIPLE`, `--link-mode single\|multi-obj` (`multi-obj` is `elf64` only). Detects virtual Cargo workspaces and `build.rs` crates automatically. Dynamic ELF64 links `libc`/`libm` via `-l`, `-L`, `#[link]`, or `extern "C"`. |
+| `check [path]` | Default `.`. Connects to the resident `QRZD` daemon unless you pass `--no-daemon` (`--socket PATH`). Walks `.rs` files (skipping `.git`, `target`, `.blood`, `.quarz`). |
+| `build <file.rs\|dir\|Cargo.toml>` | `-o <out>`, `--release` / `-O0..-O3`, `--emit elf64\|wasm\|aarch64\|pe64\|mir\|ssa\|ast` (default `elf64`), `--target TRIPLE`, `--link-mode single\|multi-obj` (`multi-obj` is `elf64` only). Detects virtual Cargo workspaces and `build.rs` crates. Dynamic ELF64 links `libc`/`libm` via `-l`, `-L`, `#[link]`, or `extern "C"`. |
 | `run <file.rs\|dir\|Cargo.toml>` | `--release` / `-O0..-O3`, optional `--features`, `--all-features`, `--no-default-features`. Compiles to a temp ELF64 binary, runs it, and forwards stdout, stderr, and exit code. |
 | `test <file.rs\|dir\|Cargo.toml>` | `--doc` (doctests), `--no-skip` / `--all` (bypass BLAKE3 transitive skip cache). Reports `passed` / `failed` / `skipped`. |
 | `compile <file.rs>` | `--emit ast\|mir\|ssa\|elf64\|wasm\|aarch64\|pe64` (default `ast`), `--target TRIPLE`, `-o <out>` (required for binary targets). |
@@ -63,5 +63,5 @@ For the full repository-verified reference, see [/docs/CLI.md](/docs/CLI.md).
 | Variable | Effect |
 |---|---|
 | `QUARZ_STORE_DIR` | Default store root for `doctor` and `gc` (fallback: `.quarz/store`). |
-| `QUARZ_BIN` | Optional path to the `quarz` binary used for doctest execution. |
+| `QUARZ_BIN` | Optional path to the `quarz` binary for doctest execution. |
 | `BLOOD_TOOLCHAIN`, `BLOOD_CC`, `BLOOD_WASM_LD`, `BLOOD_STD_STORE` | Build environment exported by the Nix devShell ([/flake.nix](/flake.nix)). |

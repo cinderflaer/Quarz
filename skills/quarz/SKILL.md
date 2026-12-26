@@ -5,7 +5,7 @@ description: Use the pure-Blood `quarz` CLI (`quarz-blood`) to check, build, run
 
 # Quarz Skill
 
-`quarz` (built as `quarz-blood`, reporting `quarz 0.1.0 (pure blood v0.0.23)`) is a single ~13 MB native binary written in Pure Blood `v0.0.23` with zero `rustc`, `gcc`, `ld`, or LLVM runtime dependencies. Use this skill when working in Rust repositories where `quarz` is installed on `$PATH` (for example `$HOME/.local/bin/quarz`).
+`quarz` (built as `quarz-blood`, reporting `quarz 0.1.0 (pure blood v0.0.23)`) is a single ~13 MB native binary written in Pure Blood `v0.0.23` that runs without `rustc`, `gcc`, `ld`, or LLVM runtime dependencies. Use this skill in Rust repositories that have `quarz` on `$PATH` (for example `$HOME/.local/bin/quarz`).
 
 For full flags and subcommands, read [references/commands.md](references/commands.md). For the compiler pipeline, targets, daemon protocol, and workspace layout, read [references/architecture.md](references/architecture.md).
 
@@ -38,7 +38,7 @@ quarz vendor [DIR]
 
 ## When to Use `quarz` vs `cargo` / `rustc`
 
-Use `quarz` directly for its **daily-ready** workflows (verified on real corpora including `ripgrep`, `serde`, and the canonical crates.io scoreboard):
+Use `quarz` for its **daily-ready** workflows (verified on real corpora including `ripgrep`, `serde`, and the canonical crates.io scoreboard):
 
 - **Formatting (`quarz fmt`)**: 353-379 MB/s, 0/488 mismatches against `rustfmt` on tested read-only corpora, and 0 canonical mismatches on the 12-crate scoreboard.
 - **Linting (`quarz lint` / `quarz clippy`)**: 300 built-in rules (`125-128 MB/s`), `clippy.toml` support, JSON output for agents.
@@ -54,14 +54,14 @@ Fall back to `cargo` / `rustc` when the project requires features that are **sti
 - Semantic, type-directed Clippy lints or cross-crate trait-based IDE type inference beyond what AST/token-level analysis covers.
 - Live `cargo publish` authentication or full Stacked-Borrows UB checking (`quarz miri` is a subset).
 
-Always report truthfully which tool ran (`quarz` vs `cargo`/`rustc`) and surface the exact `first_error` diagnostic if a `quarz build` falls back.
+Report which tool ran (`quarz` vs `cargo`/`rustc`) and surface the exact `first_error` diagnostic if a `quarz build` falls back.
 
 ## Agent Operating Guidelines
 
-1. **Prefer machine-readable output**: Pass `--json` to `lint`, `fmt`, `daemon status`/`stats`, `scoreboard`, `udeps`, `deadcode`, `sbom`, `loc`, and `ws list` when parsing results programmatically.
-2. **Use `daemon` for repeated checks**: `quarz check` auto-connects to the running `QRZD` daemon unless `--no-daemon` is passed. Start it once with `--persist-dir <dir>` for warm BLAKE3+LZ4 workspace reloads.
-3. **Run `scoreboard` in an isolated cache**: Always pass `--cache-dir <tmp-dir>` (outside the repo working tree) and remove it afterward. Use `--only <crate>` or `--tier <1|2|3|4>` (with `--extended` for Tier 4) for fast targeted checks.
-4. **Never commit secrets or machine-specific paths**: Set `QUARZ_BIN` or `QUARZ_STORE_DIR` via environment variables instead of hardcoding paths into project configs.
+1. **Prefer machine-readable output**: Pass `--json` to `lint`, `fmt`, `daemon status`/`stats`, `scoreboard`, `udeps`, `deadcode`, `sbom`, `loc`, and `ws list` when parsing results from scripts or tools.
+2. **Use `daemon` for repeated checks**: `quarz check` connects to the running `QRZD` daemon unless you pass `--no-daemon`. Start it once with `--persist-dir <dir>` for warm BLAKE3+LZ4 workspace reloads.
+3. **Run `scoreboard` in an isolated cache**: Pass `--cache-dir <tmp-dir>` (outside the repo working tree) and remove it afterward. Use `--only <crate>` or `--tier <1|2|3|4>` (with `--extended` for Tier 4) for fast targeted checks.
+4. **Keep secrets and machine-specific paths out of commits**: Pass machine paths through `QUARZ_BIN` and `QUARZ_STORE_DIR` environment variables. Keep hardcoded paths out of project configs.
 
 ## Further Reading
 
