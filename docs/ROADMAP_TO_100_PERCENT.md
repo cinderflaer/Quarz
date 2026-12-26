@@ -1,16 +1,16 @@
 # Roadmap to 100% Pure-Blood Rust Toolchain Replacement
 
-Honest status and concrete engineering milestones from **Wave 28** (commit `794ebe3399`, `quarz 0.1.0 (pure blood v0.0.23)`, `13 MB`, **140** packages, **759** `.blood` files, **2,216/2,216** native tests, **854/854** E2E, **312** live parity checks, **0** lint findings) to compiling unmodified Tier 1/2/3/4 crates.io crates, `ripgrep`, and `Alagaësia: World` (Bevy 0.19).
+Engineering status and milestones from **Wave 28** (commit `794ebe3399`, `quarz 0.1.0 (pure blood v0.0.23)`, `13 MB`, **140** packages, **759** `.blood` files, **2,216/2,216** native tests, **854/854** E2E, **312** live parity checks, **0** lint findings) to compiling unmodified Tier 1/2/3/4 crates.io crates, `ripgrep`, and `Alagaësia: World` (Bevy 0.19).
 
-No hype: where a tool already replaces the Rust counterpart on real corpora, we say so. Where a tool handles controlled or single/multi-file subsets but still fails on arbitrary unmodified crates.io code, we mark it **In Progress** and list the gap.
+Tools that replace their Rust counterpart on real corpora appear under **Replaced** below. Tools that handle controlled subsets and fail on arbitrary unmodified crates.io code appear under **In Progress** with each remaining gap listed.
 
-Live unmodified crate results are tracked in [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) via [`/blood/tools/quarz_crates_scoreboard/`](/blood/tools/quarz_crates_scoreboard/). For per-tool flags and benchmark history, see [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md) and [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md).
+[`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) tracks live unmodified crate results via [`/blood/tools/quarz_crates_scoreboard/`](/blood/tools/quarz_crates_scoreboard/). See [`/docs/TOOL_REPLACEMENT_MATRIX.md`](/docs/TOOL_REPLACEMENT_MATRIX.md) and [`/docs/BENCHMARKS.md`](/docs/BENCHMARKS.md) for per-tool flags and benchmark history.
 
-## Current Honest Status at Wave 28 (`794ebe3399`)
+## Status at Wave 28 (`794ebe3399`)
 
-### 100% Replaced for Covered Workflows (Verified on Real Workspaces)
+### Replaced for Covered Workflows (Verified on Real Workspaces)
 
-These commands run standalone in Pure Blood with no Rust toolchain invocation and pass on real corpora (`ripgrep`, `serde`, `Alagaësia: World`):
+These commands run standalone in Pure Blood without invoking the Rust toolchain and pass on real corpora (`ripgrep`, `serde`, `Alagaësia: World`):
 
 | Area | Quarz Command(s) | Evidence at `794ebe3399` |
 |---|---|---|
@@ -24,11 +24,11 @@ These commands run standalone in Pure Blood with no Rust toolchain invocation an
 | Binary/perf inspection (`bloat`, `asm`, `profile`, `bench-cmp`) | `quarz bloat`, `quarz asm`, `quarz profile`, `quarz bench-cmp` | Section-level ELF64 audit, disassembly, folded-stack SVG flamegraphs |
 | CodeDB & packaging (`db`, `package`, `msrv`, `release`) | `quarz db`, `quarz package`, `quarz msrv`, `quarz release` | BLAKE3+LZ4 store (`db grep` `21.28 ms`, `db log` `19.6 ms`), reproducible `.crate` packager |
 
-### In Progress (Working Subsets, Not Yet Full Drop-In for Arbitrary Crates.io)
+### In Progress (Working Subsets for Arbitrary Crates.io)
 
-| Rust Tool | What Works Today (`794ebe3399`) | Honest Gap to 100% Replacement |
+| Rust Tool | Working Today (`794ebe3399`) | Gap to Full Replacement |
 |---|---|---|
-| `rustc` | **4 native targets** (`x86-64`, `AArch64`, `PE64`, `WASM`), pure-Blood dynamic ELF64 (`libc`/`libm` via `-l`/`-L`/`#[link]`/`extern "C"`, zero `gcc`/`clang`/`ld`; `libm` beats `rustc -O` **1.12× run / 8.9× compile / 7.3× less RAM / 67.6× smaller**), **`4/12` unmodified crates.io native ELF64** (`cfg-if 1.0.0`, `fnv 1.0.7`, `adler2 2.0.0`, `unicode-ident 1.0.18` - **`17.62×` mean speedup** `42` vs `615 ms`, **`76.38×` mean smaller** `4.6-27.0 KB` vs `545-559 KB` than `rustc 1.95.0`, **100% bit-exact `RUN_PARITY`**), **`9/12` canonical crates in codegen**, **312** live parity checks, 3-file INI crate (`9.70 ms`, `8,312 B`, `1.65×` faster run than `rustc -O`), `quarz_resolve` multi-file module resolver | Remaining **8/12** unmodified crates.io `NATIVE_BUILD` failures (`itoa`/`hex`/`ryu` const/static array initializers, `fastrand` `expected '=>' in match arm`, `bitflags` `unknown struct 'Field0'`, `once_cell` `unclosed generic parameter list`, `memchr` `unknown path 'i64::splat'`, `serde` `expected type alias name`), full trait solver & lifetimes/HRTBs |
+| `rustc` | **4 native targets** (`x86-64`, `AArch64`, `PE64`, `WASM`), pure-Blood dynamic ELF64 (`libc`/`libm` via `-l`/`-L`/`#[link]`/`extern "C"`, without `gcc`, `clang`, or `ld`; `libm` beats `rustc -O` **1.12× run / 8.9× compile / 7.3× less RAM / 67.6× smaller**), **`4/12` unmodified crates.io native ELF64** (`cfg-if 1.0.0`, `fnv 1.0.7`, `adler2 2.0.0`, `unicode-ident 1.0.18` - **`17.62×` mean speedup** `42` vs `615 ms`, **`76.38×` mean smaller** `4.6-27.0 KB` vs `545-559 KB` than `rustc 1.95.0`, **100% bit-exact `RUN_PARITY`**), **`9/12` canonical crates in codegen**, **312** live parity checks, 3-file INI crate (`9.70 ms`, `8,312 B`, `1.65×` faster run than `rustc -O`), `quarz_resolve` multi-file module resolver | Remaining **8/12** unmodified crates.io `NATIVE_BUILD` failures (`itoa`/`hex`/`ryu` const/static array initializers, `fastrand` `expected '=>' in match arm`, `bitflags` `unknown struct 'Field0'`, `once_cell` `unclosed generic parameter list`, `memchr` `unknown path 'i64::splat'`, `serde` `expected type alias name`), full trait solver & lifetimes/HRTBs |
 | `cargo` (build/run/test/check) | Virtual workspace `build`/`run`/`check`, **`12/12` unmodified crates.io `CHECK`** (`17/18` on `--extended`, `+11` vs W24), **`4/12` `NATIVE_BUILD` + `RUN_PARITY`**, auto `build.rs` crate detection + `$OUT_DIR` (`quarz_build_script`), `--features`/`--all-features`/`--no-default-features`, RFC 2789 sparse registry (`fetch`/`update --backtrack`/`vendor`/`add`/`remove`/`search`), `metadata`, `plan` | Compiling multi-crate external dependency graphs end-to-end (honoring `Cargo.toml` `[dependencies]` in `quarz build`), `quarz check` target filtering vs whole-dir walk, proc-macro host execution |
 | `clippy` | **300** built-in rules (`RULE_COUNT = 300`, **`125.7 MB/s`** `bench 500`, `93 ms`, `18/18` extended crates.io `PASS`, `0` workspace findings), `clippy.toml` | Type-directed semantic lints (requiring full HIR/typeck across external crates) vs AST/token-level rules |
 | `rust-analyzer` | **62** routed LSP 3.17 methods + `rust-analyzer/ssr`, 12-thread cold scan (`13.6 ms` `ripgrep`, `10.09 MB` RSS), `comp` `21.18 µs`, `def` `820 ns` | Full cross-crate trait-based type inference, procedural macro expansion inside IDE queries, full semantic inlay hints on complex generic crates |
@@ -37,9 +37,9 @@ These commands run standalone in Pure Blood with no Rust toolchain invocation an
 
 ## 6 Engineering Milestones to 100%
 
-### Milestone 1: Unmodified Crates.io Scoreboard & Honest Baseline (**`4/12` Native ELF64, `9/12` in Codegen & `--extended` 18-Crate Oracle Landed in W28; `--check-only` & `per_tier_h2h` in W29**)
+### Milestone 1: Unmodified Crates.io Scoreboard & Baseline (**`4/12` Native ELF64, `9/12` in Codegen & `--extended` 18-Crate Oracle Landed in W28; `--check-only` & `per_tier_h2h` in W29**)
 
-- **Goal:** Establish a reproducible, non-cheating measurement harness against **12 canonical + 6 Tier-4 extended (`--extended`) real unmodified crates.io crates** fetched and SHA-256-verified via `quarz_registry` into `/tmp/quarz-w28-scoreboard` (never `/home`).
+- **Goal:** Establish a reproducible measurement harness against **12 canonical + 6 Tier-4 extended (`--extended`) real unmodified crates.io crates** fetched and SHA-256-verified via `quarz_registry` into `/tmp/quarz-w28-scoreboard` (outside `/home`).
 - **Pipeline:** `FETCH` -> `CHECK` -> `LINT` -> `FMT` -> `NATIVE_BUILD` -> `RUN_PARITY`, recording the exact `first_error` diagnostic for every non-passing stage.
 - **Wave 24 Baseline (`c2f1877295`):** `FETCH 12/12`, `LINT 12/12`, `FMT 6/12`, `CHECK 1/12` (`cfg-if`), `NATIVE_BUILD 0/12`, `RUN_PARITY 0/12`.
 - **Wave 25 (`8014fe29d5`):** `FETCH 12/12`, `CHECK 12/12`, `LINT 12/12`, `FMT 10/12` (`1 UPSTREAM_UNFMT`, `1 FMT_MISMATCH`), `NATIVE_BUILD 0/12`, `RUN_PARITY 0/12`, `2,074` native tests, `678` E2E.
@@ -57,13 +57,13 @@ These commands run standalone in Pure Blood with no Rust toolchain invocation an
 ### Milestone 3: `core`/`std` Completeness & Dynamic ELF64 (`libc`/`libm`) Linking (**Dynamic ELF64 Landed in W24**)
 
 - **Goal:** Close the missing `core`/`std` types, traits, iterators, slice/str methods, formatting traits (`Debug`, `Display`, `Write`), and error types required by unmodified crates, alongside opt-in dynamic ELF64 linking against system `libc`/`libm` where static syscalls are insufficient.
-- **Wave 24 Progress:** Pure-Blood dynamic ELF64 linking (`libc`/`libm`, `-l`/`-L`/`#[link]`/`extern "C"`, zero `gcc`/`clang`/`ld`) landed in `c2f1877295`; `libm.so.6` (`sin`/`cos`/`pow` × 10k) runs in **`0.836 ms`** (**1.12× faster run, 8.9× faster compile, 7.3× less RAM, 67.6× smaller** than `rustc -O`).
+- **Wave 24 Progress:** Pure-Blood dynamic ELF64 linking (`libc`/`libm`, `-l`/`-L`/`#[link]`/`extern "C"`, without `gcc`, `clang`, or `ld`) landed in `c2f1877295`; `libm.so.6` (`sin`/`cos`/`pow` × 10k) runs in **`0.836 ms`** (**1.12× faster run, 8.9× faster compile, 7.3× less RAM, 67.6× smaller** than `rustc -O`).
 - **Remaining Exit Criteria:** Close remaining `core`/`std` gaps and verify consumer harnesses built with `quarz build` execute unmodified `no_std` and `std` crates with bit-exact stdout parity against `rustc`/`cargo`.
 
 ### Milestone 4: Real Macro Expansion, `build.rs` & Proc-Macro ABI (**Auto `build.rs` Landed in W24**)
 
 - **Goal:** Replace limited macro stubs with full hygienic `macro_rules!` expansion, built-in compile-time macros (`cfg!`, `include_str!`, `include_bytes!`, `env!`, `option_env!`, `concat!`, `stringify!`, `compile_error!`), `build.rs` execution (`OUT_DIR`, `cargo::rustc-cfg`, `cargo::rustc-env`), and a working proc-macro host ABI.
-- **Wave 24 Progress:** Automatic `build.rs` detection + `$OUT_DIR` support (`quarz_build_script`) wired into `quarz_blood_driver`.
+- **Wave 24 Progress:** Built-in `build.rs` detection + `$OUT_DIR` support (`quarz_build_script`) wired into `quarz_blood_driver`.
 - **Remaining Exit Criteria:** Crates using declarative macro generation (incl. nested `concat!(stringify!(...))`), feature-probing `build.rs` scripts, or derive proc-macros pass `CHECK`, `NATIVE_BUILD`, and `RUN_PARITY`.
 
 ### Milestone 5: Tier 1 -> Tier 2 -> Tier 3 Unmodified Crates.io Ladder (`12/12`)
@@ -71,13 +71,13 @@ These commands run standalone in Pure Blood with no Rust toolchain invocation an
 - **Tier 1 (`no_std` leaf, 6 crates):** `cfg-if` (`1.0.0`), `fnv` (`1.0.7`), `itoa` (`1.0.15`), `fastrand` (`2.3.0`), `adler2` (`2.0.0`), `hex` (`0.4.3`).
 - **Tier 2 (pure-Rust `std`/data, 4 crates):** `bitflags` (`2.9.0`), `ryu` (`1.0.20`), `unicode-ident` (`1.0.18`), `once_cell` (`1.21.3`).
 - **Tier 3 (complex macro / `build.rs`, 2 crates):** `memchr` (`2.7.4`), `serde_core` (`1.0.228`) / `serde` (`1.0.219`).
-- **Exit Criteria:** All **12/12** unmodified crates pass `FETCH`, `CHECK`, `LINT`, `FMT`, `NATIVE_BUILD`, and `RUN_PARITY` in [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) with zero source patches.
+- **Exit Criteria:** All **12/12** unmodified crates pass `FETCH`, `CHECK`, `LINT`, `FMT`, `NATIVE_BUILD`, and `RUN_PARITY` in [`/docs/CRATES_IO_SCOREBOARD.md`](/docs/CRATES_IO_SCOREBOARD.md) without source patches.
 
 ### Milestone 6: Real-World Workspaces - `ripgrep` -> `Alagaësia: World` (Bevy 0.19)
 
 - **Stage 6A (`ripgrep`):** Compile the unmodified 10-crate `ripgrep` workspace (`globset` -> `grep-*` -> `ignore` -> `ripgrep`) natively via `quarz build` and verify CLI output parity on real search queries against `cargo build --release`.
 - **Stage 6B (`Alagaësia: World`, Bevy 0.19):** Compile the full **576-package** dependency graph including proc-macro derives, complex trait bounds/associated types, `build.rs` scripts, and graphics/audio FFI linkages (`libc`, `libm`, system shared libs) to a runnable native binary.
-- **Exit Criteria:** Both workspaces build cleanly with `quarz build --release`, pass functional smoke checks, and beat `cargo` cold compile time with lower peak RSS.
+- **Exit Criteria:** Both workspaces build with `quarz build --release`, pass functional smoke checks, and beat `cargo` cold compile time with lower peak RSS.
 
 ## Related Documents
 

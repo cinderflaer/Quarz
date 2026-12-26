@@ -12,7 +12,7 @@ nix develop
 
 ## Verification Before Opening a PR
 
-All changes must keep the workspace 100% Pure Blood (no `.zig`, `.c`, `.py`, `.js`, `.rs`, or `.sh` source files under `blood/`) and pass:
+All changes must keep the workspace 100% Pure Blood (every source file under `blood/` uses `.blood`) and pass:
 
 ```sh
 cd blood
@@ -23,4 +23,4 @@ blood test --all-reaching --engine native --timeout=60
 
 ## License
 
-Contributions are accepted under the MIT License (see [`/LICENSE`](/LICENSE)).
+You submit contributions under the MIT License (see [`/LICENSE`](/LICENSE)).
