@@ -1,0 +1,650 @@
+namespace quarz_workspace_builder
+
+// Multi-wave real workspace build probe over a Cargo.lock DAG.
+// Compiles cached registry crates from waves 0..max_wave and workspace member
+// crates into real LLVM 21 `-O3` `.rlib` archives plus `.qmeta` sidecars.
+
+/// Per-crate compilation metrics recorded during a multi-wave build probe.
+pub struct MultiWaveCrateReport {
+    pub wave: i64
+    pub crate_name: str
+    pub version: str
+    pub kind: str
+    pub rs_files: u64
+    pub total_fns: u64
+    pub lowered_fns: u64
+    pub rlib_bytes: u64
+    pub qmeta_bytes: u64
+    pub status: str
+    pub error_msg: str
+}
+
+/// Per-wave aggregate metrics recorded during a multi-wave build probe.
+pub struct MultiWaveWaveSummary {
+    pub wave: i64
+    pub crate_count: u64
+    pub ok_count: u64
+    pub err_count: u64
+    pub rs_files: u64
+    pub total_fns: u64
+    pub lowered_fns: u64
+    pub rlib_bytes: u64
+    pub qmeta_bytes: u64
+}
+
+/// Configuration for `run_multiwave_build_probe`.
+pub struct MultiWaveBuildOptions {
+    pub max_wave: i64
+    pub min_registry_crates: u64
+    pub max_registry_crates: u64
+    pub work_dir: str
+}
+
+/// Full result returned by `run_multiwave_build_probe`.
+pub struct MultiWaveBuildProbeResult {
+    pub lock_version: i64
+    pub total_lock_packages: i64
+    pub total_lock_waves: i64
+    pub max_wave_probed: i64
+    pub registry_crates_built: u64
+    pub member_crates_built: u64
+    pub ok_crates: u64
+    pub err_crates: u64
+    pub total_rs_files: u64
+    pub total_fns: u64
+    pub total_lowered_fns: u64
+    pub total_rlib_bytes: u64
+    pub total_qmeta_bytes: u64
+    pub crates: Vec<MultiWaveCrateReport>
+    pub waves: Vec<MultiWaveWaveSummary>
+}
+
+/// Discovers the local Cargo registry src root from `CARGO_HOME` or `HOME`.
+pub fn discover_cargo_registry_src() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let base = std.sys.Env.var_non_empty("CARGO_HOME") ?? ""
+    if base.is_empty() {
+        let home = std.sys.Env.var_non_empty("HOME") ?? ""
+        if home.is_empty() {
+            return .None
+        }
+        base = "${home}/.cargo"
+    }
+    let src_root = "${base}/registry/src"
+    if !lw_path_exists(src_root) {
+        return .None
+    }
+    let entries = std.sys.Fs.list(src_root) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if name.starts_with("index.crates.io-") {
+            return .Some("${src_root}/${name}")
+        }
+    }
+    .None
+}
+
+priv fn mwp_discover_ar() -> str needs { std.sys.Env, std.sys.Fs } {
+    if lw_resolve_env_tool("QUARZ_AR") is .Some(found) {
+        return found
+    }
+    if lw_resolve_env_tool("AR") is .Some(found) {
+        return found
+    }
+    let candidates: Vec<str> = ["ar", "llvm-ar"]
+    for i in 0..candidates.len() {
+        if lw_find_on_path(candidates[i]) is .Some(found) {
+            return found
+        }
+    }
+    ""
+}
+
+priv fn mwp_sanitize_ident(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let has_any = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' {
+            out.push_byte(b)
+            has_any = true
+        } else {
+            out.push_byte('_')
+            has_any = true
+        }
+    }
+    if !has_any {
+        return "crate_unit"
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => "crate_unit",
+    }
+}
+
+priv fn mwp_split_pkg_id(pkg_id: str) -> (str, str) {
+    let n = pkg_id.len()
+    let i: u64 = 0
+    while i < n {
+        if pkg_id.byte(i) == '@' {
+            let name = ld_slice(pkg_id, 0, i)
+            let ver = ld_slice(pkg_id, i + 1, n)
+            return (name, ver)
+        }
+        i += 1
+    }
+    (pkg_id.clone(), "")
+}
+
+priv fn mwp_walk_rs_files(dir: str, mut out: Vec<str>, depth: u64) needs { std.sys.Fs } {
+    if depth > 12 || !lw_path_exists(dir) {
+        return
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return,
+    }
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if name == "." || name == ".." {
+            continue
+        }
+        let full = std.path.join(dir, name)
+        if entries[i].kind is .Dir {
+            mwp_walk_rs_files(full, mut out, depth + 1)
+        } else if entries[i].kind is .File && name.ends_with(".rs") {
+            out.push(full)
+        }
+    }
+}
+
+priv fn mwp_read_crate_sources(crate_dir: str) -> (Vec<str>, str) needs { std.sys.Fs } {
+    let src_dir = std.path.join(crate_dir, "src")
+    let rs_paths: Vec<str> = []
+    mwp_walk_rs_files(src_dir, mut rs_paths, 0)
+
+    let srcs: Vec<str> = []
+    let primary = ""
+    let lib_path = std.path.join(src_dir, "lib.rs")
+    let main_path = std.path.join(src_dir, "main.rs")
+
+    for i in 0..rs_paths.len() {
+        let p = rs_paths[i]
+        let txt = std.sys.Fs.read_text(p) catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        if p == lib_path || (primary.is_empty() && p == main_path) {
+            primary = txt.clone()
+        }
+        srcs.push(txt)
+    }
+    if primary.is_empty() && !srcs.is_empty() {
+        primary = srcs[0].clone()
+    }
+    (srcs, primary)
+}
+
+priv fn mwp_file_size(path: str) -> u64 needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return 0,
+    }
+    bytes.len()
+}
+
+priv fn mwp_remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    if path.is_empty() {
+        return
+    }
+    let _res = try {
+        std.sys.Fs.remove_tree(path)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path: _ } => if kind == .NotFound { "" } else { kind.message() },
+    }
+}
+
+priv struct MwpCrateTarget {
+    pub wave: i64
+    pub crate_name: str
+    pub version: str
+    pub kind: str
+    pub crate_dir: str
+}
+
+priv fn mwp_compile_crate_rlib_and_qmeta(
+    target: MwpCrateTarget,
+    work_dir: str,
+    clang: str,
+    ar_bin: str,
+) -> MultiWaveCrateReport needs { std.sys.Fs, std.sys.Process } {
+    let wave = target.wave
+    let crate_name = target.crate_name
+    let version = target.version
+    let kind = target.kind
+    let crate_dir = target.crate_dir
+    let safe_name = mwp_sanitize_ident(crate_name)
+    let (srcs, primary_src) = mwp_read_crate_sources(crate_dir)
+    if srcs.is_empty() {
+        return MultiWaveCrateReport {
+            wave: wave,
+            crate_name: crate_name.clone(),
+            version: version.clone(),
+            kind: kind.clone(),
+            rs_files: 0,
+            total_fns: 0,
+            lowered_fns: 0,
+            rlib_bytes: 0,
+            qmeta_bytes: 0,
+            status: "ERR",
+            error_msg: "no readable .rs files under src/",
+        }
+    }
+
+    let ir_res = quarz_proc_macro_host.pm_extract_and_emit_crate_rlib_ir(safe_name, srcs.view_of())
+    let unit_tag = "${kind}_w${wave}_${safe_name}_${mwp_sanitize_ident(version)}"
+    let ll_path = std.path.join(work_dir, "${unit_tag}.ll")
+    let obj_path = std.path.join(work_dir, "${unit_tag}.o")
+    let rlib_path = std.path.join(work_dir, "lib${unit_tag}.rlib")
+    let qmeta_path = qmeta_sidecar_path_for_rlib(rlib_path, safe_name)
+
+    let write_err: Option<str> = .None
+    std.sys.write_text(ll_path, ir_res.ir) catch {
+        std.sys.IoError { kind: k, path: _ } => {
+            write_err = .Some("write ll failed: $k")
+        }
+    }
+    if write_err is .Some(msg) {
+        return MultiWaveCrateReport {
+            wave: wave,
+            crate_name: crate_name.clone(),
+            version: version.clone(),
+            kind: kind.clone(),
+            rs_files: srcs.len(),
+            total_fns: ir_res.total_fns,
+            lowered_fns: ir_res.lowered_fns,
+            rlib_bytes: 0,
+            qmeta_bytes: 0,
+            status: "ERR",
+            error_msg: msg,
+        }
+    }
+
+    let cc_cmd = std.sys.command(clang)
+    cc_cmd.args.push("-x")
+    cc_cmd.args.push("ir")
+    cc_cmd.args.push("-O3")
+    cc_cmd.args.push("-c")
+    cc_cmd.args.push("-fPIC")
+    cc_cmd.args.push("-Wno-override-module")
+    cc_cmd.args.push(ll_path.clone())
+    cc_cmd.args.push("-o")
+    cc_cmd.args.push(obj_path.clone())
+
+    let cc_err: Option<str> = .None
+    let _cc_out = std.sys.Process.run(cc_cmd) catch {
+        std.sys.Nonzero { output } => {
+            cc_err = .Some("clang -O3 failed: ${output.stderr.trim()}")
+            output
+        },
+        std.sys.IoError { kind: k, path: _ } => {
+            return MultiWaveCrateReport {
+                wave: wave,
+                crate_name: crate_name.clone(),
+                version: version.clone(),
+                kind: kind.clone(),
+                rs_files: srcs.len(),
+                total_fns: ir_res.total_fns,
+                lowered_fns: ir_res.lowered_fns,
+                rlib_bytes: 0,
+                qmeta_bytes: 0,
+                status: "ERR",
+                error_msg: "spawn clang failed: $k",
+            }
+        },
+    }
+    if cc_err is .Some(msg) {
+        return MultiWaveCrateReport {
+            wave: wave,
+            crate_name: crate_name.clone(),
+            version: version.clone(),
+            kind: kind.clone(),
+            rs_files: srcs.len(),
+            total_fns: ir_res.total_fns,
+            lowered_fns: ir_res.lowered_fns,
+            rlib_bytes: 0,
+            qmeta_bytes: 0,
+            status: "ERR",
+            error_msg: msg,
+        }
+    }
+
+    let ar_cmd = std.sys.command(ar_bin)
+    ar_cmd.args.push("rcs")
+    ar_cmd.args.push(rlib_path.clone())
+    ar_cmd.args.push(obj_path.clone())
+
+    let ar_err: Option<str> = .None
+    let _ar_out = std.sys.Process.run(ar_cmd) catch {
+        std.sys.Nonzero { output } => {
+            ar_err = .Some("ar rcs failed: ${output.stderr.trim()}")
+            output
+        },
+        std.sys.IoError { kind: k, path: _ } => {
+            return MultiWaveCrateReport {
+                wave: wave,
+                crate_name: crate_name.clone(),
+                version: version.clone(),
+                kind: kind.clone(),
+                rs_files: srcs.len(),
+                total_fns: ir_res.total_fns,
+                lowered_fns: ir_res.lowered_fns,
+                rlib_bytes: 0,
+                qmeta_bytes: 0,
+                status: "ERR",
+                error_msg: "spawn ar failed: $k",
+            }
+        },
+    }
+    if ar_err is .Some(msg) {
+        return MultiWaveCrateReport {
+            wave: wave,
+            crate_name: crate_name.clone(),
+            version: version.clone(),
+            kind: kind.clone(),
+            rs_files: srcs.len(),
+            total_fns: ir_res.total_fns,
+            lowered_fns: ir_res.lowered_fns,
+            rlib_bytes: 0,
+            qmeta_bytes: 0,
+            status: "ERR",
+            error_msg: msg,
+        }
+    }
+
+    let rlib_bytes = mwp_file_size(rlib_path)
+    let qmeta_bytes: u64 = 0
+    let status = "OK"
+    let error_msg = ""
+    match emit_qmeta_mir_sidecar(safe_name, primary_src, qmeta_path) {
+        .Ok(info) => {
+            qmeta_bytes = info.byte_len
+        },
+        .Err(msg) => {
+            status = "ERR"
+            error_msg = msg
+        },
+    }
+
+    MultiWaveCrateReport {
+        wave: wave,
+        crate_name: crate_name.clone(),
+        version: version.clone(),
+        kind: kind.clone(),
+        rs_files: srcs.len(),
+        total_fns: ir_res.total_fns,
+        lowered_fns: ir_res.lowered_fns,
+        rlib_bytes: rlib_bytes,
+        qmeta_bytes: qmeta_bytes,
+        status: status,
+        error_msg: error_msg,
+    }
+}
+
+priv fn mwp_build_wave_summaries(crates: [MultiWaveCrateReport]) -> Vec<MultiWaveWaveSummary> {
+    let summaries: Vec<MultiWaveWaveSummary> = []
+    let index_by_wave: Map<i64, u64> = Map.new()
+
+    for i in 0..crates.len() {
+        let c = crates[i]
+        let idx_opt = index_by_wave.lookup(c.wave)
+        let idx: u64 = match idx_opt {
+            .Some(existing) => existing,
+            .None => {
+                let next = summaries.len()
+                summaries.push(MultiWaveWaveSummary {
+                    wave: c.wave,
+                    crate_count: 0,
+                    ok_count: 0,
+                    err_count: 0,
+                    rs_files: 0,
+                    total_fns: 0,
+                    lowered_fns: 0,
+                    rlib_bytes: 0,
+                    qmeta_bytes: 0,
+                })
+                index_by_wave.insert(c.wave, next)
+                next
+            },
+        }
+        summaries[idx].crate_count += 1
+        if c.status == "OK" {
+            summaries[idx].ok_count += 1
+        } else {
+            summaries[idx].err_count += 1
+        }
+        summaries[idx].rs_files += c.rs_files
+        summaries[idx].total_fns += c.total_fns
+        summaries[idx].lowered_fns += c.lowered_fns
+        summaries[idx].rlib_bytes += c.rlib_bytes
+        summaries[idx].qmeta_bytes += c.qmeta_bytes
+    }
+
+    // Insertion sort summaries by wave ascending.
+    let i: u64 = 1
+    while i < summaries.len() {
+        let cur = summaries[i]
+        let j = i
+        while j > 0 && summaries[j - 1].wave > cur.wave {
+            summaries[j] = summaries[j - 1]
+            j -= 1
+        }
+        summaries[j] = cur
+        i += 1
+    }
+    summaries
+}
+
+/// Runs a multi-wave build probe over `workspace_dir` using `reg_src` for cached
+/// registry crates in waves `0..=opts.max_wave`, plus all workspace member crates.
+/// Cleans up `opts.work_dir` after measuring.
+pub fn run_multiwave_build_probe(
+    workspace_dir: str,
+    reg_src: str,
+    opts: MultiWaveBuildOptions,
+) -> Result<MultiWaveBuildProbeResult, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if workspace_dir.trim().is_empty() {
+        return .Err("run_multiwave_build_probe: workspace_dir must not be empty")
+    }
+    if opts.work_dir.trim().is_empty() {
+        return .Err("run_multiwave_build_probe: work_dir must not be empty")
+    }
+    let clang = discover_llvm_clang()
+    if clang.is_empty() {
+        return .Err("run_multiwave_build_probe: no clang/cc compiler found in env or PATH")
+    }
+    let ar_bin = mwp_discover_ar()
+    if ar_bin.is_empty() {
+        return .Err("run_multiwave_build_probe: no ar/llvm-ar archiver found in env or PATH")
+    }
+
+    let ws_dag = resolve_virtual_workspace_dag(workspace_dir)?
+    let lock_dag = ws_dag.lock_dag
+    lw_ensure_dir(opts.work_dir)?
+    defer mwp_remove_tree_quiet(opts.work_dir)
+
+    let member_set: Set<str> = Set.new()
+    for mi in 0..ws_dag.member_pkg_names.len() {
+        member_set.insert(ws_dag.member_pkg_names[mi].clone())
+    }
+
+    let crate_reports: Vec<MultiWaveCrateReport> = []
+    let reg_built: u64 = 0
+    let mem_built: u64 = 0
+    let max_reg = opts.max_registry_crates
+    let max_wave = if opts.max_wave < 0 { 0 } else { opts.max_wave }
+
+    if !reg_src.trim().is_empty() && lw_path_exists(reg_src) {
+        let wi: u64 = 0
+        while wi < lock_dag.waves.len() && wi.to_i64() <= max_wave {
+            if max_reg > 0 && reg_built >= max_reg {
+                break
+            }
+            let wave_items = lock_dag.waves[wi].view_of()
+            for ii in 0..wave_items.len() {
+                if max_reg > 0 && reg_built >= max_reg {
+                    break
+                }
+                let (pkg_name, pkg_ver) = mwp_split_pkg_id(wave_items[ii])
+                if pkg_name.is_empty() || pkg_ver.is_empty() || member_set.contains(pkg_name) {
+                    continue
+                }
+                let crate_dir = std.path.join(reg_src, "${pkg_name}-${pkg_ver}")
+                let lib_rs = std.path.join(std.path.join(crate_dir, "src"), "lib.rs")
+                if !lw_path_exists(lib_rs) {
+                    continue
+                }
+                let rep = mwp_compile_crate_rlib_and_qmeta(
+                    MwpCrateTarget {
+                        wave: wi.to_i64(),
+                        crate_name: pkg_name,
+                        version: pkg_ver,
+                        kind: "registry",
+                        crate_dir: crate_dir,
+                    },
+                    opts.work_dir,
+                    clang,
+                    ar_bin,
+                )
+                crate_reports.push(rep)
+                reg_built += 1
+            }
+            wi += 1
+        }
+    }
+
+    for mi in 0..ws_dag.members.len() {
+        let rel_member = ws_dag.members[mi]
+        let pkg_name = if mi < ws_dag.member_pkg_names.len() && !ws_dag.member_pkg_names[mi].is_empty() {
+            ws_dag.member_pkg_names[mi].clone()
+        } else {
+            wb_label_from_dir(rel_member)
+        }
+        let pkg_id = ld_find_pkg_id_for_name(lock_dag.topo_order.view_of(), pkg_name)
+        let (_parsed_name, pkg_ver) = mwp_split_pkg_id(pkg_id)
+        let wave_num: i64 = match lock_dag.pkg_wave.lookup(pkg_id) {
+            .Some(w) => w,
+            .None => -1,
+        }
+        let member_dir = std.path.join(workspace_dir, rel_member)
+        let rep = mwp_compile_crate_rlib_and_qmeta(
+            MwpCrateTarget {
+                wave: wave_num,
+                crate_name: pkg_name,
+                version: pkg_ver,
+                kind: "member",
+                crate_dir: member_dir,
+            },
+            opts.work_dir,
+            clang,
+            ar_bin,
+        )
+        crate_reports.push(rep)
+        mem_built += 1
+    }
+
+    let ok_crates: u64 = 0
+    let err_crates: u64 = 0
+    let total_rs_files: u64 = 0
+    let total_fns: u64 = 0
+    let total_lowered_fns: u64 = 0
+    let total_rlib_bytes: u64 = 0
+    let total_qmeta_bytes: u64 = 0
+    for i in 0..crate_reports.len() {
+        let c = crate_reports[i]
+        if c.status == "OK" {
+            ok_crates += 1
+        } else {
+            err_crates += 1
+        }
+        total_rs_files += c.rs_files
+        total_fns += c.total_fns
+        total_lowered_fns += c.lowered_fns
+        total_rlib_bytes += c.rlib_bytes
+        total_qmeta_bytes += c.qmeta_bytes
+    }
+
+    let wave_summaries = mwp_build_wave_summaries(crate_reports.view_of())
+    .Ok(MultiWaveBuildProbeResult {
+        lock_version: lock_dag.lock_version,
+        total_lock_packages: lock_dag.total_packages,
+        total_lock_waves: lock_dag.wave_count,
+        max_wave_probed: max_wave,
+        registry_crates_built: reg_built,
+        member_crates_built: mem_built,
+        ok_crates: ok_crates,
+        err_crates: err_crates,
+        total_rs_files: total_rs_files,
+        total_fns: total_fns,
+        total_lowered_fns: total_lowered_fns,
+        total_rlib_bytes: total_rlib_bytes,
+        total_qmeta_bytes: total_qmeta_bytes,
+        crates: crate_reports,
+        waves: wave_summaries,
+    })
+}
+
+/// Formats a zero-personal-path markdown report for a `MultiWaveBuildProbeResult`.
+pub fn format_multiwave_build_markdown(ws_label: str, res: MultiWaveBuildProbeResult) -> str {
+    let label = if ws_label.trim().is_empty() { "workspace" } else { ws_label.trim() }
+    let lines: Vec<str> = []
+    lines.push("# ${label} Multi-Wave Build Probe")
+    lines.push("")
+    lines.push("End-to-end LLVM 21 `-O3` `.rlib` + `.qmeta` sidecar build probe over `Cargo.lock` topological waves.")
+    lines.push("")
+    lines.push("| Metric | Value |")
+    lines.push("| --- | ---: |")
+    lines.push("| Lockfile version | ${res.lock_version} |")
+    lines.push("| Total lockfile packages | ${res.total_lock_packages} |")
+    lines.push("| Total lockfile waves | ${res.total_lock_waves} |")
+    lines.push("| Max registry wave probed | ${res.max_wave_probed} |")
+    lines.push("| Registry crates built | ${res.registry_crates_built} |")
+    lines.push("| Workspace member crates built | ${res.member_crates_built} |")
+    lines.push("| Total crates built | ${res.crates.len()} |")
+    lines.push("| Crates OK / ERR | ${res.ok_crates} / ${res.err_crates} |")
+    lines.push("| Rust source files scanned | ${res.total_rs_files} |")
+    lines.push("| Total Rust functions seen | ${res.total_fns} |")
+    lines.push("| Concrete LLVM functions lowered | ${res.total_lowered_fns} |")
+    lines.push("| Total .rlib bytes | ${res.total_rlib_bytes} |")
+    lines.push("| Total .qmeta bytes | ${res.total_qmeta_bytes} |")
+    lines.push("")
+    lines.push("## Per-Wave Summary")
+    lines.push("")
+    lines.push("| Wave | Crates | OK | ERR | .rs Files | Total Fns | Lowered Fns | .rlib Bytes | .qmeta Bytes |")
+    lines.push("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for wi in 0..res.waves.len() {
+        let w = res.waves[wi]
+        lines.push("| ${w.wave} | ${w.crate_count} | ${w.ok_count} | ${w.err_count} | ${w.rs_files} | ${w.total_fns} | ${w.lowered_fns} | ${w.rlib_bytes} | ${w.qmeta_bytes} |")
+    }
+    lines.push("")
+    lines.push("## Per-Crate Results")
+    lines.push("")
+    lines.push("| Wave | Crate | Version | Kind | .rs Files | Total Fns | Lowered Fns | .rlib Bytes | .qmeta Bytes | Status |")
+    lines.push("| ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |")
+    for ci in 0..res.crates.len() {
+        let c = res.crates[ci]
+        let ver = if c.version.is_empty() { "-" } else { c.version }
+        lines.push("| ${c.wave} | ${c.crate_name} | ${ver} | ${c.kind} | ${c.rs_files} | ${c.total_fns} | ${c.lowered_fns} | ${c.rlib_bytes} | ${c.qmeta_bytes} | ${c.status} |")
+    }
+    if res.err_crates > 0 {
+        lines.push("")
+        lines.push("## Errors")
+        lines.push("")
+        for ci in 0..res.crates.len() {
+            let c = res.crates[ci]
+            if c.status != "OK" {
+                lines.push("- wave ${c.wave} `${c.crate_name}` (${c.kind}): ${c.error_msg}")
+            }
+        }
+    }
+    std.text.join(lines, "\n")
+}
