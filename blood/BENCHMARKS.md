@@ -460,6 +460,17 @@ Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 l
 | **Unmodified Crates.io Driver Scoreboards** | Canonical **`6/12`** (`15.45x` speedup, `80.00x` smaller, `106 vs 1,414 ms`); Extended **`7/18`** (`14.09x`, `70.22x`, `126 vs 1,306 ms`, `18/18` oracle, `0 FMT_MISMATCH`) | W36: `6/12` / `7/18` | **7/7 full-green preserved (`0/488` RO fmt diffs)** |
 | **Test & E2E Suites** | **`2,581/2,581` native tests**; **`918/918` live E2E**; **`0` lint findings** | `2,551/2,551` native; `918/918` E2E | **+30 native tests (`0` failed, `0` lint)** |
 
+## Wave 38: `2,601/2,601` Native Tests, `18/18` Real-LLVM `typeck`/`mir` + `3/18` `RUN_PARITY`, `7,595` Bevy+Alagaësia LLVM `-O3` Functions & `161`-Symbol `quarz_std_llvm`
+
+Measured on **Linux 7.3.10 x86_64**, **AMD Ryzen 5 7600 6-Core Processor** (12 logical CPUs), **Blood `0.0.23`**, unified `--release --opt 3` binary (`17 MB`, **2,601/2,601 native tests passing, 0 lint findings, 918/918 master E2E suite passing**, **155** Pure Blood packages, `887` `.blood` files).
+
+| Benchmark | `quarz` (Wave 38) | `rustc 1.95.0` / Wave 37 | Delta / Milestone |
+|---|---|---|---|
+| **`quarz_real_crates_llvm` Unified 18-Crate LLVM Scoreboard** | **`12/12` tests (`15.8 s` total)**: **`parse 18/18`**, **`typeck 18/18`**, **`mir 18/18`**, **`O0 3/18`**, **`O3 3/18`**, **`oracle 18/18`**, **`parity 3/18`** (`cfg-if` `60 ms`/`6,376 B`, `fnv` `68 ms`/`6,888 B`, `unicode-ident` `78 ms`/`6,768 B`) | W37: `typeck 13/18`, `mir 13/18`, `O0 1/18`, `parity 0/18` | **100% `typeck`/`mir` + first `3/18` real-LLVM byte-exact `RUN_PARITY`** |
+| **`quarz_bevy_llvm` RO Bevy Wave 0-3 + `Alagaësia: World` Wave 10** | **`7/7` tests**: `18/18` non-stub `-O3` `.rlib`s, **`7,595` real compiled LLVM `-O3` functions** (`7,470` Bevy + `125` `Alagaësia: World`, `208,805 B` `.text`, `7,613` global symbols; `glam` `7,297`, `bevy_math` `134`, `alagaesia_world` `68`, `alagaesia_core_types` `38`, `bevy_ecs` `25`, `alagaesia_character` `18`) | W37: `1,105` fns across `11` Bevy crates | **`6.9x` jump to `7,595` functions + first `125` `Alagaësia: World` LLVM `-O3` fns** |
+| **`quarz_std_llvm` + Live `.so` Proc-Macro Wiring + Compiler Perf** | **`161` cached LLVM `-O3` std symbols**, live `.so` proc-macro `dlopen`/`dlsym` workspace expansion, O(V+E) cycle-guarded memoized `layout.blood` + O(F+C) `sym_resolve.blood` | W37: `129` symbols | **+32 std symbols + live `.so` workspace proc-macros + `memchr` `>240 s -> 0.37 s`** |
+| **Test & E2E Suites** | **`2,601/2,601` native tests**; **`918/918` live E2E**; **`0` lint findings**; **`0/488` RO `fmt` diffs** | `2,581/2,581` native; `918/918` E2E | **2,600+ native test milestone (+20 native tests)** |
+
 ## Reproducing a Benchmark
 
 In `/nix/blood.nix`, `build-quarz-blood [OUT] [BLOOD_DIR]` builds `quarz_blood_driver` inside `nix develop` using an isolated temp `--db` and `--release --opt 3` (pure Nix build sandboxes without `nix-ld` cannot invoke `blood` through `ld-linux-x86-64.so.2`, because `/proc/self/exe` points to the loader and fails Blood's `std-store` K2 sysroot check).
